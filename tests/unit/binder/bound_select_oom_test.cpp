@@ -265,8 +265,11 @@ int main() try {
     }
   }
 
-  const std::array<std::string_view, 101> full_sweep_sqls{
+  const std::array<std::string_view, 104> full_sweep_sqls{
       kAggregateSql,
+      "SELECT (SELECT id FROM Items) AS value FROM Items LIMIT (SELECT max(id) FROM Items)",
+      "SELECT id FROM Items LIMIT (VALUES(1),(2)) OFFSET (SELECT 0)",
+      "SELECT 1 LIMIT (SELECT 1 LIMIT (SELECT 1))",
       "SELECT (SELECT id FROM Items) AS id UNION ALL SELECT id+0 FROM Items ORDER BY id+0",
       "SELECT (SELECT preparation_source_alias_longer_than_small_storage.Name "
       "FROM Items AS preparation_source_alias_longer_than_small_storage) AS x "
@@ -477,6 +480,41 @@ int main() try {
     if (!full_sweep(sql, BindErrorCode::kCompoundOrderByTerm)) {
       return 1;
     }
+  }
+  if (!full_sweep("SELECT absent_result() LIMIT missing_limit", BindErrorCode::kNoSuchColumn) ||
+      !full_sweep("SELECT 7 LIMIT 0x10000000000000000", BindErrorCode::kInvalidLiteral, true) ||
+      !full_sweep("SELECT 7 LIMIT (SELECT 1,2)", BindErrorCode::kColumnCountMismatch, true) ||
+      !full_sweep("SELECT (VALUES(1 COLLATE missing_result),(2)) "
+                  "LIMIT (VALUES(1 COLLATE missing_limit),(2))",
+                  BindErrorCode::kNoSuchCollation)) {
+    return 1;
+  }
+  if (!full_sweep("SELECT missing_result LIMIT sum(0x10000000000000000+missing_limit)",
+                  BindErrorCode::kAggregateMisuse) ||
+      !full_sweep("SELECT missing_result LIMIT coalesce(sum(0x10000000000000000),missing_limit)",
+                  BindErrorCode::kNoSuchColumn) ||
+      !full_sweep("SELECT missing_result LIMIT absent_function() OFFSET missing_offset",
+                  BindErrorCode::kNoSuchColumn) ||
+      !full_sweep("SELECT missing_result LIMIT absent_function()+(SELECT missing_limit)",
+                  BindErrorCode::kNoSuchColumn) ||
+      !full_sweep("SELECT missing_result LIMIT absent_function()+(SELECT 1 LIMIT missing_limit)",
+                  BindErrorCode::kNoSuchFunction)) {
+    return 1;
+  }
+  if (!full_sweep("SELECT 1 LIMIT absent_function()+(SELECT 1 UNION ALL SELECT missing_right)",
+                  BindErrorCode::kNoSuchColumn) ||
+      !full_sweep("SELECT 1 LIMIT absent_function()+(VALUES(1),(missing_right))",
+                  BindErrorCode::kNoSuchColumn) ||
+      !full_sweep("SELECT 1 LIMIT absent_function()+(SELECT * FROM Items WHERE missing_where)",
+                  BindErrorCode::kNoSuchFunction)) {
+    return 1;
+  }
+  if (!full_sweep("SELECT 1 LIMIT absent_function()+(0) OFFSET missing_offset",
+                  BindErrorCode::kNoSuchFunction) ||
+      !full_sweep("SELECT missing_order LIMIT "
+                  "(SELECT sum(absent_function() ORDER BY missing_order))",
+                  BindErrorCode::kNoSuchColumn)) {
+    return 1;
   }
   if (!full_sweep("SELECT count(*) FILTER(WHERE 1) AND (VALUES(1),(2))", std::nullopt, false,
                   BindOptions{.maximum_function_arguments = 0}) ||

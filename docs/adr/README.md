@@ -285,3 +285,4 @@ owners; new ADRs should describe their specific decision and exceptions.
 261. [ADR-0261: Canonical Table Source Definitions](0261-canonical-table-source-definitions.md)
 262. [ADR-0262: Native SELECT Source Preparation](0262-native-select-source-preparation.md)
 263. [ADR-0263: Non-Descending Comparison Name Resolution](0263-non-descending-comparison-name-resolution.md)
+264. [ADR-0264: Native LIMIT Name-Resolution Entry](0264-native-limit-name-resolution-entry.md)
