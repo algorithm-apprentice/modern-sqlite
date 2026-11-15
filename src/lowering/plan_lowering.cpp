@@ -4275,9 +4275,14 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<OrderingRecordDescriptor> BuildAggregateDistinctDescriptor(
       const BoundAggregateInvocation& invocation) {
-    if (invocation.arguments.size() != 1U ||
-        invocation.collation.value() >= collation_symbols_.size()) {
+    if (invocation.collation.value() >= collation_symbols_.size()) {
       return std::unexpected(InternalFailure("aggregate DISTINCT descriptor is invalid"));
+    }
+    if (auto shape =
+            ValidateDistinctAggregateArgumentCount(invocation.arguments.size(), invocation.span);
+        !shape.has_value()) {
+      return std::unexpected(lowering_internal::BoundValueFailure(
+          PlanLoweringErrorCode::AggregateDistinctShape, std::move(shape.error())));
     }
     OrderingRecordDescriptor descriptor{
         .field_count = 1,
@@ -5977,12 +5982,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       const BoundLiteralTokenExpression& literal, SourceSpan span, bool negative = false) {
     auto value = MaterializeBoundLiteral(literal, span, negative);
     if (!value.has_value()) {
-      std::string detail = value.error().detail;
-      return std::unexpected(PlanLoweringError{
-          .code = PlanLoweringErrorCode::LiteralMaterialization,
-          .cause = std::make_shared<const BindError>(std::move(value.error())),
-          .detail = std::move(detail),
-      });
+      return std::unexpected(lowering_internal::BoundValueFailure(
+          PlanLoweringErrorCode::LiteralMaterialization, std::move(value.error())));
     }
     return AddConstant(std::move(*value));
   }
@@ -16715,6 +16716,7 @@ ErrorCode PlanLoweringError::base_error_code() const noexcept {
     case PlanLoweringErrorCode::kInternalInvariant:
       return ErrorCode::kInternal;
     case PlanLoweringErrorCode::LiteralMaterialization:
+    case PlanLoweringErrorCode::AggregateDistinctShape:
       return bind_error() != nullptr ? bind_error()->base_error_code() : ErrorCode::kInternal;
   }
   return ErrorCode::kInternal;
@@ -16732,6 +16734,8 @@ std::string_view PlanLoweringErrorCodeName(PlanLoweringErrorCode code) noexcept 
       return "internal_invariant";
     case PlanLoweringErrorCode::LiteralMaterialization:
       return "literal_materialization";
+    case PlanLoweringErrorCode::AggregateDistinctShape:
+      return "aggregate_distinct_shape";
   }
   return "unknown";
 }

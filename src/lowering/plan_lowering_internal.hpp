@@ -4,11 +4,13 @@
 #include <cassert>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
+#include "modern_sqlite/binder/bound_select.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/lowering/plan_lowering.hpp"
 
@@ -59,6 +61,16 @@ template <typename Optional>
                   ? PlanLoweringErrorCode::kResourceLimit
                   : PlanLoweringErrorCode::kInternalInvariant,
       .cause = error,
+      .detail = std::move(detail),
+  };
+}
+
+[[nodiscard]] inline PlanLoweringError BoundValueFailure(PlanLoweringErrorCode code,
+                                                         BindError error) {
+  std::string detail = error.detail;
+  return PlanLoweringError{
+      .code = code,
+      .cause = std::make_shared<const BindError>(std::move(error)),
       .detail = std::move(detail),
   };
 }

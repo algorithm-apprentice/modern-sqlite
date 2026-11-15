@@ -778,6 +778,9 @@ struct BindError {
 [[nodiscard]] std::expected<SqlValue, BindError> MaterializeBoundLiteral(
     const BoundLiteralTokenExpression& literal, SourceSpan span, bool negative = false);
 
+[[nodiscard]] std::expected<void, BindError> ValidateDistinctAggregateArgumentCount(
+    std::size_t argument_count, SourceSpan span);
+
 struct BindOptions {
   std::size_t maximum_parameters = 32'766;
   std::size_t maximum_result_columns = 2'000;

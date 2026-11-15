@@ -516,6 +516,18 @@ int main() try {
                   BindErrorCode::kNoSuchColumn)) {
     return 1;
   }
+  if (!full_sweep("SELECT missing_result LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items)",
+                  BindErrorCode::kNoSuchColumn) ||
+      !full_sweep("SELECT 1 LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items)",
+                  BindErrorCode::kWrongFunctionArity, true) ||
+      !full_sweep("SELECT EXISTS(SELECT (SELECT group_concat(DISTINCT Name,',') FROM Items))") ||
+      !full_sweep("UPDATE Items SET Name=(SELECT group_concat(DISTINCT Name,',') FROM Items),"
+                  "Name='kept'") ||
+      !full_sweep("UPDATE Items SET Name=(SELECT group_concat(DISTINCT Name,',') FROM Items),"
+                  "Score=missing_value",
+                  BindErrorCode::kNoSuchColumn)) {
+    return 1;
+  }
   if (!full_sweep("SELECT count(*) FILTER(WHERE 1) AND (VALUES(1),(2))", std::nullopt, false,
                   BindOptions{.maximum_function_arguments = 0}) ||
       !full_sweep("SELECT abs(*) AND 1", BindErrorCode::kWrongFunctionArity, false,

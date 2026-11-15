@@ -1621,6 +1621,15 @@ std::expected<SqlValue, BindError> MaterializeBoundLiteral(
   return MaterializeLiteralValue(literal.kind, literal.token.bytes(), span, negative);
 }
 
+std::expected<void, BindError> ValidateDistinctAggregateArgumentCount(std::size_t argument_count,
+                                                                      SourceSpan span) {
+  if (argument_count != 1U) {
+    return std::unexpected(ValueBinderError(BindErrorCode::kWrongFunctionArity, span,
+                                            "DISTINCT aggregates must have exactly one argument"));
+  }
+  return {};
+}
+
 struct BoundSelect::Impl final {
   explicit Impl(SyntaxTree tree) noexcept : syntax(std::move(tree)) {}
 
@@ -10566,9 +10575,11 @@ class StatementBinder final {
       SourceSpan span, BindScope scope, const BindingArenaCheckpoint& aggregate_checkpoint,
       std::size_t capture_prefix, std::vector<BoundExpressionId> arguments,
       std::vector<BoundOrderingTerm> order_by, std::optional<BoundExpressionId> filter) {
-    if (call.distinct && arguments.size() != 1U) {
-      return std::unexpected(BinderError(BindErrorCode::kWrongFunctionArity, span,
-                                         "DISTINCT aggregates must have exactly one argument"));
+    if (call.distinct && scope.purpose == BindingPurpose::Executable && !binding_only_) {
+      if (auto shape = ValidateDistinctAggregateArgumentCount(arguments.size(), span);
+          !shape.has_value()) {
+        return std::unexpected(std::move(shape.error()));
+      }
     }
     std::vector<BoundSourceId> source_dependencies;
     std::vector<BoundQueryContextCapture> alias_dependencies;

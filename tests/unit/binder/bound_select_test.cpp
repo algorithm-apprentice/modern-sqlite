@@ -7791,6 +7791,97 @@ TEST(Binder, PreservesLimitValueErrorsConstructionAndEmptyNameScope) {
                          "sub-select returns 2 columns - expected 1", false);
 }
 
+TEST(Binder, DefersDistinctAggregateShapeUntilLimitValues) {
+  const auto catalog = TestCatalog();
+  for (const std::string_view sql : {
+           "SELECT missing_result LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items)",
+           "SELECT missing_result LIMIT (SELECT count(DISTINCT))",
+           "SELECT 1 LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items) "
+           "OFFSET missing_result",
+           "SELECT 1 LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items "
+           "WHERE missing_result)",
+       }) {
+    ExpectPreparationError(sql, catalog, BindErrorCode::kNoSuchColumn,
+                           "no such column: missing_result", true);
+  }
+  ExpectPreparationError(
+      "SELECT absent_result() LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items)", catalog,
+      BindErrorCode::kNoSuchFunction, "no such function: absent_result", false);
+  ExpectPreparationError(
+      "SELECT missing_result LIMIT (SELECT group_concat(DISTINCT missing_argument,',') FROM Items)",
+      catalog, BindErrorCode::kNoSuchColumn, "no such column: missing_argument", true);
+}
+
+TEST(Binder, RetainsRequiredDistinctShapeAsAValueError) {
+  const auto catalog = TestCatalog();
+  for (const std::string_view sql : {
+           "SELECT 1 LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items)",
+           "SELECT 1 LIMIT (SELECT count(DISTINCT))",
+           "SELECT EXISTS(SELECT group_concat(DISTINCT Name,',') FROM Items)",
+           "SELECT group_concat(DISTINCT Name,',') FROM Items WHERE 0",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto check = [](const auto& bound) {
+      ASSERT_FALSE(bound.has_value());
+      EXPECT_EQ(BindErrorCode::kWrongFunctionArity, bound.error().code);
+      EXPECT_EQ("DISTINCT aggregates must have exactly one argument", bound.error().detail);
+      EXPECT_TRUE(bound.error().value_requirement);
+      EXPECT_FALSE(bound.error().requires_schema_check);
+    };
+    check(BindSelectStatement(ParseTree(sql), catalog));
+    check(BindStatement(ParseTree(sql), catalog));
+  }
+}
+
+TEST(Binder, RetainsDeferredDistinctArgumentsAcrossOwnerMoves) {
+  constexpr std::string_view sql =
+      "SELECT EXISTS(SELECT (SELECT group_concat(DISTINCT Name,',') FROM Items))";
+  std::string input{sql};
+  BoundSelect original = BindOrThrow(input, TestCatalog());
+  input.assign(input.size(), 'x');
+  const BoundSelect owner = std::move(original);
+  EXPECT_EQ(sql, owner.source().bytes());
+  ASSERT_EQ(1U, owner.aggregate_invocations().size());
+  const BoundAggregateInvocation& invocation = owner.aggregate_invocations().front();
+  EXPECT_TRUE(invocation.distinct);
+  ASSERT_EQ(2U, invocation.arguments.size());
+  const auto& core =
+      std::get<BoundSelectCore>(owner.query_cores()[owner.query(invocation.owner).core_begin]);
+  ASSERT_TRUE(core.aggregate.has_value());
+  EXPECT_TRUE(std::ranges::contains(core.aggregate->invocations, BoundAggregateInvocationId{0}));
+  const auto* separator =
+      std::get_if<BoundLiteralTokenExpression>(&owner.expression(invocation.arguments[1]).payload);
+  ASSERT_NE(nullptr, separator);
+  EXPECT_EQ("','", separator->token.bytes());
+}
+
+TEST(StatementBinder, PreservesMutationNamesBeforeDistinctValueFailures) {
+  const auto catalog = TestCatalog();
+  const auto overwritten = BindStatement(
+      ParseTree("UPDATE Items SET Name=(SELECT group_concat(DISTINCT Name,',') FROM Items),"
+                "Name='kept'"),
+      catalog);
+  EXPECT_TRUE(overwritten.has_value()) << overwritten.error().detail;
+
+  const auto missing = BindStatement(
+      ParseTree("UPDATE Items SET Name=(SELECT group_concat(DISTINCT Name,',') FROM Items),"
+                "Score=missing_value"),
+      catalog);
+  ASSERT_FALSE(missing.has_value());
+  EXPECT_EQ(BindErrorCode::kNoSuchColumn, missing.error().code);
+  EXPECT_EQ("no such column: missing_value", missing.error().detail);
+  EXPECT_TRUE(missing.error().requires_schema_check);
+  EXPECT_FALSE(missing.error().value_requirement);
+
+  const auto required = BindStatement(
+      ParseTree(
+          "UPDATE Items SET Name=(SELECT group_concat(DISTINCT Name,',') FROM Items) WHERE 0"),
+      catalog);
+  ASSERT_FALSE(required.has_value());
+  EXPECT_EQ(BindErrorCode::kWrongFunctionArity, required.error().code);
+  EXPECT_TRUE(required.error().value_requirement);
+}
+
 TEST(Binder, RetainsLimitSourceMetadataAtItsNativeClausePosition) {
   const auto catalog = TestCatalog();
   for (const std::string_view sql : {
