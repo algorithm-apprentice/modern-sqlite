@@ -2,14 +2,16 @@
 
 ## Current open boundaries
 
-Current-state summary: 2026-11-14, qualified PR #336/main `52523723`.
+Current-state summary: 2026-11-15. Last qualified main: PR #336 / `52523723`.
+Merged PR #337 / `9f081cd1` is held at ledger430 for two confirmed
+LIMIT/DISTINCT-shape regressions despite its passing original CI.
 Use the [development handoff](development-handoff.md) for the active work
 and qualified-delivery evidence. The closed inventory and counts below
 describe their historical revision, not a current claim of complete parity.
 
 | Open mechanism group | Current boundary and decision owner |
 |---|---|
-| Native core-name, LIMIT and error ordering | ADR-0257/0259/0262 establish initialization, construction and source preparation. ADR-0264's corrected ordinary diagnostic control and early LIMIT names are locally accepted; source/main delivery remains open. Per-core direction/width and ON ordering remain separate open phases. |
+| Native core-name, LIMIT and error ordering | ADR-0257/0259/0262 establish initialization, construction and source preparation. ADR-0264's merged LIMIT entry is held by an eager DISTINCT value requirement. ADR-0265's corrective implementation is locally accepted; source/main gates remain open. Per-core direction/width and ON ordering remain separate open phases. |
 | Remaining value-generation ownership | Later key/collation arbitration, singleton/local VALUES aggregate and other generation boundaries remain explicit follow-ups, not a whole-generator parity claim. |
 | New SQL features | IN query RHS, derived FROM, CTEs, views and subsequent ADR-0053 slices are not admitted by the prerequisite refactors. |
 

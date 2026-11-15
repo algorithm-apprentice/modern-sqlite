@@ -22,6 +22,7 @@ enum class PlanLoweringErrorCode : std::uint8_t {
   kResourceLimit,
   kInternalInvariant,
   LiteralMaterialization,
+  AggregateDistinctShape,
 };
 
 struct PlanLoweringError {

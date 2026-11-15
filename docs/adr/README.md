@@ -286,3 +286,4 @@ owners; new ADRs should describe their specific decision and exceptions.
 262. [ADR-0262: Native SELECT Source Preparation](0262-native-select-source-preparation.md)
 263. [ADR-0263: Non-Descending Comparison Name Resolution](0263-non-descending-comparison-name-resolution.md)
 264. [ADR-0264: Native LIMIT Name-Resolution Entry](0264-native-limit-name-resolution-entry.md)
+265. [ADR-0265: Deferred Aggregate DISTINCT Shape](0265-deferred-aggregate-distinct-shape.md)

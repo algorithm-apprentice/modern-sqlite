@@ -1,14 +1,24 @@
 # Current Development Handoff
 
-Updated: 2026-11-14. Traceability: `implement-advanced-sql`, ADR-0106,
+Updated: 2026-11-15. Traceability: `implement-advanced-sql`, ADR-0106,
 ADR-0111, ADR-0255, ADR-0256, ADR-0257, ADR-0258, ADR-0259, ADR-0260,
-ADR-0261, ADR-0262, ADR-0263, ADR-0264.
+ADR-0261, ADR-0262, ADR-0263, ADR-0264, ADR-0265.
 
 This is the current portable starting point. The repository and linked
 pull-request evidence are authoritative; an earlier machine's session
 directory, binaries and absolute paths are not prerequisites.
 
 ## Qualified main and retained history
+
+[PR #337's delivery hold](https://github.com/algorithm-apprentice/modern-sqlite/pull/337#issuecomment-6886827654)
+records merged main `9f081cd103a0d71e71c9f80a63d2a33dc722e0de`, tree
+`f0e718a4bb309357ea509f5723fd31e81cf4c48d`, as **not MainQualified**.
+Its original source/main CI and source Full quality passed, but two later
+native/predecessor/current controls prove an early LIMIT DISTINCT-shape
+regression. Ledger430 withholds source retirement. ADR-0265 defines the
+normal corrective successor; do not reset main or remove either source
+reference before corrected main qualification. The last qualified predecessor
+remains PR #336 below.
 
 [PR #336's qualified main handoff](https://github.com/algorithm-apprentice/modern-sqlite/pull/336#issuecomment-6883561784)
 records main `5252372350d3cd9cd5dd5cd94f5421020777816f`, tree
@@ -75,10 +85,10 @@ for startup, retaining ten seconds after full module readiness. It does not
 relax functional/child limits or explain the separate quality cancellation.
 The corrective source and actual main are qualified as recorded above.
 Private source preparation is delivered by PR #335; non-descending comparison
-(`NC_NoSelect`) is delivered by qualified PR #336. The next bounded design is
-LIMIT name entry under ADR-0264, not a new SQL feature. Its ordinary
-diagnostic-control revision and corrected implementation are accepted;
-source/main delivery gates remain open.
+(`NC_NoSelect`) is delivered by qualified PR #336. LIMIT entry under ADR-0264
+is merged in PR #337 but held by the late DISTINCT-shape finding above.
+The next bounded design is ADR-0265's value-phase correction, not core-order
+expansion or a new SQL feature.
 The established source prerequisites are:
 
 - [ADR-0254](adr/0254-canonical-source-binding-scope.md): one active/saved
@@ -113,13 +123,16 @@ Its twenty-one admitted baseline differences are closed. The unsupported
 IN query-RHS control remains a parser boundary, not a repaired comparison
 case or a new feature admission.
 
-[ADR-0264](adr/0264-native-limit-name-resolution-entry.md) proposes early
+[ADR-0264](adr/0264-native-limit-name-resolution-entry.md) establishes early
 LIMIT/OFFSET name binding through real existing owners, while retaining later
-value validation and source-metadata order. Its implementation and delivery
-gates remain open. Review found that aggregate value forcing and ordinary
-callback abort/prune behavior require an explicit shared name-control context;
-the corrected implementation is accepted. Per-core name/width and ON ordering, and later
-value-generation arbitration, remain separate open work.
+value validation and source-metadata order. Its ordinary callback control
+was accepted before merge, but the separate DISTINCT shape requirement
+still executes inside that name-only scope.
+[ADR-0265](adr/0265-deferred-aggregate-distinct-shape.md) maps the correction
+through canonical value validation and the actual DISTINCT descriptor owner.
+The design and implementation are locally accepted; corrective source/main
+delivery gates remain open. Per-core name/width, ON ordering and broader
+value-generation arbitration remain subsequent work.
 
 The [current audit boundary](sqlite-reference-audit.md#current-open-boundaries)
 records the remaining mechanism groups. These groups are not a claim that

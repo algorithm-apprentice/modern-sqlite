@@ -1336,6 +1336,24 @@ class ReadLoweringAggregateIntegration : public ::testing::Test {
 
 class ReadLoweringJoin : public ReadLoweringAggregateIntegration {};
 
+TEST_F(ReadLoweringAggregateIntegration, OmitsUnrequestedDistinctAccumulators) {
+  for (const std::string_view sql : {
+           "SELECT EXISTS(SELECT (SELECT group_concat(DISTINCT Name,',') FROM Items))",
+           "SELECT EXISTS(SELECT (SELECT 1 "
+           "LIMIT (SELECT group_concat(DISTINCT Name,',') FROM Items)))",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto program = LowerOrThrow(sql, catalog());
+    EXPECT_FALSE(std::ranges::any_of(program.instructions(), [](const Instruction& instruction) {
+      return std::holds_alternative<OpenAggregateInstruction>(instruction);
+    }));
+    const auto rows = Execute(program);
+    ASSERT_EQ(1U, rows.size());
+    ASSERT_EQ(1U, rows.front().size());
+    ExpectInteger(rows.front().front(), 1);
+  }
+}
+
 TEST_F(ReadLoweringAggregateIntegration, ExecutesValuesAggregatesInTheirOuterOwner) {
   const CustomEnvironment environment;
   struct Case {
