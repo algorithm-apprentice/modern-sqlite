@@ -125,6 +125,7 @@ enum class AggregatePermission : std::uint8_t {
 enum class BindingPurpose : std::uint8_t {
   Executable,
   ComparisonNames,
+  OrdinaryNames,
 };
 
 struct BindScope {
@@ -143,6 +144,17 @@ struct ComparisonNameState {
   bool encountered_query = false;
   bool encountered_exists = false;
   bool encountered_aggregate = false;
+};
+
+struct OrdinaryNameState {
+  std::optional<BindError> error;
+  bool aborted = false;
+};
+
+struct RestoreOrdinaryNames {
+  OrdinaryNameState*& current;
+  OrdinaryNameState* previous;
+  ~RestoreOrdinaryNames() { current = previous; }
 };
 
 struct AliasAggregatePermissions {
@@ -3892,8 +3904,11 @@ class StatementBinder final {
         return expanded;
       }
     }
+    const auto bind_query = select.limit.has_value() && !validating_expression_values_
+                                ? &StatementBinder::BindQuery<true>
+                                : &StatementBinder::BindQuery<false>;
     if (values_constructions_.empty()) {
-      return BindQuery(select, prepared);
+      return (this->*bind_query)(select, prepared);
     }
     ValuesTypeInfoScope saved = std::exchange(values_type_info_scope_, {});
     struct RestoreValuesTypeInfo {
@@ -3915,7 +3930,7 @@ class StatementBinder final {
         .saved = saved,
         .work_begin = values_type_info_work_.size(),
     };
-    if (auto bound = BindQuery(select, prepared); !bound.has_value()) {
+    if (auto bound = (this->*bind_query)(select, prepared); !bound.has_value()) {
       return bound;
     }
     FinishValuesTypeInfoCore();
@@ -3928,10 +3943,15 @@ class StatementBinder final {
     return {};
   }
 
+  template <bool bind_limit_names>
   [[nodiscard]] BindExpected<void> BindQuery(const SelectStatement& select,
                                              PreparedQuerySources& prepared) {
-    if (auto widths = ValidateSyntacticCompoundWidths(select); !widths.has_value()) {
-      return widths;
+    if constexpr (!bind_limit_names) {
+      if (!HasOrdinaryNameError()) {
+        if (auto widths = ValidateSyntacticCompoundWidths(select); !widths.has_value()) {
+          return widths;
+        }
+      }
     }
     const std::size_t begin = impl_->query_cores.size();
     const std::size_t count = select.compounds.size() + 1U;
@@ -3941,6 +3961,21 @@ class StatementBinder final {
     impl_->query_cores.resize(begin + count);
     core_metadata_.resize(begin + count);
     active_core_ = begin;
+
+    [[maybe_unused]] std::conditional_t<bind_limit_names, ValuesTypeInfoRange, const std::monostate>
+        limit_type_info{};
+    if constexpr (bind_limit_names) {
+      if (auto limit = BindLimitNames(select.limit); !limit.has_value()) {
+        return limit;
+      }
+      limit_type_info = std::exchange(ActiveValuesTypeInfoRange(), {});
+      if (auto widths = ValidateSyntacticCompoundWidths(select); !widths.has_value()) {
+        return widths;
+      }
+    }
+    if (HasOrdinaryNameError()) {
+      return BindQueryAfterNameError(select, prepared);
+    }
 
     if (select.compounds.empty() && std::holds_alternative<SelectCore>(select.first)) {
       const auto& core = std::get<SelectCore>(select.first);
@@ -3990,8 +4025,16 @@ class StatementBinder final {
         }
       }
     }
-    if (auto limit = BindLimit(select.limit); !limit.has_value()) {
-      return limit;
+    if constexpr (bind_limit_names) {
+      values_type_info_scope_.clause = ValuesTypeInfoClause::Limit;
+      AppendValuesTypeInfoRange(ActiveValuesTypeInfoRange(), limit_type_info);
+      if (auto values = ValidateLimitValues(select.limit); !values.has_value()) {
+        return values;
+      }
+    } else {
+      if (auto limit = BindLimit(select.limit); !limit.has_value()) {
+        return limit;
+      }
     }
     if (ActiveQuery().destination != BoundQueryDestination::kClient) {
       if (auto demand = BindSingleRowDemand(select.span); !demand.has_value()) {
@@ -4006,6 +4049,24 @@ class StatementBinder final {
     }
     PublishResultColumns();
     return FinalizeQueryCaptures();
+  }
+
+  [[nodiscard]] bool HasOrdinaryNameError() const noexcept {
+    return ordinary_names_ != nullptr && ordinary_names_->error.has_value();
+  }
+
+  [[nodiscard]] BindExpected<void> BindQueryAfterNameError(const SelectStatement& select,
+                                                           PreparedQuerySources& prepared) {
+    assert(HasOrdinaryNameError());
+    active_core_ = ActiveQuery().core_begin + ActiveQuery().core_count - 1U;
+    auto bound = select.compounds.empty()
+                     ? BindQueryCore(select.first, prepared.first)
+                     : BindQueryCore(select.compounds.back().core, prepared.compounds.back());
+    if (!bound.has_value()) {
+      return bound;
+    }
+    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, select.span,
+                                       "query completed names after an inherited error"));
   }
 
   [[nodiscard]] BindExpected<void> BindSingleRowDemand(SourceSpan span) {
@@ -4025,6 +4086,14 @@ class StatementBinder final {
     if (literal != nullptr && literal->value.type() == SqlValueType::kInteger &&
         (literal->value.integer_value() == 0 || literal->value.integer_value() == 1)) {
       return {};
+    }
+    if (const auto* token =
+            std::get_if<BoundLiteralTokenExpression>(&impl_->expressions[limit.value()].payload);
+        token != nullptr && token->kind == LiteralKind::kInteger) {
+      const auto value = NonnegativeIntegerLiteralValue(token->token.bytes());
+      if (value == 0 || value == 1) {
+        return {};
+      }
     }
     auto zero = AppendExpression(span, BoundLiteralExpression{.value = SqlValue::Integer(0)}, {},
                                  ExpressionFlagSource::ExplicitProperties);
@@ -4171,7 +4240,7 @@ class StatementBinder final {
         const std::size_t pending_begin = pending_aggregates_.size();
         const RestoreMode restore_binding_only{
             .mode = binding_only_,
-            .previous = std::exchange(binding_only_, false),
+            .previous = std::exchange(binding_only_, ordinary_names_ != nullptr),
         };
         auto expression = BindExpressionTemplateCopy(replay.syntax, replay.definition_scope,
                                                      replay.scope, replay_span, false);
@@ -5155,6 +5224,9 @@ class StatementBinder final {
         construction_index.has_value()
             ? std::span<const BoundValuesChunk>{values_constructions_[*construction_index].chunks}
             : std::span<const BoundValuesChunk>{};
+    if (HasOrdinaryNameError()) {
+      return BindValuesAfterNameError(core, construction_chunks);
+    }
     const bool first_only = BoundValuesGenerateOnlyFirstRow(
         ActiveQuery(),
         construction_chunks.empty() ? BoundValuesEvaluationSchedule::kConsumerFiltered
@@ -5258,6 +5330,30 @@ class StatementBinder final {
         .chunks = std::move(chunks),
     };
     return {};
+  }
+
+  [[nodiscard]] BindExpected<void> BindValuesAfterNameError(
+      const ValuesCore& core, std::span<const BoundValuesChunk> chunks) {
+    assert(ordinary_names_ != nullptr);
+    assert(ordinary_names_->error.has_value());
+    if (!chunks.empty() &&
+        chunks.back().schedule == BoundValuesEvaluationSchedule::kProducerEager) {
+      ordinary_names_->aborted = true;
+      return std::unexpected(*ordinary_names_->error);
+    }
+    const std::size_t row = chunks.empty() ? 0U : chunks.back().row_begin;
+    auto first =
+        BindExpression(core.rows[row].front(), BindScope{
+                                                   .source_columns = true,
+                                                   .result_aliases = false,
+                                                   .aggregates = AggregatePermission::kOuterOnly,
+                                                   .requires_value = false,
+                                               });
+    if (!first.has_value()) {
+      return std::unexpected(std::move(first.error()));
+    }
+    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, core.span,
+                                       "VALUES completed names after an inherited error"));
   }
 
   [[nodiscard]] BindExpected<void> BindQueryCore(const QueryCore& core,
@@ -5750,6 +5846,10 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<std::optional<std::size_t>> MatchCompoundOrderByExpressions(
       ExpressionId comparable, const auto& results, const NameScopeView& names) {
     const BindingArenaCheckpoint checkpoint = SaveBindingArena();
+    const RestoreOrdinaryNames restore_ordinary_names{
+        .current = ordinary_names_,
+        .previous = std::exchange(ordinary_names_, nullptr),
+    };
     ComparisonNameState comparison;
     struct RestoreComparisonNames {
       ComparisonNameState*& current;
@@ -6146,27 +6246,91 @@ class StatementBinder final {
     return {};
   }
 
-  [[nodiscard]] BindExpected<void> BindLimit(const std::optional<LimitClause>& syntax) {
+  [[nodiscard]] BindExpected<void> BindLimit(const std::optional<LimitClause>& syntax,
+                                             bool requires_value = true) {
     values_type_info_scope_.clause = ValuesTypeInfoClause::Limit;
     if (!syntax.has_value()) {
       return {};
     }
-    const BindScope empty_scope{.source_columns = false, .result_aliases = false};
+    const BindScope empty_scope{
+        .source_columns = false,
+        .result_aliases = false,
+        .outer_names = false,
+        .requires_value = requires_value,
+        .requires_scalar_width = requires_value,
+    };
     const std::size_t height = LimitExpressionHeight(
         *syntax, [this](ExpressionId id) { return ExpressionSyntaxHeight(id); });
     BindExpected<BoundExpressionId> limit = BindExpression(syntax->limit, empty_scope, height);
+    if (!limit.has_value() && (ordinary_names_ == nullptr || ordinary_names_->aborted ||
+                               limit.error().code == BindErrorCode::kInternalInvariant)) {
+      return std::unexpected(std::move(limit.error()));
+    }
+    std::optional<BoundExpressionId> offset;
+    if (syntax->offset.has_value()) {
+      auto bound = BindExpression(*syntax->offset, empty_scope, height);
+      if (!bound.has_value()) {
+        return std::unexpected(std::move(bound.error()));
+      }
+      offset = *bound;
+    }
+    if (ordinary_names_ != nullptr && ordinary_names_->error.has_value()) {
+      return std::unexpected(*ordinary_names_->error);
+    }
     if (!limit.has_value()) {
       return std::unexpected(std::move(limit.error()));
     }
-    BoundLimit bound_limit{.limit = *limit};
-    if (syntax->offset.has_value()) {
-      BindExpected<BoundExpressionId> offset = BindExpression(*syntax->offset, empty_scope, height);
-      if (!offset.has_value()) {
-        return std::unexpected(std::move(offset.error()));
-      }
-      bound_limit.offset = *offset;
+    ActiveQuery().limit = BoundLimit{.limit = *limit, .offset = offset};
+    return {};
+  }
+
+  [[nodiscard]] BindExpected<void> BindLimitNames(const std::optional<LimitClause>& syntax) {
+    if (!syntax.has_value()) {
+      return {};
     }
-    ActiveQuery().limit = bound_limit;
+    OrdinaryNameState names;
+    const RestoreOrdinaryNames restore_names{
+        .current = ordinary_names_,
+        .previous =
+            std::exchange(ordinary_names_, ordinary_names_ == nullptr ? &names : ordinary_names_),
+    };
+    const RestoreMode restore_values{
+        .mode = binding_only_,
+        .previous = std::exchange(binding_only_, true),
+    };
+    if (ordinary_names_->error.has_value()) {
+      const std::size_t height =
+          BindingRootHeight(syntax->limit, LimitExpressionHeight(*syntax, [this](ExpressionId id) {
+                              return ExpressionSyntaxHeight(id);
+                            }));
+      if (!ResolutionHeightAllowed(height)) {
+        return std::unexpected(ResolutionHeightError(tree_.expression(syntax->limit).span));
+      }
+      ordinary_names_->aborted = true;
+      return std::unexpected(*ordinary_names_->error);
+    }
+    return BindLimit(syntax, false);
+  }
+
+  [[nodiscard]] BindExpected<void> ValidateLimitValues(const std::optional<LimitClause>& syntax) {
+    if (binding_only_ || !syntax.has_value()) {
+      return {};
+    }
+    const BindScope empty_scope{
+        .source_columns = false,
+        .result_aliases = false,
+        .outer_names = false,
+    };
+    const NameScopeView names = CurrentNameScope(empty_scope);
+    if (auto limit = ValidateExpressionSyntax(syntax->limit, names, empty_scope,
+                                              tree_.expression(syntax->limit).span);
+        !limit.has_value()) {
+      return limit;
+    }
+    if (syntax->offset.has_value()) {
+      return ValidateExpressionSyntax(*syntax->offset, names, empty_scope,
+                                      tree_.expression(*syntax->offset).span);
+    }
     return {};
   }
 
@@ -7763,6 +7927,10 @@ class StatementBinder final {
         assert(wildcard_index < prepared.wildcards.size());
         const PreparedWildcard& expansion = prepared.wildcards[wildcard_index++];
         assert(expansion.result == index);
+        if (ordinary_names_ != nullptr && ordinary_names_->error.has_value()) {
+          ordinary_names_->aborted = true;
+          return std::unexpected(*ordinary_names_->error);
+        }
         BindExpected<void> expanded =
             ExpandWildcard(expansion.qualifier, expression.span, select.from);
         if (!expanded.has_value()) {
@@ -8283,6 +8451,9 @@ class StatementBinder final {
     UnaryOperand,
     BinaryLeft,
     BinaryRight,
+    NameNullOperand,
+    NameIsRight,
+    NameIsLeft,
     CollationOperand,
     MembershipOperand,
     MembershipValues,
@@ -8332,14 +8503,15 @@ class StatementBinder final {
 
   struct UnmaterializedQuery {};
   struct SuppressedNameFailure {};
+  struct AbortedNameWalk {};
 
   using BindingCompletion =
-      std::variant<BoundExpressionId, UnmaterializedQuery, SuppressedNameFailure>;
+      std::variant<BoundExpressionId, UnmaterializedQuery, SuppressedNameFailure, AbortedNameWalk>;
   template <BindingPurpose purpose>
   using BindingOutput = std::conditional_t<purpose == BindingPurpose::Executable, BoundExpressionId,
                                            BindingCompletion>;
-  using BindingStep =
-      std::variant<BoundExpressionId, BindingChild, UnmaterializedQuery, SuppressedNameFailure>;
+  using BindingStep = std::variant<BoundExpressionId, BindingChild, UnmaterializedQuery,
+                                   SuppressedNameFailure, AbortedNameWalk>;
   using BindingStepResult = BindExpected<BindingStep>;
   using BindingRootMethod = BindExpected<BoundExpressionId> (StatementBinder::*)(ExpressionId,
                                                                                  BindScope);
@@ -8356,15 +8528,23 @@ class StatementBinder final {
   }
 
   [[nodiscard]] bool CanProduceBindingValue(const BindingFrame& frame) const noexcept {
-    if (frame.scope.purpose != BindingPurpose::ComparisonNames) {
+    if (frame.scope.purpose == BindingPurpose::Executable) {
       return true;
+    }
+    if (frame.scope.purpose == BindingPurpose::OrdinaryNames) {
+      assert(ordinary_names_ != nullptr);
+      return !frame.nonvalue_child && !ordinary_names_->error.has_value();
     }
     assert(comparison_names_ != nullptr);
     return !frame.nonvalue_child && !comparison_names_->failed &&
            !comparison_names_->encountered_query;
   }
 
-  [[nodiscard]] BindingStep CompleteComparisonWithoutValue() const {
+  [[nodiscard]] BindingStep CompleteNameBindingWithoutValue() const {
+    if (ordinary_names_ != nullptr) {
+      assert(ordinary_names_->error.has_value());
+      return SuppressedNameFailure{};
+    }
     assert(comparison_names_ != nullptr);
     return comparison_names_->failed ? BindingStep{SuppressedNameFailure{}}
                                      : BindingStep{UnmaterializedQuery{}};
@@ -8388,7 +8568,7 @@ class StatementBinder final {
                                                                     BindScope scope,
                                                                     std::size_t root_height = 0) {
     assert(scope.purpose == purpose);
-    if (!syntax_normalization_.empty()) {
+    if (ordinary_names_ == nullptr && !syntax_normalization_.empty()) {
       const auto& cached = syntax_normalization_[id.value].construction_binding;
       if (cached.has_value()) {
         const BoundExpressionId bound = *cached;
@@ -8404,9 +8584,7 @@ class StatementBinder final {
         }
       }
     }
-    const std::size_t height = binding_validated_template_ || expression_owner_ == active_query_
-                                   ? 0U
-                                   : (root_height == 0U ? ExpressionSyntaxHeight(id) : root_height);
+    const std::size_t height = BindingRootHeight(id, root_height);
     if (!ResolutionHeightAllowed(height)) {
       return std::unexpected(ResolutionHeightError(tree_.expression(id).span));
     }
@@ -8468,6 +8646,9 @@ class StatementBinder final {
   }
 
   [[nodiscard]] BindingRootMethod SelectBindingRoot(ExpressionId id) const {
+    if (ordinary_names_ != nullptr) {
+      return &StatementBinder::BindOrdinaryNameExpression;
+    }
     if (!syntax_normalization_.empty() &&
         syntax_normalization_[id.value].constant != ParserConstant::None) {
       return &StatementBinder::BindNormalizedExpression;
@@ -8491,6 +8672,26 @@ class StatementBinder final {
           }
         },
         payload);
+  }
+
+  [[nodiscard]] std::size_t BindingRootHeight(ExpressionId id, std::size_t requested_height) const {
+    return binding_validated_template_ || expression_owner_ == active_query_
+               ? 0U
+               : (requested_height == 0U ? ExpressionSyntaxHeight(id) : requested_height);
+  }
+
+  [[nodiscard]] BindExpected<BoundExpressionId> BindOrdinaryNameExpression(ExpressionId id,
+                                                                           BindScope scope) {
+    assert(ordinary_names_ != nullptr && binding_only_);
+    scope.purpose = BindingPurpose::OrdinaryNames;
+    auto bound = BindExpressionLoop<BindingPurpose::OrdinaryNames>(id, scope);
+    if (!bound.has_value()) {
+      return std::unexpected(std::move(bound.error()));
+    }
+    if (ordinary_names_->error.has_value()) {
+      return std::unexpected(*ordinary_names_->error);
+    }
+    return RequireBindingValue(std::move(bound), tree_.expression(id).span);
   }
 
   template <typename Payload>
@@ -8520,7 +8721,7 @@ class StatementBinder final {
     active_on_origin_ = scope.on_origin;
   }
 
-  [[nodiscard]] bool RecoverComparisonListAbort(BindingFrame& frame) const {
+  [[nodiscard]] bool RecoverFunctionNameAbort(BindingFrame& frame) const {
     const auto& call = std::get<FunctionCallExpression>(tree_.expression(frame.syntax).payload);
     frame.nonvalue_child = true;
     switch (frame.phase) {
@@ -8562,31 +8763,55 @@ class StatementBinder final {
           if (step.error().code == BindErrorCode::kInternalInvariant) {
             return std::unexpected(std::move(step.error()));
           }
-          comparison_names_->failed = true;
+          if constexpr (purpose == BindingPurpose::ComparisonNames) {
+            comparison_names_->failed = true;
+          } else {
+            ordinary_names_->error = std::move(step.error());
+          }
           if (std::holds_alternative<FunctionCallExpression>(
                   tree_.expression(current.syntax).payload)) {
             step = BindingStep{SuppressedNameFailure{}};
           } else {
-            bool recovered = false;
-            while (!pending.empty()) {
-              current = pending.Pop();
-              if (std::holds_alternative<FunctionCallExpression>(
-                      tree_.expression(current.syntax).payload)) {
-                if (!RecoverComparisonListAbort(current)) {
-                  return std::unexpected(BinderError(
-                      BindErrorCode::kInternalInvariant, tree_.expression(current.syntax).span,
-                      "comparison function abort has no child list"));
-                }
-                child_result = SuppressedNameFailure{};
-                recovered = true;
-                break;
-              }
-            }
-            if (recovered) {
-              continue;
-            }
-            return BindingCompletion{SuppressedNameFailure{}};
+            step = BindingStep{AbortedNameWalk{}};
           }
+        }
+      }
+      if (std::holds_alternative<AbortedNameWalk>(*step)) {
+        bool recovered = false;
+        while (!pending.empty()) {
+          current = pending.Pop();
+          if constexpr (purpose == BindingPurpose::OrdinaryNames) {
+            if (current.phase == BindingPhase::NameNullOperand) {
+              current.nonvalue_child = true;
+              child_result = SuppressedNameFailure{};
+              recovered = true;
+              break;
+            }
+          }
+          if (std::holds_alternative<FunctionCallExpression>(
+                  tree_.expression(current.syntax).payload)) {
+            if (!RecoverFunctionNameAbort(current)) {
+              return std::unexpected(BinderError(
+                  BindErrorCode::kInternalInvariant, tree_.expression(current.syntax).span,
+                  "name-resolution function abort has no child list"));
+            }
+            child_result = SuppressedNameFailure{};
+            recovered = true;
+            break;
+          }
+        }
+        if (recovered) {
+          continue;
+        }
+        if constexpr (purpose == BindingPurpose::OrdinaryNames) {
+          ordinary_names_->aborted = true;
+          return BindingCompletion{AbortedNameWalk{}};
+        } else if constexpr (purpose == BindingPurpose::ComparisonNames) {
+          return BindingCompletion{SuppressedNameFailure{}};
+        } else {
+          return std::unexpected(BinderError(BindErrorCode::kInternalInvariant,
+                                             tree_.expression(id).span,
+                                             "name abort escaped executable binding"));
         }
       }
       if (const auto* child = std::get_if<BindingChild>(&*step); child != nullptr) {
@@ -8596,7 +8821,7 @@ class StatementBinder final {
             syntax_normalization_[next.syntax.value].construction_binding.has_value();
         const auto bind =
             cached ? &StatementBinder::BindExpressionLoop<> : SelectBindingRoot(next.syntax);
-        if (scope.purpose != BindingPurpose::ComparisonNames &&
+        if (scope.purpose == BindingPurpose::Executable &&
             bind != &StatementBinder::BindExpressionLoop<>) {
           ActivateBindingExpression(next.syntax, next.scope);
           auto bound = (this->*bind)(next.syntax, next.scope);
@@ -8632,6 +8857,9 @@ class StatementBinder final {
           return RequireBindingValue(BindExpected<BindingCompletion>{completed},
                                      tree_.expression(id).span);
         } else {
+          if constexpr (purpose == BindingPurpose::OrdinaryNames) {
+            ordinary_names_->aborted = false;
+          }
           return completed;
         }
       }
@@ -8656,9 +8884,92 @@ class StatementBinder final {
                                 active_on_origin_);
   }
 
+  [[nodiscard]] bool IsOrdinaryNameIdentifier(ExpressionId id) const {
+    if (!syntax_normalization_.empty() &&
+        syntax_normalization_[id.value].constant != ParserConstant::None) {
+      return false;
+    }
+    const auto& expression = tree_.expression(id);
+    if (std::holds_alternative<IdentifierExpression>(expression.payload)) {
+      return true;
+    }
+    const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
+    return literal != nullptr &&
+           (literal->kind == LiteralKind::kTrue || literal->kind == LiteralKind::kFalse ||
+            (literal->kind == LiteralKind::kString && SpanText(literal->token).starts_with('"')));
+  }
+
+  [[nodiscard]] bool IsOrdinaryNameNullTest(const BinaryExpression& binary) const {
+    if (binary.op != BinaryOperator::kIs && binary.op != BinaryOperator::kIsNot) {
+      return false;
+    }
+    const auto* literal =
+        std::get_if<LiteralExpression>(&ParenthesesTransparentExpression(binary.right).payload);
+    return literal != nullptr && literal->kind == LiteralKind::kNull;
+  }
+
+  [[nodiscard]] std::optional<ExpressionId> OrdinaryNameIsRight(
+      const BinaryExpression& binary) const {
+    if (binary.op != BinaryOperator::kIs && binary.op != BinaryOperator::kIsNot) {
+      return std::nullopt;
+    }
+    ExpressionId id = binary.right;
+    while (true) {
+      const auto& payload = tree_.expression(id).payload;
+      if (const auto* parenthesized = std::get_if<ParenthesizedExpression>(&payload);
+          parenthesized != nullptr) {
+        id = parenthesized->inner;
+      } else if (const auto* collate = std::get_if<CollateExpression>(&payload);
+                 collate != nullptr) {
+        id = collate->operand;
+      } else {
+        if (const auto* identifier = std::get_if<IdentifierExpression>(&payload);
+            identifier != nullptr && identifier->name.parts.size() != 1U) {
+          return std::nullopt;
+        }
+        if (IsOrdinaryNameIdentifier(id)) {
+          return id;
+        }
+        if (!syntax_normalization_.empty()) {
+          const ParserConstant constant = syntax_normalization_[id.value].constant;
+          if (constant == ParserConstant::TrueBoolean || constant == ParserConstant::FalseBoolean) {
+            return id;
+          }
+        }
+        return std::nullopt;
+      }
+    }
+  }
+
+  [[nodiscard]] bool OrdinaryNameCallbackContinues(ExpressionId id) const {
+    while (true) {
+      if (!syntax_normalization_.empty() &&
+          syntax_normalization_[id.value].constant != ParserConstant::None) {
+        return false;
+      }
+      const auto& payload = tree_.expression(id).payload;
+      if (const auto* parenthesized = std::get_if<ParenthesizedExpression>(&payload);
+          parenthesized != nullptr) {
+        id = parenthesized->inner;
+        continue;
+      }
+      if (std::holds_alternative<FunctionCallExpression>(payload) ||
+          std::holds_alternative<SubqueryExpression>(payload) || IsOrdinaryNameIdentifier(id)) {
+        return true;
+      }
+      const auto* binary = std::get_if<BinaryExpression>(&payload);
+      return binary != nullptr &&
+             (IsOrdinaryNameNullTest(*binary) || OrdinaryNameIsRight(*binary).has_value());
+    }
+  }
+
   [[nodiscard]] BindingStepResult BeginBinding(BindingFrame& frame) {
     const ExpressionId id = frame.syntax;
     const Expression& expression = tree_.expression(id);
+    if (frame.scope.purpose == BindingPurpose::OrdinaryNames &&
+        ordinary_names_->error.has_value() && !OrdinaryNameCallbackContinues(id)) {
+      return BindingStep{AbortedNameWalk{}};
+    }
     if (!syntax_normalization_.empty()) {
       const auto& cached = syntax_normalization_[id.value].construction_binding;
       if (cached.has_value()) {
@@ -8691,7 +9002,15 @@ class StatementBinder final {
                   comparison_names_->encountered_exists || payload.kind == SubqueryKind::kExists;
               return BindingStep{UnmaterializedQuery{}};
             }
-            return CompleteBinding(BindLeafPayload<Payload>(id, frame.scope));
+            auto bound = BindLeafPayload<Payload>(id, frame.scope);
+            if (!bound.has_value()) {
+              return std::unexpected(std::move(bound.error()));
+            }
+            if (frame.scope.purpose == BindingPurpose::OrdinaryNames &&
+                ordinary_names_->error.has_value()) {
+              return BindingStep{AbortedNameWalk{}};
+            }
+            return BindingStep{*bound};
           } else if constexpr (std::is_same_v<Payload, UnaryExpression>) {
             auto literal = BindUnaryLiteral(payload, expression.span);
             if (!literal.has_value()) {
@@ -8707,6 +9026,17 @@ class StatementBinder final {
                     : payload.operand;
             return DescendBinding(operand, frame.scope);
           } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
+            if (frame.scope.purpose == BindingPurpose::OrdinaryNames) {
+              if (IsOrdinaryNameNullTest(payload)) {
+                frame.phase = BindingPhase::NameNullOperand;
+                return DescendBinding(payload.left, frame.scope);
+              }
+              if (const auto right = OrdinaryNameIsRight(payload); right.has_value()) {
+                frame.phase = BindingPhase::NameIsRight;
+                return DescendBinding(ordinary_names_->error.has_value() ? *right : payload.right,
+                                      frame.scope);
+              }
+            }
             if (IsPatternOperation(payload.op)) {
               return CompleteBinding(RejectExpression(BindErrorCode::kUnsupportedFeature,
                                                       expression.span,
@@ -8760,6 +9090,26 @@ class StatementBinder final {
     });
   }
 
+  template <typename Value>
+  [[nodiscard]] BindExpected<void> RecordOrdinaryNameDiagnostic(BindExpected<Value> result) {
+    assert(ordinary_names_ != nullptr);
+    if (result.has_value()) {
+      return {};
+    }
+    if (result.error().code == BindErrorCode::kInternalInvariant ||
+        result.error().value_requirement) {
+      return std::unexpected(std::move(result.error()));
+    }
+    ordinary_names_->error = std::move(result.error());
+    return {};
+  }
+
+  [[nodiscard]] static BindExpected<BoundExpressionId> RejectAggregateMisuse(
+      const AggregateFunction& function, SourceSpan span) {
+    return RejectExpression(BindErrorCode::kAggregateMisuse, span,
+                            "misuse of aggregate function " + std::string{function.name()} + "()");
+  }
+
   [[nodiscard]] BindingStepResult BeginFunctionBinding(BindingFrame& frame,
                                                        const FunctionCallExpression& call,
                                                        SourceSpan span) {
@@ -8794,9 +9144,16 @@ class StatementBinder final {
         frame.wrong_arity = true;
       } else {
         auto probability = LikelihoodProbability(call, name);
-        if (frame.scope.purpose == BindingPurpose::ComparisonNames) {
+        if (frame.scope.purpose != BindingPurpose::Executable) {
           if (!probability.has_value()) {
-            comparison_names_->failed = true;
+            if (frame.scope.purpose == BindingPurpose::ComparisonNames) {
+              comparison_names_->failed = true;
+            } else {
+              if (auto recorded = RecordOrdinaryNameDiagnostic(std::move(probability));
+                  !recorded.has_value()) {
+                return std::unexpected(std::move(recorded.error()));
+              }
+            }
           } else {
             frame.probability = *probability;
           }
@@ -8818,6 +9175,17 @@ class StatementBinder final {
       frame.wrong_arity = FunctionNameExists(name) || AggregateFunctionNameExists(name) ||
                           frame.special != SpecialScalarKind::None;
     }
+    if (frame.scope.purpose == BindingPurpose::OrdinaryNames) {
+      auto diagnostic = frame.phase == BindingPhase::InvalidArguments
+                            ? RecordOrdinaryNameDiagnostic(
+                                  frame.wrong_arity ? WrongArity(call.name.span, name)
+                                                    : NoSuchFunction(call.name.span, name))
+                            : RecordOrdinaryNameDiagnostic(
+                                  RejectScalarModifiers(call, span, name, argument_count));
+      if (!diagnostic.has_value()) {
+        return std::unexpected(std::move(diagnostic.error()));
+      }
+    }
     if (has_wildcard && frame.phase != BindingPhase::LazyArguments) {
       return FinishFunctionBinding(frame, call, span);
     }
@@ -8831,6 +9199,10 @@ class StatementBinder final {
   [[nodiscard]] BindingStepResult FinishFunctionBinding(BindingFrame& frame,
                                                         const FunctionCallExpression& call,
                                                         SourceSpan span) {
+    if (frame.scope.purpose == BindingPurpose::OrdinaryNames &&
+        ordinary_names_->error.has_value()) {
+      return BindingStep{SuppressedNameFailure{}};
+    }
     if (frame.phase != BindingPhase::InvalidArguments &&
         frame.scope.purpose == BindingPurpose::ComparisonNames && !CanProduceBindingValue(frame)) {
       const std::size_t arguments = HasWildcardArgument(call) ? 0U : call.arguments.size();
@@ -8838,7 +9210,7 @@ class StatementBinder final {
           !modifiers.has_value()) {
         return std::unexpected(std::move(modifiers.error()));
       }
-      return CompleteComparisonWithoutValue();
+      return CompleteNameBindingWithoutValue();
     }
     switch (frame.phase) {
       case BindingPhase::ScalarArguments:
@@ -8869,14 +9241,14 @@ class StatementBinder final {
                                                 const BindingCompletion& completion) {
     const Expression& expression = tree_.expression(frame.syntax);
     const auto* child = std::get_if<BoundExpressionId>(&completion);
-    assert(child != nullptr || frame.scope.purpose == BindingPurpose::ComparisonNames);
+    assert(child != nullptr || frame.scope.purpose != BindingPurpose::Executable);
     frame.nonvalue_child = frame.nonvalue_child || child == nullptr;
     switch (frame.phase) {
       case BindingPhase::Parenthesized:
-        return child != nullptr ? BindingStep{*child} : CompleteComparisonWithoutValue();
+        return child != nullptr ? BindingStep{*child} : CompleteNameBindingWithoutValue();
       case BindingPhase::UnaryOperand:
         if (!CanProduceBindingValue(frame)) {
-          return CompleteComparisonWithoutValue();
+          return CompleteNameBindingWithoutValue();
         }
         assert(child != nullptr);
         return CompleteBinding(
@@ -8890,14 +9262,37 @@ class StatementBinder final {
         return DescendBinding(std::get<BinaryExpression>(expression.payload).right, frame.scope);
       case BindingPhase::BinaryRight:
         if (!CanProduceBindingValue(frame)) {
-          return CompleteComparisonWithoutValue();
+          return CompleteNameBindingWithoutValue();
         }
         assert(child != nullptr);
         return CompleteBinding(FinishBinaryBinding(std::get<BinaryExpression>(expression.payload),
                                                    expression.span, frame.left, *child));
+      case BindingPhase::NameNullOperand:
+        if (!CanProduceBindingValue(frame)) {
+          return CompleteNameBindingWithoutValue();
+        }
+        assert(child != nullptr);
+        frame.left = *child;
+        frame.phase = BindingPhase::BinaryRight;
+        return DescendBinding(std::get<BinaryExpression>(expression.payload).right, frame.scope);
+      case BindingPhase::NameIsRight:
+        if (child == nullptr ||
+            (ordinary_names_->error.has_value() && !TruthLiteral(*child).has_value())) {
+          return BindingStep{AbortedNameWalk{}};
+        }
+        frame.left = *child;
+        frame.phase = BindingPhase::NameIsLeft;
+        return DescendBinding(std::get<BinaryExpression>(expression.payload).left, frame.scope);
+      case BindingPhase::NameIsLeft:
+        if (!CanProduceBindingValue(frame)) {
+          return BindingStep{AbortedNameWalk{}};
+        }
+        assert(child != nullptr);
+        return CompleteBinding(FinishBinaryBinding(std::get<BinaryExpression>(expression.payload),
+                                                   expression.span, *child, frame.left));
       case BindingPhase::CollationOperand:
         if (!CanProduceBindingValue(frame)) {
-          return CompleteComparisonWithoutValue();
+          return CompleteNameBindingWithoutValue();
         }
         assert(child != nullptr);
         return CompleteBinding(FinishCollationBinding(
@@ -8909,7 +9304,7 @@ class StatementBinder final {
         const auto& membership = std::get<InExpression>(expression.payload);
         if (frame.membership == InSyntaxForm::EmptyPreserved) {
           if (!CanProduceBindingValue(frame)) {
-            return CompleteComparisonWithoutValue();
+            return CompleteNameBindingWithoutValue();
           }
           assert(child != nullptr);
           return CompleteBinding(
@@ -9002,6 +9397,14 @@ class StatementBinder final {
   [[nodiscard]] BindingStepResult BeginAggregateBinding(BindingFrame& frame,
                                                         const FunctionCallExpression& call,
                                                         SourceSpan span, bool has_wildcard) {
+    if (frame.scope.purpose == BindingPurpose::OrdinaryNames &&
+        frame.scope.aggregates == AggregatePermission::kProhibited) {
+      if (auto recorded =
+              RecordOrdinaryNameDiagnostic(RejectAggregateMisuse(*frame.aggregate, span));
+          !recorded.has_value()) {
+        return std::unexpected(std::move(recorded.error()));
+      }
+    }
     auto& work = frame.aggregate_work.emplace(AggregateBindingWork{});
     if (frame.scope.purpose == BindingPurpose::ComparisonNames &&
         frame.scope.aggregates != AggregatePermission::kProhibited) {
@@ -9038,16 +9441,17 @@ class StatementBinder final {
                                                           SourceSpan span,
                                                           AggregateBindingWork& work) {
     if (frame.scope.aggregates == AggregatePermission::kProhibited) {
-      return CompleteBinding(RejectExpression(
-          BindErrorCode::kAggregateMisuse, span,
-          "misuse of aggregate function " + std::string{frame.aggregate->name()} + "()"));
+      if (frame.scope.purpose == BindingPurpose::OrdinaryNames) {
+        return BindingStep{SuppressedNameFailure{}};
+      }
+      return CompleteBinding(RejectAggregateMisuse(*frame.aggregate, span));
     }
     work.modifier_scope = work.argument_scope;
     if (work.discarded_local_order ||
         frame.scope.aggregates == AggregatePermission::kDiscardedLocalOrder) {
       work.modifier_scope.requires_value = false;
     }
-    if (frame.scope.purpose == BindingPurpose::ComparisonNames
+    if (frame.scope.purpose != BindingPurpose::Executable
             ? (!call.arguments.empty() && !HasWildcardArgument(call))
             : !frame.arguments.empty()) {
       work.order_by.reserve(call.order_by.size());
@@ -9060,7 +9464,7 @@ class StatementBinder final {
                                                         const FunctionCallExpression& call,
                                                         SourceSpan span,
                                                         AggregateBindingWork& work) {
-    const bool has_arguments = frame.scope.purpose == BindingPurpose::ComparisonNames
+    const bool has_arguments = frame.scope.purpose != BindingPurpose::Executable
                                    ? !call.arguments.empty() && !HasWildcardArgument(call)
                                    : !frame.arguments.empty();
     if (has_arguments && frame.next_argument < call.order_by.size()) {
@@ -9083,7 +9487,7 @@ class StatementBinder final {
                                                          SourceSpan span,
                                                          AggregateBindingWork& work) {
     if (!CanProduceBindingValue(frame)) {
-      return CompleteComparisonWithoutValue();
+      return CompleteNameBindingWithoutValue();
     }
     return CompleteBinding(FinishAggregateCall(
         frame.syntax, *frame.aggregate, call, span, frame.scope, work.checkpoint,
@@ -9095,7 +9499,7 @@ class StatementBinder final {
                                                       SourceSpan span) {
     if (frame.next_argument == membership.values.size()) {
       if (!CanProduceBindingValue(frame)) {
-        return CompleteComparisonWithoutValue();
+        return CompleteNameBindingWithoutValue();
       }
       return CompleteBinding(FinishInBinding(membership, span, frame.membership, frame.left,
                                              std::move(frame.arguments)));
@@ -9301,6 +9705,9 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<BoundExpressionId> BindExpressionTemplateCopy(
       ExpressionId syntax, const NameScopeView& definition_scope, BindScope copy_scope,
       SourceSpan span, bool hide_result_aliases) {
+    if (copy_scope.purpose == BindingPurpose::OrdinaryNames) {
+      copy_scope.purpose = BindingPurpose::Executable;
+    }
     const std::size_t binding_width = tree_.select_queries().size();
     const std::size_t previous_size = query_bindings_.size();
     if (binding_width > query_bindings_.max_size() - previous_size) {
@@ -9357,30 +9764,38 @@ class StatementBinder final {
     return BindExpressionTemplateCopy(*definition.syntax, definition_scope, copy_scope, span, true);
   }
 
-  [[nodiscard]] BindExpected<void> ValidateResultSyntax(ExpressionId syntax,
-                                                        const NameScopeView& definition_scope,
-                                                        SourceSpan span) {
+  [[nodiscard]] BindExpected<void> ValidateExpressionSyntax(ExpressionId syntax,
+                                                            const NameScopeView& definition_scope,
+                                                            BindScope validation_scope,
+                                                            SourceSpan span) {
+    const RestoreOrdinaryNames restore_ordinary_names{
+        .current = ordinary_names_,
+        .previous = std::exchange(ordinary_names_, nullptr),
+    };
+    const RestoreMode restore_validation{
+        .mode = validating_expression_values_,
+        .previous = std::exchange(validating_expression_values_, true),
+    };
     const RestoreMode restore_type_info{
         .mode = record_values_type_info_,
         .previous = std::exchange(record_values_type_info_, false),
     };
-    const BindScope validation_scope{
-        .source_columns = definition_scope.scope.source_columns,
-        .result_aliases = false,
-        .aggregates = AggregatePermission::kAllowed,
-        .requires_value = true,
-    };
     const BindingArenaCheckpoint checkpoint = SaveBindingArena();
-    const ResultDefinition candidate{
-        .syntax = syntax,
-        .has_subqueries = true,
-    };
-    auto bound = BindResultDefinitionCopy(candidate, definition_scope, validation_scope, span);
+    auto bound = BindExpressionTemplateCopy(syntax, definition_scope, validation_scope, span, true);
     RestoreBindingArena(checkpoint);
     if (!bound.has_value()) {
       return std::unexpected(std::move(bound.error()));
     }
     return {};
+  }
+
+  [[nodiscard]] static BindScope ResultValueScope(const NameScopeView& definition_scope) noexcept {
+    return BindScope{
+        .source_columns = definition_scope.scope.source_columns,
+        .result_aliases = false,
+        .aggregates = AggregatePermission::kAllowed,
+        .requires_value = true,
+    };
   }
 
   [[nodiscard]] BindExpected<void> ValidateResultDefinition(std::size_t definition_index,
@@ -9396,14 +9811,16 @@ class StatementBinder final {
     }
     const ExpressionId primary_syntax = definition.syntax.value();
     const std::size_t additional_count = definition.additional_syntax.size();
-    if (auto validated = ValidateResultSyntax(primary_syntax, definition_scope, span);
+    if (auto validated = ValidateExpressionSyntax(primary_syntax, definition_scope,
+                                                  ResultValueScope(definition_scope), span);
         !validated.has_value()) {
       return validated;
     }
     for (std::size_t index = 0; index < additional_count; ++index) {
       const ExpressionId syntax =
           definition_scope.result_definitions[definition_index].additional_syntax[index];
-      if (auto validated = ValidateResultSyntax(syntax, definition_scope, span);
+      if (auto validated = ValidateExpressionSyntax(syntax, definition_scope,
+                                                    ResultValueScope(definition_scope), span);
           !validated.has_value()) {
         return validated;
       }
@@ -9422,7 +9839,8 @@ class StatementBinder final {
       }
       const ExpressionId syntax = *definition.syntax;
       if (auto validated =
-              ValidateResultSyntax(syntax, definition_scope, tree_.expression(syntax).span);
+              ValidateExpressionSyntax(syntax, definition_scope, ResultValueScope(definition_scope),
+                                       tree_.expression(syntax).span);
           !validated.has_value()) {
         return validated;
       }
@@ -9433,8 +9851,9 @@ class StatementBinder final {
           continue;
         }
         const ExpressionId syntax = definition.additional_syntax[row];
-        if (auto validated =
-                ValidateResultSyntax(syntax, definition_scope, tree_.expression(syntax).span);
+        if (auto validated = ValidateExpressionSyntax(syntax, definition_scope,
+                                                      ResultValueScope(definition_scope),
+                                                      tree_.expression(syntax).span);
             !validated.has_value()) {
           return validated;
         }
@@ -10950,6 +11369,7 @@ class StatementBinder final {
   const NameScopeView* outer_scope_ = nullptr;
   const NameScopeView* definition_name_scope_ = nullptr;
   ComparisonNameState* comparison_names_ = nullptr;
+  OrdinaryNameState* ordinary_names_ = nullptr;
   std::size_t query_binding_base_ = 0;
   std::vector<std::optional<BoundQueryId>> query_bindings_;
   PreparedQuerySources root_source_preparation_;
@@ -10972,6 +11392,7 @@ class StatementBinder final {
   std::vector<ValuesTypeInfoWork> values_type_info_work_;
   ValuesTypeInfoScope values_type_info_scope_;
   bool record_values_type_info_ = true;
+  bool validating_expression_values_ = false;
 };
 
 }  // namespace binder_detail

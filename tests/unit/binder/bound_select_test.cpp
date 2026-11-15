@@ -7625,6 +7625,245 @@ TEST(Binder, RestoresComparisonCompletionBeforeMatchingALaterCore) {
   check(std::get<BoundSelect>(statement));
 }
 
+TEST(Binder, ResolvesLimitNamesBeforeQueryBodyAndWidth) {
+  const auto catalog = TestCatalog();
+  for (const std::string_view sql : {
+           "SELECT absent_result() LIMIT missing_limit",
+           "SELECT 1 WHERE absent_where() LIMIT missing_limit",
+           "SELECT 1 ORDER BY absent_order() LIMIT missing_limit",
+           "SELECT 1 UNION ALL SELECT 2,3 LIMIT missing_limit",
+           "VALUES(absent_first()) UNION ALL SELECT 2 LIMIT missing_limit",
+           "SELECT EXISTS(SELECT absent_result() LIMIT missing_limit)",
+           "SELECT absent_result() LIMIT 1 OFFSET missing_limit",
+           "SELECT absent_result() LIMIT missing_limit,1",
+           "SELECT 7 LIMIT 0x10000000000000000 OFFSET missing_limit",
+       }) {
+    ExpectPreparationError(sql, catalog, BindErrorCode::kNoSuchColumn,
+                           "no such column: missing_limit", true);
+  }
+  ExpectPreparationError("SELECT missing_result LIMIT absent_limit()", catalog,
+                         BindErrorCode::kNoSuchFunction, "no such function: absent_limit", false);
+}
+
+TEST(Binder, PreservesOrdinaryLimitFunctionDiagnosticsAndWalkAborts) {
+  struct Case {
+    std::string_view term;
+    BindErrorCode code;
+    std::string_view detail;
+    bool schema_check;
+  };
+  const auto catalog = TestCatalog();
+  for (const Case test : {
+           Case{"sum(0x10000000000000000+missing_limit)", BindErrorCode::kAggregateMisuse,
+                "misuse of aggregate function sum()", false},
+           Case{"sum(0x10000000000000000)", BindErrorCode::kAggregateMisuse,
+                "misuse of aggregate function sum()", false},
+           Case{"coalesce(sum(0x10000000000000000),missing_limit)", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_limit", true},
+           Case{"count(0x10000000000000000)+missing_limit", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_limit", true},
+           Case{"absent_function(1+missing_limit)", BindErrorCode::kNoSuchFunction,
+                "no such function: absent_function", false},
+           Case{"absent_function(missing_limit)", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_limit", true},
+           Case{"absent_function()+missing_limit", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_limit", true},
+           Case{"absent_function()+(0+missing_limit)", BindErrorCode::kNoSuchFunction,
+                "no such function: absent_function", false},
+           Case{"abs(1,2)+missing_limit", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_limit", true},
+           Case{"abs(1+missing_limit,2)", BindErrorCode::kWrongFunctionArity,
+                "wrong number of arguments to function abs()", false},
+           Case{"likelihood(1,missing_probability)+missing_limit", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_limit", true},
+       }) {
+    ExpectPreparationError("SELECT missing_result LIMIT " + std::string{test.term}, catalog,
+                           test.code, test.detail, test.schema_check);
+  }
+}
+
+TEST(Binder, PreservesLimitCallbackAndOffsetBoundaries) {
+  struct Case {
+    std::string_view tail;
+    BindErrorCode code;
+    std::string_view detail;
+    bool schema_check;
+  };
+  const auto catalog = TestCatalog();
+  for (const Case test : {
+           Case{"(absent_function() IS NULL)+missing_limit", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_limit", true},
+           Case{"absent_function()+(missing_limit IS NULL)", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_limit", true},
+           Case{"absent_function()+(1 IS missing_limit)", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_limit", true},
+           Case{"absent_function()+(missing_limit IS TRUE)", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_limit", true},
+           Case{"absent_function()+(SELECT missing_limit)", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_limit", true},
+           Case{"absent_function()+(SELECT 1,missing_limit)", BindErrorCode::kNoSuchFunction,
+                "no such function: absent_function", false},
+           Case{"absent_function()+(SELECT 1 LIMIT missing_limit)", BindErrorCode::kNoSuchFunction,
+                "no such function: absent_function", false},
+           Case{"absent_function() OFFSET missing_offset", BindErrorCode::kNoSuchColumn,
+                "no such column: missing_offset", true},
+           Case{"absent_function() OFFSET (0+missing_offset)", BindErrorCode::kNoSuchFunction,
+                "no such function: absent_function", false},
+           Case{"1 OFFSET sum(0x10000000000000000+missing_offset)", BindErrorCode::kAggregateMisuse,
+                "misuse of aggregate function sum()", false},
+       }) {
+    ExpectPreparationError("SELECT missing_result LIMIT " + std::string{test.tail}, catalog,
+                           test.code, test.detail, test.schema_check);
+  }
+}
+
+TEST(Binder, StopsInheritedLimitQueryErrorsAtTheNativeFirstResult) {
+  const auto catalog = TestCatalog();
+  for (const std::string_view query : {
+           "SELECT missing_left UNION ALL SELECT 1",
+           "SELECT 1,2 UNION ALL SELECT 3",
+           "SELECT * FROM Items WHERE missing_where",
+           "VALUES(missing_left),(1)",
+       }) {
+    ExpectPreparationError("SELECT 1 LIMIT absent_function()+(" + std::string{query} + ")", catalog,
+                           BindErrorCode::kNoSuchFunction, "no such function: absent_function",
+                           false);
+  }
+  for (const std::string_view query : {
+           "SELECT 1 UNION ALL SELECT missing_right",
+           "VALUES(1),(missing_right)",
+       }) {
+    ExpectPreparationError("SELECT 1 LIMIT absent_function()+(" + std::string{query} + ")", catalog,
+                           BindErrorCode::kNoSuchColumn, "no such column: missing_right", true);
+  }
+}
+
+TEST(Binder, AbortsNormalizedLimitConstantsBeforeOffsetNames) {
+  const auto catalog = TestCatalog();
+  for (const std::string_view constant : {
+           "(0)",
+           "((0))",
+           "(1 IS NOT NULL)",
+           "(missing_dead IN ())",
+       }) {
+    ExpectPreparationError(
+        "SELECT 1 LIMIT absent_function()+" + std::string{constant} + " OFFSET missing_offset",
+        catalog, BindErrorCode::kNoSuchFunction, "no such function: absent_function", false);
+  }
+}
+
+TEST(Binder, RetainsAggregateModifierNamesAfterFailedLimitArguments) {
+  const auto catalog = TestCatalog();
+  ExpectPreparationError(
+      "SELECT missing_order LIMIT (SELECT sum(absent_function() ORDER BY missing_order))", catalog,
+      BindErrorCode::kNoSuchColumn, "no such column: missing_order", true);
+  ExpectPreparationError(
+      "SELECT missing_root LIMIT (SELECT sum(absent_function() ORDER BY 0+missing_order))", catalog,
+      BindErrorCode::kNoSuchFunction, "no such function: absent_function", false);
+  ExpectPreparationError(
+      "SELECT missing_filter LIMIT (SELECT sum(absent_function()) FILTER(WHERE missing_filter))",
+      catalog, BindErrorCode::kNoSuchColumn, "no such column: missing_filter", true);
+}
+
+TEST(Binder, PreservesLimitValueErrorsConstructionAndEmptyNameScope) {
+  const auto catalog = TestCatalog();
+  for (const std::string_view sql : {
+           "SELECT missing_result LIMIT 0x10000000000000000",
+           "SELECT missing_result LIMIT (SELECT 1,2)",
+       }) {
+    ExpectPreparationError(sql, catalog, BindErrorCode::kNoSuchColumn,
+                           "no such column: missing_result", true);
+  }
+  ExpectPreparationError("SELECT id FROM Items LIMIT (SELECT id)", catalog,
+                         BindErrorCode::kNoSuchColumn, "no such column: id", true);
+  ExpectPreparationError("SELECT 1 FROM missing_source LIMIT missing_limit", catalog,
+                         BindErrorCode::kNoSuchTable, "no such table: missing_source", true);
+  for (const std::string_view sql : {
+           "SELECT 7 LIMIT 0x10000000000000000",
+           "VALUES(0x10000000000000000),(2) UNION ALL SELECT 3 LIMIT missing_limit",
+           "VALUES(1),(0x10000000000000000) UNION ALL SELECT 3 LIMIT missing_limit",
+       }) {
+    ExpectPreparationError(sql, catalog, BindErrorCode::kInvalidLiteral,
+                           "hex literal too big: 0x10000000000000000", false);
+  }
+  ExpectPreparationError("SELECT 7 LIMIT (SELECT 1,2)", catalog,
+                         BindErrorCode::kColumnCountMismatch,
+                         "sub-select returns 2 columns - expected 1", false);
+}
+
+TEST(Binder, RetainsLimitSourceMetadataAtItsNativeClausePosition) {
+  const auto catalog = TestCatalog();
+  for (const std::string_view sql : {
+           "SELECT (VALUES(1 COLLATE missing_result),(2)) "
+           "LIMIT (VALUES(1 COLLATE missing_limit),(2))",
+           "SELECT 1 ORDER BY (VALUES(1 COLLATE missing_order),(2)) "
+           "LIMIT (VALUES(1 COLLATE missing_limit),(2))",
+       }) {
+    ExpectPreparationError(sql, catalog, BindErrorCode::kNoSuchCollation,
+                           "no such collation sequence: missing_limit", false);
+  }
+  ExpectPreparationError(
+      "SELECT (VALUES(1 COLLATE missing_left),(2)) "
+      "UNION ALL SELECT (VALUES(1 COLLATE missing_right),(2)) "
+      "LIMIT (VALUES(1 COLLATE missing_limit),(2))",
+      catalog, BindErrorCode::kNoSuchCollation, "no such collation sequence: missing_left", false);
+}
+
+TEST(Binder, RetainsRealLimitQueryOwnersAcrossMovesAndValueValidation) {
+  const auto catalog = TestCatalog();
+  constexpr std::string_view sql =
+      "SELECT (SELECT id FROM Items) AS value FROM Items LIMIT (SELECT max(id) FROM Items)";
+  const auto check = [](const BoundSelect& bound) {
+    ASSERT_EQ(3U, bound.query_count());
+    ASSERT_EQ(3U, bound.query_cores().size());
+    ASSERT_EQ(1U, bound.result_columns().size());
+    ASSERT_NE(nullptr, bound.limit());
+    const auto* limit =
+        std::get_if<BoundSubqueryExpression>(&bound.expression(bound.limit()->limit).payload);
+    ASSERT_NE(nullptr, limit);
+    const auto* result = std::get_if<BoundSubqueryExpression>(
+        &bound.expression(bound.result_columns().front().expression).payload);
+    ASSERT_NE(nullptr, result);
+    EXPECT_NE(limit->query, result->query);
+    EXPECT_EQ(std::optional{BoundQueryId{0}}, bound.query(limit->query).parent);
+    EXPECT_EQ(std::optional{BoundQueryId{0}}, bound.query(result->query).parent);
+    const auto source = [&](BoundQueryId query) {
+      const auto& core =
+          std::get<BoundSelectCore>(bound.query_cores()[bound.query(query).core_begin]);
+      EXPECT_EQ(1U, core.table_sources.size());
+      return core.table_sources.at(0).id;
+    };
+    EXPECT_NE(source(BoundQueryId{0}), source(limit->query));
+    EXPECT_NE(source(BoundQueryId{0}), source(result->query));
+    EXPECT_NE(source(limit->query), source(result->query));
+  };
+  BoundSelect bound = BindOrThrow(sql, catalog);
+  BoundSelect moved = std::move(bound);
+  check(moved);
+  BoundStatement statement = BindStatementOrThrow(sql, catalog);
+  check(std::get<BoundSelect>(statement));
+
+  for (const std::size_t depth : {4U, 8U, 16U, 30U, 31U}) {
+    std::string nested = "SELECT 1";
+    for (std::size_t index = 0; index < depth; ++index) {
+      nested = "SELECT 1 LIMIT (" + nested + ")";
+    }
+    const auto nested_bound = BindSelectStatement(ParseTree(nested), catalog);
+    if (depth == 31U) {
+      ASSERT_FALSE(nested_bound.has_value());
+      EXPECT_EQ(BindErrorCode::kExpressionDepthExceeded, nested_bound.error().code);
+      continue;
+    }
+    ASSERT_TRUE(nested_bound.has_value());
+    ASSERT_EQ(depth + 1U, nested_bound->query_count());
+    for (std::size_t index = 1; index < nested_bound->query_count(); ++index) {
+      const BoundQueryId query{static_cast<std::uint32_t>(index)};
+      ASSERT_TRUE(nested_bound->query(query).parent.has_value());
+      EXPECT_LT(nested_bound->query(query).parent->value(), query.value());
+    }
+  }
+}
+
 TEST(Binder, InitializesSelectBeforeStaticCompoundAdmission) {
   struct Case {
     std::string_view sql;

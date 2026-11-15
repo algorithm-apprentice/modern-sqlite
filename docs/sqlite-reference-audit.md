@@ -2,15 +2,14 @@
 
 ## Current open boundaries
 
-Current-state summary: 2026-11-14, qualified PR #334/main `b53a9a36`.
+Current-state summary: 2026-11-14, qualified PR #336/main `52523723`.
 Use the [development handoff](development-handoff.md) for the active work
 and qualified-delivery evidence. The closed inventory and counts below
 describe their historical revision, not a current claim of complete parity.
 
 | Open mechanism group | Current boundary and decision owner |
 |---|---|
-| Non-descending comparison resolution | Qualified PR #335 / ADR-0261/0262 delivers private source preparation. Accepted ADR-0263 owns the current correction: shared binder completions suppress child SELECT descent while retaining ordinary names, function-list abort boundaries and schema requests. Its bounded baseline has twenty-one admitted differences; source/main qualification remains a delivery gate. IN query RHS stays an unsupported parser control. |
-| Native core-name, LIMIT and error ordering | ADR-0257/0259 correct common SELECT initialization and ordinary constructor/parameter scheduling. ADR-0262 moves source expansion before width/name binding; per-core name/width checks, LIMIT and later value diagnostics remain distinct open phases. |
+| Native core-name, LIMIT and error ordering | ADR-0257/0259/0262 establish initialization, construction and source preparation. ADR-0264's corrected ordinary diagnostic control and early LIMIT names are locally accepted; source/main delivery remains open. Per-core direction/width and ON ordering remain separate open phases. |
 | Remaining value-generation ownership | Later key/collation arbitration, singleton/local VALUES aggregate and other generation boundaries remain explicit follow-ups, not a whole-generator parity claim. |
 | New SQL features | IN query RHS, derived FROM, CTEs, views and subsequent ADR-0053 slices are not admitted by the prerequisite refactors. |
 
@@ -24,6 +23,10 @@ The bounded documentation/verification improvements in ADR-0256 and the
 startup-only policy in ADR-0260 do not close these SQL groups. Update this
 summary and the handoff when a group actually closes; retain historical
 source identities and evidence below.
+
+Qualified PR #336 / ADR-0263 closes the bounded twenty-one non-descending
+comparison differences through the existing binder owner. Its unsupported
+IN query-RHS control is not a repaired case or feature admission.
 
 ## Historical closed inventory (2026-10-25)
 
