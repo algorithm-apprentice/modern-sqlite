@@ -2,16 +2,17 @@
 
 ## Current open boundaries
 
-Current-state summary: 2026-11-15. Last qualified main: PR #336 / `52523723`.
-Merged PR #337 / `9f081cd1` is held at ledger430 for two confirmed
-LIMIT/DISTINCT-shape regressions despite its passing original CI.
+Current-state summary: 2026-11-15, qualified PR #338 / main `b107a217`.
+Ledger438 closes PR #337's LIMIT/DISTINCT-shape delivery hold through the
+qualified descendant; ledger439 records exact source retirement and handoff.
 Use the [development handoff](development-handoff.md) for the active work
 and qualified-delivery evidence. The closed inventory and counts below
 describe their historical revision, not a current claim of complete parity.
 
 | Open mechanism group | Current boundary and decision owner |
 |---|---|
-| Native core-name, LIMIT and error ordering | ADR-0257/0259/0262 establish initialization, construction and source preparation. ADR-0264's merged LIMIT entry is held by an eager DISTINCT value requirement. ADR-0265's corrective implementation is locally accepted; source/main gates remain open. Per-core direction/width and ON ordering remain separate open phases. |
+| Deferred aggregate replay lifetime | **Repair-required.** Ledger440 confirms an unchanged-main nested discarded-ORDER access violation and ASan stack-use-after-return. ADR-0266 proposes selecting a surviving namespace under ADR-0110's existing ownership contract; name-root extension waits for this correction. |
+| Native core-name and error ordering | ADR-0257/0259/0262 establish initialization, construction and source preparation. ADR-0264/0265 deliver LIMIT name entry and deferred DISTINCT shape through qualified PR #338. Per-core direction/width, combined WHERE/ON names and later value arbitration remain open. |
 | Remaining value-generation ownership | Later key/collation arbitration, singleton/local VALUES aggregate and other generation boundaries remain explicit follow-ups, not a whole-generator parity claim. |
 | New SQL features | IN query RHS, derived FROM, CTEs, views and subsequent ADR-0053 slices are not admitted by the prerequisite refactors. |
 
