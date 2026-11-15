@@ -147,8 +147,9 @@ struct ComparisonNameState {
 };
 
 struct OrdinaryNameState {
-  std::optional<BindError> error;
+  std::optional<BindError> error{};
   bool aborted = false;
+  bool temporary_query = false;
 };
 
 struct RestoreOrdinaryNames {
@@ -3913,6 +3914,11 @@ class StatementBinder final {
         return expanded;
       }
     }
+    if (name_root && ordinary_names_ == nullptr && !validating_expression_values_) {
+      if (auto names = ValidateQueryNames(select, syntax_query); !names.has_value()) {
+        return names;
+      }
+    }
     const auto bind_query = select.limit.has_value() && !validating_expression_values_
                                 ? &StatementBinder::BindQuery<true>
                                 : &StatementBinder::BindQuery<false>;
@@ -4363,6 +4369,133 @@ class StatementBinder final {
     active_on_origin_ = scope.on_origin;
   }
 
+  struct RestoreQueryBindingScope {
+    StatementBinder& binder;
+    QueryBindingScope& saved;
+    const NameScopeView* definition_scope;
+    ~RestoreQueryBindingScope() {
+      binder.definition_name_scope_ = definition_scope;
+      binder.RestoreQueryScope(std::move(saved));
+    }
+  };
+
+  [[nodiscard]] BindExpected<BoundQueryId> CreateQuery(std::optional<BoundQueryId> parent,
+                                                       BoundQueryDestination destination,
+                                                       SourceSpan span) {
+    if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
+      return std::unexpected(
+          BinderError(BindErrorCode::kInternalInvariant, span, "bound query identity overflow"));
+    }
+    const BoundQueryId id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
+    impl_->nested_queries.push_back(
+        BoundQuery{.id = id, .parent = parent, .destination = destination});
+    return id;
+  }
+
+  void ActivateQueryBinding(BoundQueryId id, bool binding_only,
+                            const NameScopeView* outer) noexcept {
+    active_query_ = id;
+    outer_scope_ = outer;
+    binding_only_ = binding_only;
+    active_syntax_query_flag_ = false;
+    active_syntax_function_flag_ = false;
+    active_on_origin_.reset();
+  }
+
+  struct QueryBindingRange {
+    std::size_t base;
+    std::size_t size;
+  };
+
+  struct RestoreQueryBindingRange {
+    StatementBinder& binder;
+    QueryBindingRange previous;
+    ~RestoreQueryBindingRange() {
+      binder.query_binding_base_ = previous.base;
+      assert(binder.query_bindings_.size() >= previous.size);
+      while (binder.query_bindings_.size() > previous.size) {
+        binder.query_bindings_.pop_back();
+      }
+    }
+  };
+
+  [[nodiscard]] BindExpected<QueryBindingRange> BeginQueryBindingRange(SourceSpan span) {
+    const QueryBindingRange previous{.base = query_binding_base_, .size = query_bindings_.size()};
+    const std::size_t width = tree_.select_queries().size();
+    if (width > query_bindings_.max_size() - previous.size) {
+      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+                                         "query binding cache size overflow"));
+    }
+    query_bindings_.resize(previous.size + width);
+    query_binding_base_ = previous.size;
+    return previous;
+  }
+
+  template <typename T>
+  static void ReuseEmptyQueryStorage(std::vector<T>& retiring, std::vector<T>& original) noexcept {
+    if (original.empty() && original.capacity() < retiring.capacity()) {
+      retiring.clear();
+      original.swap(retiring);
+    }
+  }
+
+  void ReuseQueryNameStorage(QueryBindingScope& saved) noexcept {
+    BoundQuery& temporary = ActiveQuery();
+    BoundQuery& original = Query(saved.query);
+    ReuseEmptyQueryStorage(temporary.compound_operators, original.compound_operators);
+    ReuseEmptyQueryStorage(temporary.compound_collations, original.compound_collations);
+    ReuseEmptyQueryStorage(temporary.order_by, original.order_by);
+    ReuseEmptyQueryStorage(temporary.output_columns, original.output_columns);
+    assert(temporary.core_count != 0U);
+    auto* core = std::get_if<BoundSelectCore>(&impl_->query_cores[temporary.core_begin]);
+    if (core == nullptr) {
+      return;
+    }
+    CoreBindingMetadata& metadata = core_metadata_[temporary.core_begin];
+    ReuseEmptyQueryStorage(metadata.source_states, saved.source_scope.states);
+    ReuseEmptyQueryStorage(core->table_sources, saved.source_scope.table_sources);
+    ReuseEmptyQueryStorage(core->result_columns, saved.result_columns);
+    ReuseEmptyQueryStorage(metadata.result_definitions, saved.result_definitions);
+    if (core->aggregate.has_value()) {
+      ReuseEmptyQueryStorage(core->aggregate->group_by, saved.group_by);
+    }
+  }
+
+  [[nodiscard]] BindExpected<void> ValidateQueryNames(const SelectStatement& select,
+                                                      std::optional<SelectQueryId> syntax_query) {
+    const BindingArenaCheckpoint checkpoint = SaveBindingArena();
+    auto bindings = BeginQueryBindingRange(select.span);
+    if (!bindings.has_value()) {
+      return std::unexpected(std::move(bindings.error()));
+    }
+    const RestoreQueryBindingRange restore_bindings{.binder = *this, .previous = *bindings};
+    auto query = CreateQuery(ActiveQuery().parent, ActiveQuery().destination, select.span);
+    if (!query.has_value()) {
+      return std::unexpected(std::move(query.error()));
+    }
+    BindExpected<void> bound;
+    {
+      QueryBindingScope saved = SaveQueryScope({});
+      const RestoreQueryBindingScope restore{
+          .binder = *this,
+          .saved = saved,
+          .definition_scope = std::exchange(definition_name_scope_, nullptr),
+      };
+      OrdinaryNameState names{.temporary_query = true};
+      const RestoreOrdinaryNames restore_names{
+          .current = ordinary_names_,
+          .previous = std::exchange(ordinary_names_, &names),
+      };
+      ActivateQueryBinding(*query, true, saved.outer);
+      bound = BindQueryWithSourceTypeInfo(select, true, syntax_query);
+      if (bound.has_value()) {
+        ReuseQueryNameStorage(saved);
+      }
+    }
+    RestoreBindingArena(checkpoint);
+    return bound;
+  }
+
   struct RestoreMode {
     bool& mode;
     bool previous;
@@ -4391,47 +4524,29 @@ class StatementBinder final {
     }
     const std::size_t binding_index = query_binding_base_ + syntax.query.value;
     if (!query_bindings_[binding_index].has_value()) {
-      if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
-        return std::unexpected(
-            BinderError(BindErrorCode::kInternalInvariant, span, "bound query identity overflow"));
+      auto id = CreateQuery(active_query_,
+                            syntax.kind == SubqueryKind::kScalar ? BoundQueryDestination::kScalar
+                                                                 : BoundQueryDestination::kExists,
+                            span);
+      if (!id.has_value()) {
+        return std::unexpected(std::move(id.error()));
       }
-      const BoundQueryId id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
-      impl_->nested_queries.push_back(BoundQuery{
-          .id = id,
-          .parent = active_query_,
-          .destination = syntax.kind == SubqueryKind::kScalar ? BoundQueryDestination::kScalar
-                                                              : BoundQueryDestination::kExists,
-      });
       BindExpected<void> bound;
       {
         QueryBindingScope saved = SaveQueryScope(scope);
-        struct RestoreSubqueryScope {
-          StatementBinder& binder;
-          QueryBindingScope& saved;
-          const NameScopeView* definition_scope;
-          ~RestoreSubqueryScope() {
-            binder.definition_name_scope_ = definition_scope;
-            binder.RestoreQueryScope(std::move(saved));
-          }
-        };
-        const RestoreSubqueryScope restore{
+        const RestoreQueryBindingScope restore{
             .binder = *this,
             .saved = saved,
             .definition_scope = std::exchange(definition_name_scope_, nullptr),
         };
-        outer_scope_ = &saved.names;
-        active_query_ = id;
-        binding_only_ = binding_only;
-        active_syntax_query_flag_ = false;
-        active_syntax_function_flag_ = false;
-        active_on_origin_.reset();
+        ActivateQueryBinding(*id, binding_only, &saved.names);
         bound = BindQueryWithSourceTypeInfo(tree_.select_query(syntax.query), mutation_query,
                                             syntax.query);
       }
       if (!bound.has_value()) {
         return std::unexpected(std::move(bound.error()));
       }
-      query_bindings_[binding_index] = id;
+      query_bindings_[binding_index] = *id;
     }
     const BoundQueryId query_id = query_bindings_[binding_index].value_or(BoundQueryId{0});
     const BoundQuery& query = Query(query_id);
@@ -5684,7 +5799,7 @@ class StatementBinder final {
         .requires_value = ActiveQuery().destination != BoundQueryDestination::kExists,
     };
     const NameScopeView names = CurrentNameScope(copy_scope);
-    auto copied = BindResultDefinitionCopy(definition, names, copy_scope, span);
+    auto copied = BindResultDefinitionCopy(result_column, names, copy_scope, span);
     if (!copied.has_value()) {
       return std::unexpected(std::move(copied.error()));
     }
@@ -5752,7 +5867,7 @@ class StatementBinder final {
                                       : SourceSpan{};
           const BindingArenaCheckpoint checkpoint = SaveBindingArena();
           const std::size_t pending_begin = pending_aggregates_.size();
-          auto copied = BindResultDefinitionCopy(definition, names, copy_scope, span);
+          auto copied = BindResultDefinitionCopy(*result_column, names, copy_scope, span);
           if (!copied.has_value()) {
             BindError error = std::move(copied.error());
             RestoreBindingArena(checkpoint);
@@ -6191,7 +6306,7 @@ class StatementBinder final {
         };
         const NameScopeView names = CurrentNameScope(copy_scope);
         if (definition.has_subqueries) {
-          auto copied = BindResultDefinitionCopy(definition, names, copy_scope, span);
+          auto copied = BindResultDefinitionCopy(*result_column, names, copy_scope, span);
           if (!copied.has_value()) {
             return std::unexpected(std::move(copied.error()));
           }
@@ -6355,7 +6470,9 @@ class StatementBinder final {
             : select.result_columns.size() + wildcard_slack;
     impl_->expressions.reserve(expression_capacity);
     impl_->expression_origins.reserve(expression_capacity);
-    impl_->result_columns.reserve(std::min(options_.maximum_result_columns, result_capacity));
+    const std::size_t bounded_results = std::min(options_.maximum_result_columns, result_capacity);
+    impl_->result_columns.reserve(bounded_results);
+    impl_->result_definitions.reserve(bounded_results);
     impl_->collations.reserve(source_scope_.column_count == std::numeric_limits<std::size_t>::max()
                                   ? source_scope_.column_count
                                   : source_scope_.column_count + 1U);
@@ -8633,6 +8750,14 @@ class StatementBinder final {
       const BindingRootMethod bind = SelectBindingRoot(id);
       auto bound = (this->*bind)(id, scope);
       if (!bound.has_value()) {
+        if (ordinary_names_ != nullptr && bound.error().code != BindErrorCode::kInternalInvariant) {
+          if (!ordinary_names_->error.has_value()) {
+            ordinary_names_->error = bound.error();
+          }
+          if (bind != &StatementBinder::BindOrdinaryNameExpression) {
+            ordinary_names_->aborted = true;
+          }
+        }
         return std::unexpected(std::move(bound.error()));
       }
       return RecordExpressionOrigin(*bound, id);
@@ -8654,7 +8779,11 @@ class StatementBinder final {
   }
 
   [[nodiscard]] BindingRootMethod SelectBindingRoot(ExpressionId id) const {
-    if (ordinary_names_ != nullptr) {
+    const bool ordinary_names = ordinary_names_ != nullptr;
+    const bool constructed = !syntax_normalization_.empty() &&
+                             (syntax_normalization_[id.value].constant != ParserConstant::None ||
+                              syntax_normalization_[id.value].construction_binding.has_value());
+    if (ordinary_names && (HasOrdinaryNameError() || constructed)) {
       return &StatementBinder::BindOrdinaryNameExpression;
     }
     if (!syntax_normalization_.empty() &&
@@ -8666,7 +8795,7 @@ class StatementBinder final {
       return &StatementBinder::BindUnsupportedExpression;
     }
     return std::visit(
-        [](const auto& value) -> BindingRootMethod {
+        [ordinary_names](const auto& value) -> BindingRootMethod {
           using Payload = std::decay_t<decltype(value)>;
           if constexpr (std::is_same_v<Payload, LiteralExpression> ||
                         std::is_same_v<Payload, VariableExpression> ||
@@ -8674,9 +8803,11 @@ class StatementBinder final {
                         std::is_same_v<Payload, SubqueryExpression>) {
             return &StatementBinder::BindLeafPayload<Payload>;
           } else if constexpr (std::is_same_v<Payload, WildcardExpression>) {
-            return &StatementBinder::BindUnsupportedExpression;
+            return ordinary_names ? &StatementBinder::BindOrdinaryNameExpression
+                                  : &StatementBinder::BindUnsupportedExpression;
           } else {
-            return &StatementBinder::BindExpressionLoop<>;
+            return ordinary_names ? &StatementBinder::BindOrdinaryNameExpression
+                                  : &StatementBinder::BindExpressionLoop<>;
           }
         },
         payload);
@@ -8764,6 +8895,49 @@ class StatementBinder final {
       auto step =
           child_result.has_value() ? ResumeBinding(current, *child_result) : BeginBinding(current);
       child_result.reset();
+      if (step.has_value()) {
+        if (const auto* child = std::get_if<BindingChild>(&*step); child != nullptr) {
+          const BindingChild next = *child;
+          const bool cached =
+              !syntax_normalization_.empty() &&
+              syntax_normalization_[next.syntax.value].construction_binding.has_value();
+          const auto bind =
+              cached ? &StatementBinder::BindExpressionLoop<> : SelectBindingRoot(next.syntax);
+          if (bind != &StatementBinder::BindExpressionLoop<> &&
+              (purpose == BindingPurpose::Executable ||
+               (purpose == BindingPurpose::OrdinaryNames &&
+                bind != &StatementBinder::BindOrdinaryNameExpression))) {
+            ActivateBindingExpression(next.syntax, next.scope);
+            auto bound = (this->*bind)(next.syntax, next.scope);
+            if (bound.has_value() &&
+                (purpose != BindingPurpose::OrdinaryNames || !HasOrdinaryNameError())) {
+              bound = RecordExpressionOrigin(*bound, next.syntax);
+              if (!bound.has_value()) {
+                return std::unexpected(std::move(bound.error()));
+              }
+              current.children_have_function =
+                  current.children_have_function || ConstructionHasFunction(next.syntax);
+              child_result = BindingCompletion{*bound};
+              continue;
+            }
+            if constexpr (purpose == BindingPurpose::Executable) {
+              return std::unexpected(std::move(bound.error()));
+            } else {
+              pending.Push(std::move(current));
+              current = BindingFrame{.syntax = next.syntax, .scope = next.scope};
+              if (bound.has_value()) {
+                step = BindingStep{AbortedNameWalk{}};
+              } else {
+                step = std::unexpected(std::move(bound.error()));
+              }
+            }
+          } else {
+            pending.Push(std::move(current));
+            current = BindingFrame{.syntax = next.syntax, .scope = next.scope};
+            continue;
+          }
+        }
+      }
       if (!step.has_value()) {
         if constexpr (purpose == BindingPurpose::Executable) {
           return std::unexpected(std::move(step.error()));
@@ -8821,33 +8995,6 @@ class StatementBinder final {
                                              tree_.expression(id).span,
                                              "name abort escaped executable binding"));
         }
-      }
-      if (const auto* child = std::get_if<BindingChild>(&*step); child != nullptr) {
-        const BindingChild next = *child;
-        const bool cached =
-            !syntax_normalization_.empty() &&
-            syntax_normalization_[next.syntax.value].construction_binding.has_value();
-        const auto bind =
-            cached ? &StatementBinder::BindExpressionLoop<> : SelectBindingRoot(next.syntax);
-        if (scope.purpose == BindingPurpose::Executable &&
-            bind != &StatementBinder::BindExpressionLoop<>) {
-          ActivateBindingExpression(next.syntax, next.scope);
-          auto bound = (this->*bind)(next.syntax, next.scope);
-          if (!bound.has_value()) {
-            return std::unexpected(std::move(bound.error()));
-          }
-          bound = RecordExpressionOrigin(*bound, next.syntax);
-          if (!bound.has_value()) {
-            return std::unexpected(std::move(bound.error()));
-          }
-          current.children_have_function =
-              current.children_have_function || ConstructionHasFunction(next.syntax);
-          child_result = BindingCompletion{*bound};
-          continue;
-        }
-        pending.Push(std::move(current));
-        current = BindingFrame{.syntax = next.syntax, .scope = next.scope};
-        continue;
       }
       BindingCompletion completed{SuppressedNameFailure{}};
       if (const auto* bound = std::get_if<BoundExpressionId>(&*step); bound != nullptr) {
@@ -9716,15 +9863,11 @@ class StatementBinder final {
     if (copy_scope.purpose == BindingPurpose::OrdinaryNames) {
       copy_scope.purpose = BindingPurpose::Executable;
     }
-    const std::size_t binding_width = tree_.select_queries().size();
-    const std::size_t previous_size = query_bindings_.size();
-    if (binding_width > query_bindings_.max_size() - previous_size) {
-      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
-                                         "query binding cache size overflow"));
+    auto bindings = BeginQueryBindingRange(span);
+    if (!bindings.has_value()) {
+      return std::unexpected(std::move(bindings.error()));
     }
-    const std::size_t previous_base = query_binding_base_;
-    query_bindings_.resize(previous_size + binding_width);
-    query_binding_base_ = previous_size;
+    const RestoreQueryBindingRange restore_bindings{.binder = *this, .previous = *bindings};
 
     NameScopeView names = definition_scope;
     names.scope = copy_scope;
@@ -9734,17 +9877,10 @@ class StatementBinder final {
       const NameScopeView* previous_names;
       bool previous_template;
       std::optional<BoundQueryId> previous_owner;
-      std::size_t previous_base;
-      std::size_t previous_size;
       ~RestoreTemplateScope() {
         binder.expression_owner_ = previous_owner;
         binder.binding_validated_template_ = previous_template;
         binder.definition_name_scope_ = previous_names;
-        binder.query_binding_base_ = previous_base;
-        assert(binder.query_bindings_.size() >= previous_size);
-        while (binder.query_bindings_.size() > previous_size) {
-          binder.query_bindings_.pop_back();
-        }
       }
     };
     const RestoreTemplateScope restore{
@@ -9752,8 +9888,6 @@ class StatementBinder final {
         .previous_names = std::exchange(definition_name_scope_, &names),
         .previous_template = std::exchange(binding_validated_template_, true),
         .previous_owner = std::exchange(expression_owner_, active_query_),
-        .previous_base = previous_base,
-        .previous_size = previous_size,
     };
     if (copy_scope.purpose == BindingPurpose::ComparisonNames) {
       return RequireBindingValue(
@@ -9763,11 +9897,28 @@ class StatementBinder final {
   }
 
   [[nodiscard]] BindExpected<BoundExpressionId> BindResultDefinitionCopy(
-      const ResultDefinition& definition, const NameScopeView& definition_scope,
-      BindScope copy_scope, SourceSpan span) {
+      std::size_t result_index, const NameScopeView& definition_scope, BindScope copy_scope,
+      SourceSpan span) {
+    if (result_index >= definition_scope.result_columns.size() ||
+        result_index >= definition_scope.result_definitions.size()) {
+      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+                                         "result definition copy index is invalid"));
+    }
+    const ResultDefinition& definition = definition_scope.result_definitions[result_index];
     if (!definition.syntax.has_value()) {
       return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
                                          "result definition copy has no syntax"));
+    }
+    if (ordinary_names_ != nullptr && ordinary_names_->temporary_query &&
+        definition_scope.query == active_query_ &&
+        (!ActiveQuery().parent.has_value() ||
+         copy_scope.aggregates == AggregatePermission::kAllowed ||
+         copy_scope.aggregates == AggregatePermission::kGrouping)) {
+      if (auto replayed = ReplayValuesTypeInfo(definition.values_type_info, span);
+          !replayed.has_value()) {
+        return std::unexpected(std::move(replayed.error()));
+      }
+      return definition_scope.result_columns[result_index].expression;
     }
     return BindExpressionTemplateCopy(*definition.syntax, definition_scope, copy_scope, span, true);
   }
@@ -9814,7 +9965,8 @@ class StatementBinder final {
                                          "result definition validation index is invalid"));
     }
     const ResultDefinition& definition = definition_scope.result_definitions[definition_index];
-    if (definition.value_checked || !definition.syntax.has_value()) {
+    if ((ordinary_names_ != nullptr && binding_only_) || definition.value_checked ||
+        !definition.syntax.has_value()) {
       return {};
     }
     const ExpressionId primary_syntax = definition.syntax.value();
@@ -9839,6 +9991,9 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<void> ValidateResultDefinitionsInSyntaxOrder(
       const NameScopeView& definition_scope) {
+    if (ordinary_names_ != nullptr && binding_only_) {
+      return {};
+    }
     std::size_t additional_count = 0;
     for (const ResultDefinition& definition : definition_scope.result_definitions) {
       additional_count = std::max(additional_count, definition.additional_syntax.size());
@@ -9939,7 +10094,7 @@ class StatementBinder final {
           .aggregates = permissions.definition,
           .requires_value = active_value_required_,
       };
-      auto copied = BindResultDefinitionCopy(definition, definition_scope, copy_scope, span);
+      auto copied = BindResultDefinitionCopy(result_index, definition_scope, copy_scope, span);
       if (!copied.has_value()) {
         return std::unexpected(std::move(copied.error()));
       }

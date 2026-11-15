@@ -288,3 +288,4 @@ owners; new ADRs should describe their specific decision and exceptions.
 264. [ADR-0264: Native LIMIT Name-Resolution Entry](0264-native-limit-name-resolution-entry.md)
 265. [ADR-0265: Deferred Aggregate DISTINCT Shape](0265-deferred-aggregate-distinct-shape.md)
 266. [ADR-0266: Retained Deferred Aggregate Name Scopes](0266-retained-deferred-aggregate-scopes.md)
+267. [ADR-0267: Complete Query Name Phase](0267-complete-query-name-phase.md)

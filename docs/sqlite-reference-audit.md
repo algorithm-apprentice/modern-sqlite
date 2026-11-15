@@ -2,17 +2,17 @@
 
 ## Current open boundaries
 
-Current-state summary: 2026-11-15, qualified PR #338 / main `b107a217`.
-Ledger438 closes PR #337's LIMIT/DISTINCT-shape delivery hold through the
-qualified descendant; ledger439 records exact source retirement and handoff.
+Current-state summary: 2026-11-15, qualified PR #339 / main `67599bd`.
+Ledger447/448 closes the deferred-replay lifetime prerequisite and records
+exact source retirement. The earlier PR #337 LIMIT/DISTINCT-shape hold
+remains closed through qualified PR #338, not retroactively passed.
 Use the [development handoff](development-handoff.md) for the active work
 and qualified-delivery evidence. The closed inventory and counts below
 describe their historical revision, not a current claim of complete parity.
 
 | Open mechanism group | Current boundary and decision owner |
 |---|---|
-| Deferred aggregate replay lifetime | **Repair-required.** Ledger440 confirms an unchanged-main nested discarded-ORDER access violation and ASan stack-use-after-return. ADR-0266 proposes selecting a surviving namespace under ADR-0110's existing ownership contract; name-root extension waits for this correction. |
-| Native core-name and error ordering | ADR-0257/0259/0262 establish initialization, construction and source preparation. ADR-0264/0265 deliver LIMIT name entry and deferred DISTINCT shape through qualified PR #338. Per-core direction/width, combined WHERE/ON names and later value arbitration remain open. |
+| Native core-name and error ordering | ADR-0257/0259/0262 establish initialization, construction and source preparation. ADR-0264/0265 deliver LIMIT entry and deferred DISTINCT shape; ADR-0266 repairs deferred replay lifetime. ADR-0267 defines the active complete-root-name correction before values. Per-core direction/width, combined WHERE/ON names and later value arbitration remain open. |
 | Remaining value-generation ownership | Later key/collation arbitration, singleton/local VALUES aggregate and other generation boundaries remain explicit follow-ups, not a whole-generator parity claim. |
 | New SQL features | IN query RHS, derived FROM, CTEs, views and subsequent ADR-0053 slices are not admitted by the prerequisite refactors. |
 

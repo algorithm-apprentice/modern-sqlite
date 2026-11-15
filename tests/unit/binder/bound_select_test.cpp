@@ -7707,6 +7707,110 @@ TEST(Binder, RestoresComparisonCompletionBeforeMatchingALaterCore) {
   check(std::get<BoundSelect>(statement));
 }
 
+TEST(Binder, KeepsQueryAliasInstancesSeparateAcrossAncestorAggregateOwners) {
+  const BoundSelect bound = BindOrThrow(
+      "SELECT (SELECT (SELECT (SELECT o.Id) AS x FROM Items i GROUP BY i.Id "
+      "HAVING sum(x+m.Id)>sum(x)) FROM Items m) FROM Items o",
+      TestCatalog());
+  const auto& middle = std::get<BoundSubqueryExpression>(
+      bound.expression(bound.result_columns()[0].expression).payload);
+  const auto& outer_core = std::get<BoundSelectCore>(bound.query_cores()[0]);
+  const auto& middle_core =
+      std::get<BoundSelectCore>(bound.query_cores()[bound.query(middle.query).core_begin]);
+  ASSERT_TRUE(outer_core.aggregate.has_value());
+  ASSERT_TRUE(middle_core.aggregate.has_value());
+  ASSERT_EQ(1U, outer_core.aggregate->invocations.size());
+  ASSERT_EQ(1U, middle_core.aggregate->invocations.size());
+  const auto& outer_call =
+      bound.aggregate_invocations()[outer_core.aggregate->invocations[0].value()];
+  const auto& middle_call =
+      bound.aggregate_invocations()[middle_core.aggregate->invocations[0].value()];
+  ASSERT_EQ(1U, outer_call.arguments.size());
+  ASSERT_EQ(1U, middle_call.arguments.size());
+  const auto& outer_alias =
+      std::get<BoundAliasReferenceExpression>(bound.expression(outer_call.arguments[0]).payload);
+  const auto& middle_sum =
+      std::get<BoundBinaryExpression>(bound.expression(middle_call.arguments[0]).payload);
+  const auto& middle_alias =
+      std::get<BoundAliasReferenceExpression>(bound.expression(middle_sum.left).payload);
+  const auto& outer_child =
+      std::get<BoundSubqueryExpression>(bound.expression(outer_alias.target).payload);
+  const auto& middle_child =
+      std::get<BoundSubqueryExpression>(bound.expression(middle_alias.target).payload);
+  EXPECT_NE(outer_child.query, middle_child.query);
+  EXPECT_EQ(std::optional{bound.root_query().id}, bound.query(outer_child.query).parent);
+  EXPECT_EQ(std::optional{middle.query}, bound.query(middle_child.query).parent);
+}
+
+TEST(Binder, ResolvesCompleteQueryNamesBeforeOrdinaryValues) {
+  const auto catalog = TestCatalog();
+  for (const std::string_view sql : {
+           "SELECT 0x10000000000000000,missing_result",
+           "SELECT 0x10000000000000000 UNION ALL SELECT missing_result",
+           "SELECT (SELECT 1,2) UNION ALL SELECT missing_result",
+           "SELECT absent_function()+missing_result",
+           "SELECT missing_result UNION ALL SELECT 0x10000000000000000",
+           "SELECT missing_result UNION ALL SELECT (SELECT 1,2)",
+       }) {
+    ExpectPreparationError(sql, catalog, BindErrorCode::kNoSuchColumn,
+                           "no such column: missing_result", true);
+  }
+  ExpectPreparationError("SELECT absent_function(),missing_result", catalog,
+                         BindErrorCode::kNoSuchFunction, "no such function: absent_function",
+                         false);
+}
+
+TEST(Binder, KeepsNameAndSourceTypePhasesBeforeAliasAndAggregateValues) {
+  const auto catalog = TestCatalog();
+  ExpectPreparationError("SELECT 0x10000000000000000 AS x FROM Items GROUP BY x,missing_group",
+                         catalog, BindErrorCode::kNoSuchColumn, "no such column: missing_group",
+                         true);
+  ExpectPreparationError("SELECT 0x10000000000000000,(VALUES(1 COLLATE missing_source),(2))",
+                         catalog, BindErrorCode::kNoSuchCollation,
+                         "no such collation sequence: missing_source", false);
+  ExpectPreparationError(
+      "SELECT (SELECT group_concat(DISTINCT Name,',') FROM Items),missing_result", catalog,
+      BindErrorCode::kNoSuchColumn, "no such column: missing_result", true);
+  ExpectPreparationError(
+      "SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id+0x10000000000000000))),missing_result "
+      "FROM Items o",
+      catalog, BindErrorCode::kNoSuchColumn, "no such column: missing_result", true);
+}
+
+TEST(Binder, QualifiesCompleteNamesAtMutationQueryRoots) {
+  const auto catalog = TestCatalog();
+  for (const std::string_view sql : {
+           "UPDATE Items SET Name=(SELECT absent_function()+missing_inner)",
+           "INSERT INTO Items(id,Name) VALUES(4,(SELECT absent_function()+missing_inner))",
+           "DELETE FROM Items WHERE (SELECT absent_function()+missing_inner)",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto bound = BindStatement(ParseTree(sql), catalog);
+    ASSERT_FALSE(bound.has_value());
+    EXPECT_EQ(BindErrorCode::kNoSuchColumn, bound.error().code);
+    EXPECT_EQ("no such column: missing_inner", bound.error().detail);
+    EXPECT_TRUE(bound.error().requires_schema_check);
+    EXPECT_FALSE(bound.error().value_requirement);
+  }
+}
+
+TEST(Binder, PreservesDirectQueryNameAbortsBeforeOffset) {
+  const auto catalog = TestCatalog();
+  ExpectPreparationError("SELECT 1 LIMIT (SELECT absent_function()) OFFSET missing_offset", catalog,
+                         BindErrorCode::kNoSuchFunction, "no such function: absent_function",
+                         false);
+  ExpectPreparationError("SELECT 1 LIMIT (SELECT missing_inner) OFFSET missing_offset", catalog,
+                         BindErrorCode::kNoSuchColumn, "no such column: missing_inner", true);
+  for (const std::string_view sql : {
+           "SELECT 1 LIMIT absent_function() OFFSET missing_offset",
+           "SELECT 1 LIMIT ((SELECT absent_function()) IS NULL) OFFSET missing_offset",
+           "SELECT 1 LIMIT coalesce((SELECT absent_function()),0) OFFSET missing_offset",
+       }) {
+    ExpectPreparationError(sql, catalog, BindErrorCode::kNoSuchColumn,
+                           "no such column: missing_offset", true);
+  }
+}
+
 TEST(Binder, ResolvesLimitNamesBeforeQueryBodyAndWidth) {
   const auto catalog = TestCatalog();
   for (const std::string_view sql : {
