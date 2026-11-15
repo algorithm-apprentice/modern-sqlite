@@ -2,7 +2,7 @@
 
 Updated: 2026-11-15. Traceability: `implement-advanced-sql`, ADR-0106,
 ADR-0111, ADR-0255, ADR-0256, ADR-0257, ADR-0258, ADR-0259, ADR-0260,
-ADR-0261, ADR-0262, ADR-0263, ADR-0264, ADR-0265.
+ADR-0261, ADR-0262, ADR-0263, ADR-0264, ADR-0265, ADR-0266.
 
 This is the current portable starting point. The repository and linked
 pull-request evidence are authoritative; an earlier machine's session
@@ -10,17 +10,23 @@ directory, binaries and absolute paths are not prerequisites.
 
 ## Qualified main and retained history
 
-[PR #337's delivery hold](https://github.com/algorithm-apprentice/modern-sqlite/pull/337#issuecomment-6886827654)
-records merged main `9f081cd103a0d71e71c9f80a63d2a33dc722e0de`, tree
-`f0e718a4bb309357ea509f5723fd31e81cf4c48d`, as **not MainQualified**.
-Its original source/main CI and source Full quality passed, but two later
-native/predecessor/current controls prove an early LIMIT DISTINCT-shape
-regression. Ledger430 withholds source retirement. ADR-0265 defines the
-normal corrective successor; do not reset main or remove either source
-reference before corrected main qualification. The last qualified predecessor
-remains PR #336 below.
+[PR #338's qualified main handoff](https://github.com/algorithm-apprentice/modern-sqlite/pull/338#issuecomment-6889946952)
+records main `b107a217e0ba8f58c2d934f9cf6881ec71a3c975`, tree
+`2e6ba7211e4f0da19d4e393807f0907e9acf5589`, main acceptance ledger438
+and retirement/handoff ledger439. The full thirty-eight-step local plan,
+full-production source quality and original actual-main CI passed.
+Source CI is the accepted eleven-original-plus-one-diagnostic composition,
+not twelve fresh executions. Its original sanitizer cancellation remains
+failed evidence, its cause is unproven and its diagnostic allowance is spent.
+The failed local reconciliation is retained separately from the completed
+configuration-corrected full plan.
 
-[PR #336's qualified main handoff](https://github.com/algorithm-apprentice/modern-sqlite/pull/336#issuecomment-6883561784)
+[PR #337's earlier delivery hold](https://github.com/algorithm-apprentice/modern-sqlite/pull/337#issuecomment-6886827654)
+is closed through that qualified descendant, not by retroactively qualifying
+old main `9f081cd1`. Both approved source references were retired with
+expected-OID guards; every other reference and all four stashes were preserved.
+
+[PR #336's predecessor handoff](https://github.com/algorithm-apprentice/modern-sqlite/pull/336#issuecomment-6883561784)
 records main `5252372350d3cd9cd5dd5cd94f5421020777816f`, tree
 `7ba8bb719d10f36f407941f7549e31a304d722dc`, main review ledger425 and
 retirement/handoff ledger426. The fifteen-step local union and full-production
@@ -86,9 +92,18 @@ relax functional/child limits or explain the separate quality cancellation.
 The corrective source and actual main are qualified as recorded above.
 Private source preparation is delivered by PR #335; non-descending comparison
 (`NC_NoSelect`) is delivered by qualified PR #336. LIMIT entry under ADR-0264
-is merged in PR #337 but held by the late DISTINCT-shape finding above.
-The next bounded design is ADR-0265's value-phase correction, not core-order
-expansion or a new SQL feature.
+and ADR-0265's DISTINCT value-phase correction are qualified through PR #338.
+The immediate prerequisite is
+[ADR-0266](adr/0266-retained-deferred-aggregate-scopes.md): deferred aggregate
+replay currently retains a nested discarded-ORDER scope beyond its lifetime.
+Ledger440 records the unchanged-main Windows access violation and ASan
+`stack-use-after-return`, alongside successful pinned-native controls.
+The first uncommitted name-root/value proposal was rejected before production
+work; repair this existing owner before reconsidering that extension.
+The revised checkpoint-frontier lifetime design is independently accepted;
+its owning red is recorded and implementation/qualification remain active.
+Ordinary core-name, adjacent-width and WHERE/ON ordering remain subsequent
+work, with name/value demand kept separate. None is a new SQL feature.
 The established source prerequisites are:
 
 - [ADR-0254](adr/0254-canonical-source-binding-scope.md): one active/saved
@@ -126,13 +141,18 @@ case or a new feature admission.
 [ADR-0264](adr/0264-native-limit-name-resolution-entry.md) establishes early
 LIMIT/OFFSET name binding through real existing owners, while retaining later
 value validation and source-metadata order. Its ordinary callback control
-was accepted before merge, but the separate DISTINCT shape requirement
-still executes inside that name-only scope.
-[ADR-0265](adr/0265-deferred-aggregate-distinct-shape.md) maps the correction
-through canonical value validation and the actual DISTINCT descriptor owner.
-The design and implementation are locally accepted; corrective source/main
-delivery gates remain open. Per-core name/width, ON ordering and broader
-value-generation arbitration remain subsequent work.
+is delivered together with
+[ADR-0265](adr/0265-deferred-aggregate-distinct-shape.md), which keeps DISTINCT
+shape requirements out of name-only binding through the canonical value
+validator and actual descriptor owner. Required aggregate EXISTS and mutation
+behavior remain enforced; real deferred arguments are retained.
+
+Per-core direction/width, combined WHERE/ON name control and broader value
+arbitration remain open. Refresh the bounded native/current matrix before
+selecting a design. Do not simply reverse the existing mixed name/value loop:
+a later literal or scalar-width error must not preempt earlier required
+names. Reuse the existing continuation, query/core owners and source-type
+ranges rather than adding an error-priority retry or another walker.
 
 The [current audit boundary](sqlite-reference-audit.md#current-open-boundaries)
 records the remaining mechanism groups. These groups are not a claim that
@@ -171,6 +191,6 @@ python3 tools/project_graph.py next-ready --json
 ```
 
 Inspect and preserve local changes and stashes before switching branches.
-Use the current main checkout. The approved PR #331-336 source references were
+Use the current main checkout. The approved PR #331-338 source references were
 intentionally retired; the preserved stashes are not disposable source
 branches. Keep future handoffs current when qualification or next work changes.

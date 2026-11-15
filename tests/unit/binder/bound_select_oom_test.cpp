@@ -265,7 +265,7 @@ int main() try {
     }
   }
 
-  const std::array<std::string_view, 104> full_sweep_sqls{
+  const std::array<std::string_view, 108> full_sweep_sqls{
       kAggregateSql,
       "SELECT (SELECT id FROM Items) AS value FROM Items LIMIT (SELECT max(id) FROM Items)",
       "SELECT id FROM Items LIMIT (VALUES(1),(2)) OFFSET (SELECT 0)",
@@ -302,6 +302,13 @@ int main() try {
       "SELECT sum((SELECT 1)) AS x FROM Items "
       "HAVING (SELECT x)>0 ORDER BY (SELECT x)",
       "SELECT EXISTS(SELECT 1 ORDER BY sum(o.id)) FROM Items o",
+      "SELECT EXISTS(SELECT 1 ORDER BY (SELECT (SELECT sum(o.id)))) FROM Items o",
+      "SELECT EXISTS(SELECT (SELECT 100) AS Id ORDER BY "
+      "(SELECT group_concat(Id+o.id ORDER BY o.id) FILTER(WHERE o.id>1))) FROM Items o",
+      "SELECT (SELECT sum(o.id)) AS x FROM Items o "
+      "HAVING EXISTS(SELECT 100 AS Id ORDER BY (SELECT x))",
+      "SELECT EXISTS(SELECT 1 ORDER BY EXISTS("
+      "SELECT 1 ORDER BY (SELECT sum(o.id)))) FROM Items o",
       "SELECT ("
       "SELECT sum((SELECT 1)+0*o.id)+sum((SELECT 1)+0*i.id) AS x "
       "FROM Items i UNION ALL SELECT 0 ORDER BY x"
@@ -458,6 +465,15 @@ int main() try {
     if (!full_sweep(full_sweep_sql)) {
       return 1;
     }
+  }
+  if (!full_sweep("SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.id+(SELECT 1,2)))) FROM Items o",
+                  BindErrorCode::kColumnCountMismatch, true) ||
+      !full_sweep("SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.id)),missing_order) FROM Items o",
+                  BindErrorCode::kNoSuchColumn) ||
+      !full_sweep("SELECT EXISTS(SELECT 1 ORDER BY "
+                  "(SELECT 2 AS x ORDER BY sum(o.id+x))) FROM Items o",
+                  BindErrorCode::kUnsupportedFeature)) {
+    return 1;
   }
   for (const std::string_view sql : {
            "SELECT missing_name,(SELECT 1 FROM absent_child)",

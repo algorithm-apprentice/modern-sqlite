@@ -258,7 +258,7 @@ struct DeferredAggregateReplay {
 
 struct DiscardedOrderBinding {
   BoundQueryId query{0};
-  std::size_t replay_begin = 0;
+  std::size_t query_prefix = 0;
   bool rolls_back = false;
 };
 
@@ -4202,7 +4202,6 @@ class StatementBinder final {
     if (ActiveQuery().destination != BoundQueryDestination::kExists && source_free_singleton) {
       discarded_order_bindings_.push_back(DiscardedOrderBinding{
           .query = active_query_,
-          .replay_begin = deferred_aggregate_replays_.size(),
           .rolls_back = false,
       });
       auto bound = BindOrderBy(select);
@@ -4215,12 +4214,12 @@ class StatementBinder final {
     const bool owns_deferred_replay =
         std::ranges::none_of(discarded_order_bindings_, &DiscardedOrderBinding::rolls_back);
     const std::size_t replay_begin = deferred_aggregate_replays_.size();
+    const BindingArenaCheckpoint checkpoint = SaveBindingArena();
     discarded_order_bindings_.push_back(DiscardedOrderBinding{
         .query = active_query_,
-        .replay_begin = replay_begin,
+        .query_prefix = checkpoint.queries,
         .rolls_back = true,
     });
-    const BindingArenaCheckpoint checkpoint = SaveBindingArena();
     const AggregateOccurrencePhase phase = active_aggregate_phase_;
     auto bound = compound ? BindCompoundOrderBy(select) : BindOrderBy(select);
     ActiveQuery().order_by.clear();
@@ -10865,13 +10864,25 @@ class StatementBinder final {
       }
     }
     if (retain_deferred) {
+      // Template name chains can bypass the checkpoint's semantic consumer.
+      const NameScopeView* replay_definition = &definition_scope;
+      while (replay_definition->query.value() > rollback_binding->query_prefix) {
+        replay_definition = VisibleOuterNames(*replay_definition);
+        if (replay_definition == nullptr) {
+          return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+                                             "discarded aggregate has no surviving name scope"));
+        }
+      }
       BindScope replay_scope = scope;
+      replay_scope.source_columns = replay_definition->scope.source_columns;
+      replay_scope.result_aliases = replay_definition->scope.result_aliases;
+      replay_scope.outer_names = replay_definition->scope.outer_names;
       replay_scope.aggregates = AggregatePermission::kAllowed;
       replay_scope.requires_value = true;
       replay_scope.requires_scalar_width = true;
       deferred_aggregate_replays_.push_back(DeferredAggregateReplay{
           .syntax = syntax,
-          .definition_scope = definition_scope,
+          .definition_scope = *replay_definition,
           .scope = replay_scope,
           .owner_query = owner_scope.query,
           .owner_core = owner_scope.aggregate_core,

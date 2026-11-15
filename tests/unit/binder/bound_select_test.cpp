@@ -2222,6 +2222,88 @@ TEST(Binder, PreservesOuterAggregateClauseAndDiscardedOrderingRules) {
   EXPECT_EQ(BoundQueryId{0}, context->query);
 }
 
+TEST(Binder, RetainsDeferredAggregateNamespacesAcrossDiscardedQueries) {
+  const auto catalog = TestCatalog();
+  for (const std::string_view sql : {
+           "SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id))) FROM Items o",
+           "SELECT EXISTS(SELECT 1 ORDER BY (SELECT (SELECT sum(o.Id)))) FROM Items o",
+           "SELECT EXISTS(SELECT 1 ORDER BY EXISTS("
+           "SELECT 1 ORDER BY (SELECT sum(o.Id)))) FROM Items o",
+           "SELECT EXISTS(SELECT 100 AS Id ORDER BY (SELECT sum(Id+o.Id))) FROM Items o",
+           "SELECT EXISTS(SELECT 100 AS replay_consumer_alias_longer_than_small_storage "
+           "ORDER BY (SELECT sum(replay_consumer_alias_longer_than_small_storage+o.Id))) "
+           "FROM Items o",
+           "SELECT EXISTS(SELECT 1 ORDER BY (SELECT group_concat(o.Name ORDER BY o.Id) "
+           "FILTER(WHERE o.Id>1))) FROM Items o",
+       }) {
+    SCOPED_TRACE(sql);
+    const BoundSelect bound = BindOrThrow(sql, catalog);
+    ASSERT_EQ(2U, bound.query_count());
+    const auto& outer = std::get<BoundSelectCore>(bound.query_cores()[0]);
+    ASSERT_TRUE(outer.aggregate.has_value());
+    ASSERT_EQ(1U, outer.aggregate->invocations.size());
+    EXPECT_EQ(BoundQueryId{0},
+              bound.aggregate_invocations()[outer.aggregate->invocations.front().value()].owner);
+    EXPECT_TRUE(bound.root_query().captures.empty());
+    const BoundQuery& consumer = bound.query(BoundQueryId{1});
+    EXPECT_TRUE(consumer.order_by.empty());
+    ASSERT_EQ(1U, consumer.captures.size());
+    const auto* context = std::get_if<BoundAggregateContextCapture>(&consumer.captures.front());
+    ASSERT_NE(nullptr, context);
+    EXPECT_EQ(BoundQueryId{0}, context->query);
+  }
+}
+
+TEST(Binder, ReplaysSurvivingAggregatesWithFreshQueryOwners) {
+  const auto catalog = TestCatalog();
+  const BoundSelect argument = BindOrThrow(
+      "SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id+(SELECT o.Id)))) FROM Items o", catalog);
+  ASSERT_EQ(3U, argument.query_count());
+  EXPECT_EQ(std::optional{BoundQueryId{0}}, argument.query(BoundQueryId{2}).parent);
+  EXPECT_TRUE(argument.root_query().captures.empty());
+
+  const BoundSelect alias = BindOrThrow(
+      "SELECT EXISTS(SELECT (SELECT 100) AS Id ORDER BY (SELECT sum(Id+o.Id))) FROM Items o",
+      catalog);
+  ASSERT_EQ(4U, alias.query_count());
+  EXPECT_EQ(std::optional{BoundQueryId{1}}, alias.query(BoundQueryId{2}).parent);
+  EXPECT_EQ(std::optional{BoundQueryId{0}}, alias.query(BoundQueryId{3}).parent);
+  EXPECT_TRUE(alias.root_query().captures.empty());
+
+  const BoundSelect multiple = BindOrThrow(
+      "SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id)),(SELECT max(o.Id))) FROM Items o",
+      catalog);
+  ASSERT_EQ(2U, multiple.query_count());
+  const auto& outer = std::get<BoundSelectCore>(multiple.query_cores()[0]);
+  ASSERT_TRUE(outer.aggregate.has_value());
+  EXPECT_EQ(2U, outer.aggregate->invocations.size());
+
+  const BoundSelect local = BindOrThrow(
+      "SELECT EXISTS(SELECT 1 FROM Items i ORDER BY (SELECT sum(i.Id+o.Id))) FROM Items o",
+      catalog);
+  ASSERT_EQ(2U, local.query_count());
+  EXPECT_FALSE(std::get<BoundSelectCore>(local.query_cores()[0]).aggregate.has_value());
+  EXPECT_TRUE(local.query(BoundQueryId{1}).order_by.empty());
+}
+
+TEST(Binder, PreservesDeferredAggregateReplayErrorsAndAliasBoundaries) {
+  const auto catalog = TestCatalog();
+  ExpectBindError("SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id+(SELECT 1,2)))) FROM Items o",
+                  catalog, BindErrorCode::kColumnCountMismatch,
+                  "sub-select returns 2 columns - expected 1");
+  ExpectBindError(
+      "SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id+((1 COLLATE missing)=2)))) FROM Items o",
+      catalog, BindErrorCode::kNoSuchCollation, "no such collation sequence: missing");
+  ExpectBindError(
+      "SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id+0x10000000000000000))) FROM Items o",
+      catalog, BindErrorCode::kInvalidLiteral, "hex literal too big: 0x10000000000000000");
+  ExpectBindError("SELECT EXISTS(SELECT 1 ORDER BY (SELECT sum(o.Id)),missing_order) FROM Items o",
+                  catalog, BindErrorCode::kNoSuchColumn, "no such column: missing_order");
+  ExpectBindError(
+      "SELECT EXISTS(SELECT 1 ORDER BY (SELECT 2 AS x ORDER BY sum(o.Id+x))) FROM Items o", catalog,
+      BindErrorCode::kUnsupportedFeature, "discarded outer aggregate aliases are not supported");
+}
+
 TEST(Binder, PublishesGlobalOrderingRetentionWithTheNativeSimpleCountException) {
   struct Case {
     std::string_view sql;

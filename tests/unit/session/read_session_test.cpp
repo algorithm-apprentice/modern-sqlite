@@ -2179,6 +2179,54 @@ TEST(ReadSession, OnlyNameBindsDiscardedNestedExistsExpressions) {
   }
 }
 
+TEST(ReadSession, ResetsDeferredAggregateReplayAfterStatementMoves) {
+  ReadSession session = TakeValue(ReadSession::Open(ReadCompatibilityFixturePath().string()));
+  std::string sql =
+      "SELECT EXISTS(SELECT ?1 AS Id ORDER BY (SELECT sum(abs(Id)+o.Id))) FROM items o";
+  ReadStatement statement = PrepareStatement(session, sql);
+  sql.assign(sql.size(), 'x');
+  RequireStatus(statement.Bind(1, SqlValue::Integer(7)));
+  ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+  EXPECT_EQ(1, IntegerValue(statement.row()[0]));
+
+  ReadStatement moved = std::move(statement);
+  RequireStatus(moved.Reset());
+  RequireStatus(moved.Bind(1, SqlValue::Integer(std::numeric_limits<std::int64_t>::min())));
+  const auto failed = moved.Step();
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(ErrorCode::kGeneric, failed.error().code());
+  EXPECT_NE(std::string_view::npos, failed.error().message().find("integer overflow"));
+  const auto reset = moved.Reset();
+  ASSERT_FALSE(reset.has_value());
+  EXPECT_EQ(ErrorCode::kGeneric, reset.error().code());
+
+  RequireStatus(moved.Bind(1, SqlValue::Integer(3)));
+  ASSERT_EQ(ReadStep::kRow, TakeValue(moved.Step()));
+  EXPECT_EQ(1, IntegerValue(moved.row()[0]));
+  EXPECT_EQ(ReadStep::kDone, TakeValue(moved.Step()));
+  RequireStatus(moved.Finalize());
+}
+
+TEST(ReadSession, KeepsReplayTemplateNamesOutsideDiscardedConsumers) {
+  ReadSession session = TakeValue(ReadSession::Open(ReadCompatibilityFixturePath().string()));
+  for (const std::string_view sql : {
+           "SELECT (SELECT sum(Id)) AS x FROM items o "
+           "HAVING EXISTS(SELECT 100 AS Id ORDER BY x)",
+           "SELECT (SELECT sum(Id)) AS x FROM items o "
+           "HAVING EXISTS(SELECT 100 AS Id ORDER BY (SELECT x))",
+       }) {
+    SCOPED_TRACE(sql);
+    ReadStatement statement = PrepareStatement(session, sql);
+    for (int execution = 0; execution < 2; ++execution) {
+      ASSERT_EQ(ReadStep::kRow, TakeValue(statement.Step()));
+      EXPECT_EQ(10, IntegerValue(statement.row()[0]));
+      EXPECT_EQ(ReadStep::kDone, TakeValue(statement.Step()));
+      RequireStatus(statement.Reset());
+    }
+    RequireStatus(statement.Finalize());
+  }
+}
+
 TEST(ReadSession, PreservesScalarEmptyGroupingSetLimitAndOffsetSemantics) {
   ReadSession session = TakeValue(ReadSession::Open(ReadCompatibilityFixturePath().string()));
   ReadStatement statement =
