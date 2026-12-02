@@ -544,7 +544,7 @@ constexpr std::size_t kDefaultMaximumScalarBytes = 1'000'000'000U;
 
 [[nodiscard]] std::string_view TruncateAtNul(std::string_view text) noexcept {
   const std::size_t nul = text.find('\0');
-  return nul == std::string_view::npos ? text : text.substr(0, nul);
+  return nul == std::string_view::npos ? text : std::string_view{text.data(), nul};
 }
 
 [[nodiscard]] std::int64_t ArgumentAsInteger(const SqlValue& value) noexcept {
@@ -838,7 +838,7 @@ struct SubstrSliceArgs {
     if (found == std::string_view::npos) {
       return SqlValue::Integer(0);
     }
-    return SqlValue::Integer(static_cast<std::int64_t>(found + 1U));
+    return SqlValue::Integer(static_cast<std::int64_t>(found) + 1);
   }
 
   const std::string haystack = TextRepresentation(arguments[0]);
