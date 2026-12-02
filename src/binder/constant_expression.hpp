@@ -35,10 +35,11 @@ enum class ConstantExpressionMode : std::uint8_t { Value, WithoutTruthTests, Bin
                              std::is_same_v<Payload, BoundCaseExpression> ||
                              std::is_same_v<Payload, BoundBinaryExpression> ||
                              std::is_same_v<Payload, BoundAliasReferenceExpression> ||
-                             std::is_same_v<Payload, BoundInExpression> ||
                              std::is_same_v<Payload, BoundCoalesceExpression> ||
                              std::is_same_v<Payload, BoundConditionalExpression>) {
           return Control::Continue;
+        } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
+          return payload.query.has_value() ? Control::Abort : Control::Continue;
         } else if constexpr (std::is_same_v<Payload, BoundComparisonExpression>) {
           return mode != ConstantExpressionMode::WithoutTruthTests ||
                          (payload.comparison != SqlComparison::kIs &&

@@ -1012,7 +1012,8 @@ struct Vm::Impl {
     EphemeralRelationDescriptor runtime{
         .field_count = descriptor.field_count,
         .key_field_count = descriptor.key_field_count,
-        .purpose = descriptor.relation_purpose == RelationPurpose::ReusableMembership
+        .purpose = (descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
+                    descriptor.relation_purpose == RelationPurpose::ScopedMembership)
                        ? EphemeralRelationPurpose::ReusableMembership
                        : (descriptor.relation_purpose == RelationPurpose::kLookup
                               ? EphemeralRelationPurpose::kLookup

@@ -792,21 +792,69 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     }
     subquery_completion_ = *completed;
     const SubqueryCallBinding& call = statement_.subqueries[bound_select_->query().id.value() - 1U];
-    auto initial = bound_select_->query().destination == BoundQueryDestination::kExists
-                       ? EnsureZeroConstant()
-                       : EnsureNullConstant();
-    if (!initial.has_value()) {
-      return std::unexpected(std::move(initial.error()));
-    }
-    if (auto initialized =
-            Append(LoadConstantInstruction{.constant = *initial, .output = call.result});
-        !initialized.has_value()) {
-      return initialized;
+    if (bound_select_->query().destination != BoundQueryDestination::kMembership) {
+      auto initial = bound_select_->query().destination == BoundQueryDestination::kExists
+                         ? EnsureZeroConstant()
+                         : EnsureNullConstant();
+      if (!initial.has_value()) {
+        return std::unexpected(std::move(initial.error()));
+      }
+      if (auto initialized =
+              Append(LoadConstantInstruction{.constant = *initial, .output = call.result});
+          !initialized.has_value()) {
+        return initialized;
+      }
     }
     if (auto emitted = EmitReadPlan(); !emitted.has_value()) {
       return emitted;
     }
     return BindLabel(*completed);
+  }
+
+  struct MembershipTarget {
+    RelationId relation{0};
+    TypeAffinity affinity = TypeAffinity::kNone;
+  };
+
+  [[nodiscard]] LoweringResult<void> EmitMembershipQuery(PlanLowerer& parent, RelationId relation,
+                                                         TypeAffinity affinity) {
+    if (bound_select_ == nullptr ||
+        bound_select_->query().destination != BoundQueryDestination::kMembership) {
+      return std::unexpected(InternalFailure("membership query has an invalid destination"));
+    }
+    if (bound_select_->query().output_columns.size() != 1U) {
+      return std::unexpected(UnsupportedFailure(
+          "sub-select returns " + std::to_string(bound_select_->query().output_columns.size()) +
+          " columns - expected 1"));
+    }
+    if (!bound_select_->query().captures.empty()) {
+      if (parent.bound_select_ == nullptr ||
+          bound_select_->query().parent != parent.bound_select_->query().id) {
+        return std::unexpected(
+            InternalFailure("correlated IN query has an invalid lexical parent"));
+      }
+      const auto binding = parent.CurrentReadEmissionBinding();
+      if (native_compound_root_.has_value() && lexical_parent_.has_value() &&
+          *lexical_parent_ != binding) {
+        return std::unexpected(
+            InternalFailure("native query is reused across different lexical read bindings"));
+      }
+      lexical_parent_ = binding;
+    }
+    if (auto descriptors = AddReadDescriptors(); !descriptors.has_value()) {
+      return descriptors;
+    }
+    struct RestoreMembershipTarget {
+      std::optional<MembershipTarget>& slot;
+      std::optional<MembershipTarget> previous;
+      ~RestoreMembershipTarget() { slot = previous; }
+    };
+    const RestoreMembershipTarget restore{
+        .slot = membership_target_,
+        .previous = std::exchange(membership_target_,
+                                  MembershipTarget{.relation = relation, .affinity = affinity}),
+    };
+    return EmitNestedQueryBody();
   }
 
   [[nodiscard]] LoweringResult<void> EmitInlineQuery(PlanLowerer& parent) {
@@ -6106,6 +6154,35 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
             return std::unexpected(InternalFailure("scalar result destination has invalid width"));
           }
           instruction = CopyInstruction{.input = row->first, .output = call.result};
+        } else if (bound_select_->query().destination == BoundQueryDestination::kMembership) {
+          if (row->count != 1U || !membership_target_.has_value()) {
+            return std::unexpected(
+                InternalFailure("membership result destination has invalid width or target"));
+          }
+          const MembershipTarget target = *membership_target_;
+          RegisterId key_reg = row->first;
+          if (target.affinity != TypeAffinity::kNone && target.affinity != TypeAffinity::kBlob) {
+            auto applied = ConvertProgramResult(
+                AssumeValue(builder_).Append(ApplyAffinityInstruction{
+                    .input = row->first, .affinity = target.affinity, .output = call.result}),
+                "unable to emit membership key affinity");
+            if (!applied.has_value()) {
+              return std::unexpected(std::move(applied.error()));
+            }
+            key_reg = call.result;
+          }
+          auto inserted = CreateLabel();
+          if (!inserted.has_value()) {
+            return std::unexpected(std::move(inserted.error()));
+          }
+          auto insertion = ConvertProgramResult(
+              AssumeValue(builder_).EmitInsertRelation(
+                  target.relation, key_reg, 1, RelationInsertMode::kKeepExisting, *inserted),
+              "unable to emit membership subquery key insertion");
+          if (!insertion.has_value()) {
+            return std::unexpected(std::move(insertion.error()));
+          }
+          return BindLabel(*inserted);
         } else {
           auto one = EnsureOneConstant();
           if (!one.has_value()) {
@@ -6280,6 +6357,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       return std::unexpected(InternalFailure("subquery has no statement query owner"));
     }
     const BoundQuery& target = owner->query(query);
+    if (target.destination == BoundQueryDestination::kMembership) {
+      return std::unexpected(
+          InternalFailure("membership subquery must be lowered through an IN expression"));
+    }
     if (target.destination == BoundQueryDestination::kScalar &&
         target.output_columns.size() != 1U) {
       return std::unexpected(UnsupportedFailure("sub-select returns " +
@@ -7025,6 +7106,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<Label> local{};
     bool first_null_edge = false;
     bool right_first = false;
+    bool close_membership_relation = false;
     RegisterId value_register{0};
     RegisterId null_register{0};
     std::optional<RelationId> relation{};
@@ -7694,7 +7776,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] EmissionStepResult BeginMembershipEmission(EmissionFrame& frame) {
     const auto id = frame.request.expression;
     const auto& membership = std::get<BoundInExpression>(Expression(id).payload);
-    if (membership.values.empty()) {
+    if (!membership.query.has_value() && membership.values.empty()) {
       return CompleteEmission(std::unexpected(
           InternalFailure("membership expression has no values or register block")));
     }
@@ -7714,6 +7796,72 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       return std::unexpected(std::move(collation.error()));
     }
     frame.collation = *collation;
+    if (membership.query.has_value()) {
+      const BoundQueryId query_id = *membership.query;
+      const BoundSelect* owner = QueryOwner();
+      if (owner == nullptr || query_id.value() == 0U ||
+          query_id.value() > statement_.query_frames.size()) {
+        return CompleteEmission(
+            std::unexpected(InternalFailure("membership subquery has invalid query ownership")));
+      }
+      const bool correlated = !owner->query(query_id).captures.empty();
+      auto created = ConvertProgramResult(
+          AssumeValue(builder_).AddRelation(OrderingRecordDescriptor{
+              .field_count = 1,
+              .key_field_count = 1,
+              .key_columns = {{.collation = frame.collation}},
+              .relation_purpose = correlated ? RelationPurpose::ScopedMembership
+                                             : RelationPurpose::ReusableMembership,
+              .track_nulls = targets.missing != targets.unknown,
+          }),
+          "unable to add subquery membership relation");
+      if (!created.has_value()) {
+        return std::unexpected(std::move(created.error()));
+      }
+      frame.relation = *created;
+      frame.close_membership_relation = correlated;
+      if (correlated) {
+        if (auto opened = Append(OpenRelationInstruction{.relation = *created});
+            !opened.has_value()) {
+          return std::unexpected(std::move(opened.error()));
+        }
+        if (auto populated = statement_.query_frames[query_id.value() - 1U]->EmitMembershipQuery(
+                *this, *created, membership.affinity);
+            !populated.has_value()) {
+          return std::unexpected(std::move(populated.error()));
+        }
+        if (auto sealed = Append(SealRelationInstruction{.relation = *created});
+            !sealed.has_value()) {
+          return std::unexpected(std::move(sealed.error()));
+        }
+      } else {
+        auto ready = CreateLabel();
+        if (!ready.has_value()) {
+          return std::unexpected(std::move(ready.error()));
+        }
+        auto checked = ConvertProgramResult(
+            AssumeValue(builder_).EmitCheckRelationMembership(*created, *ready),
+            "unable to emit lazy subquery membership readiness");
+        if (!checked.has_value()) {
+          return std::unexpected(std::move(checked.error()));
+        }
+        if (auto populated = statement_.query_frames[query_id.value() - 1U]->EmitMembershipQuery(
+                *this, *created, membership.affinity);
+            !populated.has_value()) {
+          return std::unexpected(std::move(populated.error()));
+        }
+        if (auto sealed = Append(SealRelationInstruction{.relation = *created});
+            !sealed.has_value()) {
+          return std::unexpected(std::move(sealed.error()));
+        }
+        if (auto bound = BindLabel(*ready); !bound.has_value()) {
+          return std::unexpected(std::move(bound.error()));
+        }
+      }
+      frame.phase = EmissionPhase::MembershipOperand;
+      return DescendValue(membership.operand, frame.first_argument, ValueDestination::Fixed,
+                          ConstantFactoring::Disabled);
+    }
     const bool reusable =
         membership.rhs_is_constant && membership.values.size() > kMaximumLinearMembershipTerms;
     if (reusable) {
@@ -8137,8 +8285,70 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       }
       case EmissionPhase::MembershipOperand: {
         frame.first_argument = AssumeValue(child_value);
+        const auto& membership = std::get<BoundInExpression>(payload);
         const auto& targets = AssumeValue(frame.request.membership);
         if (frame.relation.has_value()) {
+          if (membership.query.has_value()) {
+            if (membership.affinity != TypeAffinity::kNone &&
+                membership.affinity != TypeAffinity::kBlob) {
+              if (auto applied = Append(ApplyAffinityInstruction{
+                      .input = frame.first_argument,
+                      .affinity = membership.affinity,
+                      .output = frame.first_argument,
+                  });
+                  !applied.has_value()) {
+                return std::unexpected(std::move(applied.error()));
+              }
+            }
+          }
+          if (frame.close_membership_relation) {
+            auto local_matched = CreateLabel();
+            auto local_missing = CreateLabel();
+            if (!local_matched.has_value()) {
+              return std::unexpected(std::move(local_matched.error()));
+            }
+            if (!local_missing.has_value()) {
+              return std::unexpected(std::move(local_missing.error()));
+            }
+            Label local_unknown = *local_missing;
+            if (targets.missing != targets.unknown) {
+              auto created_unknown = CreateLabel();
+              if (!created_unknown.has_value()) {
+                return std::unexpected(std::move(created_unknown.error()));
+              }
+              local_unknown = *created_unknown;
+            }
+            auto probe = ConvertProgramResult(AssumeValue(builder_).EmitProbeRelationMembership(
+                                                  AssumeValue(frame.relation), frame.first_argument,
+                                                  *local_matched, *local_missing, local_unknown),
+                                              "unable to emit correlated membership probe");
+            if (!probe.has_value()) {
+              return std::unexpected(std::move(probe.error()));
+            }
+            const auto emit_close_jump = [&](Label local, Label target) -> LoweringResult<void> {
+              if (auto bound = BindLabel(local); !bound.has_value()) {
+                return bound;
+              }
+              if (auto closed =
+                      Append(CloseRelationInstruction{.relation = AssumeValue(frame.relation)});
+                  !closed.has_value()) {
+                return closed;
+              }
+              return EmitJump(target);
+            };
+            if (auto done = emit_close_jump(*local_matched, targets.matched); !done.has_value()) {
+              return std::unexpected(std::move(done.error()));
+            }
+            if (auto done = emit_close_jump(*local_missing, targets.missing); !done.has_value()) {
+              return std::unexpected(std::move(done.error()));
+            }
+            if (targets.missing != targets.unknown) {
+              if (auto done = emit_close_jump(local_unknown, targets.unknown); !done.has_value()) {
+                return std::unexpected(std::move(done.error()));
+              }
+            }
+            return CompleteEmission();
+          }
           auto probe = ConvertProgramResult(AssumeValue(builder_).EmitProbeRelationMembership(
                                                 AssumeValue(frame.relation), frame.first_argument,
                                                 targets.matched, targets.missing, targets.unknown),
@@ -16784,6 +16994,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   ProgramLimits limits_;
   StatementLoweringState& statement_;
   std::optional<Label> subquery_completion_;
+  std::optional<MembershipTarget> membership_target_;
   ReadPlanKind read_plan_kind_ = ReadPlanKind::kOrdinary;
   bool read_descriptors_added_ = false;
   // Borrows compiler metadata only; captured SQL values stay at reached read sites.
