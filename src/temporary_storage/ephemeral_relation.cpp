@@ -1068,8 +1068,9 @@ Result<bool> EphemeralRelation::Previous() {
       Close();
       return std::unexpected(std::move(error));
     }
+    IndexBtreeCursor& cursor = *backend.cursor;
     impl_->ClearBtreeCurrent();
-    auto moved = backend.cursor->Previous();
+    auto moved = cursor.Previous();
     if (!moved.has_value()) {
       impl_->MarkBtreeFailure();
       Error error = std::move(moved.error());

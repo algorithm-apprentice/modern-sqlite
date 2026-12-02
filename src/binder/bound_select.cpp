@@ -4,9 +4,9 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <expected>
+#include <forward_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1744,7 +1744,7 @@ struct BoundSelect::Impl final {
   SyntaxTree syntax;
   CatalogSnapshotPtr catalog;
   std::uint64_t registration_generation = 0;
-  std::deque<std::string> owned_source_strings;
+  std::forward_list<std::string> owned_source_strings;
   std::vector<BoundSourceColumn> source_columns;
   std::vector<BoundCollation> collations;
   std::vector<BoundScalarFunction> functions;
@@ -3443,8 +3443,8 @@ class StatementBinder final {
     for (const BoundQueryCore& core : cores) {
       if (const auto* select = std::get_if<BoundSelectCore>(&core); select != nullptr) {
         for (const BoundTableSource& source : select->table_sources) {
-          if (source.subquery.has_value()) {
-            const BoundQuery& subquery = Query(*source.subquery);
+          if (const auto subquery_id = source.subquery; subquery_id.has_value()) {
+            const BoundQuery& subquery = Query(*subquery_id);
             for (const BoundQueryCapture& capture : subquery.captures) {
               const auto* leaf = std::get_if<BoundSourceCapture>(&capture);
               if (leaf != nullptr && leaf->value.has_value()) {
@@ -3452,8 +3452,8 @@ class StatementBinder final {
               }
             }
           }
-          if (source.on.has_value()) {
-            consume(*source.on);
+          if (const auto on = source.on; on.has_value()) {
+            consume(*on);
           }
         }
         if (select->where.has_value()) {
@@ -7434,8 +7434,8 @@ class StatementBinder final {
   }
 
   [[nodiscard]] std::string_view InternSourceString(std::string value) {
-    impl_->owned_source_strings.push_back(std::move(value));
-    return impl_->owned_source_strings.back();
+    impl_->owned_source_strings.push_front(std::move(value));
+    return impl_->owned_source_strings.front();
   }
 
   [[nodiscard]] BindExpected<BoundQueryId> BindDerivedTableQuery(SelectQueryId syntax_query,
@@ -7525,9 +7525,8 @@ class StatementBinder final {
     assert(select.from.size() == prepared.sources.size());
     std::vector<std::optional<BoundQueryId>> bound_subqueries(select.from.size());
     for (std::size_t index = 0; index < select.from.size(); ++index) {
-      if (select.from[index].subquery.has_value()) {
-        auto query_id =
-            BindDerivedTableQuery(*select.from[index].subquery, select.from[index].span);
+      if (const auto subquery = select.from[index].subquery; subquery.has_value()) {
+        auto query_id = BindDerivedTableQuery(*subquery, select.from[index].span);
         if (!query_id.has_value()) {
           return std::unexpected(std::move(query_id.error()));
         }
@@ -8235,7 +8234,7 @@ class StatementBinder final {
       if (!collides(names[index])) {
         continue;
       }
-      // Match SQLite's sqlite3ColumnsFromExprList: strip any trailing ":<digits>" (or ":") first.
+      // Strip any trailing ":<digits>" (or ":") before probing duplicate suffixes.
       std::string_view base_view{names[index]};
       std::size_t base_len = base_view.size();
       while (base_len > 0U && base_view[base_len - 1U] >= '0' && base_view[base_len - 1U] <= '9') {
@@ -8481,15 +8480,15 @@ class StatementBinder final {
       alias = std::move(*bound_alias);
     }
 
-    if (source.subquery.has_value()) {
-      auto columns = PrepareDerivedTableColumns(*source.subquery);
+    if (const auto subquery = source.subquery; subquery.has_value()) {
+      auto columns = PrepareDerivedTableColumns(*subquery);
       if (!columns.has_value()) {
         return std::unexpected(std::move(columns.error()));
       }
       return TableSourceDefinition{
           .kind = BoundSourceKind::kSubquery,
           .table = std::nullopt,
-          .subquery = *source.subquery,
+          .subquery = subquery,
           .name = {},
           .alias = std::move(alias),
           .subquery_columns = std::move(*columns),
@@ -8578,8 +8577,9 @@ class StatementBinder final {
       for (std::size_t index = 0; index < column_count; ++index) {
         const std::string_view column_name = InternSourceString(definition.subquery_columns[index]);
         std::optional<std::string_view> declared_type;
-        if (subquery.output_columns[index].declared_type.has_value()) {
-          declared_type = InternSourceString(*subquery.output_columns[index].declared_type);
+        if (const auto& output_type = subquery.output_columns[index].declared_type;
+            output_type.has_value()) {
+          declared_type = InternSourceString(*output_type);
         }
         std::string_view collation_name = "BINARY";
         if (index < leftmost.size()) {

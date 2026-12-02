@@ -751,35 +751,35 @@ class Validator final {
       return span_status;
     }
     ByteOffset target_end{};
-    if (source.subquery.has_value()) {
+    if (const auto subquery = source.subquery; subquery.has_value()) {
       if (!source.name.parts.empty() || !source.name.span.empty() ||
           !source.subquery_span.has_value()) {
         return Misuse("subquery table source must specify only a subquery and its span");
       }
-      const Status subquery_span_status = ValidateContainedSpan(*source.subquery_span, source.span);
+      const SourceSpan subquery_span = *source.subquery_span;
+      const Status subquery_span_status = ValidateContainedSpan(subquery_span, source.span);
       if (!subquery_span_status.has_value()) {
         return subquery_span_status;
       }
-      if (source.subquery->value >= select_queries_.size()) {
+      if (subquery->value >= select_queries_.size()) {
         return Misuse("subquery table source reference is out of range");
       }
-      if (query_reference_counts_[source.subquery->value] != 0U) {
+      if (query_reference_counts_[subquery->value] != 0U) {
         return Misuse("nested query must not have multiple owners");
       }
-      const SelectStatement& query = select_queries_[source.subquery->value];
-      if (!Contains(*source.subquery_span, query.span) ||
-          source.subquery_span->begin() >= query.span.begin() ||
-          source.subquery_span->end() <= query.span.end()) {
+      const SelectStatement& query = select_queries_[subquery->value];
+      if (!Contains(subquery_span, query.span) || subquery_span.begin() >= query.span.begin() ||
+          subquery_span.end() <= query.span.end()) {
         return Misuse("subquery table source span must strictly contain its query");
       }
-      query_reference_counts_[source.subquery->value] = 1U;
+      query_reference_counts_[subquery->value] = 1U;
       ++nested_query_depth_;
       const Status query_status = ValidateSelect(query);
       --nested_query_depth_;
       if (!query_status.has_value()) {
         return query_status;
       }
-      target_end = source.subquery_span->end();
+      target_end = subquery_span.end();
     } else {
       if (source.subquery_span.has_value()) {
         return Misuse("named table source must not specify a subquery span");

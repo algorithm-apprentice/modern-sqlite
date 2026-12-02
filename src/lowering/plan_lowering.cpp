@@ -6336,15 +6336,15 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
             return std::unexpected(
                 InternalFailure("materialized result destination has invalid width or target"));
           }
+          const RelationId target = *materialized_target_;
           auto inserted = CreateLabel();
           if (!inserted.has_value()) {
             return std::unexpected(std::move(inserted.error()));
           }
-          auto insertion =
-              ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
-                                       *materialized_target_, row->first, row->count,
-                                       RelationInsertMode::kKeepExisting, *inserted),
-                                   "unable to emit materialized derived-table row insertion");
+          auto insertion = ConvertProgramResult(
+              AssumeValue(builder_).EmitInsertRelation(
+                  target, row->first, row->count, RelationInsertMode::kKeepExisting, *inserted),
+              "unable to emit materialized derived-table row insertion");
           if (!insertion.has_value()) {
             return std::unexpected(std::move(insertion.error()));
           }
@@ -15859,7 +15859,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         return std::unexpected(std::move(last.error()));
       }
       completion = *last;
-      read_registers_->row_destination = SelectOutputContext{.final_completion = *completion};
+      read_registers_->row_destination = SelectOutputContext{.final_completion = completion};
     }
     auto body = EmitNativeProducerBody(0);
     if (single_root_source) {
