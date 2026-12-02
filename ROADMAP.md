@@ -1,0 +1,57 @@
+# Modern SQLite V1.0 Roadmap
+
+Goal: deliver a rock-solid, SQLite 3.54.0 format-compatible C++23 embedded
+database engine covering everyday production SQL, multi-connection WAL
+concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
+
+## Completed Foundation (Nodes 1–43)
+
+- [x] Core infrastructure: bytes, varints/coding, UTF-8 text, typed errors, SQL values, collations, scalar & aggregate function registry, record codec
+- [x] Storage & durability: POSIX + native Win32 VFS, page cache, rollback journal + savepoints + hot-journal recovery, read/write pager, full read/write B-tree (balancing, overflow, freelist), transaction coordinator, storage diagnostics
+- [x] SQL compiler & VM: lexer, immutable AST, parser, catalog & `sqlite_schema` loader, binder, logical & physical planner (table/rowid/index/covering/automatic-index access, STAT1), typed bytecode + verifier, VM, spillable external sorter & ephemeral B-tree
+- [x] Core query & mutation engine: `CREATE TABLE/INDEX`, `ANALYZE`, `INSERT/UPDATE/DELETE` (one-pass scan mutations), `ORDER BY`/`LIMIT`/top-N, `DISTINCT`/`VALUES`/`UNION`/`INTERSECT`/`EXCEPT`, `GROUP BY`/`HAVING`/aggregates, full JOIN family (`INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`NATURAL`/`USING`), scalar/`EXISTS`/scalar-`IN` subqueries (including correlated)
+- [x] Bidirectional SQLite 3.54.0 format interop & `PRAGMA integrity_check` harnesses
+
+## Active Path to V1.0
+
+### Phase 0: Pragmatic Reset
+- [x] Archive stalled multi-error-order PR #340 WIP and return to green `main`
+- [x] Replace heavy audit-freeze governance with tiered compatibility contract (`AGENTS.md`, `docs/known-divergences.md`)
+- [x] Split oversized `implement-advanced-sql` node into focused, evenly-sized DAG nodes
+
+### Phase 1: Compiler Modularization (Pure Refactor)
+- [ ] Split `src/binder/bound_select.cpp` (~12k lines) into focused translation units under `src/binder/`
+- [ ] Split `src/lowering/plan_lowering.cpp` (~16k lines) into focused translation units under `src/lowering/`
+
+### Phase 2: Everyday Production SQL (`implement-core-expressions`, `implement-subqueries-cte-views`, `implement-dml-ddl-pragma-constraints`)
+- [x] **2.1 Core expressions & built-in functions** (`implement-core-expressions`)
+  - [x] `CASE [expr] WHEN ... THEN ... [ELSE ...] END`
+  - [x] `CAST(expr AS type_name)`
+  - [x] `BETWEEN` / `NOT BETWEEN`
+  - [x] `IS NULL` / `IS NOT NULL` (plus `ISNULL` / `NOTNULL` / `NOT NULL`)
+  - [x] `LIKE` / `NOT LIKE` / `GLOB` / `NOT GLOB`
+  - [x] Core scalar functions: `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `SUBSTR`/`SUBSTRING`, `TRIM`/`LTRIM`/`RTRIM`, `UPPER`/`LOWER`, `REPLACE`, `INSTR`, `ROUND`, `HEX`, `QUOTE`, `ZEROBLOB`, `UNICODE`, `CHAR`, `OCTET_LENGTH`, `LIKE`, `GLOB`, `TYPEOF`, `LIKELY`/`UNLIKELY` (`PRINTF`/`FORMAT` optional follow-up)
+- [ ] **2.2 Subqueries, CTEs & Views** (`implement-subqueries-cte-views`)
+  - [ ] `IN (SELECT ...)` / `NOT IN (SELECT ...)`
+  - [ ] `FROM (SELECT ...)` derived tables (materialized/coroutine)
+  - [ ] `WITH` non-recursive & `WITH RECURSIVE` CTEs
+  - [ ] `CREATE VIEW` / `DROP VIEW` with lazy expansion and cycle detection
+- [ ] **2.3 Practical DML, DDL, PRAGMA & Constraints** (`implement-dml-ddl-pragma-constraints`)
+  - [ ] Multi-row `INSERT VALUES (...), (...)`, `INSERT INTO ... SELECT ...`, `CREATE TABLE AS SELECT`
+  - [ ] `DROP TABLE` / `DROP INDEX` with freelist reclamation
+  - [ ] Basic `ALTER TABLE` (`RENAME TO`, `ADD COLUMN`, `RENAME COLUMN`)
+  - [ ] Core `PRAGMA` statements (`table_info`, `index_list`, `index_info`, `integrity_check`, `journal_mode`, `synchronous`, `page_size`, `cache_size`, `foreign_keys`, `user_version`, `schema_version`)
+  - [ ] Complete `NOT NULL`, `CHECK`, `UNIQUE`, non-rowid `PRIMARY KEY`, `ON CONFLICT` (`ABORT`/`FAIL`/`IGNORE`/`REPLACE`/`ROLLBACK`), `AUTOINCREMENT` (`sqlite_sequence`), non-literal defaults (`CURRENT_TIMESTAMP`, etc.)
+
+### Phase 3: Storage & Concurrency Graduation
+- [ ] **3.1 Multi-connection rollback locking** (`implement-concurrency-locking`): 5-state locking, busy handler/timeout, cross-connection schema refresh, interrupt
+- [ ] **3.2 WAL mode** (`implement-wal`): WAL frames/checksums, `-shm` wal-index, read-marks/snapshots, checkpoints, crash recovery, bidirectional SQLite WAL interop
+
+### Phase 4: Ecosystem Integration & Battle Testing
+- [ ] **4.1 SQLite3 C API compatibility layer** (`implement-c-api-compatibility`): `sqlite3_open_v2`, `prepare_v2`, `bind_*`, `step`, `column_*`, `reset`, `finalize`, `exec`, `changes`, `last_insert_rowid`, `busy_timeout`, `create_function_v2`, `create_collation_v2`, `:memory:` databases
+- [ ] **4.2 `sqllogictest` integration**: run large real-world SQL suites against pinned SQLite to surface genuine P0 semantic bugs quickly
+
+### Phase 5: Remaining Advanced SQL, Performance & V1.0 Hardening
+- [ ] **5.1 Advanced SQL completion** (`implement-triggers-fk-windows`): `FOREIGN KEY` constraints & actions, `CREATE/DROP TRIGGER` (`BEFORE`/`AFTER`/`INSTEAD OF`, `OLD`/`NEW`, `RAISE`), Window functions (`OVER`, `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`/aggregates), `UPSERT`, `RETURNING`, generated columns, `STRICT`
+- [ ] **5.2 Optional extensions** (`implement-extensions`): virtual table contract & selected built-in extensions
+- [ ] **5.3 Performance sprint & V1.0 release hardening** (`harden-engine`): profile-driven optimization of major benchmark gaps, full multi-compiler sanitizer/fuzz/crash/`sqllogictest` verification

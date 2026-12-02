@@ -640,6 +640,7 @@ class NativeNonNullRowProof final {
                             std::holds_alternative<BoundScalarCallExpression>(payload) ||
                             std::holds_alternative<BoundCoalesceExpression>(payload) ||
                             std::holds_alternative<BoundConditionalExpression>(payload) ||
+                            std::holds_alternative<BoundCaseExpression>(payload) ||
                             std::holds_alternative<BoundLikelihoodExpression>(payload) ||
                             std::holds_alternative<BoundTruthTestExpression>(payload) ||
                             std::holds_alternative<BoundSubqueryExpression>(payload) ||
@@ -676,6 +677,13 @@ class NativeNonNullRowProof final {
         } else if (const auto* collate = std::get_if<BoundCollateExpression>(&payload);
                    collate != nullptr) {
           id = collate->operand;
+          continue;
+        } else if (const auto* cast = std::get_if<BoundCastExpression>(&payload); cast != nullptr) {
+          id = cast->operand;
+          continue;
+        } else if (const auto* between = std::get_if<BoundBetweenExpression>(&payload);
+                   between != nullptr) {
+          id = between->operand;
           continue;
         } else if (const auto* alias = std::get_if<BoundAliasReferenceExpression>(&payload);
                    alias != nullptr) {
@@ -892,12 +900,29 @@ template <typename Bound>
         } else if constexpr (std::is_same_v<Payload, BoundUnaryExpression> ||
                              std::is_same_v<Payload, BoundTruthTestExpression> ||
                              std::is_same_v<Payload, BoundLikelihoodExpression> ||
-                             std::is_same_v<Payload, BoundCollateExpression>) {
+                             std::is_same_v<Payload, BoundCollateExpression> ||
+                             std::is_same_v<Payload, BoundCastExpression>) {
           return ExpressionIsDeterministic(bound_select, payload.operand);
         } else if constexpr (std::is_same_v<Payload, BoundBinaryExpression> ||
                              std::is_same_v<Payload, BoundComparisonExpression>) {
           return ExpressionIsDeterministic(bound_select, payload.left) &&
                  ExpressionIsDeterministic(bound_select, payload.right);
+        } else if constexpr (std::is_same_v<Payload, BoundBetweenExpression>) {
+          return ExpressionIsDeterministic(bound_select, payload.operand) &&
+                 ExpressionIsDeterministic(bound_select, payload.low) &&
+                 ExpressionIsDeterministic(bound_select, payload.high);
+        } else if constexpr (std::is_same_v<Payload, BoundCaseExpression>) {
+          if (!ExpressionIsDeterministic(bound_select, payload.base)) {
+            return false;
+          }
+          for (const BoundCaseBranch& branch : payload.branches) {
+            if (!ExpressionIsDeterministic(bound_select, branch.when) ||
+                !ExpressionIsDeterministic(bound_select, branch.then)) {
+              return false;
+            }
+          }
+          return !payload.else_expression.has_value() ||
+                 ExpressionIsDeterministic(bound_select, *payload.else_expression);
         } else if constexpr (std::is_same_v<Payload, BoundAliasReferenceExpression>) {
           return ExpressionIsDeterministic(bound_select, payload.target);
         } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
@@ -3873,6 +3898,44 @@ struct AggregateCorePlan {
     const auto& other = std::get<BoundUnaryExpression>(right.payload);
     return unary->operation == other.operation &&
            BoundExpressionsEquivalent(bound_select, unary->operand, other.operand);
+  }
+  if (const auto* cast = std::get_if<BoundCastExpression>(&left.payload); cast != nullptr) {
+    const auto& other = std::get<BoundCastExpression>(right.payload);
+    return cast->target == other.target &&
+           BoundExpressionsEquivalent(bound_select, cast->operand, other.operand);
+  }
+  if (const auto* between = std::get_if<BoundBetweenExpression>(&left.payload);
+      between != nullptr) {
+    const auto& other = std::get<BoundBetweenExpression>(right.payload);
+    return between->negated == other.negated && between->low_affinity == other.low_affinity &&
+           between->low_collation == other.low_collation &&
+           between->high_affinity == other.high_affinity &&
+           between->high_collation == other.high_collation &&
+           BoundExpressionsEquivalent(bound_select, between->operand, other.operand) &&
+           BoundExpressionsEquivalent(bound_select, between->low, other.low) &&
+           BoundExpressionsEquivalent(bound_select, between->high, other.high);
+  }
+  if (const auto* case_expr = std::get_if<BoundCaseExpression>(&left.payload);
+      case_expr != nullptr) {
+    const auto& other = std::get<BoundCaseExpression>(right.payload);
+    if (case_expr->branches.size() != other.branches.size() ||
+        case_expr->else_expression.has_value() != other.else_expression.has_value() ||
+        !BoundExpressionsEquivalent(bound_select, case_expr->base, other.base)) {
+      return false;
+    }
+    for (std::size_t index = 0; index < case_expr->branches.size(); ++index) {
+      const auto& lhs_branch = case_expr->branches[index];
+      const auto& rhs_branch = other.branches[index];
+      if (lhs_branch.affinity != rhs_branch.affinity ||
+          lhs_branch.collation != rhs_branch.collation ||
+          !BoundExpressionsEquivalent(bound_select, lhs_branch.when, rhs_branch.when) ||
+          !BoundExpressionsEquivalent(bound_select, lhs_branch.then, rhs_branch.then)) {
+        return false;
+      }
+    }
+    return !case_expr->else_expression.has_value() ||
+           BoundExpressionsEquivalent(bound_select, *case_expr->else_expression,
+                                      *other.else_expression);
   }
   if (const auto* binary = std::get_if<BoundBinaryExpression>(&left.payload); binary != nullptr) {
     const auto& other = std::get<BoundBinaryExpression>(right.payload);

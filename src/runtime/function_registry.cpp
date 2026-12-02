@@ -1,5 +1,6 @@
 #include "modern_sqlite/runtime/function_registry.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <compare>
@@ -15,6 +16,7 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
@@ -23,6 +25,7 @@
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/text/text.hpp"
 #include "sql_value_access.hpp"
+#include "sqlite_float.hpp"
 
 #ifndef MODERN_SQLITE_ENABLE_PERFORMANCE_PROBE
 #define MODERN_SQLITE_ENABLE_PERFORMANCE_PROBE 0
@@ -537,6 +540,724 @@ void AppendAggregateText(GroupConcatAggregateState& state, std::string_view text
   return MinMaxFunction(context, arguments, false);
 }
 
+constexpr std::size_t kDefaultMaximumScalarBytes = 1'000'000'000U;
+
+[[nodiscard]] std::string_view TruncateAtNul(std::string_view text) noexcept {
+  if (const std::size_t nul = text.find('\0'); nul != std::string_view::npos) {
+    text.remove_suffix(text.size() - nul);
+  }
+  return text;
+}
+
+[[nodiscard]] std::int64_t ArgumentAsInteger(const SqlValue& value) noexcept {
+  if (value.type() == SqlValueType::kInteger) {
+    return RequiredInteger(value);
+  }
+  if (value.type() == SqlValueType::kNull) {
+    return 0;
+  }
+  return CoerceIntegerForBitwise(value);
+}
+
+[[nodiscard]] std::size_t AdvanceUtf8Character(std::string_view text, std::size_t offset) noexcept {
+  if (offset >= text.size()) {
+    return text.size();
+  }
+  const auto first = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+  ++offset;
+  if (first >= 0x80U) {
+    while (offset < text.size()) {
+      const auto continuation = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+      if ((continuation & 0xc0U) != 0x80U) {
+        break;
+      }
+      ++offset;
+    }
+  }
+  return offset;
+}
+
+struct DecodedUtf8Codepoint {
+  std::uint32_t codepoint = 0;
+  std::size_t byte_length = 1;
+  bool valid = false;
+};
+
+[[nodiscard]] DecodedUtf8Codepoint DecodeNextUtf8(std::string_view text,
+                                                  std::size_t offset) noexcept {
+  const auto b0 = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+  if (b0 < 0x80U) {
+    return DecodedUtf8Codepoint{.codepoint = b0, .byte_length = 1U, .valid = true};
+  }
+  std::uint32_t cp = 0;
+  std::size_t len = 1U;
+  std::uint32_t min_cp = 0;
+  if ((b0 & 0xE0U) == 0xC0U) {
+    cp = b0 & 0x1FU;
+    len = 2U;
+    min_cp = 0x80U;
+  } else if ((b0 & 0xF0U) == 0xE0U) {
+    cp = b0 & 0x0FU;
+    len = 3U;
+    min_cp = 0x800U;
+  } else if ((b0 & 0xF8U) == 0xF0U) {
+    cp = b0 & 0x07U;
+    len = 4U;
+    min_cp = 0x10000U;
+  } else {
+    return DecodedUtf8Codepoint{.codepoint = b0, .byte_length = 1U, .valid = false};
+  }
+  if (offset + len > text.size()) {
+    return DecodedUtf8Codepoint{.codepoint = b0, .byte_length = 1U, .valid = false};
+  }
+  for (std::size_t i = 1U; i < len; ++i) {
+    const auto bx = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset + i]));
+    if ((bx & 0xC0U) != 0x80U) {
+      return DecodedUtf8Codepoint{.codepoint = b0, .byte_length = 1U, .valid = false};
+    }
+    cp = (cp << 6U) | (bx & 0x3FU);
+  }
+  if (cp < min_cp || cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+    return DecodedUtf8Codepoint{.codepoint = b0, .byte_length = 1U, .valid = false};
+  }
+  return DecodedUtf8Codepoint{.codepoint = cp, .byte_length = len, .valid = true};
+}
+
+struct SubstrSliceArgs {
+  std::size_t total_units = 0;
+  std::int64_t start = 0;
+  std::optional<std::int64_t> length{};
+};
+
+[[nodiscard]] std::pair<std::size_t, std::size_t> ComputeSubstrSlice(
+    SubstrSliceArgs args) noexcept {
+  const auto total = static_cast<std::int64_t>(args.total_units);
+  const auto clamp_pos = [total, total_units =
+                                     args.total_units](std::int64_t pos) noexcept -> std::size_t {
+    if (pos <= 0) {
+      return 0;
+    }
+    if (pos >= total) {
+      return total_units;
+    }
+    return static_cast<std::size_t>(pos);
+  };
+
+  auto saturating_add = [](std::int64_t a, std::int64_t b) noexcept -> std::int64_t {
+    if (b > 0 && a > std::numeric_limits<std::int64_t>::max() - b) {
+      return std::numeric_limits<std::int64_t>::max();
+    }
+    if (b < 0 && a < std::numeric_limits<std::int64_t>::min() - b) {
+      return std::numeric_limits<std::int64_t>::min();
+    }
+    return a + b;
+  };
+
+  std::int64_t anchor = 0;
+  if (args.start < 0) {
+    anchor = saturating_add(total, args.start);
+  } else if (args.start > 0) {
+    anchor = args.start - 1;
+  } else {
+    anchor = -1;
+  }
+
+  std::int64_t begin = 0;
+  std::int64_t end = 0;
+  if (args.length.has_value() && *args.length < 0) {
+    end = anchor;
+    begin = saturating_add(end, *args.length);
+  } else {
+    begin = anchor;
+    end = args.length.has_value() ? saturating_add(begin, *args.length) : total;
+  }
+
+  const std::size_t clamped_begin = clamp_pos(begin);
+  const std::size_t clamped_end = std::max(clamped_begin, clamp_pos(end));
+  return {clamped_begin, clamped_end};
+}
+
+[[nodiscard]] Result<SqlValue> SubstrFunction(const ScalarFunctionContext&,
+                                              std::span<const SqlValue> arguments) {
+  for (const SqlValue& argument : arguments) {
+    if (argument.type() == SqlValueType::kNull) {
+      return SqlValue{};
+    }
+  }
+  const std::int64_t start = ArgumentAsInteger(arguments[1]);
+  const std::optional<std::int64_t> length =
+      arguments.size() == 3U ? std::optional<std::int64_t>{ArgumentAsInteger(arguments[2])}
+                             : std::nullopt;
+
+  if (arguments[0].type() == SqlValueType::kBlob) {
+    const ByteView bytes = RequiredBlob(arguments[0]);
+    const auto [begin, end] = ComputeSubstrSlice(
+        SubstrSliceArgs{.total_units = bytes.size(), .start = start, .length = length});
+    return SqlValue::Blob(ByteBuffer::CopyOf(bytes.subspan(begin, end - begin)));
+  }
+
+  const std::string owned = TextRepresentation(arguments[0]);
+  const std::string_view text = TruncateAtNul(owned);
+  const std::size_t char_count = CountSqliteUtf8Characters(text);
+  const auto [begin_char, end_char] = ComputeSubstrSlice(
+      SubstrSliceArgs{.total_units = char_count, .start = start, .length = length});
+  std::size_t offset = 0;
+  std::size_t index = 0;
+  while (index < begin_char && offset < text.size()) {
+    offset = AdvanceUtf8Character(text, offset);
+    ++index;
+  }
+  const std::size_t begin_byte = offset;
+  while (index < end_char && offset < text.size()) {
+    offset = AdvanceUtf8Character(text, offset);
+    ++index;
+  }
+  return SqlValue::Text(std::string{text.substr(begin_byte, offset - begin_byte)});
+}
+
+[[nodiscard]] Result<SqlValue> TrimImpl(std::span<const SqlValue> arguments, bool trim_left,
+                                        bool trim_right) {
+  for (const SqlValue& argument : arguments) {
+    if (argument.type() == SqlValueType::kNull) {
+      return SqlValue{};
+    }
+  }
+  const std::string input = TextRepresentation(arguments[0]);
+  const std::string owned_chars =
+      arguments.size() == 2U ? TextRepresentation(arguments[1]) : std::string{" "};
+  const std::string_view chars = TruncateAtNul(owned_chars);
+  if (input.empty() || chars.empty()) {
+    return SqlValue::Text(input);
+  }
+
+  std::vector<std::string_view> trim_units;
+  for (std::size_t offset = 0; offset < chars.size();) {
+    const std::size_t next = AdvanceUtf8Character(chars, offset);
+    trim_units.emplace_back(chars.data() + offset, next - offset);
+    offset = next;
+  }
+
+  const auto is_trimmed = [&trim_units](std::string_view unit) noexcept -> bool {
+    return std::ranges::any_of(
+        trim_units, [unit](std::string_view candidate) noexcept { return candidate == unit; });
+  };
+
+  const std::string_view view{input};
+  std::size_t begin_byte = 0;
+  if (trim_left) {
+    while (begin_byte < view.size()) {
+      const std::size_t next = AdvanceUtf8Character(view, begin_byte);
+      if (!is_trimmed(view.substr(begin_byte, next - begin_byte))) {
+        break;
+      }
+      begin_byte = next;
+    }
+  }
+
+  std::size_t end_byte = view.size();
+  if (trim_right) {
+    std::size_t last_kept_end = begin_byte;
+    std::size_t cursor = begin_byte;
+    while (cursor < view.size()) {
+      const std::size_t next = AdvanceUtf8Character(view, cursor);
+      if (!is_trimmed(view.substr(cursor, next - cursor))) {
+        last_kept_end = next;
+      }
+      cursor = next;
+    }
+    end_byte = last_kept_end;
+  }
+
+  return SqlValue::Text(std::string{view.substr(begin_byte, end_byte - begin_byte)});
+}
+
+[[nodiscard]] Result<SqlValue> TrimFunction(const ScalarFunctionContext&,
+                                            std::span<const SqlValue> arguments) {
+  return TrimImpl(arguments, true, true);
+}
+
+[[nodiscard]] Result<SqlValue> LtrimFunction(const ScalarFunctionContext&,
+                                             std::span<const SqlValue> arguments) {
+  return TrimImpl(arguments, true, false);
+}
+
+[[nodiscard]] Result<SqlValue> RtrimFunction(const ScalarFunctionContext&,
+                                             std::span<const SqlValue> arguments) {
+  return TrimImpl(arguments, false, true);
+}
+
+[[nodiscard]] Result<SqlValue> ReplaceFunction(const ScalarFunctionContext&,
+                                               std::span<const SqlValue> arguments) {
+  for (const SqlValue& argument : arguments) {
+    if (argument.type() == SqlValueType::kNull) {
+      return SqlValue{};
+    }
+  }
+  const std::string source = TextRepresentation(arguments[0]);
+  const std::string pattern = TextRepresentation(arguments[1]);
+  const std::string replacement = TextRepresentation(arguments[2]);
+  if (pattern.empty() || pattern[0] == '\0' || source.empty()) {
+    return SqlValue::Text(source);
+  }
+
+  std::string output;
+  output.reserve(source.size());
+  std::size_t position = 0;
+  while (position < source.size()) {
+    const std::size_t found = source.find(pattern, position);
+    if (found == std::string::npos) {
+      const std::size_t tail = source.size() - position;
+      if (tail > kDefaultMaximumScalarBytes - output.size()) {
+        return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+      }
+      output.append(source, position, tail);
+      break;
+    }
+    const std::size_t prefix = found - position;
+    if (prefix > kDefaultMaximumScalarBytes - output.size() ||
+        replacement.size() > kDefaultMaximumScalarBytes - output.size() - prefix) {
+      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+    }
+    output.append(source, position, prefix);
+    output.append(replacement);
+    position = found + pattern.size();
+  }
+  return SqlValue::Text(std::move(output));
+}
+
+[[nodiscard]] Result<SqlValue> InstrFunction(const ScalarFunctionContext&,
+                                             std::span<const SqlValue> arguments) {
+  if (arguments[0].type() == SqlValueType::kNull || arguments[1].type() == SqlValueType::kNull) {
+    return SqlValue{};
+  }
+  if (arguments[0].type() == SqlValueType::kBlob && arguments[1].type() == SqlValueType::kBlob) {
+    const std::string_view haystack = AsStringView(RequiredBlob(arguments[0]));
+    const std::string_view needle = AsStringView(RequiredBlob(arguments[1]));
+    if (needle.empty()) {
+      return SqlValue::Integer(1);
+    }
+    const std::size_t found = haystack.find(needle);
+    if (found == std::string_view::npos) {
+      return SqlValue::Integer(0);
+    }
+    return SqlValue::Integer(static_cast<std::int64_t>(found) + 1);
+  }
+
+  const std::string haystack = TextRepresentation(arguments[0]);
+  const std::string needle = TextRepresentation(arguments[1]);
+  if (needle.empty()) {
+    return SqlValue::Integer(1);
+  }
+  std::int64_t char_index = 1;
+  std::size_t offset = 0;
+  while (offset < haystack.size()) {
+    const std::size_t found = haystack.find(needle, offset);
+    if (found == std::string::npos) {
+      return SqlValue::Integer(0);
+    }
+    while (offset < found) {
+      offset = AdvanceUtf8Character(haystack, offset);
+      ++char_index;
+    }
+    if (offset == found) {
+      return SqlValue::Integer(char_index);
+    }
+  }
+  return SqlValue::Integer(0);
+}
+
+[[nodiscard]] Result<SqlValue> RoundFunction(const ScalarFunctionContext&,
+                                             std::span<const SqlValue> arguments) {
+  if (arguments[0].type() == SqlValueType::kNull) {
+    return SqlValue{};
+  }
+  int digits = 0;
+  if (arguments.size() == 2U) {
+    if (arguments[1].type() == SqlValueType::kNull) {
+      return SqlValue{};
+    }
+    const std::int64_t raw_digits = ArgumentAsInteger(arguments[1]);
+    if (raw_digits > 30) {
+      digits = 30;
+    } else if (raw_digits > 0) {
+      digits = static_cast<int>(raw_digits);
+    }
+  }
+
+  const double value = SqlValueAccess::RealNumber(arguments[0]);
+  return SqlValue::Real(
+      internal::RoundSqliteReal(internal::SqliteRoundArgs{.value = value, .digits = digits}));
+}
+
+[[nodiscard]] std::string EncodeUpperHex(std::string_view bytes) {
+  constexpr std::string_view kHexDigits = "0123456789ABCDEF";
+  std::string output;
+  output.resize(bytes.size() * 2U);
+  for (std::size_t index = 0; index < bytes.size(); ++index) {
+    const auto byte = static_cast<std::uint8_t>(static_cast<unsigned char>(bytes[index]));
+    output[index * 2U] = kHexDigits[byte >> 4U];
+    output[index * 2U + 1U] = kHexDigits[byte & 0x0FU];
+  }
+  return output;
+}
+
+[[nodiscard]] Result<SqlValue> HexFunction(const ScalarFunctionContext&,
+                                           std::span<const SqlValue> arguments) {
+  const SqlValue& value = arguments[0];
+  if (value.type() == SqlValueType::kNull) {
+    return SqlValue::Text(std::string{});
+  }
+  if (value.type() == SqlValueType::kBlob) {
+    const ByteView bytes = RequiredBlob(value);
+    if (bytes.size() > kDefaultMaximumScalarBytes / 2U) {
+      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+    }
+    return SqlValue::Text(EncodeUpperHex(AsStringView(bytes)));
+  }
+  const std::string text = TextRepresentation(value);
+  if (text.size() > kDefaultMaximumScalarBytes / 2U) {
+    return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+  }
+  return SqlValue::Text(EncodeUpperHex(text));
+}
+
+[[nodiscard]] Result<SqlValue> QuoteFunction(const ScalarFunctionContext&,
+                                             std::span<const SqlValue> arguments) {
+  const SqlValue& value = arguments[0];
+  switch (value.type()) {
+    case SqlValueType::kNull:
+      return SqlValue::Text(std::string{"NULL"});
+    case SqlValueType::kInteger:
+      return SqlValue::Text(TextRepresentation(value));
+    case SqlValueType::kReal: {
+      const double real = RequiredReal(value);
+      if (std::isinf(real)) {
+        return SqlValue::Text(std::string{real < 0.0 ? "-9.0e+999" : "9.0e+999"});
+      }
+      if (std::isnan(real)) {
+        return SqlValue::Text(std::string{"NULL"});
+      }
+      return SqlValue::Text(TextRepresentation(value));
+    }
+    case SqlValueType::kBlob: {
+      const ByteView bytes = RequiredBlob(value);
+      if (bytes.size() > (kDefaultMaximumScalarBytes - 3U) / 2U) {
+        return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+      }
+      std::string output;
+      output.reserve(bytes.size() * 2U + 3U);
+      output.append("X'");
+      output.append(EncodeUpperHex(AsStringView(bytes)));
+      output.push_back('\'');
+      return SqlValue::Text(std::move(output));
+    }
+    case SqlValueType::kText: {
+      const std::string_view text = TruncateAtNul(RequiredText(value));
+      std::size_t extra_quotes = 0;
+      for (const char ch : text) {
+        if (ch == '\'') {
+          ++extra_quotes;
+        }
+      }
+      if (text.size() > kDefaultMaximumScalarBytes - 2U ||
+          extra_quotes > kDefaultMaximumScalarBytes - 2U - text.size()) {
+        return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+      }
+      std::string output;
+      output.reserve(text.size() + extra_quotes + 2U);
+      output.push_back('\'');
+      for (const char ch : text) {
+        if (ch == '\'') {
+          output.push_back('\'');
+        }
+        output.push_back(ch);
+      }
+      output.push_back('\'');
+      return SqlValue::Text(std::move(output));
+    }
+  }
+  std::terminate();
+}
+
+[[nodiscard]] Result<SqlValue> ZeroblobFunction(const ScalarFunctionContext&,
+                                                std::span<const SqlValue> arguments) {
+  const std::int64_t count = ArgumentAsInteger(arguments[0]);
+  if (count <= 0) {
+    return SqlValue::Blob(ByteBuffer{});
+  }
+  if (std::cmp_greater(count, kDefaultMaximumScalarBytes)) {
+    return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+  }
+  return SqlValue::Blob(ByteBuffer{ByteCount{static_cast<std::size_t>(count)}});
+}
+
+[[nodiscard]] Result<SqlValue> UnicodeFunction(const ScalarFunctionContext&,
+                                               std::span<const SqlValue> arguments) {
+  if (arguments[0].type() == SqlValueType::kNull) {
+    return SqlValue{};
+  }
+  const std::string text = TextRepresentation(arguments[0]);
+  if (text.empty() || text[0] == '\0') {
+    return SqlValue{};
+  }
+  const DecodedUtf8Codepoint decoded = DecodeNextUtf8(text, 0U);
+  return SqlValue::Integer(decoded.valid ? static_cast<std::int64_t>(decoded.codepoint) : 0xFFFD);
+}
+
+[[nodiscard]] Result<SqlValue> CharFunction(const ScalarFunctionContext&,
+                                            std::span<const SqlValue> arguments) {
+  std::string output;
+  output.reserve(std::min(arguments.size() * 4U, kDefaultMaximumScalarBytes));
+  for (const SqlValue& argument : arguments) {
+    const std::int64_t raw = ArgumentAsInteger(argument);
+    const std::uint32_t cp =
+        (raw < 0 || raw > 0x10FFFF) ? 0xFFFDU : static_cast<std::uint32_t>(raw);
+    const std::size_t bytes_needed = cp < 0x80U ? 1U : cp < 0x800U ? 2U : cp < 0x10000U ? 3U : 4U;
+    if (bytes_needed > kDefaultMaximumScalarBytes - output.size()) {
+      return std::unexpected(Error::Create(ErrorCode::kTooLarge, "string or blob too big"));
+    }
+    if (cp < 0x80U) {
+      output.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800U) {
+      output.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+      output.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp < 0x10000U) {
+      output.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+      output.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+      output.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+      output.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+      output.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+      output.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+      output.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+  }
+  return SqlValue::Text(std::move(output));
+}
+
+[[nodiscard]] Result<SqlValue> OctetLengthFunction(const ScalarFunctionContext&,
+                                                   std::span<const SqlValue> arguments) {
+  const SqlValue& value = arguments[0];
+  switch (value.type()) {
+    case SqlValueType::kNull:
+      return SqlValue{};
+    case SqlValueType::kBlob:
+      return LengthResult(RequiredBlob(value).size());
+    case SqlValueType::kText:
+      return LengthResult(RequiredText(value).size());
+    case SqlValueType::kInteger:
+    case SqlValueType::kReal: {
+      const SqlValue text = CastValue(value.Clone(), CastTarget::kText);
+      return LengthResult(RequiredText(text).size());
+    }
+  }
+  std::terminate();
+}
+
+constexpr std::size_t kMaximumPatternBytes = 50'000U;
+
+[[nodiscard]] std::vector<std::uint32_t> DecodeUtf8Codepoints(std::string_view text) {
+  std::vector<std::uint32_t> out;
+  out.reserve(text.size());
+  std::size_t offset = 0;
+  while (offset < text.size()) {
+    const DecodedUtf8Codepoint decoded = DecodeNextUtf8(text, offset);
+    if (decoded.valid) {
+      out.push_back(decoded.codepoint);
+      offset += decoded.byte_length;
+    } else {
+      out.push_back(0x110000U + decoded.codepoint);
+      ++offset;
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] std::uint32_t FoldAsciiCodepoint(std::uint32_t cp) noexcept {
+  if (cp >= 'A' && cp <= 'Z') {
+    return cp + ('a' - 'A');
+  }
+  return cp;
+}
+
+[[nodiscard]] bool MatchLikePattern(std::span<const std::uint32_t> pattern,
+                                    std::span<const std::uint32_t> text,
+                                    std::optional<std::uint32_t> escape) noexcept {
+  constexpr std::size_t kNoStar = std::numeric_limits<std::size_t>::max();
+  std::size_t pi = 0;
+  std::size_t ti = 0;
+  std::size_t star_pi = kNoStar;
+  std::size_t star_ti = 0;
+
+  while (ti < text.size()) {
+    if (pi < pattern.size()) {
+      const std::uint32_t pc = pattern[pi];
+      if (escape.has_value() && pc == *escape) {
+        if (pi + 1U < pattern.size() &&
+            FoldAsciiCodepoint(pattern[pi + 1U]) == FoldAsciiCodepoint(text[ti])) {
+          pi += 2U;
+          ++ti;
+          continue;
+        }
+      } else if (pc == '%') {
+        star_pi = ++pi;
+        star_ti = ti;
+        continue;
+      } else if (pc == '_' || FoldAsciiCodepoint(pc) == FoldAsciiCodepoint(text[ti])) {
+        ++pi;
+        ++ti;
+        continue;
+      }
+    }
+    if (star_pi != kNoStar) {
+      pi = star_pi;
+      ti = ++star_ti;
+      continue;
+    }
+    return false;
+  }
+
+  while (pi < pattern.size() && (!escape.has_value() || pattern[pi] != *escape) &&
+         pattern[pi] == '%') {
+    ++pi;
+  }
+  return pi == pattern.size();
+}
+
+[[nodiscard]] bool MatchGlobClass(std::span<const std::uint32_t> pattern, std::size_t& pi,
+                                  std::uint32_t ch) noexcept {
+  std::size_t index = pi + 1U;
+  if (index >= pattern.size()) {
+    return false;
+  }
+  bool invert = false;
+  if (pattern[index] == '^') {
+    invert = true;
+    ++index;
+  }
+  bool matched = false;
+  std::uint32_t prev = 0;
+  bool has_prev = false;
+  bool first = true;
+  while (index < pattern.size()) {
+    const std::uint32_t current = pattern[index++];
+    if (current == ']' && !first) {
+      pi = index;
+      return invert ? !matched : matched;
+    }
+    if (current == '-' && has_prev && index < pattern.size() && pattern[index] != ']') {
+      const std::uint32_t end = pattern[index++];
+      if (ch >= prev && ch <= end) {
+        matched = true;
+      }
+      has_prev = false;
+    } else {
+      if (ch == current) {
+        matched = true;
+      }
+      if (first && current == ']') {
+        has_prev = false;
+      } else {
+        prev = current;
+        has_prev = true;
+      }
+    }
+    first = false;
+  }
+  return false;
+}
+
+[[nodiscard]] bool MatchGlobPattern(std::span<const std::uint32_t> pattern,
+                                    std::span<const std::uint32_t> text) noexcept {
+  constexpr std::size_t kNoStar = std::numeric_limits<std::size_t>::max();
+  std::size_t pi = 0;
+  std::size_t ti = 0;
+  std::size_t star_pi = kNoStar;
+  std::size_t star_ti = 0;
+
+  while (ti < text.size()) {
+    if (pi < pattern.size()) {
+      const std::uint32_t pc = pattern[pi];
+      if (pc == '*') {
+        star_pi = ++pi;
+        star_ti = ti;
+        continue;
+      }
+      if (pc == '?' || (pc != '[' && pc == text[ti])) {
+        ++pi;
+        ++ti;
+        continue;
+      }
+      if (pc == '[') {
+        std::size_t next_pi = pi;
+        if (MatchGlobClass(pattern, next_pi, text[ti])) {
+          pi = next_pi;
+          ++ti;
+          continue;
+        }
+      }
+    }
+    if (star_pi != kNoStar) {
+      pi = star_pi;
+      ti = ++star_ti;
+      continue;
+    }
+    return false;
+  }
+
+  while (pi < pattern.size() && pattern[pi] == '*') {
+    ++pi;
+  }
+  return pi == pattern.size();
+}
+
+[[nodiscard]] Result<SqlValue> LikeFunction(const ScalarFunctionContext&,
+                                            std::span<const SqlValue> arguments) {
+  for (const SqlValue& argument : arguments) {
+    if (argument.type() == SqlValueType::kNull) {
+      return SqlValue{};
+    }
+  }
+  const std::string owned_pattern = TextRepresentation(arguments[0]);
+  const std::string_view pattern_text = TruncateAtNul(owned_pattern);
+  if (pattern_text.size() > kMaximumPatternBytes) {
+    return std::unexpected(Error::Create(ErrorCode::kGeneric, "LIKE or GLOB pattern too complex"));
+  }
+  std::optional<std::uint32_t> escape;
+  if (arguments.size() == 3U) {
+    const std::string owned_escape = TextRepresentation(arguments[2]);
+    const std::string_view escape_text = TruncateAtNul(owned_escape);
+    const std::vector<std::uint32_t> escape_cps = DecodeUtf8Codepoints(escape_text);
+    if (escape_cps.size() != 1U) {
+      return std::unexpected(
+          Error::Create(ErrorCode::kGeneric, "ESCAPE expression must be a single character"));
+    }
+    escape = escape_cps.front();
+  }
+  const std::string owned_target = TextRepresentation(arguments[1]);
+  const std::string_view target_text = TruncateAtNul(owned_target);
+  const std::vector<std::uint32_t> pattern_cps = DecodeUtf8Codepoints(pattern_text);
+  const std::vector<std::uint32_t> target_cps = DecodeUtf8Codepoints(target_text);
+  return SqlValue::Integer(MatchLikePattern(pattern_cps, target_cps, escape) ? 1 : 0);
+}
+
+[[nodiscard]] Result<SqlValue> GlobFunction(const ScalarFunctionContext&,
+                                            std::span<const SqlValue> arguments) {
+  if (arguments[0].type() == SqlValueType::kNull || arguments[1].type() == SqlValueType::kNull) {
+    return SqlValue{};
+  }
+  const std::string owned_pattern = TextRepresentation(arguments[0]);
+  const std::string_view pattern_text = TruncateAtNul(owned_pattern);
+  if (pattern_text.size() > kMaximumPatternBytes) {
+    return std::unexpected(Error::Create(ErrorCode::kGeneric, "LIKE or GLOB pattern too complex"));
+  }
+  const std::string owned_target = TextRepresentation(arguments[1]);
+  const std::string_view target_text = TruncateAtNul(owned_target);
+  const std::vector<std::uint32_t> pattern_cps = DecodeUtf8Codepoints(pattern_text);
+  const std::vector<std::uint32_t> target_cps = DecodeUtf8Codepoints(target_text);
+  return SqlValue::Integer(MatchGlobPattern(pattern_cps, target_cps) ? 1 : 0);
+}
+
 #if MODERN_SQLITE_ENABLE_PERFORMANCE_PROBE
 [[nodiscard]] Result<SqlValue> InstrumentationProbe(const ScalarFunctionContext&,
                                                     std::span<const SqlValue> arguments) {
@@ -569,6 +1290,52 @@ constexpr std::array kCoreFunctions{
                    FunctionCollationUse::kRequired, MinFunction},
     ScalarFunction{"max", FunctionArity::AtLeast(2), FunctionDeterminism::kDeterministic,
                    FunctionCollationUse::kRequired, MaxFunction},
+    ScalarFunction{"substr", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, SubstrFunction},
+    ScalarFunction{"substr", FunctionArity::Exact(3), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, SubstrFunction},
+    ScalarFunction{"substring", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, SubstrFunction},
+    ScalarFunction{"substring", FunctionArity::Exact(3), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, SubstrFunction},
+    ScalarFunction{"trim", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, TrimFunction},
+    ScalarFunction{"trim", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, TrimFunction},
+    ScalarFunction{"ltrim", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, LtrimFunction},
+    ScalarFunction{"ltrim", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, LtrimFunction},
+    ScalarFunction{"rtrim", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, RtrimFunction},
+    ScalarFunction{"rtrim", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, RtrimFunction},
+    ScalarFunction{"replace", FunctionArity::Exact(3), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, ReplaceFunction},
+    ScalarFunction{"instr", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, InstrFunction},
+    ScalarFunction{"round", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, RoundFunction},
+    ScalarFunction{"round", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, RoundFunction},
+    ScalarFunction{"hex", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, HexFunction},
+    ScalarFunction{"quote", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, QuoteFunction},
+    ScalarFunction{"zeroblob", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, ZeroblobFunction},
+    ScalarFunction{"unicode", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, UnicodeFunction},
+    ScalarFunction{"char", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, CharFunction},
+    ScalarFunction{"octet_length", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, OctetLengthFunction},
+    ScalarFunction{"like", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, LikeFunction},
+    ScalarFunction{"like", FunctionArity::Exact(3), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, LikeFunction},
+    ScalarFunction{"glob", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, GlobFunction},
 #if MODERN_SQLITE_ENABLE_PERFORMANCE_PROBE
     ScalarFunction{"modern_sqlite_probe", FunctionArity::Exact(2),
                    FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,
@@ -830,17 +1597,23 @@ Result<std::optional<SqlValue>> ScalarFunction::InvokeColumnMetadata(SqlValueTyp
 
 Result<SqlValue> ScalarFunction::Invoke(const ScalarFunctionContext& context,
                                         std::span<const SqlValue> arguments) const {
-  if (!arity_.Accepts(arguments.size())) {
-    return std::unexpected(
-        Error::Create(ErrorCode::kGeneric,
-                      FunctionErrorMessage("wrong number of arguments to function ", name_, "()")));
+  try {
+    if (!arity_.Accepts(arguments.size())) {
+      return std::unexpected(Error::Create(
+          ErrorCode::kGeneric,
+          FunctionErrorMessage("wrong number of arguments to function ", name_, "()")));
+    }
+    if (callback_ == nullptr) {
+      return std::unexpected(
+          Error::Create(ErrorCode::kInternal,
+                        FunctionErrorMessage("function has no scalar implementation: ", name_)));
+    }
+    return callback_(context, arguments);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
   }
-  if (callback_ == nullptr) {
-    return std::unexpected(
-        Error::Create(ErrorCode::kInternal,
-                      FunctionErrorMessage("function has no scalar implementation: ", name_)));
-  }
-  return callback_(context, arguments);
 }
 
 Result<const ScalarFunction*> FunctionRegistry::Resolve(std::string_view name,

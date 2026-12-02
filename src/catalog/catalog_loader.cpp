@@ -488,6 +488,29 @@ void NormalizeDefaultVariables(std::vector<Expression>& expressions, ExpressionI
     } else if (const auto* collate = std::get_if<CollateExpression>(&expression.payload);
                collate != nullptr) {
       pending.push_back(collate->operand);
+    } else if (const auto* cast = std::get_if<CastExpression>(&expression.payload);
+               cast != nullptr) {
+      pending.push_back(cast->operand);
+    } else if (const auto* null_test = std::get_if<NullTestExpression>(&expression.payload);
+               null_test != nullptr) {
+      pending.push_back(null_test->operand);
+    } else if (const auto* between = std::get_if<BetweenExpression>(&expression.payload);
+               between != nullptr) {
+      pending.push_back(between->operand);
+      pending.push_back(between->low);
+      pending.push_back(between->high);
+    } else if (const auto* case_expr = std::get_if<CaseExpression>(&expression.payload);
+               case_expr != nullptr) {
+      if (case_expr->base.has_value()) {
+        pending.push_back(*case_expr->base);
+      }
+      for (const CaseWhenClause& branch : case_expr->branches) {
+        pending.push_back(branch.when);
+        pending.push_back(branch.then);
+      }
+      if (case_expr->else_expression.has_value()) {
+        pending.push_back(*case_expr->else_expression);
+      }
     } else if (const auto* parenthesized =
                    std::get_if<ParenthesizedExpression>(&expression.payload);
                parenthesized != nullptr) {
@@ -523,6 +546,29 @@ void NormalizeDefaultVariables(std::vector<Expression>& expressions, ExpressionI
     } else if (const auto* collate = std::get_if<CollateExpression>(&expression.payload);
                collate != nullptr) {
       pending.push_back(collate->operand);
+    } else if (const auto* cast = std::get_if<CastExpression>(&expression.payload);
+               cast != nullptr) {
+      pending.push_back(cast->operand);
+    } else if (const auto* null_test = std::get_if<NullTestExpression>(&expression.payload);
+               null_test != nullptr) {
+      pending.push_back(null_test->operand);
+    } else if (const auto* between = std::get_if<BetweenExpression>(&expression.payload);
+               between != nullptr) {
+      pending.push_back(between->operand);
+      pending.push_back(between->low);
+      pending.push_back(between->high);
+    } else if (const auto* case_expr = std::get_if<CaseExpression>(&expression.payload);
+               case_expr != nullptr) {
+      if (case_expr->base.has_value()) {
+        pending.push_back(*case_expr->base);
+      }
+      for (const CaseWhenClause& branch : case_expr->branches) {
+        pending.push_back(branch.when);
+        pending.push_back(branch.then);
+      }
+      if (case_expr->else_expression.has_value()) {
+        pending.push_back(*case_expr->else_expression);
+      }
     } else if (const auto* parenthesized =
                    std::get_if<ParenthesizedExpression>(&expression.payload);
                parenthesized != nullptr) {
@@ -1075,6 +1121,29 @@ class CatalogLoader final {
       } else if (const auto* collate = std::get_if<CollateExpression>(&expression.payload);
                  collate != nullptr) {
         pending.push_back(collate->operand);
+      } else if (const auto* cast = std::get_if<CastExpression>(&expression.payload);
+                 cast != nullptr) {
+        pending.push_back(cast->operand);
+      } else if (const auto* null_test = std::get_if<NullTestExpression>(&expression.payload);
+                 null_test != nullptr) {
+        pending.push_back(null_test->operand);
+      } else if (const auto* between = std::get_if<BetweenExpression>(&expression.payload);
+                 between != nullptr) {
+        pending.push_back(between->operand);
+        pending.push_back(between->low);
+        pending.push_back(between->high);
+      } else if (const auto* case_expr = std::get_if<CaseExpression>(&expression.payload);
+                 case_expr != nullptr) {
+        if (case_expr->base.has_value()) {
+          pending.push_back(*case_expr->base);
+        }
+        for (const CaseWhenClause& branch : case_expr->branches) {
+          pending.push_back(branch.when);
+          pending.push_back(branch.then);
+        }
+        if (case_expr->else_expression.has_value()) {
+          pending.push_back(*case_expr->else_expression);
+        }
       } else if (const auto* parenthesized =
                      std::get_if<ParenthesizedExpression>(&expression.payload);
                  parenthesized != nullptr) {

@@ -794,11 +794,16 @@ class Parser final {
     if (token.kind == TokenKind::kExists) {
       return ParseSubquery(SubqueryKind::kExists, recursion_depth);
     }
+    if (token.kind == TokenKind::kCast && Peek(1).kind == TokenKind::kLeftParenthesis) {
+      return ParseCastExpression(recursion_depth);
+    }
+    if (token.kind == TokenKind::kCase) {
+      return ParseCaseExpression(recursion_depth);
+    }
     const bool reserved = token.kind == TokenKind::kIllegal ||
                           token.kind == TokenKind::kCurrentTimeKeyword ||
-                          token.kind == TokenKind::kCase || token.kind == TokenKind::kSelect ||
-                          token.kind == TokenKind::kValues || token.kind == TokenKind::kCast ||
-                          token.kind == TokenKind::kRaise;
+                          token.kind == TokenKind::kSelect || token.kind == TokenKind::kValues ||
+                          token.kind == TokenKind::kCast || token.kind == TokenKind::kRaise;
     if (!reserved && IsNameToken(token.kind, NameClass::kIdj) &&
         Peek(1).kind == TokenKind::kLeftParenthesis) {
       return ParseFunctionCall(recursion_depth);
@@ -814,10 +819,8 @@ class Parser final {
     if (token.kind == TokenKind::kCurrentTimeKeyword) {
       return ParseLiteral();
     }
-    if (token.kind == TokenKind::kCase || token.kind == TokenKind::kSelect ||
-        token.kind == TokenKind::kValues ||
-        ((token.kind == TokenKind::kCast || token.kind == TokenKind::kRaise) &&
-         Peek(1).kind == TokenKind::kLeftParenthesis)) {
+    if (token.kind == TokenKind::kSelect || token.kind == TokenKind::kValues ||
+        (token.kind == TokenKind::kRaise && Peek(1).kind == TokenKind::kLeftParenthesis)) {
       return std::unexpected(Unsupported(token));
     }
     if (token.kind == TokenKind::kCast || token.kind == TokenKind::kRaise) {
@@ -829,6 +832,100 @@ class Parser final {
     }
 
     return ParseAtomicPrefix(token, options);
+  }
+
+  [[nodiscard]] ExpressionResult ParseCaseExpression(std::size_t recursion_depth) {
+    if (recursion_depth >= RemainingParserDepth()) {
+      return ParserDepthFailure(Peek());
+    }
+    const Token case_keyword = Consume();
+    std::optional<ExpressionId> base;
+    std::size_t max_depth = 0;
+    if (Peek().kind != TokenKind::kWhen) {
+      ExpressionResult parsed_base = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
+      if (!parsed_base.has_value()) {
+        return std::unexpected(parsed_base.error());
+      }
+      max_depth = std::max(max_depth, Depth(*parsed_base));
+      base = *parsed_base;
+    }
+    std::vector<CaseWhenClause> branches;
+    while (ConsumeIf(TokenKind::kWhen)) {
+      ExpressionResult when_expr = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
+      if (!when_expr.has_value()) {
+        return std::unexpected(when_expr.error());
+      }
+      TokenResult then_keyword = Expect(TokenKind::kThen, ParseExpectation::kExpression);
+      if (!then_keyword.has_value()) {
+        return std::unexpected(then_keyword.error());
+      }
+      ExpressionResult then_expr = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
+      if (!then_expr.has_value()) {
+        return std::unexpected(then_expr.error());
+      }
+      max_depth = std::max({max_depth, Depth(*when_expr), Depth(*then_expr)});
+      branches.push_back(CaseWhenClause{.when = *when_expr, .then = *then_expr});
+    }
+    if (branches.empty()) {
+      return std::unexpected(Unexpected(Peek(), ParseExpectation::kExpression));
+    }
+    std::optional<ExpressionId> else_expr;
+    if (ConsumeIf(TokenKind::kElse)) {
+      ExpressionResult parsed_else = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
+      if (!parsed_else.has_value()) {
+        return std::unexpected(parsed_else.error());
+      }
+      max_depth = std::max(max_depth, Depth(*parsed_else));
+      else_expr = *parsed_else;
+    }
+    TokenResult end_keyword = Expect(TokenKind::kEnd, ParseExpectation::kExpression);
+    if (!end_keyword.has_value()) {
+      return std::unexpected(end_keyword.error());
+    }
+    return AppendExpression(MakeSpan(case_keyword.span.begin(), end_keyword->span.end()),
+                            CaseExpression{
+                                .base = base,
+                                .branches = std::move(branches),
+                                .else_expression = else_expr,
+                            },
+                            max_depth + 1U, case_keyword);
+  }
+
+  [[nodiscard]] ExpressionResult ParseCastExpression(std::size_t recursion_depth) {
+    if (recursion_depth >= RemainingParserDepth()) {
+      return ParserDepthFailure(Peek());
+    }
+    const Token cast_keyword = Consume();
+    TokenResult left = Expect(TokenKind::kLeftParenthesis, ParseExpectation::kExpression);
+    if (!left.has_value()) {
+      return std::unexpected(left.error());
+    }
+    ExpressionResult operand = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
+    if (!operand.has_value()) {
+      return std::unexpected(operand.error());
+    }
+    TokenResult as_keyword = Expect(TokenKind::kAs, ParseExpectation::kExpression);
+    if (!as_keyword.has_value()) {
+      return std::unexpected(as_keyword.error());
+    }
+    auto type_name = ParseTypeName();
+    if (!type_name.has_value()) {
+      return std::unexpected(type_name.error());
+    }
+    if (!type_name->has_value()) {
+      return std::unexpected(Unexpected(Peek(), ParseExpectation::kExpression));
+    }
+    TokenResult right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kRightParenthesis);
+    if (!right.has_value()) {
+      return std::unexpected(right.error());
+    }
+    return AppendExpression(MakeSpan(cast_keyword.span.begin(), right->span.end()),
+                            CastExpression{
+                                .operand = *operand,
+                                .as_keyword = as_keyword->span,
+                                .type_name = **type_name,
+                            },
+                            Depth(*operand) + 1U, cast_keyword);
   }
 
   [[nodiscard]] ExpressionResult ParseUnaryPrefix(Token token, std::size_t recursion_depth) {
@@ -1046,9 +1143,6 @@ class Parser final {
 
   [[nodiscard]] bool IsUnsupportedInfix(TokenKind kind) const noexcept {
     switch (kind) {
-      case TokenKind::kBetween:
-      case TokenKind::kIsNull:
-      case TokenKind::kNotNull:
       case TokenKind::kPointer:
       case TokenKind::kEscape:
       case TokenKind::kOver:
@@ -1057,6 +1151,42 @@ class Parser final {
       default:
         return false;
     }
+  }
+
+  [[nodiscard]] ExpressionResult ParseBetweenExpression(ExpressionId operand, bool negated,
+                                                        std::size_t recursion_depth) {
+    const Token first = Consume();
+    Token last_operator = first;
+    if (negated) {
+      last_operator = Consume();
+    }
+    ExpressionResult low =
+        ParseExpression(kAndBinding + 1, ExpressionOptions{}, recursion_depth + 1U);
+    if (!low.has_value()) {
+      return std::unexpected(low.error());
+    }
+    TokenResult and_keyword = Expect(TokenKind::kAnd, ParseExpectation::kExpression);
+    if (!and_keyword.has_value()) {
+      return std::unexpected(and_keyword.error());
+    }
+    ExpressionResult high =
+        ParseExpression(kComparisonBinding + 1, ExpressionOptions{}, recursion_depth + 1U);
+    if (!high.has_value()) {
+      return std::unexpected(high.error());
+    }
+    const std::size_t depth =
+        std::max({Depth(operand), Depth(*low), Depth(*high)}) + (negated ? 2U : 1U);
+    return AppendExpression(
+        MakeSpan(expressions_[operand.value].span.begin(), expressions_[high->value].span.end()),
+        BetweenExpression{
+            .operand = operand,
+            .low = *low,
+            .high = *high,
+            .operator_span = MakeSpan(first.span.begin(), last_operator.span.end()),
+            .and_span = and_keyword->span,
+            .negated = negated,
+        },
+        depth, first);
   }
 
   [[nodiscard]] ExpressionResult ParseInExpression(ExpressionId operand, bool negated,
@@ -1189,9 +1319,45 @@ class Parser final {
         }
         continue;
       }
-      if (token.kind == TokenKind::kNot &&
-          (Peek(1).kind == TokenKind::kBetween || Peek(1).kind == TokenKind::kNull)) {
-        return std::unexpected(Unsupported(token));
+      if (token.kind == TokenKind::kIsNull || token.kind == TokenKind::kNotNull ||
+          (token.kind == TokenKind::kNot && Peek(1).kind == TokenKind::kNull)) {
+        if (kComparisonBinding < minimum_binding) {
+          break;
+        }
+        const Token first = Consume();
+        Token last = first;
+        const bool negated = first.kind != TokenKind::kIsNull;
+        if (first.kind == TokenKind::kNot) {
+          last = Consume();
+        }
+        const SourceSpan span = MakeSpan(expressions_[left->value].span.begin(), last.span.end());
+        ExpressionResult null_test =
+            AppendExpression(span,
+                             NullTestExpression{
+                                 .operand = *left,
+                                 .operator_span = MakeSpan(first.span.begin(), last.span.end()),
+                                 .negated = negated,
+                             },
+                             Depth(*left) + 1U, first);
+        if (!null_test.has_value()) {
+          return std::unexpected(null_test.error());
+        }
+        left = *null_test;
+        continue;
+      }
+      if (token.kind == TokenKind::kBetween ||
+          (token.kind == TokenKind::kNot && Peek(1).kind == TokenKind::kBetween)) {
+        if (kComparisonBinding < minimum_binding) {
+          break;
+        }
+        if (recursion_depth >= RemainingParserDepth()) {
+          return std::unexpected(ParserDepth(token));
+        }
+        left = ParseBetweenExpression(*left, token.kind == TokenKind::kNot, recursion_depth);
+        if (!left.has_value()) {
+          return std::unexpected(left.error());
+        }
+        continue;
       }
       if (IsUnsupportedInfix(token.kind)) {
         return std::unexpected(Unsupported(token));

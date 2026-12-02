@@ -895,5 +895,188 @@ TEST(CoreFunctionTest, ScalarMinAndMaxMatchSQLiteNullTieAndCollationRules) {
   EXPECT_EQ("wrong number of arguments to function min()", one_argument.error().message());
 }
 
+TEST(CoreFunctionTest, SubstrAndSubstringMatchSQLiteTextUtf8AndBlobRules) {
+  ExpectText(InvokeCore("substr", std::array{TextValue("abcdef"), SqlValue::Integer(2),
+                                             SqlValue::Integer(3)}),
+             "bcd");
+  ExpectText(InvokeCore("substring", std::array{TextValue("abcdef"), SqlValue::Integer(0),
+                                                SqlValue::Integer(2)}),
+             "a");
+  ExpectText(InvokeCore("substr", std::array{TextValue("abcdef"), SqlValue::Integer(-2)}), "ef");
+  ExpectText(InvokeCore("substr", std::array{TextValue("abcdef"), SqlValue::Integer(-2),
+                                             SqlValue::Integer(-2)}),
+             "cd");
+  ExpectText(InvokeCore("substr", std::array{TextValue("abcdef"), SqlValue::Integer(4),
+                                             SqlValue::Integer(-2)}),
+             "bc");
+  ExpectText(InvokeCore("substr", std::array{TextValue("abcdef"), SqlValue::Integer(0),
+                                             SqlValue::Integer(-2)}),
+             "");
+  ExpectText(InvokeCore("substr", std::array{TextValue("abc"), SqlValue::Integer(-10),
+                                             SqlValue::Integer(12)}),
+             "abc");
+  ExpectText(InvokeCore("substr",
+                        std::array{TextValue("abc"), SqlValue::Integer(5), SqlValue::Integer(-3)}),
+             "bc");
+  ExpectText(InvokeCore("substr", std::array{TextValue("\xE2\x82\xAC\xC2\xA3$"),
+                                             SqlValue::Integer(2), SqlValue::Integer(1)}),
+             "\xC2\xA3");
+  const auto blob_slice =
+      InvokeCore("substr", std::array{BlobValue(std::string{"\x01\x02\x03\x04", 4}),
+                                      SqlValue::Integer(2), SqlValue::Integer(2)});
+  ASSERT_TRUE(blob_slice.has_value());
+  ASSERT_EQ(SqlValueType::kBlob, blob_slice->type());
+  EXPECT_EQ((std::string{"\x02\x03", 2}), AsStringView(*blob_slice->blob_value()));
+  ExpectNull(InvokeCore("substr", std::array{TextValue("abc"), SqlValue{}, SqlValue::Integer(1)}));
+}
+
+TEST(CoreFunctionTest, TrimLtrimRtrimMatchSQLiteDefaultSpaceAndUtf8Charsets) {
+  ExpectText(InvokeCore("trim", std::array{TextValue("  hi  ")}), "hi");
+  ExpectText(InvokeCore("ltrim", std::array{TextValue("  hi  ")}), "hi  ");
+  ExpectText(InvokeCore("rtrim", std::array{TextValue("  hi  ")}), "  hi");
+  ExpectText(InvokeCore("trim", std::array{TextValue(" \t\n\rhi \t\n\r")}), "\t\n\rhi \t\n\r");
+  ExpectText(InvokeCore("trim", std::array{TextValue("xyxhiyxy"), TextValue("xy")}), "hi");
+  ExpectText(InvokeCore("trim", std::array{TextValue("\xE2\x82\xAC\xC2\xA3hi\xC2\xA3\xE2\x82\xAC"),
+                                           TextValue("\xE2\x82\xAC\xC2\xA3")}),
+             "hi");
+  ExpectNull(InvokeCore("trim", std::array{SqlValue{}}));
+  ExpectNull(InvokeCore("trim", std::array{TextValue("hi"), SqlValue{}}));
+}
+
+TEST(CoreFunctionTest, ReplaceAndInstrMatchSQLiteSemantics) {
+  ExpectText(InvokeCore("replace", std::array{TextValue("aba"), TextValue("a"), TextValue("xy")}),
+             "xybxy");
+  ExpectText(InvokeCore("replace", std::array{TextValue("aba"), TextValue(""), TextValue("xy")}),
+             "aba");
+  ExpectText(InvokeCore("replace", std::array{TextValue("aba"), TextValue("a"), TextValue("")}),
+             "b");
+  ExpectNull(InvokeCore("replace", std::array{TextValue("aba"), TextValue("a"), SqlValue{}}));
+
+  ExpectInteger(InvokeCore("instr", std::array{TextValue("abcdef"), TextValue("cd")}), 3);
+  ExpectInteger(InvokeCore("instr", std::array{TextValue("abcdef"), TextValue("")}), 1);
+  ExpectInteger(InvokeCore("instr", std::array{TextValue(""), TextValue("")}), 1);
+  ExpectInteger(InvokeCore("instr", std::array{TextValue("abcdef"), TextValue("zz")}), 0);
+  ExpectInteger(
+      InvokeCore("instr", std::array{TextValue("\xE2\x82\xAC\xC2\xA3$"), TextValue("\xC2\xA3")}),
+      2);
+  ExpectInteger(InvokeCore("instr", std::array{BlobValue(std::string{"\x01\x02\x03\x04", 4}),
+                                               BlobValue(std::string{"\x02\x03", 2})}),
+                2);
+  ExpectNull(InvokeCore("instr", std::array{SqlValue{}, TextValue("a")}));
+}
+
+TEST(CoreFunctionTest, RoundHexQuoteZeroblobUnicodeCharAndOctetLength) {
+  ExpectReal(InvokeCore("round", std::array{SqlValue::Real(2.5)}), 3.0);
+  ExpectReal(InvokeCore("round", std::array{SqlValue::Real(-2.5)}), -3.0);
+  ExpectReal(InvokeCore("round", std::array{SqlValue::Real(3.14159), SqlValue::Integer(2)}), 3.14);
+  ExpectReal(InvokeCore("round", std::array{SqlValue::Real(3.14159), SqlValue::Integer(-1)}), 3.0);
+  ExpectReal(InvokeCore("round", std::array{SqlValue::Integer(5)}), 5.0);
+  ExpectNull(InvokeCore("round", std::array{SqlValue{}}));
+  ExpectNull(InvokeCore("round", std::array{SqlValue::Real(1.5), SqlValue{}}));
+
+  ExpectText(InvokeCore("hex", std::array{SqlValue{}}), "");
+  ExpectText(InvokeCore("hex", std::array{BlobValue(std::string{"\x00\xAB\xFF", 3})}), "00ABFF");
+  ExpectText(InvokeCore("hex", std::array{TextValue("ABC")}), "414243");
+  ExpectText(InvokeCore("hex", std::array{SqlValue::Integer(123)}), "313233");
+
+  ExpectText(InvokeCore("quote", std::array{SqlValue{}}), "NULL");
+  ExpectText(InvokeCore("quote", std::array{SqlValue::Integer(42)}), "42");
+  ExpectText(InvokeCore("quote", std::array{SqlValue::Real(1.0)}), "1.0");
+  ExpectText(InvokeCore("quote", std::array{TextValue("a'b")}), "'a''b'");
+  ExpectText(InvokeCore("quote", std::array{BlobValue(std::string{"\x0A\xFF", 2})}), "X'0AFF'");
+  ExpectText(
+      InvokeCore("quote", std::array{SqlValue::Real(std::numeric_limits<double>::infinity())}),
+      "9.0e+999");
+
+  const auto zeros = InvokeCore("zeroblob", std::array{SqlValue::Integer(3)});
+  ASSERT_TRUE(zeros.has_value());
+  ASSERT_EQ(SqlValueType::kBlob, zeros->type());
+  EXPECT_EQ((std::string{"\0\0\0", 3}), AsStringView(*zeros->blob_value()));
+  const auto empty_zeros = InvokeCore("zeroblob", std::array{SqlValue::Integer(-5)});
+  ASSERT_TRUE(empty_zeros.has_value());
+  ASSERT_EQ(SqlValueType::kBlob, empty_zeros->type());
+  EXPECT_TRUE(empty_zeros->blob_value()->empty());
+
+  ExpectInteger(InvokeCore("unicode", std::array{TextValue("A")}), 65);
+  ExpectInteger(InvokeCore("unicode", std::array{TextValue("\xE2\x82\xAC")}), 8364);
+  ExpectNull(InvokeCore("unicode", std::array{TextValue("")}));
+  ExpectNull(InvokeCore("unicode", std::array{SqlValue{}}));
+
+  ExpectText(InvokeCore("char", std::array{SqlValue::Integer(65), SqlValue::Integer(66),
+                                           SqlValue::Integer(8364)}),
+             "AB\xE2\x82\xAC");
+  ExpectText(InvokeCore("char", std::span<const SqlValue>{}), "");
+  ExpectText(InvokeCore("char", std::array{SqlValue::Integer(-1)}), "\xEF\xBF\xBD");
+
+  ExpectInteger(InvokeCore("octet_length", std::array{TextValue("\xE2\x82\xAC")}), 3);
+  ExpectInteger(InvokeCore("octet_length", std::array{BlobValue(std::string{"\x01\x02\x03", 3})}),
+                3);
+  ExpectInteger(InvokeCore("octet_length", std::array{SqlValue::Integer(12345)}), 5);
+  ExpectNull(InvokeCore("octet_length", std::array{SqlValue{}}));
+}
+
+TEST(CoreFunctionTest, ReviewRegressionsRoundNulUtf8InstrGlobAndLike) {
+  // Exact decimal rounding matching SQLite roundFunc + sign bit normalization.
+  ExpectReal(InvokeCore("round", std::array{SqlValue::Real(0.15), SqlValue::Integer(1)}), 0.1);
+  ExpectReal(InvokeCore("round", std::array{SqlValue::Real(1.15), SqlValue::Integer(1)}), 1.1);
+  ExpectReal(InvokeCore("round", std::array{SqlValue::Real(0.145), SqlValue::Integer(2)}), 0.14);
+  ExpectReal(InvokeCore("round", std::array{SqlValue::Real(2.555), SqlValue::Integer(2)}), 2.56);
+  ExpectReal(
+      InvokeCore("round", std::array{SqlValue::Real(500000000000000.25), SqlValue::Integer(1)}),
+      500000000000000.3);
+  const auto neg_zero_int = InvokeCore("round", std::array{SqlValue::Real(-0.1)});
+  ASSERT_TRUE(neg_zero_int.has_value());
+  EXPECT_EQ(0.0, *neg_zero_int->real_value());
+  EXPECT_FALSE(std::signbit(*neg_zero_int->real_value()));
+
+  // Embedded NUL behavior matching SQLite.
+  const std::string a_nul_bc{"a\0bc", 4};
+  const std::string nul_a_nul{"\0a\0", 3};
+  const std::string nul_only{"\0", 1};
+  ExpectText(InvokeCore("substr", std::array{TextValue(a_nul_bc), SqlValue::Integer(1),
+                                             SqlValue::Integer(4)}),
+             "a");
+  ExpectText(InvokeCore("substr", std::array{TextValue(a_nul_bc), SqlValue::Integer(-1)}), "a");
+  ExpectNull(InvokeCore("unicode", std::array{TextValue(nul_only)}));
+  ExpectText(
+      InvokeCore("replace", std::array{TextValue(a_nul_bc), TextValue(nul_only), TextValue("X")}),
+      a_nul_bc);
+  ExpectText(InvokeCore("trim", std::array{TextValue(nul_a_nul), TextValue(nul_only)}), nul_a_nul);
+  ExpectInteger(InvokeCore("like", std::array{TextValue("%b"), TextValue(a_nul_bc)}), 0);
+  ExpectInteger(
+      InvokeCore("like", std::array{TextValue(std::string{"a\0c", 3}), TextValue(a_nul_bc)}), 1);
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("*b"), TextValue(a_nul_bc)}), 0);
+  EXPECT_FALSE(InvokeCore("like", std::array{TextValue("a"), TextValue("a"), TextValue(nul_only)})
+                   .has_value());
+
+  // UTF-8 character boundary in instr() and overlong/surrogate rejection.
+  ExpectInteger(
+      InvokeCore("instr", std::array{TextValue("\xC3\xA9"), BlobValue(std::string{"\xA9", 1})}), 0);
+  ExpectInteger(InvokeCore("unicode", std::array{BlobValue(std::string{"\xC0\x80", 2})}), 65533);
+  ExpectInteger(InvokeCore("unicode", std::array{BlobValue(std::string{"\xC1\x81", 2})}), 65533);
+  ExpectInteger(InvokeCore("unicode", std::array{BlobValue(std::string{"\xED\xA0\x80", 3})}),
+                65533);
+  ExpectInteger(
+      InvokeCore("like", std::array{TextValue("a"), BlobValue(std::string{"\xC1\x81", 2})}), 0);
+
+  // Glob character-class edge cases.
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("[z-a]"), TextValue("z")}), 1);
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("[a--z]"), TextValue("a")}), 1);
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("[]-a]"), TextValue("^")}), 0);
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("[]a]"), TextValue("]")}), 1);
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("[^]a]"), TextValue("]")}), 0);
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("[a-]"), TextValue("-")}), 1);
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("[-a]"), TextValue("-")}), 1);
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("[abc"), TextValue("a")}), 0);
+
+  // Oversized limits return typed errors cleanly.
+  const auto huge_zero = InvokeCore("zeroblob", std::array{SqlValue::Integer(2'000'000'000)});
+  ASSERT_FALSE(huge_zero.has_value());
+  EXPECT_EQ(ErrorCode::kTooLarge, huge_zero.error().code());
+  const auto huge_like =
+      InvokeCore("like", std::array{TextValue(std::string(50'001U, 'a')), TextValue("a")});
+  ASSERT_FALSE(huge_like.has_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

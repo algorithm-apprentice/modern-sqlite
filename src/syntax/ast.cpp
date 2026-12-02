@@ -524,6 +524,119 @@ class Validator final {
               }
               return Status{};
             },
+            [this, &expression, index](const CastExpression& cast) {
+              const Status as_status = ValidateContainedSpan(cast.as_keyword, expression.span);
+              if (!as_status.has_value()) {
+                return as_status;
+              }
+              const Status type_status = ValidateContainedSpan(cast.type_name, expression.span);
+              if (!type_status.has_value()) {
+                return type_status;
+              }
+              const Status operand_status =
+                  ReferenceExpression(cast.operand, expression.span, index);
+              if (!operand_status.has_value()) {
+                return operand_status;
+              }
+              const SourceSpan operand_span = expressions_[cast.operand.value].span;
+              if (expression.span.begin() >= operand_span.begin() ||
+                  operand_span.end() > cast.as_keyword.begin() ||
+                  cast.as_keyword.end() > cast.type_name.begin() ||
+                  cast.type_name.end() >= expression.span.end()) {
+                return Misuse("CAST expression spans are not ordered");
+              }
+              return Status{};
+            },
+            [this, &expression, index](const NullTestExpression& null_test) {
+              const Status op_status =
+                  ValidateContainedSpan(null_test.operator_span, expression.span);
+              if (!op_status.has_value()) {
+                return op_status;
+              }
+              const Status operand_status =
+                  ReferenceExpression(null_test.operand, expression.span, index);
+              if (!operand_status.has_value()) {
+                return operand_status;
+              }
+              const SourceSpan operand_span = expressions_[null_test.operand.value].span;
+              if (expression.span.begin() != operand_span.begin() ||
+                  operand_span.end() > null_test.operator_span.begin() ||
+                  null_test.operator_span.end() != expression.span.end()) {
+                return Misuse("null test expression spans are not ordered");
+              }
+              return Status{};
+            },
+            [this, &expression, index](const BetweenExpression& between) {
+              for (const SourceSpan span : {between.operator_span, between.and_span}) {
+                if (const Status status = ValidateContainedSpan(span, expression.span);
+                    !status.has_value()) {
+                  return status;
+                }
+              }
+              for (const ExpressionId child : {between.operand, between.low, between.high}) {
+                if (const Status status = ReferenceExpression(child, expression.span, index);
+                    !status.has_value()) {
+                  return status;
+                }
+              }
+              const SourceSpan operand_span = expressions_[between.operand.value].span;
+              const SourceSpan low_span = expressions_[between.low.value].span;
+              const SourceSpan high_span = expressions_[between.high.value].span;
+              if (expression.span.begin() != operand_span.begin() ||
+                  operand_span.end() > between.operator_span.begin() ||
+                  between.operator_span.end() > low_span.begin() ||
+                  low_span.end() > between.and_span.begin() ||
+                  between.and_span.end() > high_span.begin() ||
+                  high_span.end() != expression.span.end()) {
+                return Misuse("BETWEEN expression spans are not ordered");
+              }
+              return Status{};
+            },
+            [this, &expression, index](const CaseExpression& case_expr) {
+              if (case_expr.branches.empty()) {
+                return Misuse("CASE expression must have at least one WHEN branch");
+              }
+              ByteOffset cursor = expression.span.begin();
+              if (case_expr.base.has_value()) {
+                if (const Status status =
+                        ReferenceExpression(*case_expr.base, expression.span, index);
+                    !status.has_value()) {
+                  return status;
+                }
+                const SourceSpan span = expressions_[case_expr.base->value].span;
+                if (span.begin() <= cursor) {
+                  return Misuse("CASE base expression span is not ordered");
+                }
+                cursor = span.end();
+              }
+              for (const CaseWhenClause& branch : case_expr.branches) {
+                for (const ExpressionId child : {branch.when, branch.then}) {
+                  if (const Status status = ReferenceExpression(child, expression.span, index);
+                      !status.has_value()) {
+                    return status;
+                  }
+                  const SourceSpan span = expressions_[child.value].span;
+                  if (span.begin() < cursor) {
+                    return Misuse("CASE branch expression spans are not ordered");
+                  }
+                  cursor = span.end();
+                }
+              }
+              if (case_expr.else_expression.has_value()) {
+                if (const Status status =
+                        ReferenceExpression(*case_expr.else_expression, expression.span, index);
+                    !status.has_value()) {
+                  return status;
+                }
+                const SourceSpan span = expressions_[case_expr.else_expression->value].span;
+                if (span.begin() < cursor || span.end() >= expression.span.end()) {
+                  return Misuse("CASE ELSE expression span is not ordered");
+                }
+              } else if (cursor >= expression.span.end()) {
+                return Misuse("CASE expression must end with END");
+              }
+              return Status{};
+            },
             [this, &expression, index](const ParenthesizedExpression& parenthesized) {
               const Status child_status =
                   ReferenceExpression(parenthesized.inner, expression.span, index);

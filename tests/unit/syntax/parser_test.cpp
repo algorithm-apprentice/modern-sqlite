@@ -1715,16 +1715,7 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
           .first_unsupported = TokenKind::kReferences,
       },
       Case{.sql = "CREATE TABLE t(a AS (1))", .first_unsupported = TokenKind::kAs},
-      Case{
-          .sql = "SELECT CASE WHEN 1 THEN 2 END",
-          .first_unsupported = TokenKind::kCase,
-      },
-      Case{
-          .sql = "SELECT 1 BETWEEN 0 AND 2",
-          .first_unsupported = TokenKind::kBetween,
-      },
       Case{.sql = "SELECT 1 IN (SELECT 1)", .first_unsupported = TokenKind::kSelect},
-      Case{.sql = "SELECT CAST(1 AS TEXT)", .first_unsupported = TokenKind::kCast},
       Case{
           .sql = "CREATE TABLE t(a DEFERRABLE)",
           .first_unsupported = TokenKind::kDeferrable,

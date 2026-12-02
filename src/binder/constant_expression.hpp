@@ -30,6 +30,9 @@ enum class ConstantExpressionMode : std::uint8_t { Value, WithoutTruthTests, Bin
         } else if constexpr (std::is_same_v<Payload, BoundUnaryExpression> ||
                              std::is_same_v<Payload, BoundLikelihoodExpression> ||
                              std::is_same_v<Payload, BoundCollateExpression> ||
+                             std::is_same_v<Payload, BoundCastExpression> ||
+                             std::is_same_v<Payload, BoundBetweenExpression> ||
+                             std::is_same_v<Payload, BoundCaseExpression> ||
                              std::is_same_v<Payload, BoundBinaryExpression> ||
                              std::is_same_v<Payload, BoundAliasReferenceExpression> ||
                              std::is_same_v<Payload, BoundInExpression> ||

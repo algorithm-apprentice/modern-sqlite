@@ -67,12 +67,16 @@ explains the canonical linearization and completion gates.
 40. `establish-write-performance-baseline`
 41. `optimize-one-pass-mutations`
 42. `implement-index-planning`
-43. `implement-advanced-sql`
-44. `implement-concurrency-locking`
-45. `implement-wal`
-46. `implement-c-api-compatibility`
-47. `implement-extensions`
-48. `harden-engine`
+43. `implement-sql-joins-aggregates-subqueries`
+44. `implement-core-expressions`
+45. `implement-subqueries-cte-views`
+46. `implement-dml-ddl-pragma-constraints`
+47. `implement-concurrency-locking`
+48. `implement-wal`
+49. `implement-c-api-compatibility`
+50. `implement-triggers-fk-windows`
+51. `implement-extensions`
+52. `harden-engine`
 
 ## Milestones
 

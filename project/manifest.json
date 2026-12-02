@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "project": {
     "name": "modern-sqlite",
-    "status": "advanced-sql-design",
+    "status": "pragmatic-v1-delivery",
     "implementationLanguage": "C++23",
     "artifactLanguage": "English"
   },
@@ -14,42 +14,26 @@
     "date": "2026-10-02"
   },
   "workflow": {
-    "documentationFirst": true,
+    "documentationFirst": false,
     "testDrivenDevelopment": true,
-    "sequentialNodes": true,
+    "sequentialNodes": false,
     "onePullRequestPerNode": false,
-    "orderedStackedPullRequestsForOversizedNodes": true,
-    "relatedSliceBatchingForOversizedNodes": true,
-    "relatedSliceBatchPolicy": "docs/adr/0106-batched-related-slice-delivery.md",
-    "normalRelatedSliceBatchMinCommits": 2,
-    "normalRelatedSliceBatchMaxCommits": 4,
-    "perCommitSliceEvidenceRequired": true,
-    "finalBatchHeadIntegratedValidationRequired": true,
-    "namedBatchExceptionsRequireAcceptedAdr": true,
-    "autonomousExecution": true,
-    "mergeAfterRequiredGates": true,
-    "canonicalPatternAuditRequired": true,
-    "sqliteMechanismBaselineRequired": true,
-    "implementedMechanismAuditRequiredBeforeFeatureExpansion": true,
+    "pragmaticV1Delivery": true,
     "strictStandardCpp": true,
-    "designReviewRequired": true,
-    "codeReviewRequired": true,
-    "performanceBaselineRequiredForSensitiveNodes": true
+    "performanceDeferUntilHardening": true
   },
   "aiNativeCapabilities": [
     "agent-contracts",
     "machine-task-graph",
     "tests-as-specifications",
-    "context-engineering",
-    "agent-automation",
-    "traceability"
+    "context-engineering"
   ],
   "entryPoints": [
     "AGENTS.md",
+    "ROADMAP.md",
     "docs/architecture.md",
     "docs/dependency-dag.md",
-    "docs/adr/README.md",
-    "docs/adr/0106-batched-related-slice-delivery.md",
+    "docs/known-divergences.md",
     "project/module-graph.json",
     "project/progress.json"
   ],
@@ -62,6 +46,6 @@
     "testFastLocal": "python3 tools/run_fast_tests.py --build-directory build/dev-debug",
     "planVerification": "python3 tools/verify.py plan --base-ref origin/main"
   },
-  "currentNode": "implement-advanced-sql",
+  "currentNode": "implement-core-expressions",
   "currentNodeState": "in_progress"
 }

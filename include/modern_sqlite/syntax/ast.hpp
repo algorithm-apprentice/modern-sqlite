@@ -152,6 +152,38 @@ struct CollateExpression {
   SourceSpan collation;
 };
 
+struct CastExpression {
+  ExpressionId operand;
+  SourceSpan as_keyword;
+  SourceSpan type_name;
+};
+
+struct NullTestExpression {
+  ExpressionId operand;
+  SourceSpan operator_span;
+  bool negated = false;
+};
+
+struct BetweenExpression {
+  ExpressionId operand;
+  ExpressionId low;
+  ExpressionId high;
+  SourceSpan operator_span;
+  SourceSpan and_span;
+  bool negated = false;
+};
+
+struct CaseWhenClause {
+  ExpressionId when;
+  ExpressionId then;
+};
+
+struct CaseExpression {
+  std::optional<ExpressionId> base{};
+  std::vector<CaseWhenClause> branches{};
+  std::optional<ExpressionId> else_expression{};
+};
+
 struct ParenthesizedExpression {
   ExpressionId inner;
 };
@@ -178,6 +210,7 @@ struct InExpression {
 using ExpressionPayload =
     std::variant<LiteralExpression, VariableExpression, IdentifierExpression, WildcardExpression,
                  UnaryExpression, BinaryExpression, FunctionCallExpression, CollateExpression,
+                 CastExpression, NullTestExpression, BetweenExpression, CaseExpression,
                  ParenthesizedExpression, SubqueryExpression, InExpression>;
 
 struct Expression {
@@ -198,8 +231,23 @@ template <typename ChildPresence>
           return payload.kind == LiteralKind::kCurrentDate ||
                  payload.kind == LiteralKind::kCurrentTime ||
                  payload.kind == LiteralKind::kCurrentTimestamp;
-        } else if constexpr (std::is_same_v<Payload, UnaryExpression>) {
+        } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
+                             std::is_same_v<Payload, CastExpression> ||
+                             std::is_same_v<Payload, NullTestExpression>) {
           return child_presence(payload.operand);
+        } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
+          return child_presence(payload.operand) || child_presence(payload.low) ||
+                 child_presence(payload.high);
+        } else if constexpr (std::is_same_v<Payload, CaseExpression>) {
+          if (payload.base.has_value() && child_presence(*payload.base)) {
+            return true;
+          }
+          for (const CaseWhenClause& branch : payload.branches) {
+            if (child_presence(branch.when) || child_presence(branch.then)) {
+              return true;
+            }
+          }
+          return payload.else_expression.has_value() && child_presence(*payload.else_expression);
         } else if constexpr (std::is_same_v<Payload, CollateExpression>) {
           // Native COLLATE initializes flags instead of propagating its operand's flags.
           return false;
