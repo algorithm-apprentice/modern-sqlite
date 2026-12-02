@@ -1719,10 +1719,6 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
           .sql = "SELECT CASE WHEN 1 THEN 2 END",
           .first_unsupported = TokenKind::kCase,
       },
-      Case{
-          .sql = "SELECT 1 BETWEEN 0 AND 2",
-          .first_unsupported = TokenKind::kBetween,
-      },
       Case{.sql = "SELECT 1 IN (SELECT 1)", .first_unsupported = TokenKind::kSelect},
       Case{
           .sql = "CREATE TABLE t(a DEFERRABLE)",

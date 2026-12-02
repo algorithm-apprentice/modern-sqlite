@@ -1439,6 +1439,25 @@ class NativeExpressionComparison final {
       }
       return EquivalenceChild<BoundExpressionId>{.left = cast->operand, .right = other.operand};
     }
+    if (const auto* between = std::get_if<BoundBetweenExpression>(&left.payload);
+        between != nullptr) {
+      const auto& other = std::get<BoundBetweenExpression>(right.payload);
+      if (between->negated != other.negated || between->low_collation != other.low_collation ||
+          between->high_collation != other.high_collation) {
+        return false;
+      }
+      if (frame.next_child == 0U) {
+        ++frame.next_child;
+        return EquivalenceChild<BoundExpressionId>{
+            .left = between->operand, .right = other.operand, .pending_parent = true};
+      }
+      if (frame.next_child == 1U) {
+        ++frame.next_child;
+        return EquivalenceChild<BoundExpressionId>{
+            .left = between->low, .right = other.low, .pending_parent = true};
+      }
+      return EquivalenceChild<BoundExpressionId>{.left = between->high, .right = other.high};
+    }
     if (const auto* binary = std::get_if<BoundBinaryExpression>(&left.payload); binary != nullptr) {
       const auto& other = std::get<BoundBinaryExpression>(right.payload);
       if (binary->operation != other.operation) {
@@ -6505,6 +6524,15 @@ class StatementBinder final {
       return IdIsValid(cast->operand) && SpanIsValid(cast->as_keyword) &&
              SpanIsValid(cast->type_name);
     }
+    if (const auto* null_test = std::get_if<NullTestExpression>(&expression.payload);
+        null_test != nullptr) {
+      return IdIsValid(null_test->operand) && SpanIsValid(null_test->operator_span);
+    }
+    if (const auto* between = std::get_if<BetweenExpression>(&expression.payload);
+        between != nullptr) {
+      return IdIsValid(between->operand) && IdIsValid(between->low) && IdIsValid(between->high) &&
+             SpanIsValid(between->operator_span) && SpanIsValid(between->and_span);
+    }
     if (const auto* parenthesized = std::get_if<ParenthesizedExpression>(&expression.payload);
         parenthesized != nullptr) {
       return IdIsValid(parenthesized->inner);
@@ -6758,6 +6786,8 @@ class StatementBinder final {
           } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
                                std::is_same_v<Payload, CollateExpression> ||
                                std::is_same_v<Payload, CastExpression> ||
+                               std::is_same_v<Payload, NullTestExpression> ||
+                               std::is_same_v<Payload, BetweenExpression> ||
                                std::is_same_v<Payload, ParenthesizedExpression>) {
             return std::nullopt;
           } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
@@ -6855,8 +6885,12 @@ class StatementBinder final {
           if constexpr (std::is_same_v<Payload, SubqueryExpression>) {
             return true;
           } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
-                               std::is_same_v<Payload, CastExpression>) {
+                               std::is_same_v<Payload, CastExpression> ||
+                               std::is_same_v<Payload, NullTestExpression>) {
             return child_has_subquery(payload.operand);
+          } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
+            return child_has_subquery(payload.operand) || child_has_subquery(payload.low) ||
+                   child_has_subquery(payload.high);
           } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
             return child_has_subquery(payload.inner);
           } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
@@ -7508,8 +7542,12 @@ class StatementBinder final {
                   syntax_normalization_[payload.operand.value].unary_positive) {
                 return height;
               }
-            } else if constexpr (std::is_same_v<Payload, CastExpression>) {
+            } else if constexpr (std::is_same_v<Payload, CastExpression> ||
+                                 std::is_same_v<Payload, NullTestExpression>) {
               height = expression_height(payload.operand);
+            } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
+              height = std::max({expression_height(payload.operand), expression_height(payload.low),
+                                 expression_height(payload.high)});
             } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
               height = std::max(expression_height(payload.left), expression_height(payload.right));
             } else if constexpr (std::is_same_v<Payload, SubqueryExpression>) {
@@ -7580,8 +7618,17 @@ class StatementBinder final {
             return index == 0U ? std::optional{payload.inner} : std::nullopt;
           } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
                                std::is_same_v<Payload, CollateExpression> ||
-                               std::is_same_v<Payload, CastExpression>) {
+                               std::is_same_v<Payload, CastExpression> ||
+                               std::is_same_v<Payload, NullTestExpression>) {
             return index == 0U ? std::optional{payload.operand} : std::nullopt;
+          } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
+            if (index == 0U) {
+              return payload.operand;
+            }
+            if (index == 1U) {
+              return payload.low;
+            }
+            return index == 2U ? std::optional{payload.high} : std::nullopt;
           } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
             if (index == 0U) {
               return payload.left;
@@ -8480,6 +8527,10 @@ class StatementBinder final {
     NameIsLeft,
     CollationOperand,
     CastOperand,
+    NullTestOperand,
+    BetweenOperand,
+    BetweenLow,
+    BetweenHigh,
     MembershipOperand,
     MembershipValues,
     ScalarArguments,
@@ -9077,6 +9128,12 @@ class StatementBinder final {
           } else if constexpr (std::is_same_v<Payload, CastExpression>) {
             frame.phase = BindingPhase::CastOperand;
             return DescendBinding(payload.operand, frame.scope);
+          } else if constexpr (std::is_same_v<Payload, NullTestExpression>) {
+            frame.phase = BindingPhase::NullTestOperand;
+            return DescendBinding(payload.operand, frame.scope);
+          } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
+            frame.phase = BindingPhase::BetweenOperand;
+            return DescendBinding(payload.operand, frame.scope);
           } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
             frame.phase = BindingPhase::Parenthesized;
             return DescendBinding(payload.inner, frame.scope);
@@ -9332,6 +9389,33 @@ class StatementBinder final {
         assert(child != nullptr);
         return CompleteBinding(FinishCastBinding(
             std::get<CastExpression>(expression.payload), expression.span, *child));
+      case BindingPhase::NullTestOperand:
+        if (!CanProduceBindingValue(frame)) {
+          return CompleteNameBindingWithoutValue();
+        }
+        assert(child != nullptr);
+        return CompleteBinding(FinishNullTestBinding(
+            std::get<NullTestExpression>(expression.payload), expression.span, *child));
+      case BindingPhase::BetweenOperand:
+        if (child != nullptr) {
+          frame.arguments.push_back(*child);
+        }
+        frame.phase = BindingPhase::BetweenLow;
+        return DescendBinding(std::get<BetweenExpression>(expression.payload).low, frame.scope);
+      case BindingPhase::BetweenLow:
+        if (child != nullptr) {
+          frame.arguments.push_back(*child);
+        }
+        frame.phase = BindingPhase::BetweenHigh;
+        return DescendBinding(std::get<BetweenExpression>(expression.payload).high, frame.scope);
+      case BindingPhase::BetweenHigh:
+        if (!CanProduceBindingValue(frame)) {
+          return CompleteNameBindingWithoutValue();
+        }
+        assert(child != nullptr);
+        return CompleteBinding(FinishBetweenBinding(
+            std::get<BetweenExpression>(expression.payload), expression.span,
+            frame.arguments[0], frame.arguments[1], *child));
       case BindingPhase::MembershipOperand: {
         if (child != nullptr) {
           frame.left = *child;
@@ -11140,6 +11224,49 @@ class StatementBinder final {
     return InternCollation(*name, span);
   }
 
+  [[nodiscard]] BindExpected<BoundExpressionId> FinishNullTestBinding(
+      const NullTestExpression& null_test, SourceSpan span, BoundExpressionId operand) {
+    auto null_literal = AppendExpression(null_test.operator_span,
+                                         BoundLiteralExpression{.value = SqlValue{}},
+                                         ExpressionProperties{},
+                                         ExpressionFlagSource::ExplicitProperties);
+    if (!null_literal.has_value()) {
+      return std::unexpected(std::move(null_literal.error()));
+    }
+    return AppendBoundComparison(null_test.negated ? SqlComparison::kIsNot : SqlComparison::kIs,
+                                 operand, *null_literal, span, ActiveConstruction());
+  }
+
+  [[nodiscard]] BindExpected<BoundExpressionId> FinishBetweenBinding(
+      const BetweenExpression& between, SourceSpan span, BoundExpressionId operand,
+      BoundExpressionId low, BoundExpressionId high) {
+    auto low_collation = SelectComparisonCollation(std::array{operand, low}, span);
+    if (!low_collation.has_value()) {
+      return std::unexpected(std::move(low_collation.error()));
+    }
+    auto high_collation = SelectComparisonCollation(std::array{operand, high}, span);
+    if (!high_collation.has_value()) {
+      return std::unexpected(std::move(high_collation.error()));
+    }
+    const ExpressionProperties properties =
+        PropagatedExplicitProperties(std::array{operand, low, high});
+    return AppendExpression(
+        span,
+        BoundBetweenExpression{
+            .operand = operand,
+            .low = low,
+            .high = high,
+            .low_affinity =
+                SelectComparisonAffinity(Properties(operand).affinity, Properties(low).affinity),
+            .low_collation = *low_collation,
+            .high_affinity =
+                SelectComparisonAffinity(Properties(operand).affinity, Properties(high).affinity),
+            .high_collation = *high_collation,
+            .negated = between.negated,
+        },
+        properties, ExpressionFlagSource::Syntax);
+  }
+
   [[nodiscard]] BindExpected<BoundExpressionId> FinishCastBinding(
       const CastExpression& cast, SourceSpan span, BoundExpressionId operand) {
     const TypeAffinity affinity = DetermineTypeAffinity(SpanText(cast.type_name));
@@ -11742,6 +11869,8 @@ std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept {
       return "collate";
     case BoundExpressionKind::Cast:
       return "cast";
+    case BoundExpressionKind::Between:
+      return "between";
   }
   return "unknown";
 }

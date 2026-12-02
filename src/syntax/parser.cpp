@@ -1085,9 +1085,6 @@ class Parser final {
 
   [[nodiscard]] bool IsUnsupportedInfix(TokenKind kind) const noexcept {
     switch (kind) {
-      case TokenKind::kBetween:
-      case TokenKind::kIsNull:
-      case TokenKind::kNotNull:
       case TokenKind::kPointer:
       case TokenKind::kEscape:
       case TokenKind::kOver:
@@ -1096,6 +1093,42 @@ class Parser final {
       default:
         return false;
     }
+  }
+
+  [[nodiscard]] ExpressionResult ParseBetweenExpression(ExpressionId operand, bool negated,
+                                                        std::size_t recursion_depth) {
+    const Token first = Consume();
+    Token last_operator = first;
+    if (negated) {
+      last_operator = Consume();
+    }
+    ExpressionResult low =
+        ParseExpression(kComparisonBinding + 1, ExpressionOptions{}, recursion_depth + 1U);
+    if (!low.has_value()) {
+      return std::unexpected(low.error());
+    }
+    TokenResult and_keyword = Expect(TokenKind::kAnd, ParseExpectation::kExpression);
+    if (!and_keyword.has_value()) {
+      return std::unexpected(and_keyword.error());
+    }
+    ExpressionResult high =
+        ParseExpression(kComparisonBinding + 1, ExpressionOptions{}, recursion_depth + 1U);
+    if (!high.has_value()) {
+      return std::unexpected(high.error());
+    }
+    const std::size_t depth =
+        std::max({Depth(operand), Depth(*low), Depth(*high)}) + (negated ? 2U : 1U);
+    return AppendExpression(
+        MakeSpan(expressions_[operand.value].span.begin(), expressions_[high->value].span.end()),
+        BetweenExpression{
+            .operand = operand,
+            .low = *low,
+            .high = *high,
+            .operator_span = MakeSpan(first.span.begin(), last_operator.span.end()),
+            .and_span = and_keyword->span,
+            .negated = negated,
+        },
+        depth, first);
   }
 
   [[nodiscard]] ExpressionResult ParseInExpression(ExpressionId operand, bool negated,
@@ -1228,9 +1261,45 @@ class Parser final {
         }
         continue;
       }
-      if (token.kind == TokenKind::kNot &&
-          (Peek(1).kind == TokenKind::kBetween || Peek(1).kind == TokenKind::kNull)) {
-        return std::unexpected(Unsupported(token));
+      if (token.kind == TokenKind::kIsNull || token.kind == TokenKind::kNotNull ||
+          (token.kind == TokenKind::kNot && Peek(1).kind == TokenKind::kNull)) {
+        if (kComparisonBinding < minimum_binding) {
+          break;
+        }
+        const Token first = Consume();
+        Token last = first;
+        const bool negated = first.kind != TokenKind::kIsNull;
+        if (first.kind == TokenKind::kNot) {
+          last = Consume();
+        }
+        const SourceSpan span = MakeSpan(expressions_[left->value].span.begin(), last.span.end());
+        ExpressionResult null_test = AppendExpression(
+            span,
+            NullTestExpression{
+                .operand = *left,
+                .operator_span = MakeSpan(first.span.begin(), last.span.end()),
+                .negated = negated,
+            },
+            Depth(*left) + 1U, first);
+        if (!null_test.has_value()) {
+          return std::unexpected(null_test.error());
+        }
+        left = *null_test;
+        continue;
+      }
+      if (token.kind == TokenKind::kBetween ||
+          (token.kind == TokenKind::kNot && Peek(1).kind == TokenKind::kBetween)) {
+        if (kComparisonBinding < minimum_binding) {
+          break;
+        }
+        if (recursion_depth >= RemainingParserDepth()) {
+          return std::unexpected(ParserDepth(token));
+        }
+        left = ParseBetweenExpression(*left, token.kind == TokenKind::kNot, recursion_depth);
+        if (!left.has_value()) {
+          return std::unexpected(left.error());
+        }
+        continue;
       }
       if (IsUnsupportedInfix(token.kind)) {
         return std::unexpected(Unsupported(token));

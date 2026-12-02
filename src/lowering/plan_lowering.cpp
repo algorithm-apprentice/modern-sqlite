@@ -6169,9 +6169,13 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         call != nullptr) {
       return call->arguments.size();
     }
-    return std::holds_alternative<BoundInExpression>(expression.payload)
-               ? std::optional{kMembershipScratchRegisters}
-               : std::nullopt;
+    if (std::holds_alternative<BoundInExpression>(expression.payload)) {
+      return kMembershipScratchRegisters;
+    }
+    if (std::holds_alternative<BoundBetweenExpression>(expression.payload)) {
+      return std::size_t{3U};
+    }
+    return std::nullopt;
   }
 
   [[nodiscard]] LoweringResult<void> BeginPrivateExpressionScope(ExpressionRegisterOwner owner) {
@@ -6948,6 +6952,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     UnaryOperand,
     GeneralUnaryOperand,
     CastOperand,
+    BetweenOperand,
+    BetweenLow,
+    BetweenHigh,
     BinaryLeft,
     BinaryRight,
     LogicalCoercion,
@@ -7288,6 +7295,17 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       if (const auto* cast = std::get_if<BoundCastExpression>(&payload); cast != nullptr) {
         frame.phase = EmissionPhase::CastOperand;
         return DescendPreferred(cast->operand);
+      }
+      if (const auto* between = std::get_if<BoundBetweenExpression>(&payload); between != nullptr) {
+        auto regs = ArgumentBlock(id);
+        if (!regs.has_value()) {
+          return std::unexpected(std::move(regs.error()));
+        }
+        frame.first_argument = *regs;
+        frame.value_register = RegisterId{regs->value() + 1U};
+        frame.null_register = RegisterId{regs->value() + 2U};
+        frame.phase = EmissionPhase::BetweenOperand;
+        return DescendValue(between->operand, frame.first_argument, ValueDestination::Fixed);
       }
       if (const auto* unary = std::get_if<BoundUnaryExpression>(&payload); unary != nullptr) {
         if (unary->operation == BoundUnaryOperation::kNegative) {
@@ -7807,6 +7825,65 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
                         .target = cast.target,
                         .output = output,
                     }));
+      }
+      case EmissionPhase::BetweenOperand: {
+        const auto& between = std::get<BoundBetweenExpression>(payload);
+        frame.phase = EmissionPhase::BetweenLow;
+        return DescendPreferred(between.low);
+      }
+      case EmissionPhase::BetweenLow: {
+        const auto& between = std::get<BoundBetweenExpression>(payload);
+        auto low_collation = CollationSymbol(between.low_collation);
+        if (!low_collation.has_value()) {
+          return std::unexpected(std::move(low_collation.error()));
+        }
+        if (auto emitted = Append(CompareInstruction{
+                .comparison = SqlComparison::kGreaterEqual,
+                .affinity = between.low_affinity,
+                .collation = *low_collation,
+                .left = frame.first_argument,
+                .right = AssumeValue(child_value),
+                .output = frame.value_register,
+            });
+            !emitted.has_value()) {
+          return std::unexpected(std::move(emitted.error()));
+        }
+        frame.phase = EmissionPhase::BetweenHigh;
+        return DescendPreferred(between.high);
+      }
+      case EmissionPhase::BetweenHigh: {
+        const auto& between = std::get<BoundBetweenExpression>(payload);
+        auto high_collation = CollationSymbol(between.high_collation);
+        if (!high_collation.has_value()) {
+          return std::unexpected(std::move(high_collation.error()));
+        }
+        if (auto emitted = Append(CompareInstruction{
+                .comparison = SqlComparison::kLessEqual,
+                .affinity = between.high_affinity,
+                .collation = *high_collation,
+                .left = frame.first_argument,
+                .right = AssumeValue(child_value),
+                .output = frame.null_register,
+            });
+            !emitted.has_value()) {
+          return std::unexpected(std::move(emitted.error()));
+        }
+        if (auto combined = EmitBinaryResult(BinaryOperation::kLogicalAnd,
+                                             {frame.value_register, frame.null_register}, output);
+            !combined.has_value()) {
+          return std::unexpected(std::move(combined.error()));
+        }
+        if (between.negated) {
+          if (auto inverted = Append(UnaryInstruction{
+                  .operation = UnaryOperation::kLogicalNot,
+                  .input = output,
+                  .output = output,
+              });
+              !inverted.has_value()) {
+            return std::unexpected(std::move(inverted.error()));
+          }
+        }
+        return CompleteValueEmission(output);
       }
       case EmissionPhase::BinaryLeft: {
         const auto& binary = std::get<BoundBinaryExpression>(payload);

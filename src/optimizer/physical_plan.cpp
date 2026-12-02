@@ -681,6 +681,10 @@ class NativeNonNullRowProof final {
                    cast != nullptr) {
           id = cast->operand;
           continue;
+        } else if (const auto* between = std::get_if<BoundBetweenExpression>(&payload);
+                   between != nullptr) {
+          id = between->operand;
+          continue;
         } else if (const auto* alias = std::get_if<BoundAliasReferenceExpression>(&payload);
                    alias != nullptr) {
           id = alias->target;
@@ -903,6 +907,10 @@ template <typename Bound>
                              std::is_same_v<Payload, BoundComparisonExpression>) {
           return ExpressionIsDeterministic(bound_select, payload.left) &&
                  ExpressionIsDeterministic(bound_select, payload.right);
+        } else if constexpr (std::is_same_v<Payload, BoundBetweenExpression>) {
+          return ExpressionIsDeterministic(bound_select, payload.operand) &&
+                 ExpressionIsDeterministic(bound_select, payload.low) &&
+                 ExpressionIsDeterministic(bound_select, payload.high);
         } else if constexpr (std::is_same_v<Payload, BoundAliasReferenceExpression>) {
           return ExpressionIsDeterministic(bound_select, payload.target);
         } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
@@ -3883,6 +3891,17 @@ struct AggregateCorePlan {
     const auto& other = std::get<BoundCastExpression>(right.payload);
     return cast->target == other.target &&
            BoundExpressionsEquivalent(bound_select, cast->operand, other.operand);
+  }
+  if (const auto* between = std::get_if<BoundBetweenExpression>(&left.payload);
+      between != nullptr) {
+    const auto& other = std::get<BoundBetweenExpression>(right.payload);
+    return between->negated == other.negated && between->low_affinity == other.low_affinity &&
+           between->low_collation == other.low_collation &&
+           between->high_affinity == other.high_affinity &&
+           between->high_collation == other.high_collation &&
+           BoundExpressionsEquivalent(bound_select, between->operand, other.operand) &&
+           BoundExpressionsEquivalent(bound_select, between->low, other.low) &&
+           BoundExpressionsEquivalent(bound_select, between->high, other.high);
   }
   if (const auto* binary = std::get_if<BoundBinaryExpression>(&left.payload); binary != nullptr) {
     const auto& other = std::get<BoundBinaryExpression>(right.payload);

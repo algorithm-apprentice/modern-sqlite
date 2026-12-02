@@ -296,6 +296,17 @@ struct BoundCastExpression {
   CastTarget target = CastTarget::kNumeric;
 };
 
+struct BoundBetweenExpression {
+  BoundExpressionId operand;
+  BoundExpressionId low;
+  BoundExpressionId high;
+  TypeAffinity low_affinity = TypeAffinity::kNone;
+  BoundCollationId low_collation;
+  TypeAffinity high_affinity = TypeAffinity::kNone;
+  BoundCollationId high_collation;
+  bool negated = false;
+};
+
 struct BoundInExpression {
   BoundExpressionId operand;
   std::vector<BoundExpressionId> values{};
@@ -312,7 +323,7 @@ using BoundExpressionPayload =
                  BoundScalarCallExpression, BoundCoalesceExpression, BoundConditionalExpression,
                  BoundLikelihoodExpression, BoundCollateExpression, BoundAggregateCallExpression,
                  BoundSubqueryExpression, BoundInExpression, BoundLiteralTokenExpression,
-                 BoundCastExpression>;
+                 BoundCastExpression, BoundBetweenExpression>;
 
 struct BoundExpression {
   SourceSpan span{};
@@ -403,6 +414,14 @@ enum class ExpressionWalkControl : std::uint8_t { Continue, Prune, Abort };
           }
           return index - 1U < payload.values.size() ? std::optional{payload.values[index - 1U]}
                                                     : std::nullopt;
+        } else if constexpr (std::is_same_v<Payload, BoundBetweenExpression>) {
+          if (index == 0U) {
+            return payload.operand;
+          }
+          if (index == 1U) {
+            return payload.low;
+          }
+          return index == 2U ? std::optional{payload.high} : std::nullopt;
         } else if constexpr (std::is_same_v<Payload, BoundScalarCallExpression> ||
                              std::is_same_v<Payload, BoundCoalesceExpression> ||
                              std::is_same_v<Payload, BoundConditionalExpression>) {
@@ -468,6 +487,7 @@ template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::
                              std::is_same_v<Payload, BoundLikelihoodExpression> ||
                              std::is_same_v<Payload, BoundCollateExpression> ||
                              std::is_same_v<Payload, BoundCastExpression> ||
+                             std::is_same_v<Payload, BoundBetweenExpression> ||
                              std::is_same_v<Payload, BoundBinaryExpression> ||
                              std::is_same_v<Payload, BoundComparisonExpression> ||
                              std::is_same_v<Payload, BoundInExpression>) {
@@ -580,6 +600,7 @@ enum class BoundExpressionKind : std::uint8_t {
   In,
   LiteralToken,
   Cast,
+  Between,
 };
 
 [[nodiscard]] BoundExpressionKind BoundExpressionKindOf(const BoundExpression& expression) noexcept;

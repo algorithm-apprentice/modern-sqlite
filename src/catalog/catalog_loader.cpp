@@ -1078,6 +1078,14 @@ class CatalogLoader final {
       } else if (const auto* cast = std::get_if<CastExpression>(&expression.payload);
                  cast != nullptr) {
         pending.push_back(cast->operand);
+      } else if (const auto* null_test = std::get_if<NullTestExpression>(&expression.payload);
+                 null_test != nullptr) {
+        pending.push_back(null_test->operand);
+      } else if (const auto* between = std::get_if<BetweenExpression>(&expression.payload);
+                 between != nullptr) {
+        pending.push_back(between->operand);
+        pending.push_back(between->low);
+        pending.push_back(between->high);
       } else if (const auto* parenthesized =
                      std::get_if<ParenthesizedExpression>(&expression.payload);
                  parenthesized != nullptr) {

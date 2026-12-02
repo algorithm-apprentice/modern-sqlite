@@ -158,6 +158,21 @@ struct CastExpression {
   SourceSpan type_name;
 };
 
+struct NullTestExpression {
+  ExpressionId operand;
+  SourceSpan operator_span;
+  bool negated = false;
+};
+
+struct BetweenExpression {
+  ExpressionId operand;
+  ExpressionId low;
+  ExpressionId high;
+  SourceSpan operator_span;
+  SourceSpan and_span;
+  bool negated = false;
+};
+
 struct ParenthesizedExpression {
   ExpressionId inner;
 };
@@ -184,7 +199,8 @@ struct InExpression {
 using ExpressionPayload =
     std::variant<LiteralExpression, VariableExpression, IdentifierExpression, WildcardExpression,
                  UnaryExpression, BinaryExpression, FunctionCallExpression, CollateExpression,
-                 CastExpression, ParenthesizedExpression, SubqueryExpression, InExpression>;
+                 CastExpression, NullTestExpression, BetweenExpression, ParenthesizedExpression,
+                 SubqueryExpression, InExpression>;
 
 struct Expression {
   SourceSpan span;
@@ -205,8 +221,12 @@ template <typename ChildPresence>
                  payload.kind == LiteralKind::kCurrentTime ||
                  payload.kind == LiteralKind::kCurrentTimestamp;
         } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
-                             std::is_same_v<Payload, CastExpression>) {
+                             std::is_same_v<Payload, CastExpression> ||
+                             std::is_same_v<Payload, NullTestExpression>) {
           return child_presence(payload.operand);
+        } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
+          return child_presence(payload.operand) || child_presence(payload.low) ||
+                 child_presence(payload.high);
         } else if constexpr (std::is_same_v<Payload, CollateExpression>) {
           // Native COLLATE initializes flags instead of propagating its operand's flags.
           return false;

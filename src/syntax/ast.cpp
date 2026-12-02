@@ -547,6 +547,51 @@ class Validator final {
               }
               return Status{};
             },
+            [this, &expression, index](const NullTestExpression& null_test) {
+              const Status op_status =
+                  ValidateContainedSpan(null_test.operator_span, expression.span);
+              if (!op_status.has_value()) {
+                return op_status;
+              }
+              const Status operand_status =
+                  ReferenceExpression(null_test.operand, expression.span, index);
+              if (!operand_status.has_value()) {
+                return operand_status;
+              }
+              const SourceSpan operand_span = expressions_[null_test.operand.value].span;
+              if (expression.span.begin() != operand_span.begin() ||
+                  operand_span.end() > null_test.operator_span.begin() ||
+                  null_test.operator_span.end() != expression.span.end()) {
+                return Misuse("null test expression spans are not ordered");
+              }
+              return Status{};
+            },
+            [this, &expression, index](const BetweenExpression& between) {
+              for (const SourceSpan span : {between.operator_span, between.and_span}) {
+                if (const Status status = ValidateContainedSpan(span, expression.span);
+                    !status.has_value()) {
+                  return status;
+                }
+              }
+              for (const ExpressionId child : {between.operand, between.low, between.high}) {
+                if (const Status status = ReferenceExpression(child, expression.span, index);
+                    !status.has_value()) {
+                  return status;
+                }
+              }
+              const SourceSpan operand_span = expressions_[between.operand.value].span;
+              const SourceSpan low_span = expressions_[between.low.value].span;
+              const SourceSpan high_span = expressions_[between.high.value].span;
+              if (expression.span.begin() != operand_span.begin() ||
+                  operand_span.end() > between.operator_span.begin() ||
+                  between.operator_span.end() > low_span.begin() ||
+                  low_span.end() > between.and_span.begin() ||
+                  between.and_span.end() > high_span.begin() ||
+                  high_span.end() != expression.span.end()) {
+                return Misuse("BETWEEN expression spans are not ordered");
+              }
+              return Status{};
+            },
             [this, &expression, index](const ParenthesizedExpression& parenthesized) {
               const Status child_status =
                   ReferenceExpression(parenthesized.inner, expression.span, index);

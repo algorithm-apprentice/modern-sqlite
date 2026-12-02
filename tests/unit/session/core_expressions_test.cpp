@@ -178,5 +178,97 @@ TEST(CoreExpressionsTest, NewScalarFunctionsWorkEndToEndInSqlQueries) {
   EXPECT_EQ(11, *rows[0][9].integer_value());
 }
 
+TEST(CoreExpressionsTest, IsNullNotNullAndBetweenMatchSQLiteSemantics) {
+  TempDatabase db{"between-nulltest"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+
+  const auto null_tests = Query(
+      session,
+      "SELECT 1 ISNULL, NULL ISNULL, 1 NOTNULL, NULL NOTNULL, 1 NOT NULL, NULL NOT NULL, "
+      "1 ISNULL ISNULL");
+  ASSERT_EQ(1U, null_tests.size());
+  EXPECT_EQ(0, *null_tests[0][0].integer_value());
+  EXPECT_EQ(1, *null_tests[0][1].integer_value());
+  EXPECT_EQ(1, *null_tests[0][2].integer_value());
+  EXPECT_EQ(0, *null_tests[0][3].integer_value());
+  EXPECT_EQ(1, *null_tests[0][4].integer_value());
+  EXPECT_EQ(0, *null_tests[0][5].integer_value());
+  EXPECT_EQ(0, *null_tests[0][6].integer_value());
+
+  const auto between_basic = Query(
+      session,
+      "SELECT "
+      "5 BETWEEN 1 AND 10, "
+      "5 BETWEEN 5 AND 5, "
+      "5 BETWEEN 6 AND 10, "
+      "5 BETWEEN 10 AND 1, "
+      "5 NOT BETWEEN 1 AND 10, "
+      "5 NOT BETWEEN 6 AND 10, "
+      "1 BETWEEN 0 AND 2 AND 1, "
+      "1 BETWEEN 2 AND 3 = 0");
+  ASSERT_EQ(1U, between_basic.size());
+  EXPECT_EQ(1, *between_basic[0][0].integer_value());
+  EXPECT_EQ(1, *between_basic[0][1].integer_value());
+  EXPECT_EQ(0, *between_basic[0][2].integer_value());
+  EXPECT_EQ(0, *between_basic[0][3].integer_value());
+  EXPECT_EQ(0, *between_basic[0][4].integer_value());
+  EXPECT_EQ(1, *between_basic[0][5].integer_value());
+  EXPECT_EQ(1, *between_basic[0][6].integer_value());
+  EXPECT_EQ(1, *between_basic[0][7].integer_value());
+
+  // 3-valued NULL semantics for BETWEEN and NOT BETWEEN.
+  const auto between_nulls = Query(
+      session,
+      "SELECT "
+      "5 BETWEEN NULL AND 3, "
+      "5 BETWEEN NULL AND 10, "
+      "5 BETWEEN 1 AND NULL, "
+      "5 BETWEEN 10 AND NULL, "
+      "5 NOT BETWEEN NULL AND 3, "
+      "5 NOT BETWEEN NULL AND 10, "
+      "5 NOT BETWEEN 1 AND NULL, "
+      "5 NOT BETWEEN 10 AND NULL, "
+      "NULL BETWEEN 1 AND 10, "
+      "NULL NOT BETWEEN 1 AND 10");
+  ASSERT_EQ(1U, between_nulls.size());
+  EXPECT_EQ(0, *between_nulls[0][0].integer_value());
+  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][1].type());
+  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][2].type());
+  EXPECT_EQ(0, *between_nulls[0][3].integer_value());
+  EXPECT_EQ(1, *between_nulls[0][4].integer_value());
+  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][5].type());
+  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][6].type());
+  EXPECT_EQ(1, *between_nulls[0][7].integer_value());
+  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][8].type());
+  EXPECT_EQ(SqlValueType::kNull, between_nulls[0][9].type());
+
+  // Collation propagation and WHERE filtering on real table rows.
+  const auto collations = Query(
+      session,
+      "SELECT 'b' COLLATE NOCASE BETWEEN 'A' AND 'C', 'b' BETWEEN 'A' COLLATE NOCASE AND 'C'");
+  ASSERT_EQ(1U, collations.size());
+  EXPECT_EQ(1, *collations[0][0].integer_value());
+  EXPECT_EQ(0, *collations[0][1].integer_value());
+
+  Exec(session, "CREATE TABLE nums(id INTEGER PRIMARY KEY, v INTEGER)");
+  Exec(session, "INSERT INTO nums VALUES (1, NULL)");
+  Exec(session, "INSERT INTO nums VALUES (2, 5)");
+  Exec(session, "INSERT INTO nums VALUES (3, 15)");
+  Exec(session, "INSERT INTO nums VALUES (4, 25)");
+
+  const auto filtered = Query(session, "SELECT id FROM nums WHERE v BETWEEN 5 AND 20 ORDER BY id");
+  ASSERT_EQ(2U, filtered.size());
+  EXPECT_EQ(2, *filtered[0][0].integer_value());
+  EXPECT_EQ(3, *filtered[1][0].integer_value());
+
+  const auto nulls_only = Query(session, "SELECT id FROM nums WHERE v ISNULL");
+  ASSERT_EQ(1U, nulls_only.size());
+  EXPECT_EQ(1, *nulls_only[0][0].integer_value());
+
+  const auto non_nulls = Query(session, "SELECT COUNT(*) FROM nums WHERE v NOTNULL");
+  ASSERT_EQ(1U, non_nulls.size());
+  EXPECT_EQ(3, *non_nulls[0][0].integer_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite
