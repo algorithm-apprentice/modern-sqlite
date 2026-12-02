@@ -492,5 +492,126 @@ TEST(CoreExpressionsTest, GroupByHavingOrderByAndDmlWithCaseLikeGlobBetweenCastN
   EXPECT_EQ(46, *after_dml[2][1].integer_value());
 }
 
+TEST(CoreExpressionsTest, InSubqueryMatchesSQLiteEndToEnd) {
+  TempDatabase db{"in-subquery"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+
+  Exec(session, "CREATE TABLE t(a INTEGER, b TEXT)");
+  Exec(session, "INSERT INTO t VALUES (1, '1')");
+  Exec(session, "INSERT INTO t VALUES (2, '2')");
+  Exec(session, "INSERT INTO t VALUES (3, 'abc')");
+
+  Exec(session, "CREATE TABLE empty_t(x INTEGER)");
+
+  // Basic uncorrelated IN / NOT IN with SELECT, VALUES, compound, parenthesized, empty, NULLs.
+  const auto basic = Query(session,
+                           "SELECT "
+                           "1 IN (SELECT '1'), "
+                           "'1' IN (SELECT 1), "
+                           "'1' IN (SELECT a FROM t), "
+                           "1 IN (SELECT b FROM t), "
+                           "'ABC' COLLATE NOCASE IN (SELECT 'abc'), "
+                           "'ABC' IN (SELECT 'abc' COLLATE NOCASE), "
+                           "1 IN (VALUES (1), (2)), "
+                           "3 IN (VALUES (1), (2)), "
+                           "NULL IN (SELECT x FROM empty_t), "
+                           "NULL NOT IN (SELECT x FROM empty_t), "
+                           "1 IN (SELECT 1 UNION ALL SELECT NULL), "
+                           "2 IN (SELECT 1 UNION ALL SELECT NULL), "
+                           "2 NOT IN (SELECT 1 UNION ALL SELECT NULL), "
+                           "2 IN ((SELECT 1 UNION ALL SELECT 2)), "
+                           "(SELECT 1 IN (SELECT a FROM t))");
+  ASSERT_EQ(1U, basic.size());
+  EXPECT_EQ(0, *basic[0][0].integer_value());
+  EXPECT_EQ(0, *basic[0][1].integer_value());
+  EXPECT_EQ(1, *basic[0][2].integer_value());
+  EXPECT_EQ(1, *basic[0][3].integer_value());
+  EXPECT_EQ(1, *basic[0][4].integer_value());
+  EXPECT_EQ(1, *basic[0][5].integer_value());
+  EXPECT_EQ(1, *basic[0][6].integer_value());
+  EXPECT_EQ(0, *basic[0][7].integer_value());
+  EXPECT_EQ(0, *basic[0][8].integer_value());
+  EXPECT_EQ(1, *basic[0][9].integer_value());
+  EXPECT_EQ(1, *basic[0][10].integer_value());
+  EXPECT_EQ(SqlValueType::kNull, basic[0][11].type());
+  EXPECT_EQ(SqlValueType::kNull, basic[0][12].type());
+  EXPECT_EQ(1, *basic[0][13].integer_value());
+  EXPECT_EQ(1, *basic[0][14].integer_value());
+
+  // Uncorrelated IN / NOT IN inside WHERE with ORDER BY / LIMIT / GROUP BY inside subquery.
+  Exec(session, "CREATE TABLE groups(id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER)");
+  Exec(session, "INSERT INTO groups VALUES (1, 10, 100)");
+  Exec(session, "INSERT INTO groups VALUES (2, 10, 200)");
+  Exec(session, "INSERT INTO groups VALUES (3, 20, 300)");
+  Exec(session, "INSERT INTO groups VALUES (4, 30, NULL)");
+
+  const auto where_in = Query(session,
+                              "SELECT id FROM groups "
+                              "WHERE grp IN (SELECT grp FROM groups GROUP BY grp HAVING COUNT(*) "
+                              ">= 1 ORDER BY grp LIMIT 2) "
+                              "ORDER BY id");
+  ASSERT_EQ(3U, where_in.size());
+  EXPECT_EQ(1, *where_in[0][0].integer_value());
+  EXPECT_EQ(2, *where_in[1][0].integer_value());
+  EXPECT_EQ(3, *where_in[2][0].integer_value());
+
+  // Correlated IN and NOT IN subqueries in SELECT and WHERE.
+  Exec(session, "CREATE TABLE allowed(grp INTEGER, val INTEGER)");
+  Exec(session, "INSERT INTO allowed VALUES (10, 100)");
+  Exec(session, "INSERT INTO allowed VALUES (20, 999)");
+  Exec(session, "INSERT INTO allowed VALUES (30, NULL)");
+
+  const auto correlated = Query(session,
+                                "SELECT g.id, "
+                                "g.val IN (SELECT a.val FROM allowed a WHERE a.grp = g.grp), "
+                                "g.val NOT IN (SELECT a.val FROM allowed a WHERE a.grp = g.grp) "
+                                "FROM groups g ORDER BY g.id");
+  ASSERT_EQ(4U, correlated.size());
+  // id=1: 100 IN (100) -> 1, 0
+  EXPECT_EQ(1, *correlated[0][1].integer_value());
+  EXPECT_EQ(0, *correlated[0][2].integer_value());
+  // id=2: 200 IN (100) -> 0, 1
+  EXPECT_EQ(0, *correlated[1][1].integer_value());
+  EXPECT_EQ(1, *correlated[1][2].integer_value());
+  // id=3: 300 IN (999) -> 0, 1
+  EXPECT_EQ(0, *correlated[2][1].integer_value());
+  EXPECT_EQ(1, *correlated[2][2].integer_value());
+  // id=4: NULL IN (NULL) -> NULL, NULL
+  EXPECT_EQ(SqlValueType::kNull, correlated[3][1].type());
+  EXPECT_EQ(SqlValueType::kNull, correlated[3][2].type());
+
+  const auto corr_where = Query(session,
+                                "SELECT g.id FROM groups g "
+                                "WHERE g.val IN (SELECT a.val FROM allowed a WHERE a.grp = g.grp)");
+  ASSERT_EQ(1U, corr_where.size());
+  EXPECT_EQ(1, *corr_where[0][0].integer_value());
+
+  // Nested IN inside IN.
+  const auto nested =
+      Query(session,
+            "SELECT id FROM groups "
+            "WHERE grp IN (SELECT grp FROM allowed WHERE val IN (SELECT 100 UNION ALL SELECT 999)) "
+            "ORDER BY id");
+  ASSERT_EQ(3U, nested.size());
+  EXPECT_EQ(1, *nested[0][0].integer_value());
+  EXPECT_EQ(2, *nested[1][0].integer_value());
+  EXPECT_EQ(3, *nested[2][0].integer_value());
+
+  // Multi-column IN subquery fails cleanly.
+  const auto bad_width = session.Prepare(Utf8View{"SELECT 1 IN (SELECT 1, 2)"});
+  ASSERT_FALSE(bad_width.has_value());
+  EXPECT_NE(std::string_view::npos,
+            bad_width.error().message().find("sub-select returns 2 columns - expected 1"));
+
+  // Self-referencing UPDATE and DELETE using IN (SELECT ...).
+  Exec(session, "UPDATE groups SET val = 777 WHERE id IN (SELECT id FROM groups WHERE grp = 10)");
+  Exec(session, "DELETE FROM groups WHERE id IN (SELECT id FROM groups WHERE grp = 30)");
+  const auto after_mut = Query(session, "SELECT id, val FROM groups ORDER BY id");
+  ASSERT_EQ(3U, after_mut.size());
+  EXPECT_EQ(777, *after_mut[0][1].integer_value());
+  EXPECT_EQ(777, *after_mut[1][1].integer_value());
+  EXPECT_EQ(300, *after_mut[2][1].integer_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

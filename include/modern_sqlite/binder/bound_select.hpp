@@ -323,6 +323,7 @@ struct BoundCaseExpression {
 struct BoundInExpression {
   BoundExpressionId operand;
   std::vector<BoundExpressionId> values{};
+  std::optional<BoundQueryId> query{};
   TypeAffinity affinity = TypeAffinity::kNone;
   BoundCollationId collation;
   bool rhs_is_constant = false;
@@ -509,6 +510,22 @@ template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::
             }
           }
           return ExpressionWalkControl::Prune;
+        } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
+          if (payload.query.has_value()) {
+            const auto inputs = captures(*payload.query);
+            if (!inputs.has_value()) {
+              return ExpressionWalkControl::Abort;
+            }
+            for (const BoundQueryCapture& capture : *inputs) {
+              const auto* source = std::get_if<BoundSourceCapture>(&capture);
+              if ((dependency == BoundSourceDependency::kBinding || source == nullptr ||
+                   source->value.has_value()) &&
+                  !visitor(capture)) {
+                return ExpressionWalkControl::Abort;
+              }
+            }
+          }
+          return ExpressionWalkControl::Continue;
         } else if constexpr (std::is_same_v<Payload, BoundUnaryExpression> ||
                              std::is_same_v<Payload, BoundTruthTestExpression> ||
                              std::is_same_v<Payload, BoundLikelihoodExpression> ||
@@ -517,8 +534,7 @@ template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::
                              std::is_same_v<Payload, BoundBetweenExpression> ||
                              std::is_same_v<Payload, BoundCaseExpression> ||
                              std::is_same_v<Payload, BoundBinaryExpression> ||
-                             std::is_same_v<Payload, BoundComparisonExpression> ||
-                             std::is_same_v<Payload, BoundInExpression>) {
+                             std::is_same_v<Payload, BoundComparisonExpression>) {
           return ExpressionWalkControl::Continue;
         } else if constexpr (std::is_same_v<Payload, BoundScalarCallExpression> ||
                              std::is_same_v<Payload, BoundCoalesceExpression> ||
@@ -742,6 +758,7 @@ enum class BoundQueryDestination : std::uint8_t {
   kClient,
   kScalar,
   kExists,
+  kMembership,
 };
 
 struct BoundQuery {

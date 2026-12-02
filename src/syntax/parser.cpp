@@ -1201,11 +1201,45 @@ class Parser final {
       return std::unexpected(Unsupported(first));
     }
     const Token left = Consume();
-    if (Peek().kind == TokenKind::kSelect || Peek().kind == TokenKind::kValues) {
-      return std::unexpected(Unsupported(Peek()));
-    }
     std::vector<ExpressionId> values;
     std::size_t depth = Depth(operand);
+    if (Peek().kind == TokenKind::kSelect || Peek().kind == TokenKind::kValues) {
+      const Token query_start = Peek();
+      query_recursion_depth_ += recursion_depth;
+      auto query = ParseSelectQuery();
+      query_recursion_depth_ -= recursion_depth;
+      if (!query.has_value()) {
+        return std::unexpected(query.error());
+      }
+      auto right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kRightParenthesis);
+      if (!right.has_value()) {
+        return std::unexpected(right.error());
+      }
+      const SourceSpan query_span = query->span;
+      const std::size_t query_depth =
+          SelectExpressionHeight(*query, [this](ExpressionId id) { return Depth(id); }) + 1U;
+      const SelectQueryId id{select_queries_.size()};
+      select_queries_.push_back(std::move(*query));
+      auto subquery_expr = AppendExpression(
+          query_span, SubqueryExpression{.query = id, .kind = SubqueryKind::kMembership},
+          query_depth, query_start);
+      if (!subquery_expr.has_value()) {
+        return std::unexpected(subquery_expr.error());
+      }
+      values.push_back(*subquery_expr);
+      depth = std::max(depth, Depth(*subquery_expr)) + (negated ? 2U : 1U);
+      const bool has_function = ExpressionHasLocalFunction(expressions_, operand);
+      return AppendExpression(MakeSpan(expressions_[operand.value].span.begin(), right->span.end()),
+                              InExpression{
+                                  .operand = operand,
+                                  .values = std::move(values),
+                                  .operator_span = MakeSpan(first.span.begin(), last.span.end()),
+                                  .list_span = MakeSpan(left.span.begin(), right->span.end()),
+                                  .negated = negated,
+                                  .has_local_function = has_function,
+                              },
+                              depth, first);
+    }
     if (Peek().kind != TokenKind::kRightParenthesis) {
       while (true) {
         auto value = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
@@ -1230,9 +1264,9 @@ class Parser final {
                  std::get_if<ParenthesizedExpression>(&expressions_[rhs.value].payload)) {
         rhs = parenthesized->inner;
       }
-      const auto* subquery = std::get_if<SubqueryExpression>(&expressions_[rhs.value].payload);
-      if (subquery != nullptr && subquery->kind == SubqueryKind::kScalar) {
-        return std::unexpected(Unsupported(first));
+      if (auto* subquery = std::get_if<SubqueryExpression>(&expressions_[rhs.value].payload);
+          subquery != nullptr && subquery->kind == SubqueryKind::kScalar) {
+        subquery->kind = SubqueryKind::kMembership;
       }
     }
     const bool has_function = ExpressionHasLocalFunction(expressions_, operand) ||

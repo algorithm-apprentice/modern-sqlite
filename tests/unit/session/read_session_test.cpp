@@ -1983,8 +1983,6 @@ TEST(ReadSession, PreservesNativeInPrepareAndLateErrorBoundaries) {
   for (const std::string_view sql : {
            "SELECT missing_function() IN ()",
            "SELECT 1 IN (1 COLLATE missing)",
-           "SELECT 2 IN ((SELECT x FROM t))",
-           "SELECT 2 IN (SELECT x FROM t)",
            "SELECT 1 IN empty",
            "SELECT (1,2) IN ((1,2))",
        }) {

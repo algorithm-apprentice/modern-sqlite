@@ -124,9 +124,6 @@ TEST(Parser, RejectsMalformedAndExplicitlyDeferredInProductionsWithoutAcceptingA
            "SELECT 1 IN (1",
            "SELECT * IN ()",
            "SELECT 1 NOT IN () 2",
-           "SELECT 1 IN (SELECT 1)",
-           "SELECT 1 IN (VALUES(1))",
-           "SELECT 1 IN ((SELECT 1))",
            "SELECT 1 IN t",
            "SELECT 1 IN f(1)",
            "SELECT (1,2) IN ((1,2),(3,4))",
@@ -1715,7 +1712,6 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
           .first_unsupported = TokenKind::kReferences,
       },
       Case{.sql = "CREATE TABLE t(a AS (1))", .first_unsupported = TokenKind::kAs},
-      Case{.sql = "SELECT 1 IN (SELECT 1)", .first_unsupported = TokenKind::kSelect},
       Case{
           .sql = "CREATE TABLE t(a DEFERRABLE)",
           .first_unsupported = TokenKind::kDeferrable,

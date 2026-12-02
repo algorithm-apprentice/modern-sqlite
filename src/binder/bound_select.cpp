@@ -1664,7 +1664,8 @@ class NativeExpressionComparison final {
       const auto& other = std::get<BoundInExpression>(right.payload);
       if (membership->negated != other.negated || membership->affinity != other.affinity ||
           membership->collation != other.collation ||
-          membership->rhs_is_constant != other.rhs_is_constant) {
+          membership->rhs_is_constant != other.rhs_is_constant ||
+          membership->query != other.query) {
         return false;
       }
       const std::size_t index = frame.next_child++;
@@ -3345,6 +3346,14 @@ class StatementBinder final {
                                              "aggregate query has an invalid lexical parent"));
         }
         query.parent = owner;
+      } else if (const auto* membership = std::get_if<BoundInExpression>(&expression.payload);
+                 membership != nullptr && membership->query.has_value()) {
+        BoundQuery& query = Query(*membership->query);
+        if (query.parent != previous && query.parent != owner) {
+          return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, expression.span,
+                                             "aggregate query has an invalid lexical parent"));
+        }
+        query.parent = owner;
       }
       if (const auto child = BoundOrdinaryChild(current.expression, current.next_child);
           child.has_value()) {
@@ -4145,7 +4154,8 @@ class StatementBinder final {
         return limit;
       }
     }
-    if (ActiveQuery().destination != BoundQueryDestination::kClient) {
+    if (ActiveQuery().destination == BoundQueryDestination::kScalar ||
+        ActiveQuery().destination == BoundQueryDestination::kExists) {
       if (auto demand = BindSingleRowDemand(select.span); !demand.has_value()) {
         return demand;
       }
@@ -4496,11 +4506,14 @@ class StatementBinder final {
             BinderError(BindErrorCode::kInternalInvariant, span, "bound query identity overflow"));
       }
       const BoundQueryId id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
+      const BoundQueryDestination destination =
+          syntax.kind == SubqueryKind::kScalar       ? BoundQueryDestination::kScalar
+          : syntax.kind == SubqueryKind::kMembership ? BoundQueryDestination::kMembership
+                                                     : BoundQueryDestination::kExists;
       impl_->nested_queries.push_back(BoundQuery{
           .id = id,
           .parent = active_query_,
-          .destination = syntax.kind == SubqueryKind::kScalar ? BoundQueryDestination::kScalar
-                                                              : BoundQueryDestination::kExists,
+          .destination = destination,
       });
       BindExpected<void> bound;
       {
@@ -4535,8 +4548,9 @@ class StatementBinder final {
     }
     const BoundQueryId query_id = query_bindings_[binding_index].value_or(BoundQueryId{0});
     const BoundQuery& query = Query(query_id);
-    if (query.destination == BoundQueryDestination::kScalar && query.output_columns.size() != 1U &&
-        scope.requires_scalar_width && !binding_only) {
+    if ((query.destination == BoundQueryDestination::kScalar ||
+         query.destination == BoundQueryDestination::kMembership) &&
+        query.output_columns.size() != 1U && scope.requires_scalar_width && !binding_only) {
       return std::unexpected(ValueBinderError(BindErrorCode::kColumnCountMismatch, span,
                                               "sub-select returns " +
                                                   std::to_string(query.output_columns.size()) +
@@ -4571,15 +4585,27 @@ class StatementBinder final {
         std::ranges::any_of(query.captures, [](const BoundQueryCapture& capture) {
           return std::holds_alternative<BoundAggregateContextCapture>(capture);
         });
-    auto expression = AppendExpression(
-        span, BoundSubqueryExpression{.query = query_id},
-        ExpressionProperties{.affinity = query.destination == BoundQueryDestination::kScalar
-                                             ? Properties(ScalarResultExpression(query_id)).affinity
-                                             : TypeAffinity::kNone,
-                             .collation = std::nullopt,
-                             .contains_aggregate = contains_owner_aggregate,
-                             .references_aggregate = references_aggregate},
-        ExpressionFlagSource::Syntax);
+    TypeAffinity result_affinity = TypeAffinity::kNone;
+    std::optional<BoundCollationId> result_collation;
+    bool result_explicit_collation = false;
+    if (query.destination == BoundQueryDestination::kScalar && !query.output_columns.empty()) {
+      result_affinity = Properties(ScalarResultExpression(query_id)).affinity;
+    } else if (query.destination == BoundQueryDestination::kMembership &&
+               !query.output_columns.empty()) {
+      const BoundResultColumn& column = query.output_columns.front();
+      const ExpressionProperties column_properties = Properties(column.expression);
+      result_affinity = column.affinity;
+      result_collation = column_properties.collation;
+      result_explicit_collation = column_properties.explicit_collation;
+    }
+    auto expression =
+        AppendExpression(span, BoundSubqueryExpression{.query = query_id},
+                         ExpressionProperties{.affinity = result_affinity,
+                                              .collation = result_collation,
+                                              .explicit_collation = result_explicit_collation,
+                                              .contains_aggregate = contains_owner_aggregate,
+                                              .references_aggregate = references_aggregate},
+                         ExpressionFlagSource::Syntax);
     if (!expression.has_value()) {
       return std::unexpected(std::move(expression.error()));
     }
@@ -6624,7 +6650,8 @@ class StatementBinder final {
     if (const auto* subquery = std::get_if<SubqueryExpression>(&expression.payload);
         subquery != nullptr) {
       return subquery->query.value < tree_.select_queries().size() &&
-             (subquery->kind == SubqueryKind::kScalar || subquery->kind == SubqueryKind::kExists);
+             (subquery->kind == SubqueryKind::kScalar || subquery->kind == SubqueryKind::kExists ||
+              subquery->kind == SubqueryKind::kMembership);
     }
     if (const auto* membership = std::get_if<InExpression>(&expression.payload);
         membership != nullptr) {
@@ -9317,10 +9344,6 @@ class StatementBinder final {
     if (frame.membership == InSyntaxForm::EmptyDiscarded) {
       return CompleteBinding(AppendBooleanConstant(membership.negated, span, active_on_origin_));
     }
-    if (HasQueryMembershipRhs(membership)) {
-      return CompleteBinding(RejectExpression(BindErrorCode::kUnsupportedFeature, span,
-                                              "IN query right-hand sides are not supported"));
-    }
     frame.phase = BindingPhase::MembershipOperand;
     BindScope operand_scope = frame.scope;
     if (frame.membership == InSyntaxForm::EmptyPreserved) {
@@ -10744,18 +10767,34 @@ class StatementBinder final {
         properties, ExpressionFlagSource::ExplicitProperties);
   }
 
-  [[nodiscard]] bool HasQueryMembershipRhs(const InExpression& membership) const noexcept {
-    if (membership.values.size() != 1U) {
-      return false;
-    }
-    const auto& rhs = ParenthesesTransparentExpression(membership.values.front());
-    const auto* query = std::get_if<SubqueryExpression>(&rhs.payload);
-    return query != nullptr && query->kind == SubqueryKind::kScalar;
-  }
-
   [[nodiscard]] BindExpected<BoundExpressionId> FinishInBinding(
       const InExpression& membership, SourceSpan span, InSyntaxForm form, BoundExpressionId operand,
       std::vector<BoundExpressionId> values) {
+    if (values.size() == 1U) {
+      if (const auto* subquery = std::get_if<BoundSubqueryExpression>(
+              &impl_->expressions[values.front().value()].payload);
+          subquery != nullptr &&
+          Query(subquery->query).destination == BoundQueryDestination::kMembership) {
+        auto collation = SelectComparisonCollation(std::array{operand, values.front()}, span);
+        if (!collation.has_value()) {
+          return std::unexpected(std::move(collation.error()));
+        }
+        auto properties = PropagatedExplicitProperties(std::array{operand, values.front()});
+        return AppendExpression(
+            span,
+            BoundInExpression{
+                .operand = operand,
+                .values = {},
+                .query = subquery->query,
+                .affinity = SelectComparisonAffinity(Properties(operand).affinity,
+                                                     Properties(values.front()).affinity),
+                .collation = *collation,
+                .rhs_is_constant = false,
+                .negated = membership.negated,
+            },
+            properties, ExpressionFlagSource::Syntax);
+      }
+    }
     if (form == InSyntaxForm::EmptyPreserved) {
       auto value = AppendBooleanConstant(membership.negated, span, active_on_origin_);
       if (!value.has_value()) {
@@ -11991,8 +12030,12 @@ bool BoundExpressionContainsQuery(std::span<const BoundExpression> expressions,
   compiler_detail::ContinuationStack<Frame> pending;
   Frame current{.expression = id};
   while (true) {
-    if (std::holds_alternative<BoundSubqueryExpression>(
-            expressions[current.expression.value()].payload)) {
+    const auto& payload = expressions[current.expression.value()].payload;
+    if (std::holds_alternative<BoundSubqueryExpression>(payload)) {
+      return true;
+    }
+    if (const auto* membership = std::get_if<BoundInExpression>(&payload);
+        membership != nullptr && membership->query.has_value()) {
       return true;
     }
     const auto child = child_at(current.expression, current.next_child);

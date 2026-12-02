@@ -32,7 +32,7 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
   - [x] `LIKE` / `NOT LIKE` / `GLOB` / `NOT GLOB`
   - [x] Core scalar functions: `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `SUBSTR`/`SUBSTRING`, `TRIM`/`LTRIM`/`RTRIM`, `UPPER`/`LOWER`, `REPLACE`, `INSTR`, `ROUND`, `HEX`, `QUOTE`, `ZEROBLOB`, `UNICODE`, `CHAR`, `OCTET_LENGTH`, `LIKE`, `GLOB`, `TYPEOF`, `LIKELY`/`UNLIKELY` (`PRINTF`/`FORMAT` optional follow-up)
 - [ ] **2.2 Subqueries, CTEs & Views** (`implement-subqueries-cte-views`)
-  - [ ] `IN (SELECT ...)` / `NOT IN (SELECT ...)`
+  - [x] `IN (SELECT ...)` / `NOT IN (SELECT ...)` (uncorrelated cached & correlated, `VALUES`, compounds, DML)
   - [ ] `FROM (SELECT ...)` derived tables (materialized/coroutine)
   - [ ] `WITH` non-recursive & `WITH RECURSIVE` CTEs
   - [ ] `CREATE VIEW` / `DROP VIEW` with lazy expansion and cycle detection

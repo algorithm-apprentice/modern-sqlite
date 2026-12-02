@@ -696,7 +696,8 @@ class Validator final {
             },
             [this, &expression, index](const SubqueryExpression& subquery) {
               if ((subquery.kind != SubqueryKind::kScalar &&
-                   subquery.kind != SubqueryKind::kExists) ||
+                   subquery.kind != SubqueryKind::kExists &&
+                   subquery.kind != SubqueryKind::kMembership) ||
                   subquery.query.value >= select_queries_.size()) {
                 return Misuse("subquery reference or kind is invalid");
               }
@@ -705,8 +706,9 @@ class Validator final {
               }
               const SelectStatement& query = select_queries_[subquery.query.value];
               if (!Contains(expression.span, query.span) ||
-                  expression.span.begin() >= query.span.begin() ||
-                  expression.span.end() <= query.span.end()) {
+                  (subquery.kind != SubqueryKind::kMembership &&
+                   (expression.span.begin() >= query.span.begin() ||
+                    expression.span.end() <= query.span.end()))) {
                 return Misuse("subquery expression must strictly contain its query");
               }
               query_reference_counts_[subquery.query.value] = 1U;

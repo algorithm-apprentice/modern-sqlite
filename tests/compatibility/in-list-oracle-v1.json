@@ -5272,7 +5272,7 @@
     }
   ],
   "corpus_path": "tests/compatibility/in-list-corpus-v1.json",
-  "corpus_sha256": "b19939c8a816eb41431e54502e3ec0f6d0740a5fbac3c4fb40acdcb36fe7265d",
+  "corpus_sha256": "11a113efdaafc7bc99188d3c37b2a2b643563eb7a36e8cec583b6446bf0d295c",
   "databases": [
     {
       "id": "membership",

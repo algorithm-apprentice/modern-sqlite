@@ -690,7 +690,7 @@ class NativeNonNullRowProof final {
           id = alias->target;
           continue;
         } else if (const auto* in = std::get_if<BoundInExpression>(&payload); in != nullptr) {
-          if (in->values.empty()) {
+          if (in->query.has_value() || in->values.empty()) {
             result = false;
           } else {
             id = in->operand;
@@ -926,7 +926,8 @@ template <typename Bound>
         } else if constexpr (std::is_same_v<Payload, BoundAliasReferenceExpression>) {
           return ExpressionIsDeterministic(bound_select, payload.target);
         } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
-          return ExpressionIsDeterministic(bound_select, payload.operand) &&
+          return !payload.query.has_value() &&
+                 ExpressionIsDeterministic(bound_select, payload.operand) &&
                  std::ranges::all_of(payload.values, [&](BoundExpressionId value) {
                    return ExpressionIsDeterministic(bound_select, value);
                  });
@@ -3991,6 +3992,7 @@ struct AggregateCorePlan {
     return membership->negated == other.negated && membership->affinity == other.affinity &&
            membership->collation == other.collation &&
            membership->rhs_is_constant == other.rhs_is_constant &&
+           membership->query == other.query &&
            BoundExpressionsEquivalent(bound_select, membership->operand, other.operand) &&
            BoundArgumentListsEquivalent(bound_select, membership->values, other.values);
   }
@@ -6974,9 +6976,10 @@ std::string ExplainPhysicalPlan(const PhysicalPlan& plan) {
   const BoundSelect& bound = plan.logical_plan().bound_select();
   for (std::size_t index = 1; index < bound.query_count(); ++index) {
     const BoundQueryId id{static_cast<std::uint32_t>(index)};
-    explain.append(bound.query(id).destination == BoundQueryDestination::kExists
-                       ? "\nEXISTS SUBQUERY "
-                       : "\nSCALAR SUBQUERY ");
+    const BoundQueryDestination dest = bound.query(id).destination;
+    explain.append(dest == BoundQueryDestination::kExists       ? "\nEXISTS SUBQUERY "
+                   : dest == BoundQueryDestination::kMembership ? "\nIN SUBQUERY "
+                                                                : "\nSCALAR SUBQUERY ");
     explain.append(std::to_string(index)).push_back('\n');
     explain.append(ExplainPhysicalQuery(PhysicalQueryView{plan, id}));
   }

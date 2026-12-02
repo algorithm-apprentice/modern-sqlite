@@ -191,6 +191,7 @@ struct ParenthesizedExpression {
 enum class SubqueryKind : std::uint8_t {
   kScalar,
   kExists,
+  kMembership,
 };
 
 struct SubqueryExpression {
