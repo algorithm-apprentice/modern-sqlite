@@ -1045,15 +1045,17 @@ template <typename Bound>
         .rowid_eligible = true,
     };
   }
-  if (source.kind == BoundSourceKind::kSubquery) {
+  if (source.kind == BoundSourceKind::kSubquery ||
+      source.kind == BoundSourceKind::kRecursiveWorkingTable) {
     return SourceInfo{
         .single_row = false,
         .id = source.id,
-        .source_kind = BoundSourceKind::kSubquery,
+        .source_kind = source.kind,
         .table = std::nullopt,
         .subquery = source.subquery,
         .root_page = RootPageId{},
-        .estimated_rows = kDefaultEstimatedRows,
+        .estimated_rows =
+            source.kind == BoundSourceKind::kRecursiveWorkingTable ? 1U : kDefaultEstimatedRows,
         .estimated_row_size = 1,
         .rowid_eligible = false,
     };
@@ -2169,7 +2171,8 @@ template <typename OrderEvaluator, typename SortCost>
     const auto& bound_column = bound.source_columns()[identity->column->value()];
     column =
         (declaration.kind == BoundSourceKind::kSchemaTable ||
-         declaration.kind == BoundSourceKind::kSubquery)
+         declaration.kind == BoundSourceKind::kSubquery ||
+         declaration.kind == BoundSourceKind::kRecursiveWorkingTable)
             ? std::optional{ColumnId{identity->column->value() - declaration.source_column_begin}}
             : bound_column.catalog_column;
     if (!column.has_value()) {
@@ -4591,6 +4594,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     case PhysicalNodeKind::kAggregate:
     case PhysicalNodeKind::kHaving:
     case PhysicalNodeKind::kNestedLoopJoin:
+    case PhysicalNodeKind::kRecursive:
       break;
   }
   return PhysicalAccessKind::kEmpty;
@@ -5468,6 +5472,9 @@ struct NativeCompoundPlan {
   if (source_kind == BoundSourceKind::kSubquery) {
     return "SUBQUERY";
   }
+  if (source_kind == BoundSourceKind::kRecursiveWorkingTable) {
+    return "RECURSIVE";
+  }
   return plan.logical_plan().bound_select().catalog()->table(table.value_or(TableId{})).name;
 }
 
@@ -5667,6 +5674,42 @@ class PhysicalPlanBuilder final {
   [[nodiscard]] static std::expected<void, OptimizerError> BuildQuery(
       const LogicalQueryView& logical_plan, PhysicalQueryPlan* impl, OptimizerOptions options,
       LogEst outer_loops, std::span<std::optional<LogEst>> invocations) {
+    if (const auto& recursive = logical_plan.bound_select().query().recursive;
+        recursive != nullptr) {
+      if (!invocations.empty()) {
+        if (recursive->base_query.value() < invocations.size() &&
+            !invocations[recursive->base_query.value()].has_value()) {
+          invocations[recursive->base_query.value()] = outer_loops;
+        }
+        if (recursive->step_query.value() < invocations.size() &&
+            !invocations[recursive->step_query.value()].has_value()) {
+          invocations[recursive->step_query.value()] = outer_loops;
+        }
+      }
+      if (recursive->limit.has_value() &&
+          (!RecordExpressionLoops(logical_plan.bound_select(), recursive->limit->limit, outer_loops,
+                                  invocations) ||
+           (recursive->limit->offset.has_value() &&
+            !RecordExpressionLoops(logical_plan.bound_select(), *recursive->limit->offset,
+                                   outer_loops, invocations)))) {
+        return std::unexpected(
+            InvariantFailure("recursive query limit has invalid nested dependencies"));
+      }
+      impl->nodes.reserve(2U);
+      impl->nodes.push_back(PhysicalNode{
+          .payload =
+              PhysicalRecursiveNode{
+                  .base_query = recursive->base_query,
+                  .step_query = recursive->step_query,
+              },
+      });
+      impl->nodes.push_back(PhysicalNode{
+          .payload =
+              PhysicalOutputNode{.input = PhysicalNodeId{0}, .logical_output = logical_plan.root()},
+      });
+      impl->root = PhysicalNodeId{1};
+      return {};
+    }
     if (const auto* limit = logical_plan.bound_select().limit();
         limit != nullptr && (!RecordExpressionLoops(logical_plan.bound_select(), limit->limit,
                                                     outer_loops, invocations) ||
@@ -6559,6 +6602,8 @@ std::string_view PhysicalNodeKindName(PhysicalNodeKind kind) noexcept {
       return "nested_loop_join";
     case PhysicalNodeKind::kAutomaticIndex:
       return "automatic_index";
+    case PhysicalNodeKind::kRecursive:
+      return "recursive";
   }
   return "unknown";
 }
@@ -6704,6 +6749,11 @@ namespace {
   const std::span<const PhysicalNode> nodes = plan.nodes();
   if (nodes.empty()) {
     std::terminate();
+  }
+  if (const auto* recursive = std::get_if<PhysicalRecursiveNode>(&nodes.front().payload);
+      recursive != nullptr) {
+    return "RECURSIVE BASE " + std::to_string(recursive->base_query.value()) + " STEP " +
+           std::to_string(recursive->step_query.value());
   }
   if (IsAdvancedLogicalPlan(plan.logical_plan())) {
     std::string explain;

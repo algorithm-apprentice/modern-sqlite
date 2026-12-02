@@ -382,12 +382,34 @@ struct CompoundTerm {
   QueryCore core;
 };
 
+enum class CteMaterialization : std::uint8_t {
+  kDefault,
+  kMaterialized,
+  kNotMaterialized,
+};
+
+struct CommonTableExpression {
+  SourceSpan span;
+  SourceSpan name;
+  std::vector<SourceSpan> columns{};
+  CteMaterialization materialization = CteMaterialization::kDefault;
+  SelectQueryId query{};
+  SourceSpan query_span{};
+};
+
+struct WithClause {
+  SourceSpan span;
+  bool recursive = false;
+  std::vector<CommonTableExpression> expressions{};
+};
+
 struct SelectStatement {
   SourceSpan span;
   QueryCore first;
   std::vector<CompoundTerm> compounds{};
   std::vector<OrderingTerm> order_by{};
   std::optional<LimitClause> limit{};
+  std::optional<WithClause> with_clause{};
 };
 
 template <typename ExpressionHeight>
@@ -558,6 +580,7 @@ struct InsertStatement {
   QualifiedName table;
   std::vector<SourceSpan> columns;
   InsertSource source;
+  std::optional<WithClause> with_clause{};
 };
 
 struct UpdateAssignment {
@@ -571,12 +594,14 @@ struct UpdateStatement {
   QualifiedName table;
   std::vector<UpdateAssignment> assignments;
   std::optional<ExpressionId> where{};
+  std::optional<WithClause> with_clause{};
 };
 
 struct DeleteStatement {
   SourceSpan span;
   QualifiedName table;
   std::optional<ExpressionId> where{};
+  std::optional<WithClause> with_clause{};
 };
 
 enum class BeginTransactionMode : std::uint8_t {

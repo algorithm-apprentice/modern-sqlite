@@ -201,10 +201,12 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         aggregate_function_symbols_(state.aggregate_function_symbols),
         symbol_names_(state.symbol_names),
         binary_symbol_(state.binary_symbol) {
-    if (const auto* core = std::get_if<BoundSelectCore>(&bound_select_->query_cores().front());
-        core != nullptr) {
-      active_source_column_begin_ = core->source_column_begin;
-      active_source_column_count_ = core->source_column_count;
+    if (!bound_select_->query_cores().empty()) {
+      if (const auto* core = std::get_if<BoundSelectCore>(&bound_select_->query_cores().front());
+          core != nullptr) {
+        active_source_column_begin_ = core->source_column_begin;
+        active_source_column_count_ = core->source_column_count;
+      }
     }
   }
 
@@ -283,6 +285,64 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     if (bound_select_->catalog() == nullptr) {
       return std::unexpected(InternalFailure("bound SELECT does not retain a catalog"));
     }
+    if (const auto& recursive = bound_select_->query().recursive; recursive != nullptr) {
+      if (auto initialized = BeginExpressionRegisterLayout(); !initialized.has_value()) {
+        return initialized;
+      }
+      const std::size_t col_count = bound_select_->query().output_columns.size();
+      const std::size_t order_count = recursive->order_by.size();
+      if (col_count == 0U || order_count + col_count >= kMaximumRecordFieldCount) {
+        return std::unexpected(InternalFailure("recursive CTE column layout is invalid"));
+      }
+      auto row_base = AllocateRegisters(col_count);
+      if (!row_base.has_value()) {
+        return std::unexpected(std::move(row_base.error()));
+      }
+      RecursiveRegisters regs{.row_base = *row_base};
+      if (order_count > 0U) {
+        auto enqueue_base = AllocateRegisters(order_count + col_count);
+        if (!enqueue_base.has_value()) {
+          return std::unexpected(std::move(enqueue_base.error()));
+        }
+        regs.enqueue_base = *enqueue_base;
+      }
+      if (recursive->limit.has_value()) {
+        auto limit_reg = AllocateRegisters(1);
+        auto zero_reg = AllocateRegisters(1);
+        auto one_reg = AllocateRegisters(1);
+        auto cmp_reg = AllocateRegisters(1);
+        auto neg_limit_reg = AllocateRegisters(1);
+        if (!limit_reg.has_value()) {
+          return std::unexpected(std::move(limit_reg.error()));
+        }
+        if (!zero_reg.has_value()) {
+          return std::unexpected(std::move(zero_reg.error()));
+        }
+        if (!one_reg.has_value()) {
+          return std::unexpected(std::move(one_reg.error()));
+        }
+        if (!cmp_reg.has_value()) {
+          return std::unexpected(std::move(cmp_reg.error()));
+        }
+        if (!neg_limit_reg.has_value()) {
+          return std::unexpected(std::move(neg_limit_reg.error()));
+        }
+        regs.limit_reg = *limit_reg;
+        regs.zero_reg = *zero_reg;
+        regs.one_reg = *one_reg;
+        regs.cmp_reg = *cmp_reg;
+        regs.neg_limit_reg = *neg_limit_reg;
+        if (recursive->limit->offset.has_value()) {
+          auto offset_reg = AllocateRegisters(1);
+          if (!offset_reg.has_value()) {
+            return std::unexpected(std::move(offset_reg.error()));
+          }
+          regs.offset_reg = *offset_reg;
+        }
+      }
+      recursive_registers_.emplace(regs);
+      return FinishRegisterLayout();
+    }
     std::optional<PhysicalNodeId> compound_root;
     bool native = false;
     for (std::size_t index = 0; index < read_plan_->nodes().size(); ++index) {
@@ -349,9 +409,14 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   }
 
   [[nodiscard]] bool RequiresReadSnapshot() const noexcept {
-    const bool has_persistent_source = std::ranges::any_of(
-        bound_select_->table_sources(),
-        [](const BoundTableSource& source) { return source.kind != BoundSourceKind::kSubquery; });
+    if (bound_select_->query().recursive != nullptr) {
+      return false;
+    }
+    const bool has_persistent_source =
+        std::ranges::any_of(bound_select_->table_sources(), [](const BoundTableSource& source) {
+          return source.kind != BoundSourceKind::kSubquery &&
+                 source.kind != BoundSourceKind::kRecursiveWorkingTable;
+        });
     return streaming_requires_snapshot_ || (!streaming_query_ && has_persistent_source);
   }
 
@@ -825,11 +890,473 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     BoundQueryId query{0};
   };
 
+  struct RecursiveQueueTarget {
+    RelationId queue_relation{0};
+    std::optional<RelationId> seen_relation{};
+    std::span<const BoundRecursiveOrderTerm> order_by{};
+    std::optional<RegisterId> enqueue_base{};
+  };
+
+  struct RecursiveRegisters {
+    RegisterId row_base{0};
+    std::optional<RegisterId> enqueue_base{};
+    std::optional<RegisterId> limit_reg{};
+    std::optional<RegisterId> offset_reg{};
+    std::optional<RegisterId> zero_reg{};
+    std::optional<RegisterId> one_reg{};
+    std::optional<RegisterId> cmp_reg{};
+    std::optional<RegisterId> neg_limit_reg{};
+  };
+
+  struct RecursiveRelations {
+    RelationId queue_relation{0};
+    RelationId cur_relation{0};
+    std::optional<RelationId> seen_relation{};
+  };
+
+  [[nodiscard]] LoweringResult<void> EmitQueueQuery(PlanLowerer& parent,
+                                                    RecursiveQueueTarget queue_target,
+                                                    std::optional<RelationId> working_relation) {
+    if (bound_select_ == nullptr ||
+        bound_select_->query().destination != BoundQueryDestination::kMaterialized) {
+      return std::unexpected(InternalFailure("recursive child query has an invalid destination"));
+    }
+    if (!bound_select_->query().captures.empty()) {
+      if (parent.bound_select_ == nullptr ||
+          bound_select_->query().parent != parent.bound_select_->query().id) {
+        return std::unexpected(
+            InternalFailure("correlated recursive child query has an invalid lexical parent"));
+      }
+      const auto binding = parent.CurrentReadEmissionBinding();
+      if (native_compound_root_.has_value() && lexical_parent_.has_value() &&
+          *lexical_parent_ != binding) {
+        return std::unexpected(
+            InternalFailure("native query is reused across different lexical read bindings"));
+      }
+      lexical_parent_ = binding;
+    }
+    struct RestoreQueueState {
+      std::optional<RecursiveQueueTarget>& queue_slot;
+      std::optional<RecursiveQueueTarget> previous_queue;
+      std::optional<RelationId>& working_slot;
+      std::optional<RelationId> previous_working;
+      ~RestoreQueueState() {
+        queue_slot = previous_queue;
+        working_slot = previous_working;
+      }
+    };
+    const RestoreQueueState restore{
+        .queue_slot = queue_target_,
+        .previous_queue = std::exchange(queue_target_, queue_target),
+        .working_slot = recursive_working_relation_,
+        .previous_working = std::exchange(recursive_working_relation_, working_relation),
+    };
+    if (auto descriptors = AddReadDescriptors(); !descriptors.has_value()) {
+      return descriptors;
+    }
+    return EmitNestedQueryBody();
+  }
+
+  [[nodiscard]] LoweringResult<void> EmitRecursiveMaterialization(PlanLowerer& parent,
+                                                                  RelationId output_relation) {
+    if (bound_select_ == nullptr || bound_select_->query().recursive == nullptr ||
+        !recursive_registers_.has_value()) {
+      return std::unexpected(InternalFailure("recursive materialization state is unavailable"));
+    }
+    const RecursiveRegisters regs = *recursive_registers_;
+    const BoundRecursiveQuery& rec = *bound_select_->query().recursive;
+    const std::optional<BoundLimit> limit = rec.limit;
+    if (!bound_select_->query().captures.empty()) {
+      if (parent.bound_select_ == nullptr ||
+          bound_select_->query().parent != parent.bound_select_->query().id) {
+        return std::unexpected(
+            InternalFailure("correlated recursive CTE has an invalid lexical parent"));
+      }
+      lexical_parent_ = parent.CurrentReadEmissionBinding();
+    }
+
+    const std::size_t col_count = bound_select_->query().output_columns.size();
+    const std::size_t order_count = rec.order_by.size();
+    if (rec.base_query.value() == 0U || rec.base_query.value() > statement_.query_frames.size() ||
+        rec.step_query.value() == 0U || rec.step_query.value() > statement_.query_frames.size()) {
+      return std::unexpected(InternalFailure("recursive CTE child query frame is out of range"));
+    }
+
+    auto binary = EnsureBinarySymbol();
+    if (!binary.has_value()) {
+      return std::unexpected(std::move(binary.error()));
+    }
+
+    // Allocate R_queue, R_cur, and optional R_seen once per recursive frame so multi-site
+    // emissions reuse the exact same cur_relation bound into step_query's cursor descriptor.
+    if (!recursive_relations_.has_value()) {
+      OrderingRecordDescriptor queue_desc{
+          .field_count = static_cast<std::uint32_t>(order_count + col_count),
+          .key_field_count = static_cast<std::uint32_t>(order_count + 1U),
+          .key_columns = {},
+          .relation_purpose = RelationPurpose::kQueue,
+      };
+      queue_desc.key_columns.reserve(order_count + 1U);
+      for (const BoundRecursiveOrderTerm& term : rec.order_by) {
+        auto symbol = CollationSymbol(term.collation);
+        if (!symbol.has_value()) {
+          return std::unexpected(std::move(symbol.error()));
+        }
+        queue_desc.key_columns.push_back(OrderingColumnMetadata{
+            .collation = *symbol,
+            .order = term.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
+                                                          : BytecodeSortOrder::kAscending,
+            .null_placement = term.null_placement == BoundNullPlacement::kLast
+                                  ? BytecodeNullPlacement::kLast
+                                  : BytecodeNullPlacement::kFirst,
+        });
+      }
+      queue_desc.key_columns.push_back(OrderingColumnMetadata{
+          .collation = *binary,
+          .order = BytecodeSortOrder::kAscending,
+          .null_placement = BytecodeNullPlacement::kFirst,
+      });
+      auto added_queue =
+          ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(queue_desc)),
+                               "unable to add recursive work-queue relation descriptor");
+      if (!added_queue.has_value()) {
+        return std::unexpected(std::move(added_queue.error()));
+      }
+
+      OrderingRecordDescriptor cur_desc{
+          .field_count = static_cast<std::uint32_t>(col_count),
+          .key_field_count = 1U,
+          .key_columns = {OrderingColumnMetadata{.collation = *binary}},
+          .relation_purpose = RelationPurpose::kMaterialized,
+      };
+      auto added_cur = ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(cur_desc)),
+                                            "unable to add recursive working relation descriptor");
+      if (!added_cur.has_value()) {
+        return std::unexpected(std::move(added_cur.error()));
+      }
+
+      std::optional<RelationId> added_seen;
+      if (rec.union_distinct) {
+        OrderingRecordDescriptor seen_desc{
+            .field_count = static_cast<std::uint32_t>(col_count),
+            .key_field_count = static_cast<std::uint32_t>(col_count),
+            .key_columns = {},
+            .relation_purpose = RelationPurpose::kMembership,
+        };
+        seen_desc.key_columns.reserve(col_count);
+        for (const BoundCollationId collation : rec.union_collations) {
+          auto symbol = CollationSymbol(collation);
+          if (!symbol.has_value()) {
+            return std::unexpected(std::move(symbol.error()));
+          }
+          seen_desc.key_columns.push_back(OrderingColumnMetadata{.collation = *symbol});
+        }
+        auto seen =
+            ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(seen_desc)),
+                                 "unable to add recursive deduplication relation descriptor");
+        if (!seen.has_value()) {
+          return std::unexpected(std::move(seen.error()));
+        }
+        added_seen = *seen;
+      }
+      recursive_relations_.emplace(RecursiveRelations{
+          .queue_relation = *added_queue,
+          .cur_relation = *added_cur,
+          .seen_relation = added_seen,
+      });
+    }
+    const RecursiveRelations relations = *recursive_relations_;
+    const RelationId queue_relation = relations.queue_relation;
+    const RelationId cur_relation = relations.cur_relation;
+    const std::optional<RelationId> seen_relation = relations.seen_relation;
+
+    auto done = CreateLabel();
+    if (!done.has_value()) {
+      return std::unexpected(std::move(done.error()));
+    }
+
+    // Evaluate LIMIT / OFFSET before opening local relations so LIMIT 0 exits cleanly.
+    const bool has_limit = limit.has_value();
+    const std::optional<BoundExpressionId> offset_expr =
+        limit.has_value() ? limit->offset : std::nullopt;
+    const bool has_offset = offset_expr.has_value();
+    if (limit.has_value()) {
+      const RegisterId limit_reg = AssumeValue(regs.limit_reg);
+      const RegisterId zero_reg = AssumeValue(regs.zero_reg);
+      const RegisterId one_reg = AssumeValue(regs.one_reg);
+      const RegisterId cmp_reg = AssumeValue(regs.cmp_reg);
+      const RegisterId neg_limit_reg = AssumeValue(regs.neg_limit_reg);
+      if (auto emitted = EmitExpression(limit->limit, limit_reg); !emitted.has_value()) {
+        return emitted;
+      }
+      if (auto converted =
+              Append(MustBeIntegerInstruction{.input = limit_reg, .output = limit_reg});
+          !converted.has_value()) {
+        return converted;
+      }
+      if (auto zero_jump = EmitJumpIf(limit_reg, JumpCondition::kIfFalse, *done);
+          !zero_jump.has_value()) {
+        return zero_jump;
+      }
+      auto zero_const = EnsureZeroConstant();
+      auto one_const = EnsureOneConstant();
+      if (!zero_const.has_value()) {
+        return std::unexpected(std::move(zero_const.error()));
+      }
+      if (!one_const.has_value()) {
+        return std::unexpected(std::move(one_const.error()));
+      }
+      if (auto loaded =
+              Append(LoadConstantInstruction{.constant = *zero_const, .output = zero_reg});
+          !loaded.has_value()) {
+        return loaded;
+      }
+      if (auto loaded = Append(LoadConstantInstruction{.constant = *one_const, .output = one_reg});
+          !loaded.has_value()) {
+        return loaded;
+      }
+      if (offset_expr.has_value()) {
+        const RegisterId offset_reg = AssumeValue(regs.offset_reg);
+        if (auto emitted = EmitExpression(*offset_expr, offset_reg); !emitted.has_value()) {
+          return emitted;
+        }
+        if (auto converted =
+                Append(MustBeIntegerInstruction{.input = offset_reg, .output = offset_reg});
+            !converted.has_value()) {
+          return converted;
+        }
+        if (auto compared = Append(CompareInstruction{
+                .comparison = SqlComparison::kLess,
+                .affinity = TypeAffinity::kNumeric,
+                .collation = *binary,
+                .left = offset_reg,
+                .right = zero_reg,
+                .output = cmp_reg,
+            });
+            !compared.has_value()) {
+          return compared;
+        }
+        auto nonnegative = CreateLabel();
+        if (!nonnegative.has_value()) {
+          return std::unexpected(std::move(nonnegative.error()));
+        }
+        if (auto jumped = EmitJumpIf(cmp_reg, JumpCondition::kIfFalse, *nonnegative);
+            !jumped.has_value()) {
+          return jumped;
+        }
+        if (auto clamped = Append(CopyInstruction{.input = zero_reg, .output = offset_reg});
+            !clamped.has_value()) {
+          return clamped;
+        }
+        if (auto bound = BindLabel(*nonnegative); !bound.has_value()) {
+          return bound;
+        }
+      }
+      if (auto compared = Append(CompareInstruction{
+              .comparison = SqlComparison::kLess,
+              .affinity = TypeAffinity::kNumeric,
+              .collation = *binary,
+              .left = limit_reg,
+              .right = zero_reg,
+              .output = neg_limit_reg,
+          });
+          !compared.has_value()) {
+        return compared;
+      }
+    }
+
+    // Open R_queue, R_cur, and optional R_seen.
+    if (auto opened = Append(OpenRelationInstruction{.relation = queue_relation});
+        !opened.has_value()) {
+      return opened;
+    }
+    if (auto opened = Append(OpenRelationInstruction{.relation = cur_relation});
+        !opened.has_value()) {
+      return opened;
+    }
+    if (seen_relation.has_value()) {
+      if (auto opened = Append(OpenRelationInstruction{.relation = *seen_relation});
+          !opened.has_value()) {
+        return opened;
+      }
+    }
+
+    const RecursiveQueueTarget queue_sink{
+        .queue_relation = queue_relation,
+        .seen_relation = seen_relation,
+        .order_by = rec.order_by,
+        .enqueue_base = regs.enqueue_base,
+    };
+
+    // Populate queue with base_query rows.
+    if (auto base_emitted = statement_.query_frames[rec.base_query.value() - 1U]->EmitQueueQuery(
+            *this, queue_sink, std::nullopt);
+        !base_emitted.has_value()) {
+      return base_emitted;
+    }
+
+    auto loop_top = CreateLabel();
+    auto loop_done = CreateLabel();
+    if (!loop_top.has_value()) {
+      return std::unexpected(std::move(loop_top.error()));
+    }
+    if (!loop_done.has_value()) {
+      return std::unexpected(std::move(loop_done.error()));
+    }
+
+    if (auto bound = BindLabel(*loop_top); !bound.has_value()) {
+      return bound;
+    }
+    if (auto popped = ConvertProgramResult(
+            AssumeValue(builder_).EmitPopRelation(
+                queue_relation, regs.row_base, static_cast<std::uint32_t>(col_count), *loop_done),
+            "unable to emit recursive queue pop");
+        !popped.has_value()) {
+      return std::unexpected(std::move(popped.error()));
+    }
+
+    auto run_step = CreateLabel();
+    if (!run_step.has_value()) {
+      return std::unexpected(std::move(run_step.error()));
+    }
+
+    if (has_offset) {
+      const RegisterId offset_reg = AssumeValue(regs.offset_reg);
+      const RegisterId one_reg = AssumeValue(regs.one_reg);
+      auto emit_row = CreateLabel();
+      if (!emit_row.has_value()) {
+        return std::unexpected(std::move(emit_row.error()));
+      }
+      if (auto jumped = EmitJumpIf(offset_reg, JumpCondition::kIfFalse, *emit_row);
+          !jumped.has_value()) {
+        return jumped;
+      }
+      if (auto dec = Append(BinaryInstruction{
+              .operation = BinaryOperation::kSubtract,
+              .left = offset_reg,
+              .right = one_reg,
+              .output = offset_reg,
+          });
+          !dec.has_value()) {
+        return dec;
+      }
+      if (auto skip = EmitJump(*run_step); !skip.has_value()) {
+        return skip;
+      }
+      if (auto bound = BindLabel(*emit_row); !bound.has_value()) {
+        return bound;
+      }
+    }
+
+    // Emit popped row to output_relation.
+    auto out_inserted = CreateLabel();
+    if (!out_inserted.has_value()) {
+      return std::unexpected(std::move(out_inserted.error()));
+    }
+    if (auto ins = ConvertProgramResult(
+            AssumeValue(builder_).EmitInsertRelation(
+                output_relation, regs.row_base, static_cast<std::uint32_t>(col_count),
+                RelationInsertMode::kKeepExisting, *out_inserted),
+            "unable to emit recursive output row insertion");
+        !ins.has_value()) {
+      return std::unexpected(std::move(ins.error()));
+    }
+    if (auto bound = BindLabel(*out_inserted); !bound.has_value()) {
+      return bound;
+    }
+
+    if (has_limit) {
+      const RegisterId limit_reg = AssumeValue(regs.limit_reg);
+      const RegisterId one_reg = AssumeValue(regs.one_reg);
+      const RegisterId neg_limit_reg = AssumeValue(regs.neg_limit_reg);
+      if (auto unlimited = EmitJumpIf(neg_limit_reg, JumpCondition::kIfTrue, *run_step);
+          !unlimited.has_value()) {
+        return unlimited;
+      }
+      if (auto dec = Append(BinaryInstruction{
+              .operation = BinaryOperation::kSubtract,
+              .left = limit_reg,
+              .right = one_reg,
+              .output = limit_reg,
+          });
+          !dec.has_value()) {
+        return dec;
+      }
+      if (auto reached = EmitJumpIf(limit_reg, JumpCondition::kIfFalse, *loop_done);
+          !reached.has_value()) {
+        return reached;
+      }
+    }
+
+    if (auto bound = BindLabel(*run_step); !bound.has_value()) {
+      return bound;
+    }
+
+    // Populate R_cur with the single popped row and seal it for step_query.
+    auto cur_inserted = CreateLabel();
+    if (!cur_inserted.has_value()) {
+      return std::unexpected(std::move(cur_inserted.error()));
+    }
+    if (auto ins = ConvertProgramResult(
+            AssumeValue(builder_).EmitInsertRelation(
+                cur_relation, regs.row_base, static_cast<std::uint32_t>(col_count),
+                RelationInsertMode::kKeepExisting, *cur_inserted),
+            "unable to emit recursive working-row insertion");
+        !ins.has_value()) {
+      return std::unexpected(std::move(ins.error()));
+    }
+    if (auto bound = BindLabel(*cur_inserted); !bound.has_value()) {
+      return bound;
+    }
+    if (auto sealed = Append(SealRelationInstruction{.relation = cur_relation});
+        !sealed.has_value()) {
+      return sealed;
+    }
+
+    // Run step_query borrowing R_cur, sinking produced rows into queue_sink.
+    if (auto step_emitted = statement_.query_frames[rec.step_query.value() - 1U]->EmitQueueQuery(
+            *this, queue_sink, cur_relation);
+        !step_emitted.has_value()) {
+      return step_emitted;
+    }
+
+    // Reset R_cur back to kWriting and loop.
+    if (auto reset = Append(ResetRelationInstruction{.relation = cur_relation});
+        !reset.has_value()) {
+      return reset;
+    }
+    if (auto jumped = EmitJump(*loop_top); !jumped.has_value()) {
+      return jumped;
+    }
+
+    if (auto bound = BindLabel(*loop_done); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = Append(CloseRelationInstruction{.relation = cur_relation});
+        !closed.has_value()) {
+      return closed;
+    }
+    if (auto closed = Append(CloseRelationInstruction{.relation = queue_relation});
+        !closed.has_value()) {
+      return closed;
+    }
+    if (seen_relation.has_value()) {
+      if (auto closed = Append(CloseRelationInstruction{.relation = *seen_relation});
+          !closed.has_value()) {
+        return closed;
+      }
+    }
+    return BindLabel(*done);
+  }
+
   [[nodiscard]] LoweringResult<void> EmitMaterializedQuery(PlanLowerer& parent,
                                                            RelationId relation) {
     if (bound_select_ == nullptr ||
         bound_select_->query().destination != BoundQueryDestination::kMaterialized) {
       return std::unexpected(InternalFailure("materialized query has an invalid destination"));
+    }
+    if (bound_select_->query().recursive != nullptr) {
+      return EmitRecursiveMaterialization(parent, relation);
     }
     if (!bound_select_->query().captures.empty()) {
       if (parent.bound_select_ == nullptr ||
@@ -1769,7 +2296,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
           core.table_scan = scan;
         }
         node_cores[index] = scan->core_index;
-        if (scan->source_kind != BoundSourceKind::kSubquery) {
+        if (scan->source_kind != BoundSourceKind::kSubquery &&
+            scan->source_kind != BoundSourceKind::kRecursiveWorkingTable) {
           streaming_requires_snapshot_ = true;
         }
       } else if (const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&physical.payload);
@@ -5444,6 +5972,26 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         source_cursor_fields_[active_source_column_begin_ + index] =
             CursorFieldId{static_cast<std::uint32_t>(index)};
       }
+    } else if (source_kind == BoundSourceKind::kRecursiveWorkingTable) {
+      if (!recursive_working_relation_.has_value() || active_columns.empty() ||
+          active_columns.size() >= kMaximumRecordFieldCount) {
+        return std::unexpected(InternalFailure("recursive working table cursor shape is invalid"));
+      }
+      descriptor.root_page = RootPageNumber(0);
+      descriptor.storage = CursorStorageKind::kEphemeralTable;
+      descriptor.relation = *recursive_working_relation_;
+      descriptor.record_field_count = static_cast<std::uint32_t>(active_columns.size() + 1U);
+      descriptor.fields.reserve(active_columns.size());
+      for (std::size_t index = 0; index < active_columns.size(); ++index) {
+        descriptor.fields.push_back(CursorFieldSource{
+            .kind = CursorFieldSourceKind::kRecordField,
+            .record_field = static_cast<std::uint32_t>(index + 1U),
+        });
+        source_field_real_affinity_[active_source_column_begin_ + index] =
+            active_columns[index].affinity == TypeAffinity::kReal;
+        source_cursor_fields_[active_source_column_begin_ + index] =
+            CursorFieldId{static_cast<std::uint32_t>(index)};
+      }
     } else if (source_kind == BoundSourceKind::kSchemaTable) {
       constexpr std::uint32_t kSchemaFieldCount = 5;
       if (active_columns.size() != kSchemaFieldCount) {
@@ -6331,10 +6879,86 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
           }
           return BindLabel(*inserted);
         } else if (bound_select_->query().destination == BoundQueryDestination::kMaterialized) {
-          if (!materialized_target_.has_value() ||
-              row->count != bound_select_->query().output_columns.size()) {
+          if (row->count != bound_select_->query().output_columns.size()) {
             return std::unexpected(
-                InternalFailure("materialized result destination has invalid width or target"));
+                InternalFailure("materialized result destination has invalid width"));
+          }
+          if (queue_target_.has_value()) {
+            const RecursiveQueueTarget target = *queue_target_;
+            std::optional<Label> dup_skip;
+            if (target.seen_relation.has_value()) {
+              auto skip = CreateLabel();
+              if (!skip.has_value()) {
+                return std::unexpected(std::move(skip.error()));
+              }
+              dup_skip = *skip;
+              auto inserted =
+                  ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
+                                           *target.seen_relation, row->first, row->count,
+                                           RelationInsertMode::kKeepExisting, *skip),
+                                       "unable to emit recursive deduplication insertion");
+              if (!inserted.has_value()) {
+                return std::unexpected(std::move(inserted.error()));
+              }
+            }
+            RegisterId insert_first = row->first;
+            std::uint32_t insert_count = row->count;
+            if (!target.order_by.empty()) {
+              if (!target.enqueue_base.has_value()) {
+                return std::unexpected(
+                    InternalFailure("ordered recursive queue target has no enqueue registers"));
+              }
+              const auto key_count = static_cast<std::uint32_t>(target.order_by.size());
+              const RegisterId base = *target.enqueue_base;
+              for (std::uint32_t index = 0; index < key_count; ++index) {
+                auto copied = ConvertProgramResult(
+                    AssumeValue(builder_).Append(CopyInstruction{
+                        .input =
+                            RegisterId(row->first.value() + target.order_by[index].column_index),
+                        .output = RegisterId(base.value() + index),
+                    }),
+                    "unable to copy recursive order key");
+                if (!copied.has_value()) {
+                  return std::unexpected(std::move(copied.error()));
+                }
+              }
+              for (std::uint32_t index = 0; index < row->count; ++index) {
+                auto copied =
+                    ConvertProgramResult(AssumeValue(builder_).Append(CopyInstruction{
+                                             .input = RegisterId(row->first.value() + index),
+                                             .output = RegisterId(base.value() + key_count + index),
+                                         }),
+                                         "unable to copy recursive payload field");
+                if (!copied.has_value()) {
+                  return std::unexpected(std::move(copied.error()));
+                }
+              }
+              insert_first = base;
+              insert_count = key_count + row->count;
+            }
+            auto enq_done = CreateLabel();
+            if (!enq_done.has_value()) {
+              return std::unexpected(std::move(enq_done.error()));
+            }
+            auto enqueued =
+                ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
+                                         target.queue_relation, insert_first, insert_count,
+                                         RelationInsertMode::kKeepExisting, *enq_done),
+                                     "unable to emit recursive queue insertion");
+            if (!enqueued.has_value()) {
+              return std::unexpected(std::move(enqueued.error()));
+            }
+            if (auto bound = BindLabel(*enq_done); !bound.has_value()) {
+              return bound;
+            }
+            if (dup_skip.has_value()) {
+              return BindLabel(*dup_skip);
+            }
+            return {};
+          }
+          if (!materialized_target_.has_value()) {
+            return std::unexpected(
+                InternalFailure("materialized result destination has no target relation"));
           }
           const RelationId target = *materialized_target_;
           auto inserted = CreateLabel();
@@ -17173,6 +17797,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::optional<Label> subquery_completion_;
   std::optional<MembershipTarget> membership_target_;
   std::optional<RelationId> materialized_target_;
+  std::optional<RecursiveQueueTarget> queue_target_;
+  std::optional<RelationId> recursive_working_relation_;
+  std::optional<RecursiveRegisters> recursive_registers_;
+  std::optional<RecursiveRelations> recursive_relations_;
   std::vector<MaterializedCursorBinding> materialized_cursors_;
   ReadPlanKind read_plan_kind_ = ReadPlanKind::kOrdinary;
   bool read_descriptors_added_ = false;

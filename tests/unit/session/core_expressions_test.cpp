@@ -1381,5 +1381,718 @@ TEST(CoreExpressionsTest, DerivedTablesTortureCoroutinesJoinsParamsAndEdgeCases)
   }
 }
 
+TEST(CoreExpressionsTest, CommonTableExpressionsNonRecursiveAndScoping) {
+  TempDatabase db{"cte-nonrecursive"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+  Exec(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, val INT)");
+  Exec(session, "INSERT INTO t VALUES (1, 'alpha', 10)");
+  Exec(session, "INSERT INTO t VALUES (2, 'beta', 20)");
+  Exec(session, "INSERT INTO t VALUES (3, 'gamma', 30)");
+
+  // 1. Basic CTE, explicit column list, duplicate explicit column names (:1 suffix), MATERIALIZED
+  // / NOT MATERIALIZED hints.
+  {
+    const auto basic = Query(session,
+                             "WITH c AS (SELECT id, val FROM t WHERE val >= 20) "
+                             "SELECT id, val FROM c ORDER BY id");
+    ASSERT_EQ(2U, basic.size());
+    EXPECT_EQ(2, *basic[0][0].integer_value());
+    EXPECT_EQ(20, *basic[0][1].integer_value());
+    EXPECT_EQ(3, *basic[1][0].integer_value());
+    EXPECT_EQ(30, *basic[1][1].integer_value());
+
+    const auto cols = Query(session,
+                            "WITH c(a, b) AS MATERIALIZED (SELECT 10, 20), "
+                            "d(p, q) AS NOT MATERIALIZED (SELECT a + 1, b + 2 FROM c) "
+                            "SELECT p, q FROM d");
+    ASSERT_EQ(1U, cols.size());
+    EXPECT_EQ(11, *cols[0][0].integer_value());
+    EXPECT_EQ(22, *cols[0][1].integer_value());
+
+    auto dup_prep =
+        Must(session.Prepare(Utf8View{"WITH a(x, x) AS (SELECT 1, 2) SELECT * FROM a"}));
+    ASSERT_TRUE(dup_prep.statement.has_value());
+    ASSERT_EQ(2U, dup_prep.statement->result_columns().size());
+    EXPECT_EQ("x", dup_prep.statement->result_columns()[0].name);
+    EXPECT_EQ("x:1", dup_prep.statement->result_columns()[1].name);
+    ASSERT_TRUE(dup_prep.statement->Finalize().has_value());
+  }
+
+  // 2. Forward references, chained CTEs, multi-reference self-join, NATURAL / USING join.
+  {
+    const auto forward = Query(session,
+                               "WITH a AS (SELECT * FROM b), b AS (SELECT 42 AS k) "
+                               "SELECT k FROM a");
+    ASSERT_EQ(1U, forward.size());
+    EXPECT_EQ(42, *forward[0][0].integer_value());
+
+    const auto self_join =
+        Query(session,
+              "WITH c(k) AS (VALUES (1), (2), (3)) "
+              "SELECT a.k, b.k FROM c AS a JOIN c AS b ON a.k < b.k ORDER BY a.k, b.k");
+    ASSERT_EQ(3U, self_join.size());
+    EXPECT_EQ(1, *self_join[0][0].integer_value());
+    EXPECT_EQ(2, *self_join[0][1].integer_value());
+    EXPECT_EQ(1, *self_join[1][0].integer_value());
+    EXPECT_EQ(3, *self_join[1][1].integer_value());
+    EXPECT_EQ(2, *self_join[2][0].integer_value());
+    EXPECT_EQ(3, *self_join[2][1].integer_value());
+
+    const auto using_join = Query(session,
+                                  "WITH c AS (SELECT id, val FROM t) "
+                                  "SELECT id, c1.val, c2.val FROM c AS c1 JOIN c AS c2 USING (id) "
+                                  "ORDER BY id");
+    ASSERT_EQ(3U, using_join.size());
+    EXPECT_EQ(10, *using_join[0][1].integer_value());
+    EXPECT_EQ(10, *using_join[0][2].integer_value());
+  }
+
+  // 3. Shadowing catalog tables, main.t bypass, lexical scoping across nested WITH clauses.
+  {
+    const auto shadow = Query(session,
+                              "WITH t AS (SELECT 99 AS val) "
+                              "SELECT t.val, main_t.val FROM t, main.t AS main_t "
+                              "WHERE main_t.id = 1");
+    ASSERT_EQ(1U, shadow.size());
+    EXPECT_EQ(99, *shadow[0][0].integer_value());
+    EXPECT_EQ(10, *shadow[0][1].integer_value());
+
+    const auto nested_shadow =
+        Query(session,
+              "WITH a AS (SELECT 1 AS x), b AS (WITH a AS (SELECT 2 AS x) SELECT * FROM a) "
+              "SELECT a.x, b.x FROM a, b");
+    ASSERT_EQ(1U, nested_shadow.size());
+    EXPECT_EQ(1, *nested_shadow[0][0].integer_value());
+    EXPECT_EQ(2, *nested_shadow[0][1].integer_value());
+
+    const auto sub_with = Query(session,
+                                "WITH a AS (SELECT 1 AS x) "
+                                "SELECT * FROM (WITH a AS (SELECT 2 AS x) SELECT * FROM a)");
+    ASSERT_EQ(1U, sub_with.size());
+    EXPECT_EQ(2, *sub_with[0][0].integer_value());
+
+    const auto qualified_star =
+        Query(session, "WITH a AS (SELECT 1 AS x, 2 AS y) SELECT a.* FROM a");
+    ASSERT_EQ(1U, qualified_star.size());
+    EXPECT_EQ(1, *qualified_star[0][0].integer_value());
+    EXPECT_EQ(2, *qualified_star[0][1].integer_value());
+
+    // Unused CTE with broken reference or ragged VALUES is not evaluated, matching SQLite.
+    const auto unused = Query(session, "WITH unused AS (SELECT * FROM nonexistent) SELECT 7");
+    ASSERT_EQ(1U, unused.size());
+    EXPECT_EQ(7, *unused[0][0].integer_value());
+
+    const auto unused_values = Query(session, "WITH unused AS (VALUES (1, 2), (3)) SELECT 9");
+    ASSERT_EQ(1U, unused_values.size());
+    EXPECT_EQ(9, *unused_values[0][0].integer_value());
+
+    // Positional parameters in unused and multi-referenced CTEs.
+    {
+      auto prep =
+          Must(session.Prepare(Utf8View{"WITH unused AS (SELECT ?), c(x) AS (SELECT ?) "
+                                        "SELECT a.x + b.x FROM c AS a JOIN c AS b"}));
+      ASSERT_TRUE(prep.statement.has_value());
+      ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(999)).has_value());
+      ASSERT_TRUE(prep.statement->Bind(2, SqlValue::Integer(21)).has_value());
+      EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+      EXPECT_EQ(42, *prep.statement->row()[0].integer_value());
+      EXPECT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+      ASSERT_TRUE(prep.statement->Finalize().has_value());
+    }
+  }
+
+  // 4. Correlated CTEs, WITH inside scalar/IN/EXISTS subqueries, and WITH on INSERT/UPDATE/DELETE.
+  {
+    const auto corr = Query(session,
+                            "SELECT t.id, (WITH c AS (SELECT t.val + 5 AS v) SELECT v FROM c) "
+                            "FROM t ORDER BY t.id");
+    ASSERT_EQ(3U, corr.size());
+    EXPECT_EQ(15, *corr[0][1].integer_value());
+    EXPECT_EQ(25, *corr[1][1].integer_value());
+    EXPECT_EQ(35, *corr[2][1].integer_value());
+
+    const auto outer_cte_in_sub =
+        Query(session,
+              "WITH base AS (SELECT 100 AS bonus) "
+              "SELECT t.id, (SELECT t.val + bonus FROM base) FROM t "
+              "WHERE t.id IN (WITH ids AS (SELECT 1 UNION ALL SELECT 3) SELECT * FROM ids) "
+              "AND EXISTS (WITH ok AS (SELECT 1) SELECT * FROM ok) ORDER BY t.id");
+    ASSERT_EQ(2U, outer_cte_in_sub.size());
+    EXPECT_EQ(1, *outer_cte_in_sub[0][0].integer_value());
+    EXPECT_EQ(110, *outer_cte_in_sub[0][1].integer_value());
+    EXPECT_EQ(3, *outer_cte_in_sub[1][0].integer_value());
+    EXPECT_EQ(130, *outer_cte_in_sub[1][1].integer_value());
+
+    Exec(session,
+         "WITH seed(id, name, val) AS (SELECT 4, 'delta', 40) "
+         "INSERT INTO t VALUES ((SELECT id FROM seed), (SELECT name FROM seed), "
+         "(SELECT val FROM seed))");
+    Exec(session,
+         "WITH bump(delta) AS (SELECT 5) "
+         "UPDATE t SET val = val + (SELECT delta FROM bump) "
+         "WHERE id IN (WITH pick(k) AS (SELECT 2 UNION ALL SELECT 4) SELECT k FROM pick)");
+    Exec(session,
+         "WITH drop_ids(k) AS (SELECT 1) DELETE FROM t WHERE id IN (SELECT k FROM drop_ids)");
+
+    const auto after_dml = Query(session, "SELECT id, val FROM t ORDER BY id");
+    ASSERT_EQ(3U, after_dml.size());
+    EXPECT_EQ(2, *after_dml[0][0].integer_value());
+    EXPECT_EQ(25, *after_dml[0][1].integer_value());
+    EXPECT_EQ(3, *after_dml[1][0].integer_value());
+    EXPECT_EQ(30, *after_dml[1][1].integer_value());
+    EXPECT_EQ(4, *after_dml[2][0].integer_value());
+    EXPECT_EQ(45, *after_dml[2][1].integer_value());
+  }
+
+  // 5. Error rejection parity.
+  for (const std::string_view invalid : {
+           "WITH a AS (SELECT 1), a AS (SELECT 2) SELECT 1",
+           "WITH a AS (SELECT 1), a AS (SELECT 2) DELETE FROM t",
+           "WITH unused AS (WITH d AS (SELECT 1), d AS (SELECT 2) SELECT * FROM d) SELECT 1",
+           "WITH unused AS (SELECT * FROM (WITH d AS (SELECT 1), d AS (SELECT 2) SELECT * FROM d)) "
+           "SELECT 1",
+           "WITH a(x) AS (SELECT 1, 2) SELECT * FROM a",
+           "WITH a AS (SELECT * FROM a) SELECT * FROM a",
+           "WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM a",
+           "WITH a AS (SELECT * FROM x) SELECT * FROM (WITH x AS (SELECT 1) SELECT * FROM a)",
+           "WITH a AS (SELECT 1 AS x) SELECT * FROM main.a",
+           "WITH a AS (SELECT 1 AS x) SELECT main.a.x FROM a",
+           "WITH a AS (SELECT 1 AS x) SELECT a.x FROM a AS b",
+           "WITH a AS (SELECT 1 AS x) SELECT * FROM a, a",
+       }) {
+    SCOPED_TRACE(invalid);
+    EXPECT_FALSE(session.Prepare(Utf8View{invalid}).has_value()) << "Expected error: " << invalid;
+  }
+
+  // Deep CTE chains reject cleanly without stack overflow; moderate chains succeed.
+  {
+    auto make_chain = [](int depth) {
+      std::string sql = "WITH c0 AS (SELECT 1 AS x)";
+      for (int i = 1; i <= depth; ++i) {
+        sql += ", c" + std::to_string(i) + " AS (SELECT x + 1 AS x FROM c" + std::to_string(i - 1) +
+               ")";
+      }
+      sql += " SELECT x FROM c" + std::to_string(depth);
+      return sql;
+    };
+    const auto ok_chain = Query(session, make_chain(10));
+    ASSERT_EQ(1U, ok_chain.size());
+    EXPECT_EQ(11, *ok_chain[0][0].integer_value());
+
+    EXPECT_FALSE(session.Prepare(Utf8View{make_chain(60)}).has_value());
+  }
+}
+
+TEST(CoreExpressionsTest, RecursiveCommonTableExpressionsEndToEnd) {
+  TempDatabase db{"cte-recursive"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+
+  // 1. Basic counter (with and without RECURSIVE keyword, explicit and implicit column names).
+  {
+    const auto cnt = Query(session,
+                           "WITH RECURSIVE cnt(x) AS ("
+                           "  SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5"
+                           ") SELECT x FROM cnt");
+    ASSERT_EQ(5U, cnt.size());
+    for (std::size_t i = 0; i < 5; ++i) {
+      EXPECT_EQ(static_cast<std::int64_t>(i + 1), *cnt[i][0].integer_value());
+    }
+
+    const auto no_kw =
+        Query(session,
+              "WITH cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 4) "
+              "SELECT x FROM cnt");
+    ASSERT_EQ(4U, no_kw.size());
+    EXPECT_EQ(4, *no_kw[3][0].integer_value());
+
+    const auto implicit_cols =
+        Query(session,
+              "WITH RECURSIVE cnt AS ("
+              "  SELECT 10 AS n UNION ALL SELECT n + 10 FROM cnt WHERE n < 30"
+              ") SELECT cnt.n FROM cnt");
+    ASSERT_EQ(3U, implicit_cols.size());
+    EXPECT_EQ(10, *implicit_cols[0][0].integer_value());
+    EXPECT_EQ(20, *implicit_cols[1][0].integer_value());
+    EXPECT_EQ(30, *implicit_cols[2][0].integer_value());
+  }
+
+  // 2. Multi-column Fibonacci sequence.
+  {
+    const auto fib = Query(session,
+                           "WITH RECURSIVE fib(n, a, b) AS ("
+                           "  SELECT 1, 0, 1 "
+                           "  UNION ALL "
+                           "  SELECT n + 1, b, a + b FROM fib WHERE n < 8"
+                           ") SELECT n, a FROM fib");
+    ASSERT_EQ(8U, fib.size());
+    const std::array<std::int64_t, 8> expected{0, 1, 1, 2, 3, 5, 8, 13};
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(static_cast<std::int64_t>(i + 1), *fib[i][0].integer_value());
+      EXPECT_EQ(expected[i], *fib[i][1].integer_value());
+    }
+  }
+
+  // 3. Tree traversal joined against a catalog table + graph reachability with cycle via UNION.
+  {
+    Exec(session, "CREATE TABLE org(id INTEGER PRIMARY KEY, name TEXT, parent_id INT)");
+    Exec(session, "INSERT INTO org VALUES (1, 'CEO', NULL)");
+    Exec(session, "INSERT INTO org VALUES (2, 'VP_Eng', 1)");
+    Exec(session, "INSERT INTO org VALUES (3, 'VP_Ops', 1)");
+    Exec(session, "INSERT INTO org VALUES (4, 'Eng1', 2)");
+    Exec(session, "INSERT INTO org VALUES (5, 'Eng2', 2)");
+    Exec(session, "INSERT INTO org VALUES (6, 'Ops1', 3)");
+
+    const auto tree = Query(session,
+                            "WITH RECURSIVE under(id, name, depth) AS ("
+                            "  SELECT id, name, 0 FROM org WHERE parent_id IS NULL "
+                            "  UNION ALL "
+                            "  SELECT o.id, o.name, u.depth + 1 "
+                            "  FROM org AS o JOIN under AS u ON o.parent_id = u.id"
+                            ") SELECT name, depth FROM under ORDER BY depth, id");
+    ASSERT_EQ(6U, tree.size());
+    EXPECT_EQ("CEO", tree[0][0].text_value()->bytes());
+    EXPECT_EQ(0, *tree[0][1].integer_value());
+    EXPECT_EQ("VP_Eng", tree[1][0].text_value()->bytes());
+    EXPECT_EQ(1, *tree[1][1].integer_value());
+    EXPECT_EQ("VP_Ops", tree[2][0].text_value()->bytes());
+    EXPECT_EQ(1, *tree[2][1].integer_value());
+    EXPECT_EQ("Eng1", tree[3][0].text_value()->bytes());
+    EXPECT_EQ(2, *tree[3][1].integer_value());
+    EXPECT_EQ("Eng2", tree[4][0].text_value()->bytes());
+    EXPECT_EQ(2, *tree[4][1].integer_value());
+    EXPECT_EQ("Ops1", tree[5][0].text_value()->bytes());
+    EXPECT_EQ(2, *tree[5][1].integer_value());
+
+    // Graph with a cycle (1 -> 2 -> 3 -> 1, 2 -> 4): UNION terminates cleanly!
+    Exec(session, "CREATE TABLE edge(src INT, dst INT)");
+    Exec(session, "INSERT INTO edge VALUES (1, 2)");
+    Exec(session, "INSERT INTO edge VALUES (2, 3)");
+    Exec(session, "INSERT INTO edge VALUES (3, 1)");
+    Exec(session, "INSERT INTO edge VALUES (2, 4)");
+    Exec(session, "INSERT INTO edge VALUES (4, 2)");
+
+    const auto reach = Query(session,
+                             "WITH RECURSIVE reach(node) AS ("
+                             "  SELECT 1 "
+                             "  UNION "
+                             "  SELECT e.dst FROM edge AS e JOIN reach AS r ON e.src = r.node"
+                             ") SELECT node FROM reach ORDER BY node");
+    ASSERT_EQ(4U, reach.size());
+    EXPECT_EQ(1, *reach[0][0].integer_value());
+    EXPECT_EQ(2, *reach[1][0].integer_value());
+    EXPECT_EQ(3, *reach[2][0].integer_value());
+    EXPECT_EQ(4, *reach[3][0].integer_value());
+
+    // Case-insensitive UNION deduplication via COLLATE NOCASE on base column.
+    const auto nocase_union =
+        Query(session,
+              "WITH RECURSIVE w(s) AS ("
+              "  SELECT 'a' COLLATE NOCASE "
+              "  UNION "
+              "  SELECT CASE WHEN s = 'a' THEN 'A' ELSE 'b' END FROM w WHERE length(s) = 1"
+              ") SELECT s FROM w");
+    ASSERT_EQ(1U, nocase_union.size());
+    EXPECT_EQ("a", nocase_union[0][0].text_value()->bytes());
+  }
+
+  // 4. ORDER BY depth-first vs breadth-first priority queue + multi-term base.
+  {
+    const auto dfs = Query(session,
+                           "WITH RECURSIVE c(x, d) AS ("
+                           "  VALUES (1, 0), (2, 0) "
+                           "  UNION ALL "
+                           "  SELECT x * 10 + 1, d + 1 FROM c WHERE d < 2 "
+                           "  ORDER BY 2 DESC, 1 ASC"
+                           ") SELECT x, d FROM c");
+    ASSERT_EQ(6U, dfs.size());
+    const std::array<std::int64_t, 6> expected_dfs{1, 11, 111, 2, 21, 211};
+    for (std::size_t i = 0; i < expected_dfs.size(); ++i) {
+      EXPECT_EQ(expected_dfs[i], *dfs[i][0].integer_value());
+    }
+
+    const auto bfs = Query(session,
+                           "WITH RECURSIVE c(x, d) AS ("
+                           "  VALUES (1, 0), (2, 0) "
+                           "  UNION ALL "
+                           "  SELECT x * 10 + 1, d + 1 FROM c WHERE d < 2 "
+                           "  ORDER BY 2 ASC, 1 DESC"
+                           ") SELECT x, d FROM c");
+    ASSERT_EQ(6U, bfs.size());
+    const std::array<std::int64_t, 6> expected_bfs{2, 1, 21, 11, 211, 111};
+    for (std::size_t i = 0; i < expected_bfs.size(); ++i) {
+      EXPECT_EQ(expected_bfs[i], *bfs[i][0].integer_value());
+    }
+
+    // ORDER BY referencing leftmost SELECT column name.
+    const auto by_name = Query(session,
+                               "WITH RECURSIVE c(x) AS ("
+                               "  SELECT 1 AS a UNION ALL SELECT x + 1 FROM c WHERE x < 3 "
+                               "  ORDER BY a DESC"
+                               ") SELECT x FROM c");
+    ASSERT_EQ(3U, by_name.size());
+    EXPECT_EQ(1, *by_name[0][0].integer_value());
+    EXPECT_EQ(2, *by_name[1][0].integer_value());
+    EXPECT_EQ(3, *by_name[2][0].integer_value());
+
+    // Multi-term compound base (UNION then UNION ALL, and UNION ALL then UNION).
+    const auto multi1 = Query(session,
+                              "WITH RECURSIVE c(x) AS ("
+                              "  SELECT 1 UNION SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3"
+                              ") SELECT x FROM c");
+    ASSERT_EQ(3U, multi1.size());
+    EXPECT_EQ(1, *multi1[0][0].integer_value());
+    EXPECT_EQ(2, *multi1[1][0].integer_value());
+    EXPECT_EQ(3, *multi1[2][0].integer_value());
+
+    const auto multi2 = Query(session,
+                              "WITH RECURSIVE c(x) AS ("
+                              "  SELECT 1 UNION ALL SELECT 1 UNION SELECT x + 1 FROM c WHERE x < 3"
+                              ") SELECT x FROM c");
+    ASSERT_EQ(3U, multi2.size());
+    EXPECT_EQ(1, *multi2[0][0].integer_value());
+    EXPECT_EQ(2, *multi2[1][0].integer_value());
+    EXPECT_EQ(3, *multi2[2][0].integer_value());
+  }
+
+  // 5. Infinite recursive CTE terminated by LIMIT / OFFSET (including LIMIT 0, LIMIT -1).
+  {
+    const auto inf_limit = Query(session,
+                                 "WITH RECURSIVE cnt(x) AS ("
+                                 "  SELECT 1 UNION ALL SELECT x + 1 FROM cnt LIMIT 5"
+                                 ") SELECT x FROM cnt");
+    ASSERT_EQ(5U, inf_limit.size());
+    for (std::size_t i = 0; i < 5; ++i) {
+      EXPECT_EQ(static_cast<std::int64_t>(i + 1), *inf_limit[i][0].integer_value());
+    }
+
+    const auto lim_off = Query(session,
+                               "WITH RECURSIVE cnt(x) AS ("
+                               "  SELECT 1 UNION ALL SELECT x + 1 FROM cnt LIMIT 3 OFFSET 2"
+                               ") SELECT x FROM cnt");
+    ASSERT_EQ(3U, lim_off.size());
+    EXPECT_EQ(3, *lim_off[0][0].integer_value());
+    EXPECT_EQ(4, *lim_off[1][0].integer_value());
+    EXPECT_EQ(5, *lim_off[2][0].integer_value());
+
+    const auto lim_zero = Query(session,
+                                "WITH RECURSIVE cnt(x) AS ("
+                                "  SELECT 1 UNION ALL SELECT x + 1 FROM cnt LIMIT 0"
+                                ") SELECT x FROM cnt");
+    EXPECT_TRUE(lim_zero.empty());
+
+    const auto lim_neg = Query(session,
+                               "WITH RECURSIVE cnt(x) AS ("
+                               "  SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 4 LIMIT -1"
+                               ") SELECT x FROM cnt");
+    ASSERT_EQ(4U, lim_neg.size());
+  }
+
+  // 6. Multi-reference recursive CTE self-join, DISTINCT in step, correlated recursive CTE, and
+  // recursive CTE in DELETE.
+  {
+    const auto self_join = Query(session,
+                                 "WITH RECURSIVE c(x) AS ("
+                                 "  SELECT 1 UNION ALL SELECT DISTINCT x + 1 FROM c WHERE x < 3"
+                                 ") SELECT a.x, b.x FROM c AS a JOIN c AS b ON a.x = b.x "
+                                 "ORDER BY a.x");
+    ASSERT_EQ(3U, self_join.size());
+    EXPECT_EQ(1, *self_join[0][0].integer_value());
+    EXPECT_EQ(1, *self_join[0][1].integer_value());
+    EXPECT_EQ(3, *self_join[2][0].integer_value());
+    EXPECT_EQ(3, *self_join[2][1].integer_value());
+
+    Exec(session, "CREATE TABLE nums(a INT)");
+    Exec(session, "INSERT INTO nums VALUES (1)");
+    Exec(session, "INSERT INTO nums VALUES (10)");
+    const auto corr_rec =
+        Query(session,
+              "SELECT nums.a, ("
+              "  WITH RECURSIVE c(x) AS ("
+              "    SELECT nums.a UNION ALL SELECT x + 1 FROM c WHERE x < nums.a + 2"
+              "  ) SELECT sum(x) FROM c"
+              ") FROM nums ORDER BY nums.a");
+    ASSERT_EQ(2U, corr_rec.size());
+    EXPECT_EQ(1, *corr_rec[0][0].integer_value());
+    EXPECT_EQ(6, *corr_rec[0][1].integer_value());  // 1 + 2 + 3
+    EXPECT_EQ(10, *corr_rec[1][0].integer_value());
+    EXPECT_EQ(33, *corr_rec[1][1].integer_value());  // 10 + 11 + 12
+
+    Exec(session,
+         "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) "
+         "DELETE FROM nums WHERE a IN (SELECT x FROM c)");
+    const auto remaining = Query(session, "SELECT a FROM nums");
+    ASSERT_EQ(1U, remaining.size());
+    EXPECT_EQ(10, *remaining[0][0].integer_value());
+  }
+
+  // 7. Recursive CTE error rejection parity.
+  for (const std::string_view invalid : {
+           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c AS a JOIN c AS b) "
+           "SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (WITH c(x) AS (SELECT 99) SELECT x FROM c UNION ALL SELECT "
+           "a.x + b.x FROM c a, c b WHERE a.x < 200) SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE EXISTS (SELECT 1 "
+           "FROM c)) SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (SELECT * FROM c)) "
+           "SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c GROUP BY x) "
+           "SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT count(*) FROM c) SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c HAVING 1) "
+           "SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c UNION ALL SELECT 9) "
+           "SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 INTERSECT SELECT x + 1 FROM c) SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 EXCEPT SELECT x + 1 FROM c) SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1, 2 UNION ALL SELECT x + 1 FROM c) SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1, 2 FROM c) SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c ORDER BY x DESC) "
+           "SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM c WHERE x < 3 ORDER BY "
+           "column1 DESC) SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (VALUES (1), (2) UNION ALL SELECT x + 1 FROM c WHERE x < 3 "
+           "ORDER BY column1 DESC) SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c ORDER BY 1 + 1) "
+           "SELECT * FROM c",
+           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c ORDER BY 9) "
+           "SELECT * FROM c",
+       }) {
+    SCOPED_TRACE(invalid);
+    EXPECT_FALSE(session.Prepare(Utf8View{invalid}).has_value()) << "Expected error: " << invalid;
+  }
+
+  // 8. Independent review regression coverage:
+  //    multi-site correlated recursive CTE, step/middle ORDER BY aliases & expressions,
+  //    inner WITH shadowing recursive CTE name, working-table affinity narrowing,
+  //    LIMIT/OFFSET edge cases (NULL, ?1, subquery, 0 OFFSET 'abc', -1 OFFSET 2),
+  //    ORDER BY NULLS FIRST/LAST + COLLATE NOCASE, and LEFT/RIGHT/FULL JOINs.
+  {
+    // P0 #1: Multi-site correlated recursive CTE (sort key + payload, and GROUP BY HAVING).
+    Exec(session, "CREATE TABLE ms(a INT)");
+    Exec(session, "INSERT INTO ms VALUES (1)");
+    Exec(session, "INSERT INTO ms VALUES (2)");
+    Exec(session, "INSERT INTO ms VALUES (3)");
+    const auto multi_site = Query(session,
+                                  "SELECT ms.a, ("
+                                  "  WITH RECURSIVE c(x) AS ("
+                                  "    SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ms.a"
+                                  "  ) SELECT sum(x) FROM c"
+                                  ") AS s FROM ms ORDER BY s + 1 DESC");
+    ASSERT_EQ(3U, multi_site.size());
+    EXPECT_EQ(3, *multi_site[0][0].integer_value());
+    EXPECT_EQ(6, *multi_site[0][1].integer_value());
+    EXPECT_EQ(2, *multi_site[1][0].integer_value());
+    EXPECT_EQ(3, *multi_site[1][1].integer_value());
+    EXPECT_EQ(1, *multi_site[2][0].integer_value());
+    EXPECT_EQ(1, *multi_site[2][1].integer_value());
+
+    const auto having_site = Query(session,
+                                   "SELECT ms.a, ("
+                                   "  WITH RECURSIVE c(x) AS ("
+                                   "    SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ms.a"
+                                   "  ) SELECT sum(x) FROM c"
+                                   ") AS s FROM ms GROUP BY ms.a HAVING s > 1 ORDER BY ms.a");
+    ASSERT_EQ(2U, having_site.size());
+    EXPECT_EQ(2, *having_site[0][0].integer_value());
+    EXPECT_EQ(3, *having_site[0][1].integer_value());
+    EXPECT_EQ(3, *having_site[1][0].integer_value());
+    EXPECT_EQ(6, *having_site[1][1].integer_value());
+
+    // P0 #2: Recursive ORDER BY matching step aliases, middle base aliases, expressions,
+    // NULLS FIRST/LAST, and COLLATE NOCASE.
+    const auto step_alias = Query(session,
+                                  "WITH RECURSIVE c(mycol) AS ("
+                                  "  SELECT 1 UNION ALL SELECT mycol + 1 AS stepcol FROM c "
+                                  "  WHERE mycol < 3 ORDER BY stepcol DESC"
+                                  ") SELECT * FROM c");
+    ASSERT_EQ(3U, step_alias.size());
+    EXPECT_EQ(3, *step_alias[2][0].integer_value());
+
+    const auto mid_alias = Query(session,
+                                 "WITH RECURSIVE c(x) AS ("
+                                 "  SELECT 1 UNION ALL SELECT 2 AS mid UNION ALL "
+                                 "  SELECT x + 1 FROM c WHERE x < 4 ORDER BY mid DESC"
+                                 ") SELECT * FROM c");
+    ASSERT_EQ(7U, mid_alias.size());
+    EXPECT_EQ(2, *mid_alias[0][0].integer_value());
+    EXPECT_EQ(3, *mid_alias[1][0].integer_value());
+    EXPECT_EQ(4, *mid_alias[2][0].integer_value());
+    EXPECT_EQ(1, *mid_alias[3][0].integer_value());
+
+    const auto expr_order = Query(session,
+                                  "WITH RECURSIVE c(x) AS ("
+                                  "  SELECT 1 + 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5 "
+                                  "  ORDER BY 1 + 1 DESC"
+                                  ") SELECT * FROM c");
+    ASSERT_EQ(4U, expr_order.size());
+    EXPECT_EQ(2, *expr_order[0][0].integer_value());
+    EXPECT_EQ(5, *expr_order[3][0].integer_value());
+
+    const auto step_expr_order = Query(session,
+                                       "WITH RECURSIVE c(x) AS ("
+                                       "  SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 4 "
+                                       "  ORDER BY x + 1 DESC"
+                                       ") SELECT * FROM c");
+    ASSERT_EQ(4U, step_expr_order.size());
+
+    const auto nulls_order = Query(session,
+                                   "WITH RECURSIVE c(k, v) AS ("
+                                   "  VALUES (NULL, 1), ('b', 2), ('A', 3) "
+                                   "  UNION ALL "
+                                   "  SELECT k, v + 10 FROM c WHERE v < 0 "
+                                   "  ORDER BY 1 COLLATE NOCASE ASC NULLS LAST"
+                                   ") SELECT v FROM c");
+    ASSERT_EQ(3U, nulls_order.size());
+    EXPECT_EQ(3, *nulls_order[0][0].integer_value());  // 'A'
+    EXPECT_EQ(2, *nulls_order[1][0].integer_value());  // 'b'
+    EXPECT_EQ(1, *nulls_order[2][0].integer_value());  // NULL last
+
+    // P0 #3: Inner WITH shadowing recursive CTE name.
+    const auto inner_shadow_1 = Query(session,
+                                      "WITH RECURSIVE c(x) AS ("
+                                      "  WITH c(x) AS (SELECT 10) "
+                                      "  SELECT x FROM c UNION ALL SELECT x + 1 FROM c WHERE x < 14"
+                                      ") SELECT * FROM c");
+    ASSERT_EQ(5U, inner_shadow_1.size());
+    EXPECT_EQ(10, *inner_shadow_1[0][0].integer_value());
+    EXPECT_EQ(14, *inner_shadow_1[4][0].integer_value());
+
+    const auto inner_shadow_2 = Query(session,
+                                      "WITH RECURSIVE c(x) AS ("
+                                      "  WITH c(x) AS (SELECT 100) "
+                                      "  SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3"
+                                      ") SELECT * FROM c");
+    ASSERT_EQ(3U, inner_shadow_2.size());
+    EXPECT_EQ(1, *inner_shadow_2[0][0].integer_value());
+    EXPECT_EQ(2, *inner_shadow_2[1][0].integer_value());
+    EXPECT_EQ(3, *inner_shadow_2[2][0].integer_value());
+
+    // P0 #5: Recursive working-table affinity narrowing (INT UNION ALL TEXT -> NONE).
+    Exec(session, "CREATE TABLE aff_rec(a INT, b TEXT)");
+    Exec(session, "INSERT INTO aff_rec VALUES (1, '10')");
+    const auto narrowed = Query(session,
+                                "WITH RECURSIVE c(x) AS ("
+                                "  SELECT a FROM aff_rec UNION ALL SELECT '2' FROM c WHERE x = '1'"
+                                ") SELECT x FROM c");
+    ASSERT_EQ(1U, narrowed.size());
+    EXPECT_EQ(1, *narrowed[0][0].integer_value());
+
+    const auto narrowed_col = Query(session,
+                                    "WITH RECURSIVE c(x) AS ("
+                                    "  SELECT a FROM aff_rec UNION ALL "
+                                    "  SELECT b FROM c JOIN aff_rec ON 1 WHERE c.x = '1'"
+                                    ") SELECT x FROM c");
+    ASSERT_EQ(1U, narrowed_col.size());
+    EXPECT_EQ(1, *narrowed_col[0][0].integer_value());
+
+    const auto kept_int =
+        Query(session,
+              "WITH RECURSIVE c(x) AS ("
+              "  SELECT a FROM aff_rec UNION ALL SELECT x + 1 FROM c WHERE x = '1'"
+              ") SELECT x FROM c");
+    ASSERT_EQ(2U, kept_int.size());
+    EXPECT_EQ(1, *kept_int[0][0].integer_value());
+    EXPECT_EQ(2, *kept_int[1][0].integer_value());
+
+    // P1 #5: LIMIT/OFFSET edge cases (NULL runtime error, 0 OFFSET 'abc', -1 OFFSET 2, ?1,
+    // subquery).
+    {
+      const auto lim_zero_bad_off = Query(
+          session,
+          "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3 LIMIT 0 "
+          "OFFSET 'abc') SELECT * FROM c");
+      EXPECT_TRUE(lim_zero_bad_off.empty());
+
+      const auto lim_neg_off = Query(
+          session,
+          "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 4 LIMIT -1 "
+          "OFFSET 2) SELECT * FROM c");
+      ASSERT_EQ(2U, lim_neg_off.size());
+      EXPECT_EQ(3, *lim_neg_off[0][0].integer_value());
+      EXPECT_EQ(4, *lim_neg_off[1][0].integer_value());
+
+      const auto lim_sub = Query(
+          session,
+          "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT (SELECT max(a) "
+          "FROM ms)) SELECT * FROM c");
+      ASSERT_EQ(3U, lim_sub.size());
+
+      auto lim_param = Must(session.Prepare(
+          Utf8View{"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT ?1) "
+                   "SELECT * FROM c"}));
+      ASSERT_TRUE(lim_param.statement.has_value());
+      ASSERT_TRUE(lim_param.statement->Bind(1, SqlValue::Integer(2)).has_value());
+      int count = 0;
+      while (Must(lim_param.statement->Step()) == WriteStep::kRow) {
+        ++count;
+      }
+      EXPECT_EQ(2, count);
+      ASSERT_TRUE(lim_param.statement->Reset().has_value());
+      ASSERT_TRUE(lim_param.statement->Bind(1, SqlValue::Integer(4)).has_value());
+      count = 0;
+      while (Must(lim_param.statement->Step()) == WriteStep::kRow) {
+        ++count;
+      }
+      EXPECT_EQ(4, count);
+      ASSERT_TRUE(lim_param.statement->Finalize().has_value());
+
+      for (const std::string_view bad_lim : {
+               "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT NULL) "
+               "SELECT * FROM c",
+               "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 2 OFFSET "
+               "NULL) "
+               "SELECT * FROM c",
+           }) {
+        SCOPED_TRACE(bad_lim);
+        auto prep = Must(session.Prepare(Utf8View{bad_lim}));
+        ASSERT_TRUE(prep.statement.has_value());
+        const auto stepped = prep.statement->Step();
+        ASSERT_FALSE(stepped.has_value());
+        EXPECT_EQ(ErrorCode::kTypeMismatch, stepped.error().code());
+        const auto finalized = prep.statement->Finalize();
+        ASSERT_FALSE(finalized.has_value());
+        EXPECT_EQ(ErrorCode::kTypeMismatch, finalized.error().code());
+      }
+    }
+
+    // P1 #5: LEFT / RIGHT / FULL JOIN with recursive working table on both sides.
+    {
+      const auto r_left = Query(session,
+                                "WITH RECURSIVE c(x) AS ("
+                                "  SELECT 1 UNION ALL "
+                                "  SELECT c.x + 1 FROM aff_rec LEFT JOIN c ON c.x = aff_rec.a "
+                                "  WHERE c.x < 3"
+                                ") SELECT * FROM c");
+      ASSERT_EQ(2U, r_left.size());
+      EXPECT_EQ(1, *r_left[0][0].integer_value());
+      EXPECT_EQ(2, *r_left[1][0].integer_value());
+
+      const auto l_left = Query(session,
+                                "WITH RECURSIVE c(x) AS ("
+                                "  SELECT 1 UNION ALL "
+                                "  SELECT c.x + 1 FROM c LEFT JOIN aff_rec ON c.x = aff_rec.a "
+                                "  WHERE c.x < 3"
+                                ") SELECT * FROM c");
+      ASSERT_EQ(3U, l_left.size());
+
+      const auto r_right = Query(session,
+                                 "WITH RECURSIVE c(x) AS ("
+                                 "  SELECT 1 UNION ALL "
+                                 "  SELECT c.x + 1 FROM aff_rec RIGHT JOIN c ON c.x = aff_rec.a "
+                                 "  WHERE c.x < 3"
+                                 ") SELECT * FROM c");
+      ASSERT_EQ(3U, r_right.size());
+
+      const auto l_full = Query(session,
+                                "WITH RECURSIVE c(x) AS ("
+                                "  SELECT 1 UNION ALL "
+                                "  SELECT c.x + 1 FROM c FULL JOIN aff_rec ON c.x = aff_rec.a "
+                                "  WHERE c.x < 3"
+                                ") SELECT * FROM c");
+      ASSERT_EQ(3U, l_full.size());
+    }
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

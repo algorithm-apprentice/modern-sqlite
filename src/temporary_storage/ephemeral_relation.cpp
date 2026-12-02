@@ -86,7 +86,8 @@ namespace {
   if (descriptor.purpose != EphemeralRelationPurpose::kMembership &&
       descriptor.purpose != EphemeralRelationPurpose::kLookup &&
       descriptor.purpose != EphemeralRelationPurpose::ReusableMembership &&
-      descriptor.purpose != EphemeralRelationPurpose::kMaterialized) {
+      descriptor.purpose != EphemeralRelationPurpose::kMaterialized &&
+      descriptor.purpose != EphemeralRelationPurpose::kQueue) {
     return std::unexpected(Misuse("ephemeral relation descriptor has an invalid purpose"));
   }
   for (const IndexColumnOrder& column : descriptor.key_columns) {
@@ -108,6 +109,13 @@ namespace {
        descriptor.key_columns.front().null_placement() != IndexNullPlacement::kFirst)) {
     return std::unexpected(
         Misuse("materialized relation requires one ascending NULL-first sequence key"));
+  }
+  if (descriptor.purpose == EphemeralRelationPurpose::kQueue &&
+      (descriptor.field_count < 2U || descriptor.key_field_count >= descriptor.field_count ||
+       descriptor.key_columns.back().direction() != IndexSortDirection::kAscending ||
+       descriptor.key_columns.back().null_placement() != IndexNullPlacement::kFirst)) {
+    return std::unexpected(
+        Misuse("queue relation requires a trailing ascending NULL-first sequence key"));
   }
   return {};
 }
@@ -500,7 +508,8 @@ bool EphemeralRelation::file_backed() const noexcept {
 Result<EphemeralInsertResult> EphemeralRelation::Insert(ByteBuffer record,
                                                         EphemeralInsertMode mode) {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized) {
+      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::kQueue) {
     return std::unexpected(Misuse("ephemeral relation insertion requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -612,9 +621,229 @@ Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
   }
 }
 
+Status EphemeralRelation::EnqueueRow(std::span<const SqlValue> values) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
+      impl_->descriptor.purpose != EphemeralRelationPurpose::kQueue) {
+    return std::unexpected(Misuse("ephemeral queue enqueue requires a writing queue relation"));
+  }
+  auto usable = impl_->CheckStorage();
+  if (!usable.has_value()) {
+    Error error = std::move(usable.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  if (values.size() != impl_->descriptor.field_count - 1U) {
+    Error error = Misuse("ephemeral queue row field count does not match the descriptor");
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  if (impl_->next_sequence == std::numeric_limits<std::int64_t>::max()) {
+    Error error = TooLarge("ephemeral queue sequence counter is exhausted");
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  auto opened = impl_->EnsureBtree();
+  if (!opened.has_value()) {
+    Error error = std::move(opened.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  try {
+    const std::size_t order_key_count = impl_->descriptor.key_field_count - 1U;
+    Result<ByteBuffer> encoded = std::unexpected(Internal("encoded record uninitialized"));
+    {
+      struct ClearScratch {
+        std::vector<SqlValue>& scratch;
+        ~ClearScratch() { scratch.clear(); }
+      };
+      impl_->append_scratch.resize(values.size() + 1U);
+      const ClearScratch clear{.scratch = impl_->append_scratch};
+      for (std::size_t index = 0; index < order_key_count; ++index) {
+        SqlValueAccess::BorrowStable(impl_->append_scratch[index], values[index]);
+      }
+      impl_->append_scratch[order_key_count] = SqlValue::Integer(impl_->next_sequence + 1);
+      for (std::size_t index = order_key_count; index < values.size(); ++index) {
+        SqlValueAccess::BorrowStable(impl_->append_scratch[index + 1U], values[index]);
+      }
+      encoded = EncodeRecord(impl_->append_scratch, impl_->descriptor.record_options);
+    }
+    if (!encoded.has_value()) {
+      Error error = std::move(encoded.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    auto inserted = impl_->InsertBtree(std::move(*encoded), EphemeralInsertMode::kKeepExisting);
+    if (!inserted.has_value()) {
+      Error error = std::move(inserted.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    if (*inserted != EphemeralInsertResult::kInserted) {
+      impl_->MarkBtreeFailure();
+      Close();
+      return std::unexpected(Internal("queue relation encountered a duplicate sequence key"));
+    }
+    ++impl_->next_sequence;
+    return {};
+  } catch (const std::bad_alloc&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Result<bool> EphemeralRelation::PopFirst(std::span<SqlValue> output) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
+      impl_->descriptor.purpose != EphemeralRelationPurpose::kQueue) {
+    return std::unexpected(Misuse("ephemeral queue pop requires a writing queue relation"));
+  }
+  auto usable = impl_->CheckStorage();
+  if (!usable.has_value()) {
+    Error error = std::move(usable.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  const std::size_t payload_count =
+      impl_->descriptor.field_count - impl_->descriptor.key_field_count;
+  if (output.size() != payload_count) {
+    Error error = Misuse("ephemeral queue pop width does not match the descriptor");
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  if (impl_->count == 0U) {
+    return false;
+  }
+  if (!impl_->has_btree()) {
+    impl_->MarkStatementFailed();
+    Error error = Internal("nonempty queue relation has no B-tree");
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  try {
+    auto opened = impl_->OpenBtreeCursor();
+    if (!opened.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(opened.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    auto positioned = (*opened)->First();
+    if (!positioned.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(positioned.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    if (!*positioned) {
+      impl_->MarkBtreeFailure();
+      Error error = Corruption("nonempty queue relation has no first record");
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    auto copied = (*opened)->CopyPayload();
+    if (!copied.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(copied.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    impl_->ClearPosition();
+
+    const std::size_t copied_bytes = copied->capacity().value();
+    auto reserved = impl_->Account().Reserve(ByteCount{copied_bytes});
+    if (!reserved.has_value() && impl_->physical_file_mode &&
+        reserved.error().code() == ErrorCode::kTooLarge) {
+      reserved = impl_->Account().ReserveWorkingSet(ByteCount{copied_bytes});
+    }
+    if (!reserved.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(reserved.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+
+    auto extracted = [&]() -> Result<void> {
+      struct ReleaseCopiedBytes {
+        TemporaryMemoryAccount& account;
+        std::size_t bytes;
+        ~ReleaseCopiedBytes() {
+          const auto released = account.Release(ByteCount{bytes});
+          if (!released.has_value()) {
+            std::terminate();
+          }
+        }
+      };
+      const ReleaseCopiedBytes release_copied{
+          .account = impl_->Account(),
+          .bytes = copied_bytes,
+      };
+      struct ClearScratch {
+        std::vector<SqlValue>& scratch;
+        ~ClearScratch() { scratch.clear(); }
+      };
+      impl_->append_scratch.clear();
+      const ClearScratch clear_scratch{.scratch = impl_->append_scratch};
+
+      auto parsed = RecordView::Parse(copied->view(), impl_->descriptor.record_options);
+      if (!parsed.has_value()) {
+        return std::unexpected(std::move(parsed.error()));
+      }
+      if (parsed->field_count() != impl_->descriptor.field_count) {
+        return std::unexpected(Corruption("queue relation record has an invalid field count"));
+      }
+      RecordCursor cursor = parsed->cursor();
+      for (std::size_t skip = 0; skip < impl_->descriptor.key_field_count; ++skip) {
+        if (!cursor.Next().has_value()) {
+          return std::unexpected(Corruption("queue relation record ended before payload fields"));
+        }
+      }
+      impl_->append_scratch.reserve(payload_count);
+      for (std::size_t index = 0; index < payload_count; ++index) {
+        const std::optional<RecordFieldView> field = cursor.Next();
+        if (!field.has_value()) {
+          return std::unexpected(Corruption("queue relation record ended before payload width"));
+        }
+        impl_->append_scratch.push_back(field->ToOwned());
+      }
+      auto deleted = impl_->Btree().root.writer().DeleteEncoded(copied->view());
+      if (!deleted.has_value()) {
+        return std::unexpected(std::move(deleted.error()));
+      }
+      if (!*deleted) {
+        return std::unexpected(Corruption("queue relation failed to erase its first record"));
+      }
+      --impl_->count;
+      for (std::size_t index = 0; index < payload_count; ++index) {
+        output[index] = std::move(impl_->append_scratch[index]);
+      }
+      return {};
+    }();
+    if (!extracted.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(extracted.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    return true;
+  } catch (const std::bad_alloc&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
 Result<bool> EphemeralRelation::Contains(ByteView key) {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized) {
+      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::kQueue) {
     return std::unexpected(Misuse("ephemeral relation membership requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -696,7 +925,8 @@ Result<bool> EphemeralRelation::HasNullKey() const {
 
 Result<bool> EphemeralRelation::Erase(ByteView key) {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized) {
+      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::kQueue) {
     return std::unexpected(Misuse("ephemeral relation erase requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -740,7 +970,8 @@ Result<bool> EphemeralRelation::Erase(ByteView key) {
 
 Status EphemeralRelation::SealForLookup() {
   if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
-      impl_->descriptor.purpose == EphemeralRelationPurpose::kMembership) {
+      impl_->descriptor.purpose == EphemeralRelationPurpose::kMembership ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::kQueue) {
     return std::unexpected(Misuse("ephemeral lookup sealing requires a writing lookup relation"));
   }
   auto usable = impl_->CheckStorage();
