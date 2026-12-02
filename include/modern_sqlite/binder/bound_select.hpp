@@ -71,6 +71,7 @@ enum class BoundSourceKind : std::uint8_t {
   kCatalogTable,
   kSchemaTable,
   kSubquery,
+  kRecursiveWorkingTable,
 };
 
 enum class BoundUnaryOperation : std::uint8_t {
@@ -764,6 +765,24 @@ enum class BoundQueryDestination : std::uint8_t {
   kMaterialized,
 };
 
+struct BoundRecursiveOrderTerm {
+  std::uint32_t column_index = 0;
+  BoundCollationId collation;
+  SortOrder order = SortOrder::kAscending;
+  BoundNullPlacement null_placement = BoundNullPlacement::kFirst;
+
+  constexpr auto operator<=>(const BoundRecursiveOrderTerm&) const noexcept = default;
+};
+
+struct BoundRecursiveQuery {
+  BoundQueryId base_query{0};
+  BoundQueryId step_query{0};
+  bool union_distinct = false;
+  std::vector<BoundCollationId> union_collations{};
+  std::vector<BoundRecursiveOrderTerm> order_by{};
+  std::optional<BoundLimit> limit{};
+};
+
 struct BoundQuery {
   BoundQueryId id{0};
   std::optional<BoundQueryId> parent{};
@@ -776,6 +795,7 @@ struct BoundQuery {
   std::vector<BoundResultColumn> output_columns{};
   std::vector<BoundOrderingTerm> order_by{};
   std::optional<BoundLimit> limit{};
+  std::unique_ptr<BoundRecursiveQuery> recursive{};
 };
 
 [[nodiscard]] bool BoundExpressionContainsQuery(

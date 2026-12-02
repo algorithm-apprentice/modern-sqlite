@@ -34,7 +34,7 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
 - [ ] **2.2 Subqueries, CTEs & Views** (`implement-subqueries-cte-views`)
   - [x] `IN (SELECT ...)` / `NOT IN (SELECT ...)` (uncorrelated cached & correlated, `VALUES`, compounds, DML)
   - [x] `FROM (SELECT ...)` derived tables (materialized)
-  - [ ] `WITH` non-recursive & `WITH RECURSIVE` CTEs
+  - [x] `WITH` non-recursive & `WITH RECURSIVE` CTEs
   - [ ] `CREATE VIEW` / `DROP VIEW` with lazy expansion and cycle detection
 - [ ] **2.3 Practical DML, DDL, PRAGMA & Constraints** (`implement-dml-ddl-pragma-constraints`)
   - [ ] Multi-row `INSERT VALUES (...), (...)`, `INSERT INTO ... SELECT ...`, `CREATE TABLE AS SELECT`

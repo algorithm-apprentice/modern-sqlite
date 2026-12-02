@@ -1026,11 +1026,96 @@ class Validator final {
     return std::visit([](const auto& value) { return value.span; }, core);
   }
 
+  [[nodiscard]] static bool IsValidMaterialization(CteMaterialization materialization) noexcept {
+    switch (materialization) {
+      case CteMaterialization::kDefault:
+      case CteMaterialization::kMaterialized:
+      case CteMaterialization::kNotMaterialized:
+        return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] Status ValidateWithClause(const WithClause& with, SourceSpan statement_span) {
+    const Status span_status = ValidateContainedSpan(with.span, statement_span);
+    if (!span_status.has_value()) {
+      return span_status;
+    }
+    if (with.expressions.empty()) {
+      return Misuse("WITH clause must contain at least one common table expression");
+    }
+    ByteOffset previous_end = with.span.begin();
+    for (const CommonTableExpression& cte : with.expressions) {
+      const Status cte_span_status = ValidateContainedSpan(cte.span, with.span);
+      if (!cte_span_status.has_value()) {
+        return cte_span_status;
+      }
+      if (cte.span.begin() < previous_end) {
+        return Misuse("common table expressions must be in source order");
+      }
+      const Status name_status = ValidateContainedSpan(cte.name, cte.span);
+      if (!name_status.has_value()) {
+        return name_status;
+      }
+      if (!IsValidMaterialization(cte.materialization)) {
+        return Misuse("common table expression materialization hint is invalid");
+      }
+      ByteOffset item_end = cte.name.end();
+      for (const SourceSpan column : cte.columns) {
+        const Status column_status = ValidateContainedSpan(column, cte.span);
+        if (!column_status.has_value()) {
+          return column_status;
+        }
+        if (column.begin() < item_end) {
+          return Misuse("common table expression columns are out of order");
+        }
+        item_end = column.end();
+      }
+      const Status query_span_status = ValidateContainedSpan(cte.query_span, cte.span);
+      if (!query_span_status.has_value()) {
+        return query_span_status;
+      }
+      if (cte.query_span.begin() < item_end || cte.query_span.end() != cte.span.end()) {
+        return Misuse("common table expression query span is out of order");
+      }
+      if (cte.query.value >= select_queries_.size()) {
+        return Misuse("common table expression query reference is out of range");
+      }
+      if (query_reference_counts_[cte.query.value] != 0U) {
+        return Misuse("nested query must not have multiple owners");
+      }
+      const SelectStatement& query = select_queries_[cte.query.value];
+      if (!Contains(cte.query_span, query.span) || cte.query_span.begin() >= query.span.begin() ||
+          cte.query_span.end() <= query.span.end()) {
+        return Misuse("common table expression query span must strictly contain its query");
+      }
+      query_reference_counts_[cte.query.value] = 1U;
+      ++nested_query_depth_;
+      const Status query_status = ValidateSelect(query);
+      --nested_query_depth_;
+      if (!query_status.has_value()) {
+        return query_status;
+      }
+      previous_end = cte.span.end();
+    }
+    return {};
+  }
+
   [[nodiscard]] Status ValidateSelect(const SelectStatement& select) {
     const Status root_status = nested_query_depth_ != 0U ? ValidateRequiredSpan(select.span)
                                                          : ValidateRootSpan(select.span);
     if (!root_status.has_value()) {
       return root_status;
+    }
+    if (select.with_clause.has_value()) {
+      const SourceSpan with_span = select.with_clause->span;
+      const Status with_status = ValidateWithClause(*select.with_clause, select.span);
+      if (!with_status.has_value()) {
+        return with_status;
+      }
+      if (CoreSpan(select.first).begin() < with_span.end()) {
+        return Misuse("SELECT WITH clause must precede its first core");
+      }
     }
     const Status first_status = ValidateQueryCore(select.first, select.span);
     if (!first_status.has_value()) {
@@ -1325,6 +1410,16 @@ class Validator final {
     if (!root_status.has_value()) {
       return root_status;
     }
+    if (insert.with_clause.has_value()) {
+      const SourceSpan with_span = insert.with_clause->span;
+      const Status with_status = ValidateWithClause(*insert.with_clause, insert.span);
+      if (!with_status.has_value()) {
+        return with_status;
+      }
+      if (insert.table.span.begin() < with_span.end()) {
+        return Misuse("INSERT WITH clause must precede its table");
+      }
+    }
     const Status table_status = ValidateName(insert.table, insert.span, 2U);
     if (!table_status.has_value()) {
       return table_status;
@@ -1391,6 +1486,16 @@ class Validator final {
     if (!root_status.has_value()) {
       return root_status;
     }
+    if (update.with_clause.has_value()) {
+      const SourceSpan with_span = update.with_clause->span;
+      const Status with_status = ValidateWithClause(*update.with_clause, update.span);
+      if (!with_status.has_value()) {
+        return with_status;
+      }
+      if (update.table.span.begin() < with_span.end()) {
+        return Misuse("UPDATE WITH clause must precede its table");
+      }
+    }
     const Status table_status = ValidateName(update.table, update.span, 2U);
     if (!table_status.has_value()) {
       return table_status;
@@ -1447,6 +1552,17 @@ class Validator final {
     const Status root_status = ValidateRootSpan(delete_statement.span);
     if (!root_status.has_value()) {
       return root_status;
+    }
+    if (delete_statement.with_clause.has_value()) {
+      const SourceSpan with_span = delete_statement.with_clause->span;
+      const Status with_status =
+          ValidateWithClause(*delete_statement.with_clause, delete_statement.span);
+      if (!with_status.has_value()) {
+        return with_status;
+      }
+      if (delete_statement.table.span.begin() < with_span.end()) {
+        return Misuse("DELETE WITH clause must precede its table");
+      }
     }
     const Status table_status = ValidateName(delete_statement.table, delete_statement.span, 2U);
     if (!table_status.has_value()) {

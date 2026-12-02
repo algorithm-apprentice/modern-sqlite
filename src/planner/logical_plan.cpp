@@ -51,6 +51,8 @@ namespace {
       return !source.table.has_value() && !source.subquery.has_value();
     case BoundSourceKind::kSubquery:
       return !source.table.has_value() && source.subquery.has_value();
+    case BoundSourceKind::kRecursiveWorkingTable:
+      return !source.table.has_value() && !source.subquery.has_value();
   }
   return false;
 }
@@ -723,6 +725,48 @@ class LogicalPlanBuilder final {
  private:
   [[nodiscard]] static std::expected<void, LogicalPlanError> BuildQuery(
       const BoundQueryView& bound_select, LogicalQueryPlan* impl) {
+    if (const auto& recursive = bound_select.query().recursive; recursive != nullptr) {
+      const std::size_t col_count = bound_select.query().output_columns.size();
+      const std::size_t query_count = bound_select.owner().query_count();
+      if (col_count == 0U || recursive->base_query.value() == 0U ||
+          recursive->base_query.value() >= query_count || recursive->step_query.value() == 0U ||
+          recursive->step_query.value() >= query_count ||
+          recursive->base_query == recursive->step_query) {
+        return std::unexpected{InvariantError("recursive query child references are invalid")};
+      }
+      if (recursive->union_distinct && recursive->union_collations.size() != col_count) {
+        return std::unexpected{
+            InvariantError("recursive query union collations do not match output column count")};
+      }
+      for (const BoundCollationId collation : recursive->union_collations) {
+        if (!IsValidCollationId(bound_select, collation)) {
+          return std::unexpected{InvariantError("recursive query union collation ID is invalid")};
+        }
+      }
+      for (const BoundRecursiveOrderTerm& term : recursive->order_by) {
+        if (term.column_index >= col_count || !IsValidCollationId(bound_select, term.collation)) {
+          return std::unexpected{InvariantError("recursive query ORDER BY term is invalid")};
+        }
+      }
+      if (recursive->limit.has_value()) {
+        if (!IsValidExpressionId(bound_select, recursive->limit->limit) ||
+            (recursive->limit->offset.has_value() &&
+             !IsValidExpressionId(bound_select, *recursive->limit->offset))) {
+          return std::unexpected{InvariantError("recursive query LIMIT expression ID is invalid")};
+        }
+      }
+      impl->nodes.reserve(2U);
+      impl->nodes.push_back(LogicalNode{
+          .payload =
+              LogicalRecursiveNode{
+                  .base_query = recursive->base_query,
+                  .step_query = recursive->step_query,
+              },
+      });
+      impl->nodes.push_back(LogicalNode{.payload = LogicalOutputNode{.input = LogicalNodeId{0}}});
+      impl->root = LogicalNodeId{1};
+      return {};
+    }
     if (IsAdvancedQuery(bound_select)) {
       return BuildAdvanced(bound_select, impl);
     }
@@ -1219,6 +1263,8 @@ std::string_view LogicalNodeKindName(LogicalNodeKind kind) noexcept {
       return "having";
     case LogicalNodeKind::kJoin:
       return "join";
+    case LogicalNodeKind::kRecursive:
+      return "recursive";
   }
   return "unknown";
 }

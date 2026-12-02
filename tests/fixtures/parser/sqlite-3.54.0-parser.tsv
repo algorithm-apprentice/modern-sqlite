@@ -55,7 +55,7 @@ grouped_having	ok	ok	SELECT 1 GROUP BY 1 HAVING 1;
 compound_select	ok	ok	SELECT 1 UNION SELECT 2;
 values_statement	ok	ok	VALUES(1),(2);
 values_group_by	syntax_error	unexpected	VALUES(1) GROUP BY 1;
-common_table_expression	ok	unsupported	WITH x AS (SELECT 1) SELECT * FROM x;
+common_table_expression	ok	ok	WITH x AS (SELECT 1) SELECT * FROM x;
 join	ok	ok	SELECT * FROM (SELECT 1) a JOIN (SELECT 2) b;
 window_expression	ok	unsupported	SELECT sum(1) OVER ();
 filter_expression	ok	ok	SELECT sum(1) FILTER (WHERE 1);

@@ -368,13 +368,19 @@ struct PhysicalNestedLoopJoinNode {
   std::vector<PhysicalJoinPredicatePlacement> predicates{};
 };
 
+struct PhysicalRecursiveNode {
+  BoundQueryId base_query{0};
+  BoundQueryId step_query{0};
+};
+
 using PhysicalNodePayload =
     std::variant<PhysicalSingleRowNode, PhysicalEmptyNode, PhysicalTableScanNode,
                  PhysicalRowIdLookupNode, PhysicalRowIdRangeNode, PhysicalIndexScanNode,
                  PhysicalGuardNode, PhysicalFilterNode, PhysicalLimitNode, PhysicalProjectionNode,
                  PhysicalSortNode, PhysicalOutputNode, PhysicalValuesNode, PhysicalDistinctNode,
                  PhysicalCompoundNode, PhysicalAdvancedOrderNode, PhysicalAggregateNode,
-                 PhysicalHavingNode, PhysicalNestedLoopJoinNode, PhysicalAutomaticIndexNode>;
+                 PhysicalHavingNode, PhysicalNestedLoopJoinNode, PhysicalAutomaticIndexNode,
+                 PhysicalRecursiveNode>;
 
 struct PhysicalNode {
   PhysicalNodePayload payload;
@@ -401,6 +407,7 @@ enum class PhysicalNodeKind : std::uint8_t {
   kHaving,
   kNestedLoopJoin,
   kAutomaticIndex,
+  kRecursive,
 };
 
 [[nodiscard]] PhysicalNodeKind PhysicalNodeKindOf(const PhysicalNode& node) noexcept;

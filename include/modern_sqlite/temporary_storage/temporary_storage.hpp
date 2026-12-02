@@ -166,6 +166,7 @@ enum class EphemeralRelationPurpose : std::uint8_t {
   kLookup,
   ReusableMembership,
   kMaterialized,
+  kQueue,
 };
 
 struct EphemeralRelationDescriptor {
@@ -216,6 +217,8 @@ class EphemeralRelation final {
 
   [[nodiscard]] Result<EphemeralInsertResult> Insert(ByteBuffer record, EphemeralInsertMode mode);
   [[nodiscard]] Status AppendRow(std::span<const SqlValue> values);
+  [[nodiscard]] Status EnqueueRow(std::span<const SqlValue> values);
+  [[nodiscard]] Result<bool> PopFirst(std::span<SqlValue> output);
   [[nodiscard]] Result<bool> Contains(ByteView key);
   [[nodiscard]] Result<bool> Contains(std::span<const SqlValue> key);
   [[nodiscard]] Result<bool> HasNullKey() const;

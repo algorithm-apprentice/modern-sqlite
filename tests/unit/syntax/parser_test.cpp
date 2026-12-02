@@ -1702,10 +1702,6 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
           .sql = "SELECT * FROM t INDEXED BY idx",
           .first_unsupported = TokenKind::kIndexed,
       },
-      Case{
-          .sql = "WITH x AS (SELECT 1) SELECT 1",
-          .first_unsupported = TokenKind::kWith,
-      },
       Case{.sql = "CREATE TABLE t AS SELECT 1", .first_unsupported = TokenKind::kAs},
       Case{
           .sql = "CREATE TABLE t(a REFERENCES p)",
@@ -1795,6 +1791,47 @@ TEST(Parser, EnforcesConservativeRecursiveParserDepth) {
   EXPECT_EQ(ParseErrorCode::kParserDepthExceeded, rejected_ordering.error().code);
   EXPECT_EQ(TokenKind::kInteger, rejected_ordering.error().actual);
   EXPECT_EQ(ParseExpectation::kExpression, rejected_ordering.error().expected);
+}
+
+TEST(Parser, ParsesWithClausesOnSelectValuesSubqueriesAndMutations) {
+  {
+    const ParseOutput out = ParseOrThrow(
+        "WITH RECURSIVE a(x, y) AS MATERIALIZED (SELECT 1, 2), "
+        "b AS NOT MATERIALIZED (VALUES (3)) SELECT * FROM a, b");
+    ASSERT_TRUE(out.tree.has_value());
+    const SelectStatement& select = Select(*out.tree);
+    ASSERT_TRUE(select.with_clause.has_value());
+    EXPECT_TRUE(select.with_clause->recursive);
+    ASSERT_EQ(2U, select.with_clause->expressions.size());
+    EXPECT_EQ(2U, select.with_clause->expressions[0].columns.size());
+    EXPECT_EQ(CteMaterialization::kMaterialized,
+              select.with_clause->expressions[0].materialization);
+    EXPECT_TRUE(select.with_clause->expressions[1].columns.empty());
+    EXPECT_EQ(CteMaterialization::kNotMaterialized,
+              select.with_clause->expressions[1].materialization);
+  }
+  for (const std::string_view sql : {
+           "WITH c AS (SELECT 1) VALUES (2)",
+           "SELECT * FROM (WITH c AS (SELECT 1) SELECT * FROM c) sub",
+           "SELECT (WITH c AS (SELECT 1) SELECT * FROM c)",
+           "SELECT 1 WHERE 1 IN (WITH c AS (SELECT 1) SELECT * FROM c)",
+           "SELECT 1 WHERE EXISTS (WITH c AS (SELECT 1) SELECT * FROM c)",
+           "WITH c AS (SELECT 1) INSERT INTO t VALUES ((SELECT * FROM c))",
+           "WITH c AS (SELECT 1) UPDATE t SET a = (SELECT * FROM c)",
+           "WITH c AS (SELECT 1) DELETE FROM t WHERE a IN (SELECT * FROM c)",
+       }) {
+    SCOPED_TRACE(sql);
+    EXPECT_TRUE(ParseOne(Utf8View{sql}).has_value());
+  }
+  for (const std::string_view invalid : {
+           "WITH SELECT 1",
+           "WITH a() AS (SELECT 1) SELECT * FROM a",
+           "WITH a AS NOT (SELECT 1) SELECT * FROM a",
+           "WITH a AS (SELECT 1) CREATE TABLE t(x INT)",
+       }) {
+    SCOPED_TRACE(invalid);
+    EXPECT_FALSE(ParseOne(Utf8View{invalid}).has_value());
+  }
 }
 
 }  // namespace

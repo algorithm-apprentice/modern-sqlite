@@ -1010,8 +1010,10 @@ struct Vm::Impl {
   [[nodiscard]] EphemeralRelationDescriptor RuntimeRelationDescriptor(
       const OrderingRecordDescriptor& descriptor) const {
     const bool materialized = descriptor.relation_purpose == RelationPurpose::kMaterialized;
+    const bool queue = descriptor.relation_purpose == RelationPurpose::kQueue;
     EphemeralRelationDescriptor runtime{
-        .field_count = materialized ? descriptor.field_count + 1U : descriptor.field_count,
+        .field_count =
+            (materialized || queue) ? descriptor.field_count + 1U : descriptor.field_count,
         .key_field_count = descriptor.key_field_count,
         .purpose = (descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
                     descriptor.relation_purpose == RelationPurpose::ScopedMembership)
@@ -1019,7 +1021,8 @@ struct Vm::Impl {
                        : (descriptor.relation_purpose == RelationPurpose::kLookup
                               ? EphemeralRelationPurpose::kLookup
                               : (materialized ? EphemeralRelationPurpose::kMaterialized
-                                              : EphemeralRelationPurpose::kMembership)),
+                                              : (queue ? EphemeralRelationPurpose::kQueue
+                                                       : EphemeralRelationPurpose::kMembership))),
         .track_nulls = descriptor.track_nulls,
     };
     runtime.key_columns = RuntimeOrderingColumns(descriptor.key_columns);
@@ -3326,10 +3329,18 @@ struct Vm::Impl {
     const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
                                                                       operation.value_count);
     InvalidateRelationBorrower(operation.relation);
-    if (program_->relation(operation.relation).relation_purpose == RelationPurpose::kMaterialized) {
+    const auto purpose = program_->relation(operation.relation).relation_purpose;
+    if (purpose == RelationPurpose::kMaterialized) {
       auto appended = runtime->AppendRow(values);
       if (!appended.has_value()) {
         return std::unexpected(std::move(appended.error()));
+      }
+      return std::nullopt;
+    }
+    if (purpose == RelationPurpose::kQueue) {
+      auto enqueued = runtime->EnqueueRow(values);
+      if (!enqueued.has_value()) {
+        return std::unexpected(std::move(enqueued.error()));
       }
       return std::nullopt;
     }
@@ -3433,6 +3444,23 @@ struct Vm::Impl {
     }
     if (*advanced) {
       program_counter_ = operation.next_target.value();
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] DispatchResult Execute(std::uint32_t, const PopRelationInstruction& operation) {
+    std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
+    if (!runtime.has_value()) {
+      return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is not open"));
+    }
+    const auto output = std::span<SqlValue>{registers_}.subspan(operation.first_output.value(),
+                                                                operation.output_count);
+    auto popped = runtime->PopFirst(output);
+    if (!popped.has_value()) {
+      return std::unexpected(std::move(popped.error()));
+    }
+    if (!*popped) {
+      program_counter_ = operation.empty_target.value();
     }
     return std::nullopt;
   }

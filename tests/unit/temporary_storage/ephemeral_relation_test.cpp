@@ -1340,5 +1340,147 @@ TEST(EphemeralRelation, MaterializedPreservesOrderDuplicatesOverflowAndRepeatedS
   }
 }
 
+TEST(EphemeralRelation, QueueSupportsFifoAndPriorityOrderingWithPurposeGuards) {
+  // 1. FIFO queue (key_field_count == 1 -> trailing sequence key only, 2 payload columns).
+  const EphemeralRelationDescriptor fifo_desc{
+      .field_count = 3,
+      .key_field_count = 1,
+      .key_columns = {IndexColumnOrder{BinaryCollation()}},
+      .purpose = EphemeralRelationPurpose::kQueue,
+  };
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+    SCOPED_TRACE(mode == TemporaryStoreMode::kMemory ? "memory" : "file");
+    RelationEnvironment environment{mode};
+    EphemeralRelation queue = TakeValue(environment.storage().CreateEphemeralRelation(fifo_desc));
+
+    const std::array<SqlValue, 2> r1{SqlValue::Integer(10), SqlValue::Text("a")};
+    const std::array<SqlValue, 2> r2{SqlValue::Integer(20), SqlValue::Text("b")};
+    const std::array<SqlValue, 2> r3{SqlValue::Integer(10), SqlValue::Text("a")};
+    RequireStatus(queue.EnqueueRow(r1));
+    RequireStatus(queue.EnqueueRow(r2));
+    RequireStatus(queue.EnqueueRow(r3));
+    EXPECT_EQ(3U, queue.record_count());
+
+    std::array<SqlValue, 2> out{SqlValue{}, SqlValue{}};
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(10, out[0].integer_value());
+    EXPECT_EQ(Utf8View{"a"}, out[1].text_value());
+
+    // Interleaved enqueue while draining preserves FIFO order.
+    const std::array<SqlValue, 2> r4{SqlValue::Integer(30), SqlValue::Text("c")};
+    RequireStatus(queue.EnqueueRow(r4));
+
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(20, out[0].integer_value());
+    EXPECT_EQ(Utf8View{"b"}, out[1].text_value());
+
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(10, out[0].integer_value());
+    EXPECT_EQ(Utf8View{"a"}, out[1].text_value());
+
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(30, out[0].integer_value());
+    EXPECT_EQ(Utf8View{"c"}, out[1].text_value());
+
+    EXPECT_FALSE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(0U, queue.record_count());
+  }
+
+  // 2. Priority queue (1 DESC order key + trailing seq ASC, 2 payload columns).
+  const EphemeralRelationDescriptor prio_desc{
+      .field_count = 4,
+      .key_field_count = 2,
+      .key_columns =
+          {
+              IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
+                               IndexNullPlacement::kLast},
+              IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                               IndexNullPlacement::kFirst},
+          },
+      .purpose = EphemeralRelationPurpose::kQueue,
+  };
+  {
+    RelationEnvironment environment{TemporaryStoreMode::kMemory};
+    EphemeralRelation queue = TakeValue(environment.storage().CreateEphemeralRelation(prio_desc));
+    const std::array<SqlValue, 3> a{SqlValue::Integer(1), SqlValue::Integer(100),
+                                    SqlValue::Integer(1)};
+    const std::array<SqlValue, 3> b{SqlValue::Integer(5), SqlValue::Integer(500),
+                                    SqlValue::Integer(5)};
+    const std::array<SqlValue, 3> c{SqlValue::Integer(5), SqlValue::Integer(501),
+                                    SqlValue::Integer(5)};
+    const std::array<SqlValue, 3> d{SqlValue{}, SqlValue::Integer(0), SqlValue{}};
+    RequireStatus(queue.EnqueueRow(a));
+    RequireStatus(queue.EnqueueRow(d));
+    RequireStatus(queue.EnqueueRow(b));
+    RequireStatus(queue.EnqueueRow(c));
+
+    std::array<SqlValue, 2> out{SqlValue{}, SqlValue{}};
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(500, out[0].integer_value());
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(501, out[0].integer_value());
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(100, out[0].integer_value());
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(0, out[0].integer_value());
+    EXPECT_FALSE(TakeValue(queue.PopFirst(out)));
+  }
+
+  // 3. Priority-ordered kQueue with overflow payloads and file-backed spill.
+  {
+    const EphemeralRelationDescriptor overflow_prio{
+        .field_count = 4,
+        .key_field_count = 2,
+        .key_columns =
+            {
+                IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
+                                 IndexNullPlacement::kLast},
+                IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                                 IndexNullPlacement::kFirst},
+            },
+        .purpose = EphemeralRelationPurpose::kQueue,
+    };
+    RelationEnvironment environment{TemporaryStoreMode::kFile, ByteCount{1024}};
+    EphemeralRelation queue =
+        TakeValue(environment.storage().CreateEphemeralRelation(overflow_prio));
+    const std::string big_a(2000, 'A');
+    const std::string big_b(2000, 'B');
+    const std::string big_c(2000, 'C');
+    const std::array<SqlValue, 3> r1{SqlValue::Integer(1), SqlValue::Integer(1),
+                                     SqlValue::Text(big_a)};
+    const std::array<SqlValue, 3> r2{SqlValue::Integer(3), SqlValue::Integer(3),
+                                     SqlValue::Text(big_c)};
+    const std::array<SqlValue, 3> r3{SqlValue::Integer(2), SqlValue::Integer(2),
+                                     SqlValue::Text(big_b)};
+    RequireStatus(queue.EnqueueRow(r1));
+    RequireStatus(queue.EnqueueRow(r2));
+    RequireStatus(queue.EnqueueRow(r3));
+    EXPECT_TRUE(queue.file_backed());
+
+    std::array<SqlValue, 2> out{SqlValue{}, SqlValue{}};
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(3, out[0].integer_value());
+    EXPECT_EQ(Utf8View{big_c}, out[1].text_value());
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(2, out[0].integer_value());
+    EXPECT_EQ(Utf8View{big_b}, out[1].text_value());
+    ASSERT_TRUE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(1, out[0].integer_value());
+    EXPECT_EQ(Utf8View{big_a}, out[1].text_value());
+    EXPECT_FALSE(TakeValue(queue.PopFirst(out)));
+    EXPECT_EQ(ByteCount{0}, queue.memory_usage());
+  }
+
+  // 4. Purpose guards and descriptor validation.
+  {
+    RelationEnvironment environment{TemporaryStoreMode::kMemory};
+    EphemeralRelation queue = TakeValue(environment.storage().CreateEphemeralRelation(fifo_desc));
+    EXPECT_FALSE(queue.Insert(IntegerKey(1), EphemeralInsertMode::kKeepExisting).has_value());
+    EXPECT_FALSE(queue.Contains(IntegerKey(1).view()).has_value());
+    EXPECT_FALSE(queue.Erase(IntegerKey(1).view()).has_value());
+    EXPECT_FALSE(queue.SealForLookup().has_value());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

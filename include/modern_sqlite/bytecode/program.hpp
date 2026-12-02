@@ -209,6 +209,7 @@ enum class RelationPurpose : std::uint8_t {
   ReusableMembership,
   ScopedMembership,
   kMaterialized,
+  kQueue,
 };
 
 struct CursorFieldSource {
@@ -832,6 +833,13 @@ struct NextRelationInstruction {
   InstructionAddress next_target;
 };
 
+struct PopRelationInstruction {
+  RelationId relation;
+  RegisterId first_output;
+  std::uint32_t output_count = 0;
+  InstructionAddress empty_target;
+};
+
 struct ResetRelationInstruction {
   RelationId relation;
 };
@@ -945,7 +953,8 @@ using Instruction = std::variant<
     ResumeCoroutineInstruction, YieldCoroutineInstruction, EndCoroutineInstruction,
     CancelCoroutineInstruction, EncodeRecordInstruction, MoveInstruction,
     InsertEncodedSorterInstruction, InsertEncodedTopNInstruction,
-    CheckRelationMembershipInstruction, ProbeRelationMembershipInstruction, OnceInstruction>;
+    CheckRelationMembershipInstruction, ProbeRelationMembershipInstruction, OnceInstruction,
+    PopRelationInstruction>;
 
 static_assert(sizeof(Instruction) <= 32);
 
@@ -1055,6 +1064,7 @@ enum class InstructionKind : std::uint8_t {
   CheckRelationMembership,
   ProbeRelationMembership,
   Once,
+  kPopRelation,
 };
 
 [[nodiscard]] InstructionKind InstructionKindOf(const Instruction& instruction) noexcept;
@@ -1419,6 +1429,10 @@ class ProgramBuilder final {
                                                                      Label empty_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitNextRelation(RelationId relation,
                                                                    Label next_target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitPopRelation(RelationId relation,
+                                                                  RegisterId first_output,
+                                                                  std::uint32_t output_count,
+                                                                  Label empty_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitCheckRelationLookup(RelationId relation,
                                                                           Label ready_target,
                                                                           Label empty_target);
@@ -1524,6 +1538,12 @@ class ProgramBuilder final {
     RelationId relation;
     Label target;
   };
+  struct PendingPopRelation {
+    RelationId relation;
+    RegisterId first_output;
+    std::uint32_t output_count;
+    Label target;
+  };
   struct PendingCheckRelationLookup {
     RelationId relation;
     Label ready_target;
@@ -1613,8 +1633,8 @@ class ProgramBuilder final {
                    PendingRewindRowIdList, PendingNextRowIdList, PendingRewindSorter,
                    PendingNextSorter, PendingCheckTopN, PendingRewindTopN, PendingNextTopN,
                    PendingInsertRelation, PendingContainsRelation, PendingRewindRelation,
-                   PendingNextRelation, PendingSeekRowId, PendingSeekIndex, PendingCheckIndexRange,
-                   PendingDeleteCurrentTable, PendingJump, PendingJumpIf,
+                   PendingNextRelation, PendingPopRelation, PendingSeekRowId, PendingSeekIndex,
+                   PendingCheckIndexRange, PendingDeleteCurrentTable, PendingJump, PendingJumpIf,
                    PendingCheckRelationLookup, PendingSeekRelationPrefix, PendingNextRelationPrefix,
                    PendingResumeCoroutine, PendingCheckRelationMembership,
                    PendingProbeRelationMembership, PendingOnce>;

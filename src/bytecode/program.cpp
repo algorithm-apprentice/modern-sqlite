@@ -786,6 +786,7 @@ template <typename T>
         descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
         descriptor.relation_purpose == RelationPurpose::ScopedMembership;
     const bool materialized = descriptor.relation_purpose == RelationPurpose::kMaterialized;
+    const bool queue = descriptor.relation_purpose == RelationPurpose::kQueue;
     if (descriptor.field_count == 0U || descriptor.key_field_count == 0U ||
         descriptor.key_field_count > descriptor.field_count ||
         descriptor.key_columns.size() != descriptor.key_field_count ||
@@ -793,7 +794,7 @@ template <typename T>
          descriptor.key_field_count != descriptor.field_count) ||
         (descriptor.relation_purpose != RelationPurpose::kMembership &&
          (!relation || (descriptor.relation_purpose != RelationPurpose::kLookup &&
-                        !probe_membership && !materialized))) ||
+                        !probe_membership && !materialized && !queue))) ||
         (descriptor.track_nulls && !probe_membership) ||
         (probe_membership &&
          (descriptor.field_count != 1U ||
@@ -803,6 +804,10 @@ template <typename T>
          (descriptor.field_count >= kMaximumRecordFieldCount || descriptor.key_field_count != 1U ||
           descriptor.key_columns.front().order != BytecodeSortOrder::kAscending ||
           descriptor.key_columns.front().null_placement != BytecodeNullPlacement::kFirst)) ||
+        (queue &&
+         (descriptor.field_count >= kMaximumRecordFieldCount ||
+          descriptor.key_columns.back().order != BytecodeSortOrder::kAscending ||
+          descriptor.key_columns.back().null_placement != BytecodeNullPlacement::kFirst)) ||
         (descriptor.index_refill_cursor.has_value() && !sorter)) {
       return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor,
                                      ProgramError::kNoInstruction, descriptor_index));
@@ -2015,7 +2020,8 @@ enum class CursorOperandAccess : std::uint8_t {
             }
             const OrderingRecordDescriptor& descriptor =
                 input.relations[operation.relation.value()];
-            if (descriptor.relation_purpose == RelationPurpose::kMaterialized &&
+            if ((descriptor.relation_purpose == RelationPurpose::kMaterialized ||
+                 descriptor.relation_purpose == RelationPurpose::kQueue) &&
                 operation.mode != RelationInsertMode::kKeepExisting) {
               return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
                                              operation.relation.value()));
@@ -2036,7 +2042,8 @@ enum class CursorOperandAccess : std::uint8_t {
             }
             const OrderingRecordDescriptor& descriptor =
                 input.relations[operation.relation.value()];
-            if (descriptor.relation_purpose == RelationPurpose::kMaterialized) {
+            if (descriptor.relation_purpose == RelationPurpose::kMaterialized ||
+                descriptor.relation_purpose == RelationPurpose::kQueue) {
               return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
                                              operation.relation.value()));
             }
@@ -2056,7 +2063,8 @@ enum class CursorOperandAccess : std::uint8_t {
             }
             const OrderingRecordDescriptor& descriptor =
                 input.relations[operation.relation.value()];
-            if (descriptor.relation_purpose == RelationPurpose::kMaterialized) {
+            if (descriptor.relation_purpose == RelationPurpose::kMaterialized ||
+                descriptor.relation_purpose == RelationPurpose::kQueue) {
               return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
                                              operation.relation.value()));
             }
@@ -2100,6 +2108,28 @@ enum class CursorOperandAccess : std::uint8_t {
                                              operation.relation.value()));
             }
             return check_target(operation.next_target, index);
+          } else if constexpr (std::is_same_v<Operation, PopRelationInstruction>) {
+            if (auto result = check_relation(operation.relation, index); !result) {
+              return result;
+            }
+            const OrderingRecordDescriptor& descriptor =
+                input.relations[operation.relation.value()];
+            if (descriptor.relation_purpose != RelationPurpose::kQueue) {
+              return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+                                             operation.relation.value()));
+            }
+            const std::uint32_t payload_count =
+                descriptor.field_count + 1U - descriptor.key_field_count;
+            if (operation.output_count != payload_count) {
+              return std::unexpected(
+                  ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.output_count));
+            }
+            if (auto result = check_range(operation.first_output, operation.output_count,
+                                          InstructionAddress(static_cast<std::uint32_t>(index)));
+                !result) {
+              return result;
+            }
+            return check_target(operation.empty_target, index);
           } else if constexpr (std::is_same_v<Operation, CompareRecordsInstruction>) {
             if (auto result = check_record_comparison(operation.comparison, index); !result) {
               return result;
@@ -2413,6 +2443,7 @@ constexpr std::size_t kCoroutineIntervalFields = 2U;
     case InstructionKind::kRewindRelation:
     case InstructionKind::kReadRelationField:
     case InstructionKind::kNextRelation:
+    case InstructionKind::kPopRelation:
     case InstructionKind::kResetRelation:
     case InstructionKind::kCloseRelation:
     case InstructionKind::kCheckRelationLookup:
@@ -3750,6 +3781,17 @@ constexpr std::uint64_t kCoroutineEnded = 4U;
             }
             set_relation_state(operation.relation, CapabilityState::kExhausted);
             return fallthrough();
+          } else if constexpr (std::is_same_v<Operation, PopRelationInstruction>) {
+            if (auto result = require_relation_writing(operation.relation); !result) {
+              return result;
+            }
+            if (auto result = merge_state(operation.empty_target.value(), state); !result) {
+              return result;
+            }
+            for (std::uint32_t offset = 0; offset < operation.output_count; ++offset) {
+              initialize(RegisterId(operation.first_output.value() + offset));
+            }
+            return fallthrough();
           } else if constexpr (std::is_same_v<Operation, ResetRelationInstruction>) {
             const auto purpose = input.relations[operation.relation.value()].relation_purpose;
             if (purpose == RelationPurpose::ReusableMembership ||
@@ -5068,6 +5110,8 @@ std::string_view InstructionKindName(InstructionKind kind) noexcept {
       return "read_relation_field";
     case InstructionKind::kNextRelation:
       return "next_relation";
+    case InstructionKind::kPopRelation:
+      return "pop_relation";
     case InstructionKind::kResetRelation:
       return "reset_relation";
     case InstructionKind::kCloseRelation:
@@ -5880,6 +5924,7 @@ ProgramResult<InstructionAddress> ProgramBuilder::Append(Instruction instruction
     case InstructionKind::kContainsRelation:
     case InstructionKind::kRewindRelation:
     case InstructionKind::kNextRelation:
+    case InstructionKind::kPopRelation:
     case InstructionKind::kCheckRelationLookup:
     case InstructionKind::CheckRelationMembership:
     case InstructionKind::ProbeRelationMembership:
@@ -6035,6 +6080,21 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitNextRelation(RelationId re
     return std::unexpected(checked.error());
   }
   return AppendPending(PendingNextRelation{.relation = relation, .target = next_target});
+}
+
+ProgramResult<InstructionAddress> ProgramBuilder::EmitPopRelation(RelationId relation,
+                                                                  RegisterId first_output,
+                                                                  std::uint32_t output_count,
+                                                                  Label empty_target) {
+  if (auto checked = CheckLabel(empty_target); !checked) {
+    return std::unexpected(checked.error());
+  }
+  return AppendPending(PendingPopRelation{
+      .relation = relation,
+      .first_output = first_output,
+      .output_count = output_count,
+      .target = empty_target,
+  });
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckRelationLookup(RelationId relation,
@@ -6329,6 +6389,13 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
             return NextRelationInstruction{
                 .relation = operation.relation,
                 .next_target = target(operation.target),
+            };
+          } else if constexpr (std::is_same_v<Operation, PendingPopRelation>) {
+            return PopRelationInstruction{
+                .relation = operation.relation,
+                .first_output = operation.first_output,
+                .output_count = operation.output_count,
+                .empty_target = target(operation.target),
             };
           } else if constexpr (std::is_same_v<Operation, PendingCheckRelationLookup>) {
             return CheckRelationLookupInstruction{

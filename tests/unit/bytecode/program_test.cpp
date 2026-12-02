@@ -6097,5 +6097,75 @@ TEST(BytecodeProgramTest, VerifiesMaterializedTableCursorsAndRejectsInvalidLifec
   EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_mode));
 }
 
+TEST(BytecodeProgramTest, VerifiesQueueRelationsAndPopRelationDataflow) {
+  auto make_queue = []() {
+    ProgramInput input;
+    input.register_count = 4;
+    input.constants.push_back(SqlValue::Integer(10));
+    input.constants.push_back(SqlValue::Integer(99));
+    input.symbols.emplace_back("BINARY");
+    // 1 order key (DESC NULLS LAST) + trailing seq ASC, 1 payload field -> field_count = 2.
+    input.relations.push_back(OrderingRecordDescriptor{
+        .field_count = 2,
+        .key_field_count = 2,
+        .key_columns =
+            {
+                OrderingColumnMetadata{.collation = Symbol(0),
+                                       .order = BytecodeSortOrder::kDescending,
+                                       .null_placement = BytecodeNullPlacement::kLast},
+                OrderingColumnMetadata{.collation = Symbol(0),
+                                       .order = BytecodeSortOrder::kAscending,
+                                       .null_placement = BytecodeNullPlacement::kFirst},
+            },
+        .relation_purpose = RelationPurpose::kQueue,
+    });
+    input.instructions = {
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        LoadConstantInstruction{.constant = Constant(1), .output = Reg(1)},
+        OpenRelationInstruction{.relation = Relation(0)},
+        InsertRelationInstruction{.relation = Relation(0),
+                                  .first_value = Reg(0),
+                                  .value_count = 2,
+                                  .mode = RelationInsertMode::kKeepExisting,
+                                  .duplicate_target = Address(4)},
+        PopRelationInstruction{.relation = Relation(0),
+                               .first_output = Reg(2),
+                               .output_count = 1,
+                               .empty_target = Address(6)},
+        CopyInstruction{.input = Reg(2), .output = Reg(3)},
+        CloseRelationInstruction{.relation = Relation(0)},
+        HaltInstruction{},
+    };
+    return input;
+  };
+
+  const auto program = BytecodeProgram::Create(make_queue());
+  ASSERT_TRUE(program.has_value());
+  EXPECT_EQ("pop_relation", InstructionKindName(InstructionKindOf(program->instructions()[4])));
+
+  // Wrong output_count must be rejected.
+  auto bad_output_count = make_queue();
+  std::get<PopRelationInstruction>(bad_output_count.instructions[4]).output_count = 2;
+  EXPECT_EQ(ProgramErrorCode::kInvalidRegisterRange, VerifyError(bad_output_count));
+
+  // PopRelation on non-queue relation must be rejected.
+  auto bad_purpose = make_queue();
+  bad_purpose.relations[0].relation_purpose = RelationPurpose::kMaterialized;
+  bad_purpose.relations[0].key_field_count = 1;
+  bad_purpose.relations[0].key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}};
+  EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_purpose));
+
+  // ContainsRelation on kQueue must be rejected.
+  auto bad_contains = make_queue();
+  bad_contains.instructions[3] = ContainsRelationInstruction{
+      .relation = Relation(0), .first_key = Reg(0), .key_count = 2, .found_target = Address(4)};
+  EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_contains));
+
+  // Trailing sequence key with DESC order must be rejected.
+  auto bad_seq = make_queue();
+  bad_seq.relations[0].key_columns.back().order = BytecodeSortOrder::kDescending;
+  EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_seq));
+}
+
 }  // namespace
 }  // namespace modern_sqlite
