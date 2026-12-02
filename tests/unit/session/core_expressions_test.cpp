@@ -79,20 +79,19 @@ TEST(CoreExpressionsTest, CastConvertsAllStorageClassesAndTypeNamesEndToEnd) {
   TempDatabase db{"cast-types"};
   WriteSession session = Must(WriteSession::Open(db.path().string()));
 
-  const auto rows = Query(
-      session,
-      "SELECT "
-      "CAST('123abc' AS INTEGER), "
-      "CAST('12.75xyz' AS REAL), "
-      "CAST(42 AS TEXT), "
-      "typeof(CAST(42 AS TEXT)), "
-      "hex(CAST('AB' AS BLOB)), "
-      "typeof(CAST('AB' AS BLOB)), "
-      "CAST(X'616263' AS TEXT), "
-      "CAST('42' AS UNSIGNED BIG INT), "
-      "typeof(CAST('42' AS VARCHAR(20))), "
-      "CAST('12.5' AS DECIMAL(10, 2)), "
-      "typeof(CAST(NULL AS INTEGER))");
+  const auto rows = Query(session,
+                          "SELECT "
+                          "CAST('123abc' AS INTEGER), "
+                          "CAST('12.75xyz' AS REAL), "
+                          "CAST(42 AS TEXT), "
+                          "typeof(CAST(42 AS TEXT)), "
+                          "hex(CAST('AB' AS BLOB)), "
+                          "typeof(CAST('AB' AS BLOB)), "
+                          "CAST(X'616263' AS TEXT), "
+                          "CAST('42' AS UNSIGNED BIG INT), "
+                          "typeof(CAST('42' AS VARCHAR(20))), "
+                          "CAST('12.5' AS DECIMAL(10, 2)), "
+                          "typeof(CAST(NULL AS INTEGER))");
   ASSERT_EQ(1U, rows.size());
   ASSERT_EQ(11U, rows[0].size());
   EXPECT_EQ(123, *rows[0][0].integer_value());
@@ -117,22 +116,26 @@ TEST(CoreExpressionsTest, CastWorksWithTablesCollationClearingAndAggregates) {
   Exec(session, "INSERT INTO t VALUES (3, 'AbC')");
 
   const auto sorted =
-      Query(session, "SELECT id, CAST(raw AS INTEGER) FROM t WHERE id <= 2 ORDER BY CAST(raw AS INTEGER)");
+      Query(session,
+            "SELECT id, CAST(raw AS INTEGER) FROM t WHERE id <= 2 ORDER BY CAST(raw AS INTEGER)");
   ASSERT_EQ(2U, sorted.size());
   EXPECT_EQ(2, *sorted[0][0].integer_value());
   EXPECT_EQ(2, *sorted[0][1].integer_value());
   EXPECT_EQ(1, *sorted[1][0].integer_value());
   EXPECT_EQ(10, *sorted[1][1].integer_value());
 
-  // CAST clears explicit NOCASE collation back to BINARY.
-  const auto cmp = Query(
-      session,
-      "SELECT (raw COLLATE NOCASE) = 'abc', CAST(raw COLLATE NOCASE AS TEXT) = 'abc' FROM t WHERE id = 3");
+  // CAST preserves operand collation in SQLite (sqlite3ExprCollSeq).
+  const auto cmp =
+      Query(session,
+            "SELECT (raw COLLATE NOCASE) = 'abc', CAST(raw COLLATE NOCASE AS TEXT) = 'abc', "
+            "CAST(raw COLLATE NOCASE AS BLOB) = CAST('abc' AS BLOB) FROM t WHERE id = 3");
   ASSERT_EQ(1U, cmp.size());
   EXPECT_EQ(1, *cmp[0][0].integer_value());
-  EXPECT_EQ(0, *cmp[0][1].integer_value());
+  EXPECT_EQ(1, *cmp[0][1].integer_value());
+  EXPECT_EQ(0, *cmp[0][2].integer_value());
 
-  const auto agg = Query(session, "SELECT CAST(SUM(CAST(raw AS INTEGER)) AS TEXT) FROM t WHERE id <= 2");
+  const auto agg =
+      Query(session, "SELECT CAST(SUM(CAST(raw AS INTEGER)) AS TEXT) FROM t WHERE id <= 2");
   ASSERT_EQ(1U, agg.size());
   EXPECT_EQ("12", agg[0][0].text_value()->bytes());
 }
@@ -150,20 +153,19 @@ TEST(CoreExpressionsTest, NewScalarFunctionsWorkEndToEndInSqlQueries) {
   Exec(session, "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT, score REAL)");
   Exec(session, "INSERT INTO docs VALUES (1, '  hello world  ', 3.14159)");
 
-  const auto rows = Query(
-      session,
-      "SELECT "
-      "trim(body), "
-      "substr(trim(body), 7, 5), "
-      "replace(trim(body), 'world', 'sqlite'), "
-      "instr(trim(body), 'world'), "
-      "round(score, 2), "
-      "quote(trim(body)), "
-      "hex(zeroblob(2)), "
-      "unicode('A'), "
-      "char(79, 75), "
-      "octet_length(trim(body)) "
-      "FROM docs");
+  const auto rows = Query(session,
+                          "SELECT "
+                          "trim(body), "
+                          "substr(trim(body), 7, 5), "
+                          "replace(trim(body), 'world', 'sqlite'), "
+                          "instr(trim(body), 'world'), "
+                          "round(score, 2), "
+                          "quote(trim(body)), "
+                          "hex(zeroblob(2)), "
+                          "unicode('A'), "
+                          "char(79, 75), "
+                          "octet_length(trim(body)) "
+                          "FROM docs");
   ASSERT_EQ(1U, rows.size());
   ASSERT_EQ(10U, rows[0].size());
   EXPECT_EQ("hello world", rows[0][0].text_value()->bytes());
@@ -182,10 +184,10 @@ TEST(CoreExpressionsTest, IsNullNotNullAndBetweenMatchSQLiteSemantics) {
   TempDatabase db{"between-nulltest"};
   WriteSession session = Must(WriteSession::Open(db.path().string()));
 
-  const auto null_tests = Query(
-      session,
-      "SELECT 1 ISNULL, NULL ISNULL, 1 NOTNULL, NULL NOTNULL, 1 NOT NULL, NULL NOT NULL, "
-      "1 ISNULL ISNULL");
+  const auto null_tests =
+      Query(session,
+            "SELECT 1 ISNULL, NULL ISNULL, 1 NOTNULL, NULL NOTNULL, 1 NOT NULL, NULL NOT NULL, "
+            "1 ISNULL ISNULL");
   ASSERT_EQ(1U, null_tests.size());
   EXPECT_EQ(0, *null_tests[0][0].integer_value());
   EXPECT_EQ(1, *null_tests[0][1].integer_value());
@@ -195,17 +197,16 @@ TEST(CoreExpressionsTest, IsNullNotNullAndBetweenMatchSQLiteSemantics) {
   EXPECT_EQ(0, *null_tests[0][5].integer_value());
   EXPECT_EQ(0, *null_tests[0][6].integer_value());
 
-  const auto between_basic = Query(
-      session,
-      "SELECT "
-      "5 BETWEEN 1 AND 10, "
-      "5 BETWEEN 5 AND 5, "
-      "5 BETWEEN 6 AND 10, "
-      "5 BETWEEN 10 AND 1, "
-      "5 NOT BETWEEN 1 AND 10, "
-      "5 NOT BETWEEN 6 AND 10, "
-      "1 BETWEEN 0 AND 2 AND 1, "
-      "1 BETWEEN 2 AND 3 = 0");
+  const auto between_basic = Query(session,
+                                   "SELECT "
+                                   "5 BETWEEN 1 AND 10, "
+                                   "5 BETWEEN 5 AND 5, "
+                                   "5 BETWEEN 6 AND 10, "
+                                   "5 BETWEEN 10 AND 1, "
+                                   "5 NOT BETWEEN 1 AND 10, "
+                                   "5 NOT BETWEEN 6 AND 10, "
+                                   "1 BETWEEN 0 AND 2 AND 1, "
+                                   "1 BETWEEN 2 AND 3 = 0");
   ASSERT_EQ(1U, between_basic.size());
   EXPECT_EQ(1, *between_basic[0][0].integer_value());
   EXPECT_EQ(1, *between_basic[0][1].integer_value());
@@ -217,19 +218,18 @@ TEST(CoreExpressionsTest, IsNullNotNullAndBetweenMatchSQLiteSemantics) {
   EXPECT_EQ(1, *between_basic[0][7].integer_value());
 
   // 3-valued NULL semantics for BETWEEN and NOT BETWEEN.
-  const auto between_nulls = Query(
-      session,
-      "SELECT "
-      "5 BETWEEN NULL AND 3, "
-      "5 BETWEEN NULL AND 10, "
-      "5 BETWEEN 1 AND NULL, "
-      "5 BETWEEN 10 AND NULL, "
-      "5 NOT BETWEEN NULL AND 3, "
-      "5 NOT BETWEEN NULL AND 10, "
-      "5 NOT BETWEEN 1 AND NULL, "
-      "5 NOT BETWEEN 10 AND NULL, "
-      "NULL BETWEEN 1 AND 10, "
-      "NULL NOT BETWEEN 1 AND 10");
+  const auto between_nulls = Query(session,
+                                   "SELECT "
+                                   "5 BETWEEN NULL AND 3, "
+                                   "5 BETWEEN NULL AND 10, "
+                                   "5 BETWEEN 1 AND NULL, "
+                                   "5 BETWEEN 10 AND NULL, "
+                                   "5 NOT BETWEEN NULL AND 3, "
+                                   "5 NOT BETWEEN NULL AND 10, "
+                                   "5 NOT BETWEEN 1 AND NULL, "
+                                   "5 NOT BETWEEN 10 AND NULL, "
+                                   "NULL BETWEEN 1 AND 10, "
+                                   "NULL NOT BETWEEN 1 AND 10");
   ASSERT_EQ(1U, between_nulls.size());
   EXPECT_EQ(0, *between_nulls[0][0].integer_value());
   EXPECT_EQ(SqlValueType::kNull, between_nulls[0][1].type());
@@ -274,14 +274,13 @@ TEST(CoreExpressionsTest, SearchedAndSimpleCaseMatchSQLiteSemanticsAndShortCircu
   TempDatabase db{"case-expr"};
   WriteSession session = Must(WriteSession::Open(db.path().string()));
 
-  const auto searched = Query(
-      session,
-      "SELECT "
-      "CASE WHEN 1 THEN 10 ELSE 20 END, "
-      "CASE WHEN 0 THEN 10 WHEN NULL THEN 20 ELSE 30 END, "
-      "CASE WHEN 0 THEN 10 END, "
-      "CASE WHEN 1 THEN 42 ELSE abs(-9223372036854775808) END, "
-      "CASE WHEN 0 THEN abs(-9223372036854775808) WHEN 1 THEN 99 END");
+  const auto searched = Query(session,
+                              "SELECT "
+                              "CASE WHEN 1 THEN 10 ELSE 20 END, "
+                              "CASE WHEN 0 THEN 10 WHEN NULL THEN 20 ELSE 30 END, "
+                              "CASE WHEN 0 THEN 10 END, "
+                              "CASE WHEN 1 THEN 42 ELSE abs(-9223372036854775808) END, "
+                              "CASE WHEN 0 THEN abs(-9223372036854775808) WHEN 1 THEN 99 END");
   ASSERT_EQ(1U, searched.size());
   EXPECT_EQ(10, *searched[0][0].integer_value());
   EXPECT_EQ(30, *searched[0][1].integer_value());
@@ -289,16 +288,15 @@ TEST(CoreExpressionsTest, SearchedAndSimpleCaseMatchSQLiteSemanticsAndShortCircu
   EXPECT_EQ(42, *searched[0][3].integer_value());
   EXPECT_EQ(99, *searched[0][4].integer_value());
 
-  const auto simple = Query(
-      session,
-      "SELECT "
-      "CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'c' END, "
-      "CASE NULL WHEN NULL THEN 'matched' ELSE 'else' END, "
-      "CASE NULL WHEN 1 THEN 'one' END, "
-      "CASE 'a' COLLATE NOCASE WHEN 'A' THEN 1 ELSE 0 END, "
-      "CASE 'a' WHEN 'A' COLLATE NOCASE THEN 1 ELSE 0 END, "
-      "CASE 1 WHEN 1 THEN 42 ELSE abs(-9223372036854775808) END, "
-      "CASE 1 WHEN 1 THEN 10 WHEN abs(-9223372036854775808) THEN 20 END");
+  const auto simple = Query(session,
+                            "SELECT "
+                            "CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'c' END, "
+                            "CASE NULL WHEN NULL THEN 'matched' ELSE 'else' END, "
+                            "CASE NULL WHEN 1 THEN 'one' END, "
+                            "CASE 'a' COLLATE NOCASE WHEN 'A' THEN 1 ELSE 0 END, "
+                            "CASE 'a' WHEN 'A' COLLATE NOCASE THEN 1 ELSE 0 END, "
+                            "CASE 1 WHEN 1 THEN 42 ELSE abs(-9223372036854775808) END, "
+                            "CASE 1 WHEN 1 THEN 10 WHEN abs(-9223372036854775808) THEN 20 END");
   ASSERT_EQ(1U, simple.size());
   EXPECT_EQ("b", simple[0][0].text_value()->bytes());
   EXPECT_EQ("else", simple[0][1].text_value()->bytes());
@@ -315,15 +313,14 @@ TEST(CoreExpressionsTest, SearchedAndSimpleCaseMatchSQLiteSemanticsAndShortCircu
   Exec(session, "INSERT INTO scores VALUES (3, 45)");
   Exec(session, "INSERT INTO scores VALUES (4, NULL)");
 
-  const auto grades = Query(
-      session,
-      "SELECT id, "
-      "CASE WHEN pts ISNULL THEN 'N/A' "
-      "     WHEN pts >= 90 THEN 'A' "
-      "     WHEN pts BETWEEN 60 AND 89 THEN 'B' "
-      "     ELSE CASE pts WHEN 45 THEN 'F+' ELSE 'F' END "
-      "END AS grade "
-      "FROM scores ORDER BY id");
+  const auto grades = Query(session,
+                            "SELECT id, "
+                            "CASE WHEN pts ISNULL THEN 'N/A' "
+                            "     WHEN pts >= 90 THEN 'A' "
+                            "     WHEN pts BETWEEN 60 AND 89 THEN 'B' "
+                            "     ELSE CASE pts WHEN 45 THEN 'F+' ELSE 'F' END "
+                            "END AS grade "
+                            "FROM scores ORDER BY id");
   ASSERT_EQ(4U, grades.size());
   EXPECT_EQ("A", grades[0][1].text_value()->bytes());
   EXPECT_EQ("B", grades[1][1].text_value()->bytes());
@@ -340,25 +337,24 @@ TEST(CoreExpressionsTest, LikeAndGlobOperatorsAndFunctionsMatchSQLite) {
   TempDatabase db{"like-glob"};
   WriteSession session = Must(WriteSession::Open(db.path().string()));
 
-  const auto rows = Query(
-      session,
-      "SELECT "
-      "'Hello' LIKE 'h%o', "
-      "'Hello' LIKE 'h_llo', "
-      "'Hello' NOT LIKE 'x%', "
-      "'\xE2\x82\xAC' LIKE '_', "
-      "like('a!%b', 'a%b', '!'), "
-      "like('a!%b', 'axxxb', '!'), "
-      "like('a!_b', 'a_b', '!'), "
-      "like('a!_b', 'axb', '!'), "
-      "'Hello' GLOB 'H*o', "
-      "'Hello' GLOB 'h*o', "
-      "'cat' GLOB '[a-c]?t', "
-      "'dog' GLOB '[^a-c]*', "
-      "'Hello' NOT GLOB 'h*', "
-      "typeof(NULL LIKE 'a%'), "
-      "typeof('a' LIKE NULL), "
-      "typeof(NULL NOT LIKE 'a%')");
+  const auto rows = Query(session,
+                          "SELECT "
+                          "'Hello' LIKE 'h%o', "
+                          "'Hello' LIKE 'h_llo', "
+                          "'Hello' NOT LIKE 'x%', "
+                          "'\xE2\x82\xAC' LIKE '_', "
+                          "like('a!%b', 'a%b', '!'), "
+                          "like('a!%b', 'axxxb', '!'), "
+                          "like('a!_b', 'a_b', '!'), "
+                          "like('a!_b', 'axb', '!'), "
+                          "'Hello' GLOB 'H*o', "
+                          "'Hello' GLOB 'h*o', "
+                          "'cat' GLOB '[a-c]?t', "
+                          "'dog' GLOB '[^a-c]*', "
+                          "'Hello' NOT GLOB 'h*', "
+                          "typeof(NULL LIKE 'a%'), "
+                          "typeof('a' LIKE NULL), "
+                          "typeof(NULL NOT LIKE 'a%')");
   ASSERT_EQ(1U, rows.size());
   EXPECT_EQ(1, *rows[0][0].integer_value());
   EXPECT_EQ(1, *rows[0][1].integer_value());
@@ -390,6 +386,110 @@ TEST(CoreExpressionsTest, LikeAndGlobOperatorsAndFunctionsMatchSQLite) {
   const auto globbed = Query(session, "SELECT id FROM words WHERE w GLOB 'A*' ORDER BY id");
   ASSERT_EQ(1U, globbed.size());
   EXPECT_EQ(1, *globbed[0][0].integer_value());
+}
+
+TEST(CoreExpressionsTest, GroupByHavingOrderByAndDmlWithCaseLikeGlobBetweenCastNullTest) {
+  TempDatabase db{"groupby-dml"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+  Exec(session, "CREATE TABLE scores(id INTEGER PRIMARY KEY, label TEXT, pts INTEGER)");
+  Exec(session, "INSERT INTO scores VALUES (1, 'Apple', 95)");
+  Exec(session, "INSERT INTO scores VALUES (2, 'apricot', 75)");
+  Exec(session, "INSERT INTO scores VALUES (3, 'Banana', 45)");
+  Exec(session, "INSERT INTO scores VALUES (4, 'Berry', NULL)");
+
+  // Searched CASE in GROUP BY + HAVING + ORDER BY.
+  const auto grouped_case =
+      Query(session,
+            "SELECT CASE WHEN pts > 50 THEN 'pass' ELSE 'fail' END, COUNT(*) "
+            "FROM scores "
+            "GROUP BY CASE WHEN pts > 50 THEN 'pass' ELSE 'fail' END "
+            "HAVING CASE WHEN pts > 50 THEN 'pass' ELSE 'fail' END IS NOT NULL "
+            "ORDER BY CASE WHEN pts > 50 THEN 'pass' ELSE 'fail' END");
+  ASSERT_EQ(2U, grouped_case.size());
+  EXPECT_EQ("fail", grouped_case[0][0].text_value()->bytes());
+  EXPECT_EQ(2, *grouped_case[0][1].integer_value());
+  EXPECT_EQ("pass", grouped_case[1][0].text_value()->bytes());
+  EXPECT_EQ(2, *grouped_case[1][1].integer_value());
+
+  // LIKE, NOT LIKE, GLOB, NOT GLOB in GROUP BY.
+  const auto grouped_like = Query(session,
+                                  "SELECT label LIKE 'a%', COUNT(*) FROM scores GROUP BY label "
+                                  "LIKE 'a%' ORDER BY label LIKE 'a%'");
+  ASSERT_EQ(2U, grouped_like.size());
+  EXPECT_EQ(0, *grouped_like[0][0].integer_value());
+  EXPECT_EQ(2, *grouped_like[0][1].integer_value());
+  EXPECT_EQ(1, *grouped_like[1][0].integer_value());
+  EXPECT_EQ(2, *grouped_like[1][1].integer_value());
+
+  const auto grouped_not_like = Query(
+      session,
+      "SELECT label NOT LIKE 'a%', COUNT(*) FROM scores GROUP BY label NOT LIKE 'a%' ORDER BY 1");
+  ASSERT_EQ(2U, grouped_not_like.size());
+  EXPECT_EQ(0, *grouped_not_like[0][0].integer_value());
+  EXPECT_EQ(2, *grouped_not_like[0][1].integer_value());
+  EXPECT_EQ(1, *grouped_not_like[1][0].integer_value());
+  EXPECT_EQ(2, *grouped_not_like[1][1].integer_value());
+
+  const auto grouped_glob = Query(
+      session, "SELECT label GLOB 'A*', COUNT(*) FROM scores GROUP BY label GLOB 'A%' ORDER BY 1");
+  ASSERT_EQ(1U, grouped_glob.size());
+
+  const auto grouped_glob_exact = Query(
+      session, "SELECT label GLOB 'A*', COUNT(*) FROM scores GROUP BY label GLOB 'A*' ORDER BY 1");
+  ASSERT_EQ(2U, grouped_glob_exact.size());
+  EXPECT_EQ(0, *grouped_glob_exact[0][0].integer_value());
+  EXPECT_EQ(3, *grouped_glob_exact[0][1].integer_value());
+  EXPECT_EQ(1, *grouped_glob_exact[1][0].integer_value());
+  EXPECT_EQ(1, *grouped_glob_exact[1][1].integer_value());
+
+  // BETWEEN precedence with comparison-level operators in <low>, ISNULL with unknown collation,
+  // 0-arg char(), and aggregates inside CASE.
+  const auto edge_exprs = Query(session,
+                                "SELECT "
+                                "1 BETWEEN 0 = 0 AND 2, "
+                                "1 BETWEEN 0 IS 0 AND 2, "
+                                "1 BETWEEN 0 IN (0, 1) AND 2, "
+                                "1 BETWEEN NULL ISNULL AND 2, "
+                                "1 BETWEEN 'a' LIKE 'a' AND 2, "
+                                "1 BETWEEN 0 BETWEEN 0 AND 1 AND 2, "
+                                "'a' COLLATE unknown_coll ISNULL, "
+                                "char(), "
+                                "CASE WHEN COUNT(*) > 0 THEN SUM(pts) ELSE -1 END "
+                                "FROM scores");
+  ASSERT_EQ(1U, edge_exprs.size());
+  EXPECT_EQ(1, *edge_exprs[0][0].integer_value());
+  EXPECT_EQ(1, *edge_exprs[0][1].integer_value());
+  EXPECT_EQ(1, *edge_exprs[0][2].integer_value());
+  EXPECT_EQ(1, *edge_exprs[0][3].integer_value());
+  EXPECT_EQ(1, *edge_exprs[0][4].integer_value());
+  EXPECT_EQ(1, *edge_exprs[0][5].integer_value());
+  EXPECT_EQ(0, *edge_exprs[0][6].integer_value());
+  EXPECT_EQ("", edge_exprs[0][7].text_value()->bytes());
+  EXPECT_EQ(215, *edge_exprs[0][8].integer_value());
+
+  // Subquery inside CASE + LEFT JOIN with NOT BETWEEN and CAST.
+  Exec(session, "CREATE TABLE other(id INTEGER PRIMARY KEY, y INTEGER)");
+  Exec(session, "INSERT INTO other VALUES (1, 10)");
+  const auto joined = Query(session,
+                            "SELECT s.id, CASE (SELECT o.y FROM other o WHERE o.id = s.id) "
+                            "  WHEN 10 THEN 'ten' ELSE 'none' END "
+                            "FROM scores s LEFT JOIN other o ON o.id = s.id "
+                            "WHERE o.y NOT BETWEEN 1 AND 5 OR o.y ISNULL "
+                            "ORDER BY s.id");
+  ASSERT_EQ(4U, joined.size());
+  EXPECT_EQ("ten", joined[0][1].text_value()->bytes());
+  EXPECT_EQ("none", joined[1][1].text_value()->bytes());
+
+  // DML (UPDATE / DELETE) using CASE, CAST, BETWEEN, LIKE, and ISNULL.
+  Exec(session,
+       "UPDATE scores SET pts = CASE WHEN pts ISNULL THEN 0 ELSE CAST(pts AS INTEGER) + 1 END "
+       "WHERE label LIKE 'b%' OR pts BETWEEN 70 AND 80");
+  Exec(session, "DELETE FROM scores WHERE label GLOB 'Berry'");
+  const auto after_dml = Query(session, "SELECT id, pts FROM scores ORDER BY id");
+  ASSERT_EQ(3U, after_dml.size());
+  EXPECT_EQ(95, *after_dml[0][1].integer_value());
+  EXPECT_EQ(76, *after_dml[1][1].integer_value());
+  EXPECT_EQ(46, *after_dml[2][1].integer_value());
 }
 
 }  // namespace

@@ -1172,6 +1172,15 @@ class NativeExpressionComparison final {
     std::terminate();
   }
 
+  [[nodiscard]] BindExpected<bool> IsCaseExpressionOrigin(BoundExpressionId id) const {
+    auto origin = ExpressionOrigin(id);
+    if (!origin.has_value()) {
+      return std::unexpected(std::move(origin.error()));
+    }
+    return origin->has_value() && std::holds_alternative<CaseExpression>(
+                                      UnparenthesizedExpression(view_.syntax, **origin).payload);
+  }
+
   [[nodiscard]] BindExpected<const FunctionCallExpression*> NativeFunctionSyntax(
       BoundExpressionId id) const {
     auto origin = ExpressionOrigin(id);
@@ -1485,9 +1494,11 @@ class NativeExpressionComparison final {
                    ? EquivalenceChild<BoundExpressionId>{.left = lhs_b.when,
                                                          .right = rhs_b.when,
                                                          .pending_parent = pending}
-                   : EquivalenceChild<BoundExpressionId>{.left = lhs_b.then,
-                                                         .right = rhs_b.then,
-                                                         .pending_parent = pending};
+                   : EquivalenceChild<BoundExpressionId>{
+                         .left = lhs_b.then, .right = rhs_b.then, .pending_parent = pending};
+      }
+      if (!case_expr->else_expression.has_value() || !other.else_expression.has_value()) {
+        return true;
       }
       return EquivalenceChild<BoundExpressionId>{.left = *case_expr->else_expression,
                                                  .right = *other.else_expression};
@@ -1529,11 +1540,27 @@ class NativeExpressionComparison final {
         return false;
       }
       if (frame.next_child == 0U) {
-        auto identical = NativeFunctionIdentityEquivalent({frame.left, frame.right});
-        if (!identical.has_value()) {
-          return std::unexpected(std::move(identical.error()));
+        auto left_call = NativeFunctionSyntax(frame.left);
+        auto right_call = NativeFunctionSyntax(frame.right);
+        if (!left_call.has_value()) {
+          return std::unexpected(std::move(left_call.error()));
         }
-        if (!*identical) {
+        if (!right_call.has_value()) {
+          return std::unexpected(std::move(right_call.error()));
+        }
+        if (*left_call != nullptr && *right_call != nullptr) {
+          if ((*left_call)->distinct != (*right_call)->distinct) {
+            return false;
+          }
+          auto identical = NativeFunctionNamesEquivalent((*left_call)->name, (*right_call)->name);
+          if (!identical.has_value()) {
+            return std::unexpected(std::move(identical.error()));
+          }
+          if (!*identical) {
+            return false;
+          }
+        } else if (const auto* explicit_call = *left_call != nullptr ? *left_call : *right_call;
+                   explicit_call != nullptr && explicit_call->distinct) {
           return false;
         }
       }
@@ -1566,12 +1593,25 @@ class NativeExpressionComparison final {
     if (const auto* conditional = std::get_if<BoundConditionalExpression>(&left.payload);
         conditional != nullptr) {
       if (frame.next_child == 0U) {
-        auto identical = NativeFunctionIdentityEquivalent({frame.left, frame.right});
-        if (!identical.has_value()) {
-          return std::unexpected(std::move(identical.error()));
+        auto left_case = IsCaseExpressionOrigin(frame.left);
+        auto right_case = IsCaseExpressionOrigin(frame.right);
+        if (!left_case.has_value()) {
+          return std::unexpected(std::move(left_case.error()));
         }
-        if (!*identical) {
+        if (!right_case.has_value()) {
+          return std::unexpected(std::move(right_case.error()));
+        }
+        if (*left_case != *right_case) {
           return false;
+        }
+        if (!*left_case) {
+          auto identical = NativeFunctionIdentityEquivalent({frame.left, frame.right});
+          if (!identical.has_value()) {
+            return std::unexpected(std::move(identical.error()));
+          }
+          if (!*identical) {
+            return false;
+          }
         }
       }
       return CompareBoundArguments(frame, conditional->arguments,
@@ -7032,6 +7072,34 @@ class StatementBinder final {
     } else if (const auto* collate = std::get_if<CollateExpression>(&expression.payload);
                collate != nullptr) {
       normalized.explicit_collation = collate->collation;
+    } else if (const auto* cast = std::get_if<CastExpression>(&expression.payload);
+               cast != nullptr) {
+      normalized.explicit_collation = syntax_normalization_[cast->operand.value].explicit_collation;
+    } else if (const auto* null_test = std::get_if<NullTestExpression>(&expression.payload);
+               null_test != nullptr) {
+      normalized.explicit_collation =
+          syntax_normalization_[null_test->operand.value].explicit_collation;
+    } else if (const auto* between = std::get_if<BetweenExpression>(&expression.payload);
+               between != nullptr) {
+      normalized.explicit_collation =
+          FirstConstructionCollation(std::array{between->operand, between->low, between->high});
+    } else if (const auto* case_expr = std::get_if<CaseExpression>(&expression.payload);
+               case_expr != nullptr) {
+      if (case_expr->base.has_value()) {
+        normalized.explicit_collation =
+            syntax_normalization_[case_expr->base->value].explicit_collation;
+      }
+      for (const CaseWhenClause& branch : case_expr->branches) {
+        if (normalized.explicit_collation.has_value()) {
+          break;
+        }
+        normalized.explicit_collation =
+            FirstConstructionCollation(std::array{branch.when, branch.then});
+      }
+      if (!normalized.explicit_collation.has_value() && case_expr->else_expression.has_value()) {
+        normalized.explicit_collation =
+            syntax_normalization_[case_expr->else_expression->value].explicit_collation;
+      }
     } else if (const auto* function = std::get_if<FunctionCallExpression>(&expression.payload);
                function != nullptr) {
       normalized.explicit_collation = FirstConstructionCollation(function->arguments);
@@ -7609,8 +7677,8 @@ class StatementBinder final {
                 height = std::max(height, expression_height(*payload.base));
               }
               for (const CaseWhenClause& branch : payload.branches) {
-                height = std::max({height, expression_height(branch.when),
-                                   expression_height(branch.then)});
+                height = std::max(
+                    {height, expression_height(branch.when), expression_height(branch.then)});
               }
               if (payload.else_expression.has_value()) {
                 height = std::max(height, expression_height(*payload.else_expression));
@@ -7700,7 +7768,7 @@ class StatementBinder final {
             std::size_t slot = index;
             if (payload.base.has_value()) {
               if (slot == 0U) {
-                return *payload.base;
+                return payload.base;
               }
               --slot;
             }
@@ -9479,8 +9547,8 @@ class StatementBinder final {
           return CompleteNameBindingWithoutValue();
         }
         assert(child != nullptr);
-        return CompleteBinding(FinishCastBinding(
-            std::get<CastExpression>(expression.payload), expression.span, *child));
+        return CompleteBinding(FinishCastBinding(std::get<CastExpression>(expression.payload),
+                                                 expression.span, *child));
       case BindingPhase::NullTestOperand:
         if (!CanProduceBindingValue(frame)) {
           return CompleteNameBindingWithoutValue();
@@ -9505,9 +9573,9 @@ class StatementBinder final {
           return CompleteNameBindingWithoutValue();
         }
         assert(child != nullptr);
-        return CompleteBinding(FinishBetweenBinding(
-            std::get<BetweenExpression>(expression.payload), expression.span,
-            frame.arguments[0], frame.arguments[1], *child));
+        return CompleteBinding(FinishBetweenBinding(std::get<BetweenExpression>(expression.payload),
+                                                    expression.span, frame.arguments[0],
+                                                    frame.arguments[1], *child));
       case BindingPhase::CaseChildren: {
         const auto& case_expr = std::get<CaseExpression>(expression.payload);
         if (child != nullptr) {
@@ -11369,7 +11437,7 @@ class StatementBinder final {
     std::size_t slot = index;
     if (case_expr.base.has_value()) {
       if (slot == 0U) {
-        return *case_expr.base;
+        return case_expr.base;
       }
       --slot;
     }
@@ -11382,7 +11450,8 @@ class StatementBinder final {
   }
 
   [[nodiscard]] BindExpected<BoundExpressionId> FinishCaseBinding(
-      const CaseExpression& case_expr, SourceSpan span, std::vector<BoundExpressionId> bound_children) {
+      const CaseExpression& case_expr, SourceSpan span,
+      std::vector<BoundExpressionId> bound_children) {
     const ExpressionProperties properties = PropagatedExplicitProperties(bound_children);
     if (!case_expr.base.has_value()) {
       return AppendExpression(span,
@@ -11402,7 +11471,8 @@ class StatementBinder final {
       branches.push_back(BoundCaseBranch{
           .when = when,
           .then = then,
-          .affinity = SelectComparisonAffinity(Properties(base).affinity, Properties(when).affinity),
+          .affinity =
+              SelectComparisonAffinity(Properties(base).affinity, Properties(when).affinity),
           .collation = *collation,
       });
     }
@@ -11421,15 +11491,32 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<BoundExpressionId> FinishNullTestBinding(
       const NullTestExpression& null_test, SourceSpan span, BoundExpressionId operand) {
-    auto null_literal = AppendExpression(null_test.operator_span,
-                                         BoundLiteralExpression{.value = SqlValue{}},
-                                         ExpressionProperties{},
-                                         ExpressionFlagSource::ExplicitProperties);
+    auto null_literal =
+        AppendExpression(null_test.operator_span, BoundLiteralExpression{.value = SqlValue{}},
+                         ExpressionProperties{}, ExpressionFlagSource::ExplicitProperties);
     if (!null_literal.has_value()) {
       return std::unexpected(std::move(null_literal.error()));
     }
-    return AppendBoundComparison(null_test.negated ? SqlComparison::kIsNot : SqlComparison::kIs,
-                                 operand, *null_literal, span, ActiveConstruction());
+    BindExpected<BoundCollationId> collation = InternCollation("BINARY", span);
+    if (!collation.has_value()) {
+      return std::unexpected(std::move(collation.error()));
+    }
+    ExpressionProperties properties =
+        PropagatedExplicitProperties(std::array{operand, *null_literal});
+    if (IsParserFoldedNullTestOperand(null_test.operand)) {
+      properties.truth_hint =
+          null_test.negated ? BoundTruthHint::kAlwaysTrue : BoundTruthHint::kAlwaysFalse;
+    }
+    return AppendExpression(
+        span,
+        BoundComparisonExpression{
+            .comparison = null_test.negated ? SqlComparison::kIsNot : SqlComparison::kIs,
+            .affinity = TypeAffinity::kNone,
+            .collation = *collation,
+            .left = operand,
+            .right = *null_literal,
+        },
+        properties, ExpressionFlagSource::Syntax);
   }
 
   [[nodiscard]] BindExpected<BoundExpressionId> FinishBetweenBinding(
@@ -11445,25 +11532,25 @@ class StatementBinder final {
     }
     const ExpressionProperties properties =
         PropagatedExplicitProperties(std::array{operand, low, high});
-    return AppendExpression(
-        span,
-        BoundBetweenExpression{
-            .operand = operand,
-            .low = low,
-            .high = high,
-            .low_affinity =
-                SelectComparisonAffinity(Properties(operand).affinity, Properties(low).affinity),
-            .low_collation = *low_collation,
-            .high_affinity =
-                SelectComparisonAffinity(Properties(operand).affinity, Properties(high).affinity),
-            .high_collation = *high_collation,
-            .negated = between.negated,
-        },
-        properties, ExpressionFlagSource::Syntax);
+    return AppendExpression(span,
+                            BoundBetweenExpression{
+                                .operand = operand,
+                                .low = low,
+                                .high = high,
+                                .low_affinity = SelectComparisonAffinity(
+                                    Properties(operand).affinity, Properties(low).affinity),
+                                .low_collation = *low_collation,
+                                .high_affinity = SelectComparisonAffinity(
+                                    Properties(operand).affinity, Properties(high).affinity),
+                                .high_collation = *high_collation,
+                                .negated = between.negated,
+                            },
+                            properties, ExpressionFlagSource::Syntax);
   }
 
-  [[nodiscard]] BindExpected<BoundExpressionId> FinishCastBinding(
-      const CastExpression& cast, SourceSpan span, BoundExpressionId operand) {
+  [[nodiscard]] BindExpected<BoundExpressionId> FinishCastBinding(const CastExpression& cast,
+                                                                  SourceSpan span,
+                                                                  BoundExpressionId operand) {
     const TypeAffinity affinity = DetermineTypeAffinity(SpanText(cast.type_name));
     CastTarget target = CastTarget::kNumeric;
     switch (affinity) {
@@ -11487,6 +11574,8 @@ class StatementBinder final {
     const ExpressionProperties operand_properties = Properties(operand);
     ExpressionProperties properties{};
     properties.affinity = affinity;
+    properties.collation = operand_properties.collation;
+    properties.explicit_collation = operand_properties.explicit_collation;
     properties.contains_aggregate = operand_properties.contains_aggregate;
     properties.references_aggregate = operand_properties.references_aggregate;
     return AppendExpression(span,

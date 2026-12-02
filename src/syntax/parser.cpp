@@ -802,9 +802,8 @@ class Parser final {
     }
     const bool reserved = token.kind == TokenKind::kIllegal ||
                           token.kind == TokenKind::kCurrentTimeKeyword ||
-                          token.kind == TokenKind::kCase || token.kind == TokenKind::kSelect ||
-                          token.kind == TokenKind::kValues || token.kind == TokenKind::kCast ||
-                          token.kind == TokenKind::kRaise;
+                          token.kind == TokenKind::kSelect || token.kind == TokenKind::kValues ||
+                          token.kind == TokenKind::kCast || token.kind == TokenKind::kRaise;
     if (!reserved && IsNameToken(token.kind, NameClass::kIdj) &&
         Peek(1).kind == TokenKind::kLeftParenthesis) {
       return ParseFunctionCall(recursion_depth);
@@ -1162,7 +1161,7 @@ class Parser final {
       last_operator = Consume();
     }
     ExpressionResult low =
-        ParseExpression(kComparisonBinding + 1, ExpressionOptions{}, recursion_depth + 1U);
+        ParseExpression(kAndBinding + 1, ExpressionOptions{}, recursion_depth + 1U);
     if (!low.has_value()) {
       return std::unexpected(low.error());
     }
@@ -1332,14 +1331,14 @@ class Parser final {
           last = Consume();
         }
         const SourceSpan span = MakeSpan(expressions_[left->value].span.begin(), last.span.end());
-        ExpressionResult null_test = AppendExpression(
-            span,
-            NullTestExpression{
-                .operand = *left,
-                .operator_span = MakeSpan(first.span.begin(), last.span.end()),
-                .negated = negated,
-            },
-            Depth(*left) + 1U, first);
+        ExpressionResult null_test =
+            AppendExpression(span,
+                             NullTestExpression{
+                                 .operand = *left,
+                                 .operator_span = MakeSpan(first.span.begin(), last.span.end()),
+                                 .negated = negated,
+                             },
+                             Depth(*left) + 1U, first);
         if (!null_test.has_value()) {
           return std::unexpected(null_test.error());
         }

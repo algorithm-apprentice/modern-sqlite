@@ -678,8 +678,7 @@ class NativeNonNullRowProof final {
                    collate != nullptr) {
           id = collate->operand;
           continue;
-        } else if (const auto* cast = std::get_if<BoundCastExpression>(&payload);
-                   cast != nullptr) {
+        } else if (const auto* cast = std::get_if<BoundCastExpression>(&payload); cast != nullptr) {
           id = cast->operand;
           continue;
         } else if (const auto* between = std::get_if<BoundBetweenExpression>(&payload);

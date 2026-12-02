@@ -473,6 +473,82 @@ double ParseSqliteReal(std::string_view token) noexcept {
   return result;
 }
 
+double RoundSqliteReal(SqliteRoundArgs args) noexcept {
+  const double value = args.value;
+  const int digits = args.digits;
+  if (!std::isfinite(value)) {
+    return value;
+  }
+  constexpr double kExactIntegerBoundary = 4503599627370496.0;
+  if (std::fabs(value) >= kExactIntegerBoundary) {
+    return value;
+  }
+  if (digits <= 0) {
+    const double rounded = value < 0.0 ? std::ceil(value - 0.5) : std::floor(value + 0.5);
+    return rounded == 0.0 ? 0.0 : rounded;
+  }
+  if (value == 0.0) {
+    return value;
+  }
+  const int precision = std::min(digits, 30);
+  const bool negative = std::signbit(value);
+  const double magnitude = std::fabs(value);
+
+  const auto bits = std::bit_cast<Uint64>(magnitude);
+  int exponent = static_cast<int>((bits >> 52U) & UINT64_C(0x7ff));
+  Uint64 mantissa = bits & UINT64_C(0x000fffffffffffff);
+  if (exponent == 0) {
+    const int leading_zeros = std::countl_zero(mantissa);
+    mantissa <<= static_cast<unsigned>(leading_zeros);
+    exponent = -1074 - leading_zeros;
+  } else {
+    mantissa = (mantissa << 11U) | (UINT64_C(1) << 63U);
+    exponent -= 1086;
+  }
+
+  const DecimalValue decimal =
+      ConvertBinaryToDecimal(BinaryValue{.mantissa = mantissa, .exponent = exponent}, 18);
+  Uint64 decimal_mantissa = decimal.mantissa;
+  std::array<char, kDigitBufferSize + 1> buffer{};
+  std::size_t index = kDigitBufferSize;
+  while (decimal_mantissa >= 10U) {
+    buffer[--index] = static_cast<char>('0' + (decimal_mantissa % 10U));
+    decimal_mantissa /= 10U;
+  }
+  buffer[--index] = static_cast<char>('0' + decimal_mantissa);
+
+  const int digit_count = kDigitBufferSize - static_cast<int>(index);
+  const int decimal_point = digit_count + decimal.exponent;
+  const int keep = decimal_point + precision;
+
+  if (keep >= digit_count) {
+    return value;
+  }
+  if (keep < 0) {
+    return negative ? -0.0 : 0.0;
+  }
+  if (keep == 0) {
+    if (buffer[index] >= '5') {
+      const double rounded =
+          ConvertDecimalToBinary(DecimalValue{.mantissa = 1U, .exponent = -precision});
+      return negative ? -rounded : rounded;
+    }
+    return negative ? -0.0 : 0.0;
+  }
+
+  Uint64 rounded_mantissa = 0;
+  for (int pos = 0; pos < keep; ++pos) {
+    rounded_mantissa = (rounded_mantissa * 10U) +
+                       static_cast<Uint64>(buffer[index + static_cast<std::size_t>(pos)] - '0');
+  }
+  if (buffer[index + static_cast<std::size_t>(keep)] >= '5') {
+    ++rounded_mantissa;
+  }
+  const double rounded =
+      ConvertDecimalToBinary(DecimalValue{.mantissa = rounded_mantissa, .exponent = -precision});
+  return negative ? -rounded : rounded;
+}
+
 std::string FormatSqliteReal(double value) {
   if (std::isnan(value)) {
     return "NaN";

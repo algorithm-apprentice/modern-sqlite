@@ -7862,12 +7862,11 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       }
       case EmissionPhase::CastOperand: {
         const auto& cast = std::get<BoundCastExpression>(payload);
-        return CompleteValueEmission(
-            output, Append(CastInstruction{
-                        .input = AssumeValue(child_value),
-                        .target = cast.target,
-                        .output = output,
-                    }));
+        return CompleteValueEmission(output, Append(CastInstruction{
+                                                 .input = AssumeValue(child_value),
+                                                 .target = cast.target,
+                                                 .output = output,
+                                             }));
       }
       case EmissionPhase::BetweenOperand: {
         const auto& between = std::get<BoundBetweenExpression>(payload);
