@@ -1021,6 +1021,227 @@ constexpr std::size_t kDefaultMaximumScalarBytes = 1'000'000'000U;
   std::terminate();
 }
 
+constexpr std::size_t kMaximumPatternBytes = 50'000U;
+
+[[nodiscard]] std::vector<std::uint32_t> DecodeUtf8Codepoints(std::string_view text) {
+  std::vector<std::uint32_t> out;
+  out.reserve(text.size());
+  std::size_t offset = 0;
+  while (offset < text.size()) {
+    const auto b0 = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset]));
+    if (b0 < 0x80U) {
+      out.push_back(b0);
+      ++offset;
+      continue;
+    }
+    std::uint32_t cp = 0;
+    std::size_t len = 1U;
+    if ((b0 & 0xE0U) == 0xC0U && offset + 1U < text.size()) {
+      cp = b0 & 0x1FU;
+      len = 2U;
+    } else if ((b0 & 0xF0U) == 0xE0U && offset + 2U < text.size()) {
+      cp = b0 & 0x0FU;
+      len = 3U;
+    } else if ((b0 & 0xF8U) == 0xF0U && offset + 3U < text.size()) {
+      cp = b0 & 0x07U;
+      len = 4U;
+    } else {
+      out.push_back(0x110000U + b0);
+      ++offset;
+      continue;
+    }
+    bool valid = true;
+    for (std::size_t i = 1U; i < len; ++i) {
+      const auto bx = static_cast<std::uint8_t>(static_cast<unsigned char>(text[offset + i]));
+      if ((bx & 0xC0U) != 0x80U) {
+        valid = false;
+        break;
+      }
+      cp = (cp << 6U) | (bx & 0x3FU);
+    }
+    if (valid && cp <= 0x10FFFFU) {
+      out.push_back(cp);
+      offset += len;
+    } else {
+      out.push_back(0x110000U + b0);
+      ++offset;
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] std::uint32_t FoldAsciiCodepoint(std::uint32_t cp) noexcept {
+  if (cp >= 'A' && cp <= 'Z') {
+    return cp + ('a' - 'A');
+  }
+  return cp;
+}
+
+[[nodiscard]] bool MatchLikePattern(std::span<const std::uint32_t> pattern,
+                                    std::span<const std::uint32_t> text,
+                                    std::optional<std::uint32_t> escape) noexcept {
+  constexpr std::size_t kNoStar = std::numeric_limits<std::size_t>::max();
+  std::size_t pi = 0;
+  std::size_t ti = 0;
+  std::size_t star_pi = kNoStar;
+  std::size_t star_ti = 0;
+
+  while (ti < text.size()) {
+    if (pi < pattern.size()) {
+      const std::uint32_t pc = pattern[pi];
+      if (escape.has_value() && pc == *escape) {
+        if (pi + 1U < pattern.size() &&
+            FoldAsciiCodepoint(pattern[pi + 1U]) == FoldAsciiCodepoint(text[ti])) {
+          pi += 2U;
+          ++ti;
+          continue;
+        }
+      } else if (pc == '%') {
+        star_pi = ++pi;
+        star_ti = ti;
+        continue;
+      } else if (pc == '_' || FoldAsciiCodepoint(pc) == FoldAsciiCodepoint(text[ti])) {
+        ++pi;
+        ++ti;
+        continue;
+      }
+    }
+    if (star_pi != kNoStar) {
+      pi = star_pi;
+      ti = ++star_ti;
+      continue;
+    }
+    return false;
+  }
+
+  while (pi < pattern.size() && (!escape.has_value() || pattern[pi] != *escape) &&
+         pattern[pi] == '%') {
+    ++pi;
+  }
+  return pi == pattern.size();
+}
+
+[[nodiscard]] bool MatchGlobClass(std::span<const std::uint32_t> pattern, std::size_t& pi,
+                                  std::uint32_t ch) noexcept {
+  std::size_t index = pi + 1U;
+  if (index >= pattern.size()) {
+    return false;
+  }
+  bool invert = false;
+  if (pattern[index] == '^') {
+    invert = true;
+    ++index;
+  }
+  bool matched = false;
+  bool first = true;
+  while (index < pattern.size()) {
+    if (pattern[index] == ']' && !first) {
+      pi = index + 1U;
+      return invert ? !matched : matched;
+    }
+    first = false;
+    const std::uint32_t start = pattern[index++];
+    if (index + 1U < pattern.size() && pattern[index] == '-' && pattern[index + 1U] != ']') {
+      const std::uint32_t end = pattern[index + 1U];
+      index += 2U;
+      if (ch >= start && ch <= end) {
+        matched = true;
+      }
+    } else if (ch == start) {
+      matched = true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool MatchGlobPattern(std::span<const std::uint32_t> pattern,
+                                    std::span<const std::uint32_t> text) noexcept {
+  constexpr std::size_t kNoStar = std::numeric_limits<std::size_t>::max();
+  std::size_t pi = 0;
+  std::size_t ti = 0;
+  std::size_t star_pi = kNoStar;
+  std::size_t star_ti = 0;
+
+  while (ti < text.size()) {
+    if (pi < pattern.size()) {
+      const std::uint32_t pc = pattern[pi];
+      if (pc == '*') {
+        star_pi = ++pi;
+        star_ti = ti;
+        continue;
+      }
+      if (pc == '?' || (pc != '[' && pc == text[ti])) {
+        ++pi;
+        ++ti;
+        continue;
+      }
+      if (pc == '[') {
+        std::size_t next_pi = pi;
+        if (MatchGlobClass(pattern, next_pi, text[ti])) {
+          pi = next_pi;
+          ++ti;
+          continue;
+        }
+      }
+    }
+    if (star_pi != kNoStar) {
+      pi = star_pi;
+      ti = ++star_ti;
+      continue;
+    }
+    return false;
+  }
+
+  while (pi < pattern.size() && pattern[pi] == '*') {
+    ++pi;
+  }
+  return pi == pattern.size();
+}
+
+[[nodiscard]] Result<SqlValue> LikeFunction(const ScalarFunctionContext&,
+                                            std::span<const SqlValue> arguments) {
+  for (const SqlValue& argument : arguments) {
+    if (argument.type() == SqlValueType::kNull) {
+      return SqlValue{};
+    }
+  }
+  const std::string pattern_text = TextRepresentation(arguments[0]);
+  if (pattern_text.size() > kMaximumPatternBytes) {
+    return std::unexpected(
+        Error::Create(ErrorCode::kGeneric, "LIKE or GLOB pattern too complex"));
+  }
+  std::optional<std::uint32_t> escape;
+  if (arguments.size() == 3U) {
+    const std::string escape_text = TextRepresentation(arguments[2]);
+    const std::vector<std::uint32_t> escape_cps = DecodeUtf8Codepoints(escape_text);
+    if (escape_cps.size() != 1U) {
+      return std::unexpected(
+          Error::Create(ErrorCode::kGeneric, "ESCAPE expression must be a single character"));
+    }
+    escape = escape_cps.front();
+  }
+  const std::string target_text = TextRepresentation(arguments[1]);
+  const std::vector<std::uint32_t> pattern_cps = DecodeUtf8Codepoints(pattern_text);
+  const std::vector<std::uint32_t> target_cps = DecodeUtf8Codepoints(target_text);
+  return SqlValue::Integer(MatchLikePattern(pattern_cps, target_cps, escape) ? 1 : 0);
+}
+
+[[nodiscard]] Result<SqlValue> GlobFunction(const ScalarFunctionContext&,
+                                            std::span<const SqlValue> arguments) {
+  if (arguments[0].type() == SqlValueType::kNull || arguments[1].type() == SqlValueType::kNull) {
+    return SqlValue{};
+  }
+  const std::string pattern_text = TextRepresentation(arguments[0]);
+  if (pattern_text.size() > kMaximumPatternBytes) {
+    return std::unexpected(
+        Error::Create(ErrorCode::kGeneric, "LIKE or GLOB pattern too complex"));
+  }
+  const std::string target_text = TextRepresentation(arguments[1]);
+  const std::vector<std::uint32_t> pattern_cps = DecodeUtf8Codepoints(pattern_text);
+  const std::vector<std::uint32_t> target_cps = DecodeUtf8Codepoints(target_text);
+  return SqlValue::Integer(MatchGlobPattern(pattern_cps, target_cps) ? 1 : 0);
+}
+
 #if MODERN_SQLITE_ENABLE_PERFORMANCE_PROBE
 [[nodiscard]] Result<SqlValue> InstrumentationProbe(const ScalarFunctionContext&,
                                                     std::span<const SqlValue> arguments) {
@@ -1093,6 +1314,12 @@ constexpr std::array kCoreFunctions{
                    FunctionCollationUse::kNone, CharFunction},
     ScalarFunction{"octet_length", FunctionArity::Exact(1), FunctionDeterminism::kDeterministic,
                    FunctionCollationUse::kNone, OctetLengthFunction},
+    ScalarFunction{"like", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, LikeFunction},
+    ScalarFunction{"like", FunctionArity::Exact(3), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, LikeFunction},
+    ScalarFunction{"glob", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, GlobFunction},
 #if MODERN_SQLITE_ENABLE_PERFORMANCE_PROBE
     ScalarFunction{"modern_sqlite_probe", FunctionArity::Exact(2),
                    FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,

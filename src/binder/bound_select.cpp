@@ -9195,7 +9195,8 @@ class StatementBinder final {
                                       frame.scope);
               }
             }
-            if (IsPatternOperation(payload.op)) {
+            if (payload.op == BinaryOperator::kRegexp || payload.op == BinaryOperator::kNotRegexp ||
+                payload.op == BinaryOperator::kMatch || payload.op == BinaryOperator::kNotMatch) {
               return CompleteBinding(RejectExpression(BindErrorCode::kUnsupportedFeature,
                                                       expression.span,
                                                       "pattern operators are not supported"));
@@ -10577,6 +10578,39 @@ class StatementBinder final {
                                                                     SourceSpan span,
                                                                     BoundExpressionId left,
                                                                     BoundExpressionId right) {
+    if (binary.op == BinaryOperator::kLike || binary.op == BinaryOperator::kNotLike ||
+        binary.op == BinaryOperator::kGlob || binary.op == BinaryOperator::kNotGlob) {
+      const bool is_glob =
+          binary.op == BinaryOperator::kGlob || binary.op == BinaryOperator::kNotGlob;
+      const bool negated =
+          binary.op == BinaryOperator::kNotLike || binary.op == BinaryOperator::kNotGlob;
+      const std::string_view fn_name = is_glob ? "glob" : "like";
+      auto resolved = environment_.functions().Resolve(fn_name, 2U);
+      if (!resolved.has_value()) {
+        return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchFunction, span,
+                                                 std::string{resolved.error().message()}));
+      }
+      auto bound_function = InternFunction(**resolved, span);
+      if (!bound_function.has_value()) {
+        return std::unexpected(std::move(bound_function.error()));
+      }
+      auto collation = InternCollation("BINARY", span);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      const ExpressionProperties properties = PropagatedExplicitProperties(std::array{left, right});
+      auto call = AppendExpression(span,
+                                   BoundScalarCallExpression{
+                                       .function = *bound_function,
+                                       .collation = *collation,
+                                       .arguments = {right, left},
+                                   },
+                                   properties, ExpressionFlagSource::Syntax);
+      if (!call.has_value() || !negated) {
+        return call;
+      }
+      return AppendBoundUnary(BoundUnaryOperation::kLogicalNot, *call, span, ActiveConstruction());
+    }
     if (binary.op == BinaryOperator::kIs || binary.op == BinaryOperator::kIsNot) {
       if (const std::optional<bool> truth = TruthLiteral(right); truth.has_value()) {
         return AppendExpression(

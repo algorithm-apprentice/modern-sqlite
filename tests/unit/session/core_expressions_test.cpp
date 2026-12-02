@@ -336,5 +336,61 @@ TEST(CoreExpressionsTest, SearchedAndSimpleCaseMatchSQLiteSemanticsAndShortCircu
   EXPECT_FALSE(ParseOne(Utf8View{"SELECT CASE WHEN 1 2 END"}).has_value());
 }
 
+TEST(CoreExpressionsTest, LikeAndGlobOperatorsAndFunctionsMatchSQLite) {
+  TempDatabase db{"like-glob"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+
+  const auto rows = Query(
+      session,
+      "SELECT "
+      "'Hello' LIKE 'h%o', "
+      "'Hello' LIKE 'h_llo', "
+      "'Hello' NOT LIKE 'x%', "
+      "'\xE2\x82\xAC' LIKE '_', "
+      "like('a!%b', 'a%b', '!'), "
+      "like('a!%b', 'axxxb', '!'), "
+      "like('a!_b', 'a_b', '!'), "
+      "like('a!_b', 'axb', '!'), "
+      "'Hello' GLOB 'H*o', "
+      "'Hello' GLOB 'h*o', "
+      "'cat' GLOB '[a-c]?t', "
+      "'dog' GLOB '[^a-c]*', "
+      "'Hello' NOT GLOB 'h*', "
+      "typeof(NULL LIKE 'a%'), "
+      "typeof('a' LIKE NULL), "
+      "typeof(NULL NOT LIKE 'a%')");
+  ASSERT_EQ(1U, rows.size());
+  EXPECT_EQ(1, *rows[0][0].integer_value());
+  EXPECT_EQ(1, *rows[0][1].integer_value());
+  EXPECT_EQ(1, *rows[0][2].integer_value());
+  EXPECT_EQ(1, *rows[0][3].integer_value());
+  EXPECT_EQ(1, *rows[0][4].integer_value());
+  EXPECT_EQ(0, *rows[0][5].integer_value());
+  EXPECT_EQ(1, *rows[0][6].integer_value());
+  EXPECT_EQ(0, *rows[0][7].integer_value());
+  EXPECT_EQ(1, *rows[0][8].integer_value());
+  EXPECT_EQ(0, *rows[0][9].integer_value());
+  EXPECT_EQ(1, *rows[0][10].integer_value());
+  EXPECT_EQ(1, *rows[0][11].integer_value());
+  EXPECT_EQ(1, *rows[0][12].integer_value());
+  EXPECT_EQ("null", rows[0][13].text_value()->bytes());
+  EXPECT_EQ("null", rows[0][14].text_value()->bytes());
+  EXPECT_EQ("null", rows[0][15].text_value()->bytes());
+
+  Exec(session, "CREATE TABLE words(id INTEGER PRIMARY KEY, w TEXT)");
+  Exec(session, "INSERT INTO words VALUES (1, 'Apple')");
+  Exec(session, "INSERT INTO words VALUES (2, 'apricot')");
+  Exec(session, "INSERT INTO words VALUES (3, 'Banana')");
+
+  const auto liked = Query(session, "SELECT id FROM words WHERE w LIKE 'ap%' ORDER BY id");
+  ASSERT_EQ(2U, liked.size());
+  EXPECT_EQ(1, *liked[0][0].integer_value());
+  EXPECT_EQ(2, *liked[1][0].integer_value());
+
+  const auto globbed = Query(session, "SELECT id FROM words WHERE w GLOB 'A*' ORDER BY id");
+  ASSERT_EQ(1U, globbed.size());
+  EXPECT_EQ(1, *globbed[0][0].integer_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

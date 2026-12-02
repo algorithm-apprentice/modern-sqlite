@@ -24,12 +24,13 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
 - [ ] Split `src/lowering/plan_lowering.cpp` (~16k lines) into focused translation units under `src/lowering/`
 
 ### Phase 2: Everyday Production SQL (`implement-core-expressions`, `implement-subqueries-cte-views`, `implement-dml-ddl-pragma-constraints`)
-- [ ] **2.1 Core expressions & built-in functions** (`implement-core-expressions`)
-  - [ ] `CASE [expr] WHEN ... THEN ... [ELSE ...] END`
-  - [ ] `CAST(expr AS type_name)`
-  - [ ] `BETWEEN` / `NOT BETWEEN`
-  - [ ] `IS NULL` / `IS NOT NULL` (plus `ISNULL` / `NOTNULL`)
-  - [ ] Core scalar functions: `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `SUBSTR`/`SUBSTRING`, `TRIM`/`LTRIM`/`RTRIM`, `UPPER`/`LOWER`, `REPLACE`, `INSTR`, `ROUND`, `PRINTF`/`FORMAT`, `HEX`, `QUOTE`, `TYPEOF`, `LIKELY`/`UNLIKELY`
+- [x] **2.1 Core expressions & built-in functions** (`implement-core-expressions`)
+  - [x] `CASE [expr] WHEN ... THEN ... [ELSE ...] END`
+  - [x] `CAST(expr AS type_name)`
+  - [x] `BETWEEN` / `NOT BETWEEN`
+  - [x] `IS NULL` / `IS NOT NULL` (plus `ISNULL` / `NOTNULL` / `NOT NULL`)
+  - [x] `LIKE` / `NOT LIKE` / `GLOB` / `NOT GLOB`
+  - [x] Core scalar functions: `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `SUBSTR`/`SUBSTRING`, `TRIM`/`LTRIM`/`RTRIM`, `UPPER`/`LOWER`, `REPLACE`, `INSTR`, `ROUND`, `HEX`, `QUOTE`, `ZEROBLOB`, `UNICODE`, `CHAR`, `OCTET_LENGTH`, `LIKE`, `GLOB`, `TYPEOF`, `LIKELY`/`UNLIKELY` (`PRINTF`/`FORMAT` optional follow-up)
 - [ ] **2.2 Subqueries, CTEs & Views** (`implement-subqueries-cte-views`)
   - [ ] `IN (SELECT ...)` / `NOT IN (SELECT ...)`
   - [ ] `FROM (SELECT ...)` derived tables (materialized/coroutine)

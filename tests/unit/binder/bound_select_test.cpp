@@ -8560,7 +8560,7 @@ TEST(Binder, RejectsUnsupportedScopesAndConfiguredLimits) {
   const CatalogSnapshotPtr catalog = TestCatalog();
 
   ExpectBindError("SELECT *", catalog, BindErrorCode::kNoTablesSpecified, "no tables specified");
-  ExpectBindError("SELECT Name LIKE 'a%' FROM Items", catalog, BindErrorCode::kUnsupportedFeature,
+  ExpectBindError("SELECT Name REGEXP 'a%' FROM Items", catalog, BindErrorCode::kUnsupportedFeature,
                   "pattern operators are not supported");
   ExpectBindError("SELECT Name FROM Items LIMIT Name", catalog, BindErrorCode::kNoSuchColumn,
                   "no such column: Name");
