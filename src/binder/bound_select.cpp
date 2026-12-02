@@ -2028,7 +2028,7 @@ class StatementBinder final {
     if (!initialized.has_value()) {
       return std::unexpected(std::move(initialized.error()));
     }
-    const ScopedCteRestore restore_cte{active_cte_scope_, active_cte_scope_};
+    const ScopedCteRestore restore_cte{.active = active_cte_scope_, .previous = active_cte_scope_};
     if (insert.with_clause.has_value()) {
       if (auto pushed = PushCteScope(*insert.with_clause); !pushed.has_value()) {
         return std::unexpected(std::move(pushed.error()));
@@ -2106,7 +2106,7 @@ class StatementBinder final {
     if (!initialized.has_value()) {
       return std::unexpected(std::move(initialized.error()));
     }
-    const ScopedCteRestore restore_cte{active_cte_scope_, active_cte_scope_};
+    const ScopedCteRestore restore_cte{.active = active_cte_scope_, .previous = active_cte_scope_};
     if (update.with_clause.has_value()) {
       if (auto pushed = PushCteScope(*update.with_clause); !pushed.has_value()) {
         return std::unexpected(std::move(pushed.error()));
@@ -2208,7 +2208,7 @@ class StatementBinder final {
     if (!initialized.has_value()) {
       return std::unexpected(std::move(initialized.error()));
     }
-    const ScopedCteRestore restore_cte{active_cte_scope_, active_cte_scope_};
+    const ScopedCteRestore restore_cte{.active = active_cte_scope_, .previous = active_cte_scope_};
     if (delete_statement.with_clause.has_value()) {
       if (auto pushed = PushCteScope(*delete_statement.with_clause); !pushed.has_value()) {
         return std::unexpected(std::move(pushed.error()));
@@ -4411,8 +4411,12 @@ class StatementBinder final {
       std::optional<std::size_t> saved_recursive;
       ~RestorePreparationCteState() {
         binder.active_cte_scope_ = saved_scope;
-        binder.expanding_ctes_.resize(saved_expanding);
-        binder.prep_cte_stack_.resize(saved_prep_stack);
+        while (binder.expanding_ctes_.size() > saved_expanding) {
+          binder.expanding_ctes_.pop_back();
+        }
+        while (binder.prep_cte_stack_.size() > saved_prep_stack) {
+          binder.prep_cte_stack_.pop_back();
+        }
         binder.active_recursive_table_ = saved_recursive;
       }
     };
@@ -4454,7 +4458,7 @@ class StatementBinder final {
       return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, select.span,
                                          "expected WITH clause on query"));
     }
-    const ScopedCteRestore restore_cte{active_cte_scope_, active_cte_scope_};
+    const ScopedCteRestore restore_cte{.active = active_cte_scope_, .previous = active_cte_scope_};
     if (auto pushed = PushCteScope(*select.with_clause); !pushed.has_value()) {
       return std::unexpected(std::move(pushed.error()));
     }
@@ -8073,7 +8077,9 @@ class StatementBinder final {
         std::size_t binding_size;
         ~RestoreCteBindingScope() {
           binder.expanding_ctes_.pop_back();
-          binder.query_bindings_.resize(binding_size);
+          while (binder.query_bindings_.size() > binding_size) {
+            binder.query_bindings_.pop_back();
+          }
           binder.query_binding_base_ = binding_base;
           binder.active_recursive_table_ = recursive_table;
           binder.active_cte_scope_ = cte_scope;
@@ -8297,7 +8303,9 @@ class StatementBinder final {
               binder.values_type_info_work_.pop_back();
             }
           }
-          binder.query_bindings_.resize(binding_size);
+          while (binder.query_bindings_.size() > binding_size) {
+            binder.query_bindings_.pop_back();
+          }
           binder.query_binding_base_ = binding_base;
           binder.active_recursive_table_ = recursive_table;
           binder.active_cte_scope_ = cte_scope;
@@ -8517,7 +8525,7 @@ class StatementBinder final {
         combined_affinities.reserve(col_count);
         for (std::size_t index = 0; index < col_count; ++index) {
           combined_affinities.push_back(
-              DerivedColumnAffinityFromCores(base_span, step_span, index));
+              DerivedColumnAffinityFromCores(base_span, index, step_span));
         }
         if (combined_affinities != working.column_affinities) {
           RestoreBindingArena(step_checkpoint);
@@ -9471,8 +9479,8 @@ class StatementBinder final {
   }
 
   [[nodiscard]] TypeAffinity DerivedColumnAffinityFromCores(
-      std::span<const BoundQueryCore> first_cores, std::span<const BoundQueryCore> second_cores,
-      std::size_t column) const noexcept {
+      std::span<const BoundQueryCore> primary_cores, std::size_t column,
+      std::span<const BoundQueryCore> secondary_cores = {}) const noexcept {
     enum class SoftKind : std::uint8_t { kNeutral, kNumeric, kText };
     const auto is_numeric = [](TypeAffinity a) noexcept {
       return a == TypeAffinity::kInteger || a == TypeAffinity::kReal || a == TypeAffinity::kNumeric;
@@ -9595,10 +9603,10 @@ class StatementBinder final {
       }
       return std::nullopt;
     };
-    if (const auto early = inspect_cores(first_cores); early.has_value()) {
+    if (const auto early = inspect_cores(primary_cores); early.has_value()) {
       return *early;
     }
-    if (const auto early = inspect_cores(second_cores); early.has_value()) {
+    if (const auto early = inspect_cores(secondary_cores); early.has_value()) {
       return *early;
     }
     if (!established.has_value()) {
@@ -9624,14 +9632,14 @@ class StatementBinder final {
       return DerivedColumnAffinityFromCores(
           std::span<const BoundQueryCore>{impl_->query_cores}.subspan(base.core_begin,
                                                                       base.core_count),
+          column,
           std::span<const BoundQueryCore>{impl_->query_cores}.subspan(step.core_begin,
-                                                                      step.core_count),
-          column);
+                                                                      step.core_count));
     }
     return DerivedColumnAffinityFromCores(
         std::span<const BoundQueryCore>{impl_->query_cores}.subspan(subquery.core_begin,
                                                                     subquery.core_count),
-        {}, column);
+        column);
   }
 
   [[nodiscard]] BindExpected<TableSourceDefinition> ResolveTableSourceDefinition(

@@ -6908,7 +6908,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
                 return std::unexpected(
                     InternalFailure("ordered recursive queue target has no enqueue registers"));
               }
-              const std::uint32_t key_count = static_cast<std::uint32_t>(target.order_by.size());
+              const auto key_count = static_cast<std::uint32_t>(target.order_by.size());
               const RegisterId base = *target.enqueue_base;
               for (std::uint32_t index = 0; index < key_count; ++index) {
                 auto copied = ConvertProgramResult(

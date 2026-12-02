@@ -770,7 +770,12 @@ Result<bool> EphemeralRelation::PopFirst(std::span<SqlValue> output) {
       struct ReleaseCopiedBytes {
         TemporaryMemoryAccount& account;
         std::size_t bytes;
-        ~ReleaseCopiedBytes() { static_cast<void>(account.Release(ByteCount{bytes})); }
+        ~ReleaseCopiedBytes() {
+          const auto released = account.Release(ByteCount{bytes});
+          if (!released.has_value()) {
+            std::terminate();
+          }
+        }
       };
       const ReleaseCopiedBytes release_copied{
           .account = impl_->Account(),
