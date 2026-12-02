@@ -543,8 +543,10 @@ void AppendAggregateText(GroupConcatAggregateState& state, std::string_view text
 constexpr std::size_t kDefaultMaximumScalarBytes = 1'000'000'000U;
 
 [[nodiscard]] std::string_view TruncateAtNul(std::string_view text) noexcept {
-  const std::size_t nul = text.find('\0');
-  return nul == std::string_view::npos ? text : std::string_view{text.data(), nul};
+  if (const std::size_t nul = text.find('\0'); nul != std::string_view::npos) {
+    text.remove_suffix(text.size() - nul);
+  }
+  return text;
 }
 
 [[nodiscard]] std::int64_t ArgumentAsInteger(const SqlValue& value) noexcept {

@@ -1020,7 +1020,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         for body in discoveries:
             self.assertIn("DISCOVERY_MODE PRE_TEST", body)
             self.assertIn("LABELS unit", body)
-            self.assertIn("TIMEOUT 10", body)
+            self.assertIn("TIMEOUT ${_modern_sqlite_unit_timeout}", body)
             self.assertNotIn("TEST_PREFIX", body)
             self.assertNotIn("TEST_SUFFIX", body)
 

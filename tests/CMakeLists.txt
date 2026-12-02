@@ -118,8 +118,10 @@ endif()
 
 set(_modern_sqlite_sanitizer_serial_properties)
 set(_modern_sqlite_unit_discovery_filter)
+set(_modern_sqlite_unit_timeout 10)
 if(MODERN_SQLITE_ENABLE_ASAN)
   set(_modern_sqlite_sanitizer_serial_properties RUN_SERIAL TRUE)
+  set(_modern_sqlite_unit_timeout 30)
   set(_modern_sqlite_sanitizer_serial_unit_filter "ReadLowering*.*")
   gtest_discover_tests(
     modern_sqlite_unit_tests
@@ -127,7 +129,7 @@ if(MODERN_SQLITE_ENABLE_ASAN)
     TEST_FILTER "${_modern_sqlite_sanitizer_serial_unit_filter}"
     PROPERTIES
       LABELS unit
-      TIMEOUT 10
+      TIMEOUT ${_modern_sqlite_unit_timeout}
       ${_modern_sqlite_sanitizer_serial_properties}
   )
   set(_modern_sqlite_unit_discovery_filter
@@ -140,7 +142,7 @@ gtest_discover_tests(
   ${_modern_sqlite_unit_discovery_filter}
   PROPERTIES
     LABELS unit
-    TIMEOUT 10
+    TIMEOUT ${_modern_sqlite_unit_timeout}
 )
 
 add_executable(
