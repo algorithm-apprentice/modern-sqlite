@@ -6027,5 +6027,75 @@ TEST(BytecodeProgramTest, ChargesBothOnceSuccessorsToTheExistingAnalysisBudget) 
   EXPECT_TRUE(VerifyProgram(input, limits).has_value());
 }
 
+TEST(BytecodeProgramTest, VerifiesMaterializedTableCursorsAndRejectsInvalidLifecycles) {
+  auto make_materialized = []() {
+    ProgramInput input;
+    input.register_count = 3;
+    input.constants.push_back(SqlValue::Integer(42));
+    input.symbols.emplace_back("BINARY");
+    input.relations.push_back(OrderingRecordDescriptor{
+        .field_count = 1,
+        .key_field_count = 1,
+        .key_columns = {OrderingColumnMetadata{.collation = Symbol(0)}},
+        .relation_purpose = RelationPurpose::kMaterialized,
+    });
+    input.cursors.push_back(ReadCursorDescriptor{
+        .root_page = RootPageNumber(0),
+        .storage = CursorStorageKind::kEphemeralTable,
+        .record_field_count = 2,
+        .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+                                     .record_field = 1}},
+        .index_columns = {},
+        .relation = Relation(0),
+    });
+    input.instructions = {
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        OpenRelationInstruction{.relation = Relation(0)},
+        InsertRelationInstruction{.relation = Relation(0),
+                                  .first_value = Reg(0),
+                                  .value_count = 1,
+                                  .mode = RelationInsertMode::kKeepExisting,
+                                  .duplicate_target = Address(3)},
+        SealRelationInstruction{.relation = Relation(0)},
+        OpenReadCursorInstruction{.cursor = Cursor(0)},
+        RewindInstruction{.cursor = Cursor(0), .empty_target = Address(9)},
+        ReadRowIdInstruction{.cursor = Cursor(0), .output = Reg(1)},
+        ReadFieldInstruction{.cursor = Cursor(0), .field = Field(0), .output = Reg(2)},
+        NextInstruction{.cursor = Cursor(0), .next_target = Address(6)},
+        CloseCursorInstruction{.cursor = Cursor(0)},
+        CloseRelationInstruction{.relation = Relation(0)},
+        HaltInstruction{},
+    };
+    return input;
+  };
+
+  const auto program = BytecodeProgram::Create(make_materialized());
+  ASSERT_TRUE(program.has_value());
+  EXPECT_FALSE(program->requires_database_snapshot());
+
+  // Rewind before SealRelation must be rejected.
+  auto unsealed = make_materialized();
+  unsealed.instructions[3] = LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)};
+  EXPECT_EQ(ProgramErrorCode::kCapabilityStateConflict, VerifyError(unsealed));
+
+  // Mismatched cursor record_field_count (must equal owner.field_count + 1) must be rejected.
+  auto bad_width = make_materialized();
+  bad_width.cursors[0].record_field_count = 1;
+  bad_width.cursors[0].fields[0].record_field = 0;
+  EXPECT_EQ(ProgramErrorCode::kInvalidCursorDescriptor, VerifyError(bad_width));
+
+  // ContainsRelation on a kMaterialized relation must be rejected.
+  auto bad_contains = make_materialized();
+  bad_contains.instructions[2] = ContainsRelationInstruction{
+      .relation = Relation(0), .first_key = Reg(0), .key_count = 1, .found_target = Address(3)};
+  EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_contains));
+
+  // InsertRelation with kReplaceExisting on a kMaterialized relation must be rejected.
+  auto bad_mode = make_materialized();
+  std::get<InsertRelationInstruction>(bad_mode.instructions[2]).mode =
+      RelationInsertMode::kReplaceExisting;
+  EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_mode));
+}
+
 }  // namespace
 }  // namespace modern_sqlite

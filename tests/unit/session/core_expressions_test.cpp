@@ -759,5 +759,627 @@ TEST(CoreExpressionsTest, InSubqueryReviewRegressionsPrivateRegionsCompoundsReal
   ASSERT_TRUE(prepared.statement->Finalize().has_value());
 }
 
+TEST(CoreExpressionsTest, DerivedTablesBasicCompoundsJoinsAggregatesAndNesting) {
+  TempDatabase db{"derived-tables"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+  Exec(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT, y INT, z REAL)");
+  Exec(session, "INSERT INTO t VALUES (1, 'a', 10, 1)");
+  Exec(session, "INSERT INTO t VALUES (2, 'b', 20, 2.5)");
+  Exec(session, "INSERT INTO t VALUES (3, 'A', 30, 3)");
+  Exec(session, "CREATE TABLE u(k INT, v TEXT)");
+  Exec(session, "INSERT INTO u VALUES (1, 'u1')");
+  Exec(session, "INSERT INTO u VALUES (2, 'u2')");
+
+  // 1. Basic unaliased & aliased derived tables, wildcard expansion, expressions.
+  {
+    const auto rows = Query(session, "SELECT a, b FROM (SELECT 1 AS a, 2 AS b)");
+    ASSERT_EQ(1U, rows.size());
+    EXPECT_EQ(1, *rows[0][0].integer_value());
+    EXPECT_EQ(2, *rows[0][1].integer_value());
+
+    const auto aliased =
+        Query(session, "SELECT sub.a, sub.b FROM (SELECT 10 AS a, 20 AS b) AS sub");
+    ASSERT_EQ(1U, aliased.size());
+    EXPECT_EQ(10, *aliased[0][0].integer_value());
+    EXPECT_EQ(20, *aliased[0][1].integer_value());
+
+    const auto star =
+        Query(session, "SELECT sub.* FROM (SELECT id, x FROM t ORDER BY id DESC) sub");
+    ASSERT_EQ(3U, star.size());
+    EXPECT_EQ(3, *star[0][0].integer_value());
+    EXPECT_EQ("A", star[0][1].text_value()->bytes());
+    EXPECT_EQ(2, *star[1][0].integer_value());
+    EXPECT_EQ("b", star[1][1].text_value()->bytes());
+    EXPECT_EQ(1, *star[2][0].integer_value());
+    EXPECT_EQ("a", star[2][1].text_value()->bytes());
+  }
+
+  // 2. VALUES derived tables preserve order and duplicates.
+  {
+    const auto rows = Query(session, "SELECT * FROM (VALUES (2, 'z'), (1, 'a'), (2, 'z'))");
+    ASSERT_EQ(3U, rows.size());
+    EXPECT_EQ(2, *rows[0][0].integer_value());
+    EXPECT_EQ("z", rows[0][1].text_value()->bytes());
+    EXPECT_EQ(1, *rows[1][0].integer_value());
+    EXPECT_EQ("a", rows[1][1].text_value()->bytes());
+    EXPECT_EQ(2, *rows[2][0].integer_value());
+    EXPECT_EQ("z", rows[2][1].text_value()->bytes());
+  }
+
+  // 3. Compound derived tables (UNION, UNION ALL, INTERSECT, EXCEPT) + ORDER BY / LIMIT / OFFSET.
+  {
+    const auto union_all = Query(
+        session, "SELECT id FROM (SELECT id FROM t UNION ALL SELECT k FROM u) sub ORDER BY id");
+    ASSERT_EQ(5U, union_all.size());
+    EXPECT_EQ(1, *union_all[0][0].integer_value());
+    EXPECT_EQ(1, *union_all[1][0].integer_value());
+    EXPECT_EQ(2, *union_all[2][0].integer_value());
+    EXPECT_EQ(2, *union_all[3][0].integer_value());
+    EXPECT_EQ(3, *union_all[4][0].integer_value());
+
+    const auto union_distinct =
+        Query(session, "SELECT id FROM (SELECT id FROM t UNION SELECT k FROM u) sub ORDER BY id");
+    ASSERT_EQ(3U, union_distinct.size());
+
+    const auto limited =
+        Query(session, "SELECT id FROM (SELECT id FROM t ORDER BY id DESC LIMIT 2 OFFSET 1) sub");
+    ASSERT_EQ(2U, limited.size());
+    EXPECT_EQ(2, *limited[0][0].integer_value());
+    EXPECT_EQ(1, *limited[1][0].integer_value());
+
+    // Runtime parameterized LIMIT (exercises both TopN and ExternalSorter branches).
+    auto prep = Must(session.Prepare(Utf8View{
+        "SELECT id FROM (SELECT id FROM t UNION ALL SELECT k FROM u) d ORDER BY id LIMIT ?1"}));
+    ASSERT_TRUE(prep.statement.has_value());
+    ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(2)).has_value());
+    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(1, *prep.statement->row()[0].integer_value());
+    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(1, *prep.statement->row()[0].integer_value());
+    EXPECT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+    ASSERT_TRUE(prep.statement->Reset().has_value());
+    ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(-1)).has_value());
+    int count = 0;
+    while (Must(prep.statement->Step()) == WriteStep::kRow) {
+      ++count;
+    }
+    EXPECT_EQ(5, count);
+    ASSERT_TRUE(prep.statement->Finalize().has_value());
+  }
+
+  // 4. Full JOIN family with derived tables (including RIGHT/FULL JOIN with duplicate derived
+  // rows!).
+  {
+    const auto inner = Query(
+        session,
+        "SELECT a.id, b.v FROM (SELECT id FROM t) a JOIN (SELECT k, v FROM u) b ON a.id = b.k "
+        "ORDER BY a.id");
+    ASSERT_EQ(2U, inner.size());
+    EXPECT_EQ(1, *inner[0][0].integer_value());
+    EXPECT_EQ("u1", inner[0][1].text_value()->bytes());
+    EXPECT_EQ(2, *inner[1][0].integer_value());
+    EXPECT_EQ("u2", inner[1][1].text_value()->bytes());
+
+    const auto left = Query(
+        session,
+        "SELECT a.id, b.v FROM (SELECT id FROM t) a LEFT JOIN (SELECT k, v FROM u) b ON a.id = b.k "
+        "ORDER BY a.id");
+    ASSERT_EQ(3U, left.size());
+    EXPECT_EQ(SqlValueType::kNull, left[2][1].type());
+
+    const auto right_dups =
+        Query(session,
+              "SELECT t.id, d.column1, d.column2 FROM t RIGHT JOIN "
+              "(VALUES (1, 'r1'), (1, 'r2'), (9, 'miss'), (9, 'miss')) d ON t.id = d.column1 "
+              "ORDER BY d.column1, d.column2");
+    ASSERT_EQ(4U, right_dups.size());
+    EXPECT_EQ(1, *right_dups[0][0].integer_value());
+    EXPECT_EQ("r1", right_dups[0][2].text_value()->bytes());
+    EXPECT_EQ(1, *right_dups[1][0].integer_value());
+    EXPECT_EQ("r2", right_dups[1][2].text_value()->bytes());
+    EXPECT_EQ(SqlValueType::kNull, right_dups[2][0].type());
+    EXPECT_EQ(9, *right_dups[2][1].integer_value());
+    EXPECT_EQ(SqlValueType::kNull, right_dups[3][0].type());
+    EXPECT_EQ(9, *right_dups[3][1].integer_value());
+
+    const auto full_join =
+        Query(session,
+              "SELECT t.id, d.v FROM t FULL JOIN "
+              "(SELECT 1 AS k, 'hit' AS v UNION ALL SELECT 9, 'miss') d ON t.id = d.k "
+              "ORDER BY t.id, d.k");
+    ASSERT_EQ(4U, full_join.size());
+    EXPECT_EQ(SqlValueType::kNull, full_join[0][0].type());
+    EXPECT_EQ("miss", full_join[0][1].text_value()->bytes());
+    EXPECT_EQ(1, *full_join[1][0].integer_value());
+    EXPECT_EQ("hit", full_join[1][1].text_value()->bytes());
+    EXPECT_EQ(2, *full_join[2][0].integer_value());
+    EXPECT_EQ(SqlValueType::kNull, full_join[2][1].type());
+    EXPECT_EQ(3, *full_join[3][0].integer_value());
+    EXPECT_EQ(SqlValueType::kNull, full_join[3][1].type());
+
+    const auto natural_join = Query(session,
+                                    "SELECT * FROM (SELECT id AS k, x FROM t) a NATURAL JOIN "
+                                    "(SELECT k, v FROM u) b ORDER BY k");
+    ASSERT_EQ(2U, natural_join.size());
+    ASSERT_EQ(3U, natural_join[0].size());
+    EXPECT_EQ(1, *natural_join[0][0].integer_value());
+    EXPECT_EQ("a", natural_join[0][1].text_value()->bytes());
+    EXPECT_EQ("u1", natural_join[0][2].text_value()->bytes());
+
+    const auto using_join = Query(session,
+                                  "SELECT * FROM (SELECT id AS k, x FROM t) a JOIN (SELECT k, v "
+                                  "FROM u) b USING (k) ORDER BY k");
+    ASSERT_EQ(2U, using_join.size());
+    ASSERT_EQ(3U, using_join[0].size());
+    EXPECT_EQ(2, *using_join[1][0].integer_value());
+    EXPECT_EQ("b", using_join[1][1].text_value()->bytes());
+    EXPECT_EQ("u2", using_join[1][2].text_value()->bytes());
+  }
+
+  // 5. Aggregates, GROUP BY, HAVING, DISTINCT, empty derived tables, multi-level nesting.
+  {
+    const auto agg_over =
+        Query(session, "SELECT count(*), sum(s) FROM (SELECT y AS s FROM t WHERE id <= 2)");
+    ASSERT_EQ(1U, agg_over.size());
+    EXPECT_EQ(2, *agg_over[0][0].integer_value());
+    EXPECT_EQ(30, *agg_over[0][1].integer_value());
+
+    const auto empty_agg = Query(session, "SELECT count(*), sum(a) FROM (SELECT 1 AS a WHERE 0)");
+    ASSERT_EQ(1U, empty_agg.size());
+    EXPECT_EQ(0, *empty_agg[0][0].integer_value());
+    EXPECT_EQ(SqlValueType::kNull, empty_agg[0][1].type());
+
+    const auto grouped_inner =
+        Query(session,
+              "SELECT g, cnt FROM (SELECT lower(x) AS g, count(*) AS cnt FROM t GROUP BY lower(x)) "
+              "ORDER BY g");
+    ASSERT_EQ(2U, grouped_inner.size());
+    EXPECT_EQ("a", grouped_inner[0][0].text_value()->bytes());
+    EXPECT_EQ(2, *grouped_inner[0][1].integer_value());
+    EXPECT_EQ("b", grouped_inner[1][0].text_value()->bytes());
+    EXPECT_EQ(1, *grouped_inner[1][1].integer_value());
+
+    const auto distinct_over =
+        Query(session, "SELECT DISTINCT g FROM (SELECT lower(x) AS g FROM t) ORDER BY g");
+    ASSERT_EQ(2U, distinct_over.size());
+    EXPECT_EQ("a", distinct_over[0][0].text_value()->bytes());
+    EXPECT_EQ("b", distinct_over[1][0].text_value()->bytes());
+
+    const auto nested = Query(
+        session, "SELECT z FROM (SELECT y AS z FROM (SELECT id + 10 AS y FROM t)) ORDER BY z");
+    ASSERT_EQ(3U, nested.size());
+    EXPECT_EQ(11, *nested[0][0].integer_value());
+    EXPECT_EQ(12, *nested[1][0].integer_value());
+    EXPECT_EQ(13, *nested[2][0].integer_value());
+  }
+
+  // 6. Duplicate column disambiguation, affinity & collation propagation, REAL affinity.
+  {
+    const auto dup_cols =
+        Query(session, "SELECT a, \"a:1\", \"a:2\" FROM (SELECT 1 AS a, 2 AS \"a:1\", 3 AS a)");
+    ASSERT_EQ(1U, dup_cols.size());
+    EXPECT_EQ(1, *dup_cols[0][0].integer_value());
+    EXPECT_EQ(2, *dup_cols[0][1].integer_value());
+    EXPECT_EQ(3, *dup_cols[0][2].integer_value());
+
+    const auto ci_dup = Query(session, "SELECT a, \"a:1\" FROM (SELECT 1 AS A, 2 AS a)");
+    ASSERT_EQ(1U, ci_dup.size());
+    EXPECT_EQ(1, *ci_dup[0][0].integer_value());
+    EXPECT_EQ(2, *ci_dup[0][1].integer_value());
+
+    const auto aff_and_coll = Query(
+        session,
+        "SELECT "
+        "(SELECT a = '1' FROM (SELECT id AS a FROM t LIMIT 1)), "
+        "(SELECT a = '1' FROM (SELECT CAST(1 AS INTEGER) AS a)), "
+        "(SELECT x = 'A' FROM (SELECT x COLLATE NOCASE FROM t WHERE id = 1)), "
+        "(SELECT x = 'A' FROM (SELECT 'a' COLLATE NOCASE AS x)), "
+        "(SELECT x = 'A' FROM (SELECT x COLLATE BINARY FROM t WHERE id = 1)), "
+        "(SELECT a = '10' FROM (SELECT y AS a FROM t WHERE id = 1 UNION ALL SELECT 20) LIMIT 1), "
+        "(SELECT a = '10' FROM (SELECT y AS a FROM t WHERE id = 1 UNION ALL SELECT '20') LIMIT 1), "
+        "(SELECT typeof(z) FROM (SELECT z FROM t WHERE id = 1 UNION ALL SELECT 2) LIMIT 1 OFFSET "
+        "1)");
+    ASSERT_EQ(1U, aff_and_coll.size());
+    EXPECT_EQ(1, *aff_and_coll[0][0].integer_value());
+    EXPECT_EQ(1, *aff_and_coll[0][1].integer_value());
+    EXPECT_EQ(1, *aff_and_coll[0][2].integer_value());
+    EXPECT_EQ(1, *aff_and_coll[0][3].integer_value());
+    EXPECT_EQ(0, *aff_and_coll[0][4].integer_value());
+    EXPECT_EQ(1, *aff_and_coll[0][5].integer_value());
+    EXPECT_EQ(0, *aff_and_coll[0][6].integer_value());
+    EXPECT_EQ("real", aff_and_coll[0][7].text_value()->bytes());
+  }
+
+  // 7. Correlated derived tables, derived tables in IN/EXISTS/scalar subqueries & DML.
+  {
+    const auto correlated = Query(session,
+                                  "SELECT id, (SELECT d.v FROM (SELECT t.x || '!' AS v) d), "
+                                  "(SELECT count(*) FROM (SELECT k FROM u WHERE k = t.id)) "
+                                  "FROM t ORDER BY id");
+    ASSERT_EQ(3U, correlated.size());
+    EXPECT_EQ("a!", correlated[0][1].text_value()->bytes());
+    EXPECT_EQ(1, *correlated[0][2].integer_value());
+    EXPECT_EQ("b!", correlated[1][1].text_value()->bytes());
+    EXPECT_EQ(1, *correlated[1][2].integer_value());
+    EXPECT_EQ("A!", correlated[2][1].text_value()->bytes());
+    EXPECT_EQ(0, *correlated[2][2].integer_value());
+
+    const auto corr_compound =
+        Query(session,
+              "SELECT id, (SELECT count(*) FROM (SELECT t.id UNION SELECT t.id + 10) d) "
+              "FROM t ORDER BY id");
+    ASSERT_EQ(3U, corr_compound.size());
+    EXPECT_EQ(2, *corr_compound[0][1].integer_value());
+    EXPECT_EQ(2, *corr_compound[1][1].integer_value());
+    EXPECT_EQ(2, *corr_compound[2][1].integer_value());
+
+    const auto in_derived = Query(
+        session, "SELECT id FROM t WHERE id IN (SELECT k FROM (SELECT k FROM u) d) ORDER BY id");
+    ASSERT_EQ(2U, in_derived.size());
+    EXPECT_EQ(1, *in_derived[0][0].integer_value());
+    EXPECT_EQ(2, *in_derived[1][0].integer_value());
+
+    const auto exists_derived = Query(session,
+                                      "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT k FROM "
+                                      "u WHERE k = t.id) d) ORDER BY id");
+    ASSERT_EQ(2U, exists_derived.size());
+    EXPECT_EQ(1, *exists_derived[0][0].integer_value());
+    EXPECT_EQ(2, *exists_derived[1][0].integer_value());
+
+    // Large overflow payload through derived table.
+    const auto big = Query(session, "SELECT length(b) FROM (SELECT hex(zeroblob(4096)) AS b) d");
+    ASSERT_EQ(1U, big.size());
+    EXPECT_EQ(8192, *big[0][0].integer_value());
+
+    // Derived table inside DELETE WHERE IN.
+    Exec(session, "DELETE FROM u WHERE k IN (SELECT id FROM (SELECT id FROM t WHERE id = 2) d)");
+    const auto after_del = Query(session, "SELECT k FROM u");
+    ASSERT_EQ(1U, after_del.size());
+    EXPECT_EQ(1, *after_del[0][0].integer_value());
+  }
+
+  // 8. Error and rejection cases.
+  const std::array<std::string_view, 9> invalid_queries{
+      "SELECT rowid FROM (SELECT 1 AS a)",
+      "SELECT _rowid_ FROM (SELECT * FROM t) sub",
+      "SELECT oid FROM (SELECT * FROM t) sub",
+      "SELECT t.x FROM (SELECT x FROM t)",
+      "SELECT t.x FROM (SELECT x FROM t) sub",
+      "SELECT main.sub.a FROM (SELECT 1 AS a) sub",
+      "SELECT a.x, b.y FROM t a, (SELECT a.x AS y) b",
+      "SELECT sub.a FROM (SELECT 1 AS a) sub JOIN (SELECT 2 AS a) sub",
+      "SELECT * FROM (SELECT 1 UNION SELECT 1, 2)",
+  };
+  for (const std::string_view sql : invalid_queries) {
+    SCOPED_TRACE(sql);
+    auto prep = session.Prepare(Utf8View{sql});
+    EXPECT_FALSE(prep.has_value()) << "Expected error for: " << sql;
+  }
+}
+
+TEST(CoreExpressionsTest, DerivedTablesTortureCoroutinesJoinsParamsAndEdgeCases) {
+  TempDatabase db{"derived-tables-torture"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+  Exec(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT, y INT)");
+  Exec(session, "INSERT INTO t VALUES (1, 'a', 10)");
+  Exec(session, "INSERT INTO t VALUES (2, 'b', 20)");
+  Exec(session, "INSERT INTO t VALUES (3, 'A', 30)");
+  Exec(session, "CREATE TABLE u(k INT, v TEXT)");
+  Exec(session, "INSERT INTO u VALUES (1, 'u1')");
+  Exec(session, "INSERT INTO u VALUES (2, 'u2')");
+
+  // 1. Derived tables inside outer compound queries (UNION / INTERSECT / EXCEPT coroutines).
+  {
+    const auto u_rows =
+        Query(session,
+              "SELECT a FROM (SELECT 1 AS a UNION ALL SELECT 2) d1 "
+              "UNION SELECT b FROM (SELECT 2 AS b UNION ALL SELECT 3) d2 ORDER BY a");
+    ASSERT_EQ(3U, u_rows.size());
+    EXPECT_EQ(1, *u_rows[0][0].integer_value());
+    EXPECT_EQ(2, *u_rows[1][0].integer_value());
+    EXPECT_EQ(3, *u_rows[2][0].integer_value());
+
+    const auto e_rows = Query(session,
+                              "SELECT a FROM (SELECT 1 AS a UNION ALL SELECT 2) d1 "
+                              "EXCEPT SELECT b FROM (SELECT 2 AS b) d2");
+    ASSERT_EQ(1U, e_rows.size());
+    EXPECT_EQ(1, *e_rows[0][0].integer_value());
+
+    const auto i_rows = Query(session,
+                              "SELECT a FROM (SELECT 1 AS a UNION ALL SELECT 2) d1 "
+                              "INTERSECT SELECT b FROM (SELECT 2 AS b UNION ALL SELECT 3) d2");
+    ASSERT_EQ(1U, i_rows.size());
+    EXPECT_EQ(2, *i_rows[0][0].integer_value());
+  }
+
+  // 2. Derived tables containing scalar/IN subqueries & outer GROUP BY / HAVING / ORDER / LIMIT.
+  {
+    const auto inner_sub =
+        Query(session,
+              "SELECT id, uv FROM (SELECT id, (SELECT v FROM u WHERE k = t.id) AS uv FROM t) d "
+              "ORDER BY id");
+    ASSERT_EQ(3U, inner_sub.size());
+    EXPECT_EQ("u1", inner_sub[0][1].text_value()->bytes());
+    EXPECT_EQ("u2", inner_sub[1][1].text_value()->bytes());
+    EXPECT_EQ(SqlValueType::kNull, inner_sub[2][1].type());
+
+    const auto inner_in = Query(
+        session, "SELECT id FROM (SELECT id FROM t WHERE id IN (SELECT k FROM u)) d ORDER BY id");
+    ASSERT_EQ(2U, inner_in.size());
+    EXPECT_EQ(1, *inner_in[0][0].integer_value());
+    EXPECT_EQ(2, *inner_in[1][0].integer_value());
+
+    const auto grouped_outer =
+        Query(session,
+              "SELECT g, sum(v) AS total FROM (SELECT lower(x) AS g, y AS v FROM t) d "
+              "GROUP BY g HAVING sum(v) >= 20 ORDER BY total DESC LIMIT 1 OFFSET 0");
+    ASSERT_EQ(1U, grouped_outer.size());
+    EXPECT_EQ("a", grouped_outer[0][0].text_value()->bytes());
+    EXPECT_EQ(40, *grouped_outer[0][1].integer_value());
+  }
+
+  // 3. Multi-way joins, sqlite_schema derived table, empty sides in outer joins, qualified
+  // wildcards.
+  {
+    const auto three_using = Query(session,
+                                   "SELECT a.k, a.v1, b.v2, c.v3 FROM (SELECT 1 AS k, 'a' AS v1) a "
+                                   "JOIN (SELECT 1 AS k, 'b' AS v2) b USING (k) "
+                                   "JOIN (SELECT 1 AS k, 'c' AS v3) c USING (k)");
+    ASSERT_EQ(1U, three_using.size());
+    EXPECT_EQ(1, *three_using[0][0].integer_value());
+    EXPECT_EQ("a", three_using[0][1].text_value()->bytes());
+    EXPECT_EQ("b", three_using[0][2].text_value()->bytes());
+    EXPECT_EQ("c", three_using[0][3].text_value()->bytes());
+
+    const auto schema_derived = Query(
+        session,
+        "SELECT name FROM (SELECT name FROM sqlite_schema WHERE type = 'table') d ORDER BY name");
+    ASSERT_EQ(2U, schema_derived.size());
+    EXPECT_EQ("t", schema_derived[0][0].text_value()->bytes());
+    EXPECT_EQ("u", schema_derived[1][0].text_value()->bytes());
+
+    const auto empty_left =
+        Query(session, "SELECT d.a, t.id FROM (SELECT 1 AS a WHERE 0) d LEFT JOIN t ON d.a = t.id");
+    EXPECT_TRUE(empty_left.empty());
+
+    const auto empty_right_join = Query(
+        session,
+        "SELECT d.a, t.id FROM (SELECT 1 AS a WHERE 0) d RIGHT JOIN t ON d.a = t.id ORDER BY t.id");
+    ASSERT_EQ(3U, empty_right_join.size());
+    EXPECT_EQ(SqlValueType::kNull, empty_right_join[0][0].type());
+    EXPECT_EQ(1, *empty_right_join[0][1].integer_value());
+
+    const auto empty_full_join = Query(
+        session,
+        "SELECT t.id, d.a FROM t FULL JOIN (SELECT 1 AS a WHERE 0) d ON t.id = d.a ORDER BY t.id");
+    ASSERT_EQ(3U, empty_full_join.size());
+    EXPECT_EQ(SqlValueType::kNull, empty_full_join[2][1].type());
+
+    const auto qual_stars =
+        Query(session, "SELECT d1.*, d2.* FROM (SELECT 1 AS a) d1 JOIN (SELECT 2 AS a) d2");
+    ASSERT_EQ(1U, qual_stars.size());
+    EXPECT_EQ(1, *qual_stars[0][0].integer_value());
+    EXPECT_EQ(2, *qual_stars[0][1].integer_value());
+
+    const auto qual_using_star = Query(
+        session, "SELECT d1.* FROM (SELECT 1 AS a, 10 AS b) d1 JOIN (SELECT 1 AS a) d2 USING (a)");
+    ASSERT_EQ(1U, qual_using_star.size());
+    EXPECT_EQ(1, *qual_using_star[0][0].integer_value());
+    EXPECT_EQ(10, *qual_using_star[0][1].integer_value());
+  }
+
+  // 4. Prepared statement Reset() + parameter rebind inside derived tables.
+  {
+    auto prep = Must(session.Prepare(
+        Utf8View{"SELECT a FROM (SELECT ?1 AS a UNION ALL SELECT ?2) d ORDER BY a"}));
+    ASSERT_TRUE(prep.statement.has_value());
+    ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(20)).has_value());
+    ASSERT_TRUE(prep.statement->Bind(2, SqlValue::Integer(10)).has_value());
+    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(10, *prep.statement->row()[0].integer_value());
+    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(20, *prep.statement->row()[0].integer_value());
+    EXPECT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+
+    ASSERT_TRUE(prep.statement->Reset().has_value());
+    ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(5)).has_value());
+    ASSERT_TRUE(prep.statement->Bind(2, SqlValue::Integer(3)).has_value());
+    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(3, *prep.statement->row()[0].integer_value());
+    EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+    EXPECT_EQ(5, *prep.statement->row()[0].integer_value());
+    EXPECT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+    ASSERT_TRUE(prep.statement->Finalize().has_value());
+  }
+
+  // 5. Double-nested correlated derived tables, DISTINCT+ORDER+LIMIT correlated, EXISTS/scalar
+  // early stop.
+  {
+    const auto double_corr = Query(
+        session,
+        "SELECT id, (SELECT d1.v FROM (SELECT d2.w AS v FROM (SELECT t.x || '?' AS w) d2) d1) "
+        "FROM t ORDER BY id");
+    ASSERT_EQ(3U, double_corr.size());
+    EXPECT_EQ("a?", double_corr[0][1].text_value()->bytes());
+    EXPECT_EQ("b?", double_corr[1][1].text_value()->bytes());
+    EXPECT_EQ("A?", double_corr[2][1].text_value()->bytes());
+
+    const auto corr_distinct = Query(
+        session,
+        "SELECT outer_t.id, "
+        "(SELECT d.v FROM (SELECT DISTINCT y + outer_t.id AS v FROM t ORDER BY v DESC LIMIT 1) d), "
+        "(SELECT d.v FROM (SELECT DISTINCT y + t.id AS v FROM t ORDER BY v DESC LIMIT 1) d) "
+        "FROM t AS outer_t ORDER BY outer_t.id");
+    ASSERT_EQ(3U, corr_distinct.size());
+    EXPECT_EQ(31, *corr_distinct[0][1].integer_value());
+    EXPECT_EQ(32, *corr_distinct[1][1].integer_value());
+    EXPECT_EQ(33, *corr_distinct[2][1].integer_value());
+    EXPECT_EQ(33, *corr_distinct[0][2].integer_value());
+    EXPECT_EQ(33, *corr_distinct[1][2].integer_value());
+    EXPECT_EQ(33, *corr_distinct[2][2].integer_value());
+
+    const auto early =
+        Query(session,
+              "SELECT EXISTS(SELECT * FROM (SELECT 1 AS a UNION ALL SELECT 2) d), "
+              "(SELECT a FROM (SELECT 10 AS a UNION ALL SELECT 20) d ORDER BY a DESC LIMIT 1), "
+              "(SELECT a FROM (SELECT 10 AS a WHERE 0) d)");
+    ASSERT_EQ(1U, early.size());
+    EXPECT_EQ(1, *early[0][0].integer_value());
+    EXPECT_EQ(20, *early[0][1].integer_value());
+    EXPECT_EQ(SqlValueType::kNull, early[0][2].type());
+
+    const auto nulls = Query(session,
+                             "SELECT column1, count(*) FROM (VALUES (NULL), (NULL), (1)) d GROUP "
+                             "BY column1 ORDER BY column1");
+    ASSERT_EQ(2U, nulls.size());
+    EXPECT_EQ(SqlValueType::kNull, nulls[0][0].type());
+    EXPECT_EQ(2, *nulls[0][1].integer_value());
+    EXPECT_EQ(1, *nulls[1][0].integer_value());
+    EXPECT_EQ(1, *nulls[1][1].integer_value());
+  }
+
+  // 6. UPDATE with derived tables in SET and WHERE IN.
+  {
+    Exec(session,
+         "UPDATE t SET y = (SELECT v FROM (SELECT 999 AS v) d) "
+         "WHERE id IN (SELECT k FROM (SELECT 1 AS k) d2)");
+    const auto updated = Query(session, "SELECT id, y FROM t ORDER BY id");
+    ASSERT_EQ(3U, updated.size());
+    EXPECT_EQ(999, *updated[0][1].integer_value());
+    EXPECT_EQ(20, *updated[1][1].integer_value());
+  }
+
+  // 7. Invalid nested derived table errors.
+  for (const std::string_view sql : {
+           "SELECT * FROM (SELECT *)",
+           "SELECT * FROM (SELECT * FROM missing_tbl)",
+           "SELECT * FROM (SELECT missing_col FROM t)",
+           "SELECT a.* FROM (SELECT 1 AS k) a JOIN (SELECT 2 AS k) a ON 1",
+           "SELECT * FROM (SELECT 1 AS k) a JOIN (SELECT 2 AS k) a ON 1",
+       }) {
+    SCOPED_TRACE(sql);
+    EXPECT_FALSE(session.Prepare(Utf8View{sql}).has_value());
+  }
+
+  // 8. Review regression matrix: single-producer NativeCompound under outer ORDER BY LIMIT ?,
+  // duplicate-alias wildcard disambiguation, :N suffix stripping, compound affinity, outer GROUP
+  // BY.
+  {
+    // P0 #2: JOIN ... ORDER BY and compound ... ORDER BY under outer ORDER BY ... LIMIT ?
+    for (const std::string_view sql : {
+             "SELECT v FROM (SELECT 2 AS v UNION ALL SELECT 1 ORDER BY 1) d ORDER BY v LIMIT ?1",
+             "SELECT id FROM (SELECT t.id FROM t JOIN u ON t.id = u.k ORDER BY t.id DESC) d "
+             "ORDER BY id LIMIT ?1",
+         }) {
+      SCOPED_TRACE(sql);
+      auto prep = Must(session.Prepare(Utf8View{sql}));
+      ASSERT_TRUE(prep.statement.has_value());
+      ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(1)).has_value());
+      EXPECT_EQ(WriteStep::kRow, Must(prep.statement->Step()));
+      EXPECT_EQ(1, *prep.statement->row()[0].integer_value());
+      EXPECT_EQ(WriteStep::kDone, Must(prep.statement->Step()));
+      ASSERT_TRUE(prep.statement->Reset().has_value());
+      ASSERT_TRUE(prep.statement->Bind(1, SqlValue::Integer(-1)).has_value());
+      int rows = 0;
+      while (Must(prep.statement->Step()) == WriteStep::kRow) {
+        ++rows;
+      }
+      EXPECT_GE(rows, 2);
+      ASSERT_TRUE(prep.statement->Finalize().has_value());
+    }
+
+    // P0 #3: allowed wildcard cases (catalog table + derived table same alias; unaliased pair).
+    const auto table_and_derived =
+        Query(session, "SELECT * FROM t a JOIN (SELECT 1 AS id) a ON 1 LIMIT 1");
+    ASSERT_EQ(1U, table_and_derived.size());
+    EXPECT_EQ(4U, table_and_derived[0].size());
+
+    const auto unaliased_pair =
+        Query(session, "SELECT * FROM (SELECT 1 AS k) JOIN (SELECT 2 AS k)");
+    ASSERT_EQ(1U, unaliased_pair.size());
+    EXPECT_EQ(1, *unaliased_pair[0][0].integer_value());
+    EXPECT_EQ(2, *unaliased_pair[0][1].integer_value());
+
+    // P0 #4: SQLite trailing :N suffix stripping on duplicate derived column names.
+    const auto suffix_strip_1 =
+        Query(session, "SELECT a, \"a:1\", \"a:2\" FROM (SELECT 1 AS a, 2 AS a, 3 AS \"a:1\")");
+    ASSERT_EQ(1U, suffix_strip_1.size());
+    EXPECT_EQ(1, *suffix_strip_1[0][0].integer_value());
+    EXPECT_EQ(2, *suffix_strip_1[0][1].integer_value());
+    EXPECT_EQ(3, *suffix_strip_1[0][2].integer_value());
+
+    const auto suffix_strip_2 =
+        Query(session, "SELECT \"a:1\", \"a:2\" FROM (SELECT 1 AS \"a:1\", 2 AS \"a:1\")");
+    ASSERT_EQ(1U, suffix_strip_2.size());
+    EXPECT_EQ(1, *suffix_strip_2[0][0].integer_value());
+    EXPECT_EQ(2, *suffix_strip_2[0][1].integer_value());
+
+    const auto suffix_strip_colon =
+        Query(session, "SELECT \"a:\", \"a:1\" FROM (SELECT 1 AS \"a:\", 2 AS \"a:\")");
+    ASSERT_EQ(1U, suffix_strip_colon.size());
+    EXPECT_EQ(1, *suffix_strip_colon[0][0].integer_value());
+    EXPECT_EQ(2, *suffix_strip_colon[0][1].integer_value());
+
+    // P0 #5: Compound derived table affinities vs SQLite 3.54.0.
+    Exec(session, "CREATE TABLE aff(y INT, z REAL)");
+    Exec(session, "INSERT INTO aff VALUES (10, 1)");
+    const auto real_union_int = Query(
+        session, "SELECT typeof(z), z = '10' FROM (SELECT z FROM aff UNION ALL SELECT y FROM aff)");
+    ASSERT_EQ(2U, real_union_int.size());
+    EXPECT_EQ("real", real_union_int[0][0].text_value()->bytes());
+    EXPECT_EQ(0, *real_union_int[0][1].integer_value());
+    EXPECT_EQ("real", real_union_int[1][0].text_value()->bytes());
+    EXPECT_EQ(1, *real_union_int[1][1].integer_value());
+
+    const auto int_union_arith =
+        Query(session, "SELECT a = '10' FROM (SELECT y AS a FROM aff UNION ALL SELECT 10 + 0)");
+    ASSERT_EQ(2U, int_union_arith.size());
+    EXPECT_EQ(1, *int_union_arith[0][0].integer_value());
+    EXPECT_EQ(1, *int_union_arith[1][0].integer_value());
+
+    const auto int_union_blob =
+        Query(session, "SELECT a = '10' FROM (SELECT y AS a FROM aff UNION ALL SELECT X'31')");
+    ASSERT_EQ(2U, int_union_blob.size());
+    EXPECT_EQ(1, *int_union_blob[0][0].integer_value());
+    EXPECT_EQ(0, *int_union_blob[1][0].integer_value());
+
+    const auto cast_real_union_int = Query(
+        session, "SELECT typeof(a), a = '1' FROM (SELECT CAST(1 AS REAL) AS a UNION ALL SELECT 2)");
+    ASSERT_EQ(2U, cast_real_union_int.size());
+    EXPECT_EQ("real", cast_real_union_int[0][0].text_value()->bytes());
+    EXPECT_EQ(1, *cast_real_union_int[0][1].integer_value());
+    EXPECT_EQ("integer", cast_real_union_int[1][0].text_value()->bytes());
+    EXPECT_EQ(0, *cast_real_union_int[1][1].integer_value());
+
+    // P1 #4: Explicit identifier spelling vs wildcard casing.
+    Exec(session, "CREATE TABLE uc(X TEXT)");
+    Exec(session, "INSERT INTO uc VALUES ('hi')");
+    {
+      auto p1 = Must(session.Prepare(Utf8View{"SELECT * FROM (SELECT x FROM uc)"}));
+      ASSERT_TRUE(p1.statement.has_value());
+      ASSERT_EQ(1U, p1.statement->result_columns().size());
+      EXPECT_EQ("x", p1.statement->result_columns()[0].name);
+      ASSERT_TRUE(p1.statement->Finalize().has_value());
+
+      auto p2 = Must(session.Prepare(Utf8View{"SELECT * FROM (SELECT * FROM uc)"}));
+      ASSERT_TRUE(p2.statement.has_value());
+      ASSERT_EQ(1U, p2.statement->result_columns().size());
+      EXPECT_EQ("X", p2.statement->result_columns()[0].name);
+      ASSERT_TRUE(p2.statement->Finalize().has_value());
+    }
+
+    // Correlated derived table referencing outer GROUP BY aggregate.
+    const auto corr_group_agg =
+        Query(session,
+              "SELECT lower(t.x), (SELECT d.v FROM (SELECT sum(t.y) AS v) d) "
+              "FROM t GROUP BY lower(t.x) ORDER BY lower(t.x)");
+    ASSERT_EQ(2U, corr_group_agg.size());
+    EXPECT_EQ("a", corr_group_agg[0][0].text_value()->bytes());
+    EXPECT_EQ(1029, *corr_group_agg[0][1].integer_value());  // 999 + 30 after UPDATE above
+    EXPECT_EQ("b", corr_group_agg[1][0].text_value()->bytes());
+    EXPECT_EQ(20, *corr_group_agg[1][1].integer_value());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

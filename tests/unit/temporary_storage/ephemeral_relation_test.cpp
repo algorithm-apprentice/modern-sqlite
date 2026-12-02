@@ -1262,5 +1262,83 @@ TEST(EphemeralRelation, FileBackendPropagatesIoFailuresAndCleansUp) {
   EXPECT_FALSE(reset_failure.vfs().pathless_file_present());
 }
 
+TEST(EphemeralRelation, MaterializedPreservesOrderDuplicatesOverflowAndRepeatedScans) {
+  const EphemeralRelationDescriptor descriptor{
+      .field_count = 3,
+      .key_field_count = 1,
+      .key_columns = {IndexColumnOrder{BinaryCollation()}},
+      .purpose = EphemeralRelationPurpose::kMaterialized,
+  };
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+    SCOPED_TRACE(mode == TemporaryStoreMode::kMemory ? "memory" : "file");
+    RelationEnvironment environment{mode};
+    EphemeralRelation relation =
+        TakeValue(environment.storage().CreateEphemeralRelation(descriptor));
+
+    const std::string large_text(5000, 'Z');
+    const std::array<SqlValue, 2> row1{SqlValue::Integer(20), SqlValue::Text("first")};
+    const std::array<SqlValue, 2> row2{SqlValue::Integer(20), SqlValue::Text("first")};
+    const std::array<SqlValue, 2> row3{SqlValue::Integer(10), SqlValue::Text(large_text)};
+    RequireStatus(relation.AppendRow(row1));
+    RequireStatus(relation.AppendRow(row2));
+    RequireStatus(relation.AppendRow(row3));
+    EXPECT_EQ(3U, relation.record_count());
+    EXPECT_FALSE(relation.First().has_value());
+
+    RequireStatus(relation.SealForLookup());
+    for (int pass = 0; pass < 2; ++pass) {
+      ASSERT_TRUE(TakeValue(relation.First()));
+      EXPECT_EQ(1, Field(TakeValue(relation.current_record()), 0).integer_value());
+      EXPECT_EQ(20, Field(TakeValue(relation.current_record()), 1).integer_value());
+      EXPECT_EQ(Utf8View{"first"}, Field(TakeValue(relation.current_record()), 2).text_value());
+
+      ASSERT_TRUE(TakeValue(relation.Advance()));
+      EXPECT_EQ(2, Field(TakeValue(relation.current_record()), 0).integer_value());
+      EXPECT_EQ(20, Field(TakeValue(relation.current_record()), 1).integer_value());
+
+      ASSERT_TRUE(TakeValue(relation.Advance()));
+      EXPECT_EQ(3, Field(TakeValue(relation.current_record()), 0).integer_value());
+      EXPECT_EQ(10, Field(TakeValue(relation.current_record()), 1).integer_value());
+      EXPECT_EQ(Utf8View{large_text}, Field(TakeValue(relation.current_record()), 2).text_value());
+
+      EXPECT_FALSE(TakeValue(relation.Advance()));
+    }
+
+    ASSERT_TRUE(TakeValue(relation.Last()));
+    EXPECT_EQ(3, Field(TakeValue(relation.current_record()), 0).integer_value());
+    ASSERT_TRUE(TakeValue(relation.Previous()));
+    EXPECT_EQ(2, Field(TakeValue(relation.current_record()), 0).integer_value());
+    ASSERT_TRUE(TakeValue(relation.Previous()));
+    EXPECT_EQ(1, Field(TakeValue(relation.current_record()), 0).integer_value());
+    EXPECT_FALSE(TakeValue(relation.Previous()));
+
+    RequireStatus(relation.Reset());
+    EXPECT_EQ(0U, relation.record_count());
+    RequireStatus(relation.SealForLookup());
+    EXPECT_FALSE(TakeValue(relation.First()));
+    EXPECT_FALSE(TakeValue(relation.Last()));
+    const std::array<SqlValue, 1> lookup_key{SqlValue::Integer(1)};
+    EXPECT_FALSE(relation.NextPrefix(lookup_key).has_value());
+  }
+
+  // Purpose guards and failure-path safety during AppendRow (must not touch freed Impl).
+  {
+    RelationEnvironment environment{TemporaryStoreMode::kFile, ByteCount{1024}};
+    EphemeralRelation relation =
+        TakeValue(environment.storage().CreateEphemeralRelation(descriptor));
+    EXPECT_FALSE(relation.Insert(IntegerKey(1), EphemeralInsertMode::kKeepExisting).has_value());
+    EXPECT_FALSE(relation.Contains(IntegerKey(1).view()).has_value());
+    EXPECT_FALSE(relation.Erase(IntegerKey(1).view()).has_value());
+
+    environment.vfs().FailPathlessWriteAfter(0, ErrorCode::kIo);
+    const std::string payload(1500, 'A');
+    const std::array<SqlValue, 2> row{SqlValue::Integer(1), SqlValue::Text(payload)};
+    const Status failed = relation.AppendRow(row);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(ErrorCode::kIo, failed.error().code());
+    EXPECT_FALSE(relation.valid());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

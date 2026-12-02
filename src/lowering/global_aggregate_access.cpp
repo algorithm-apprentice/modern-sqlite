@@ -44,6 +44,12 @@ class GlobalAggregateAccessEmitter final {
 
  private:
   [[nodiscard]] LoweringResult<void> Append(Instruction instruction) {
+    if (const auto* open = std::get_if<OpenReadCursorInstruction>(&instruction); open != nullptr) {
+      return services_.EmitOpenReadCursor(open->cursor);
+    }
+    if (const auto* close = std::get_if<CloseCursorInstruction>(&instruction); close != nullptr) {
+      return services_.EmitCloseReadCursor(close->cursor);
+    }
     auto appended = ConvertProgramResult(builder_->Append(instruction),
                                          "unable to append a bytecode instruction");
     if (!appended.has_value()) {

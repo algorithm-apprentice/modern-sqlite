@@ -1110,7 +1110,7 @@ TEST(Parser, RejectsIncompleteAndUnimplementedJoinFormsWithoutAPrefix) {
     EXPECT_EQ(ParseErrorCode::kUnexpectedToken, parsed.error().code);
   }
   const std::array unsupported{
-      "SELECT * FROM a,(SELECT 1)",
+      "SELECT * FROM a,(b JOIN c)",
       "SELECT * FROM a CROSS JOIN b INDEXED BY idx",
   };
   for (const std::string_view sql : unsupported) {
@@ -1695,7 +1695,7 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
            .first_unsupported = TokenKind::kIndexed},
       Case{.sql = "SELECT * FROM f(1)", .first_unsupported = TokenKind::kLeftParenthesis},
       Case{
-          .sql = "SELECT * FROM (SELECT 1)",
+          .sql = "SELECT * FROM (t JOIN u)",
           .first_unsupported = TokenKind::kLeftParenthesis,
       },
       Case{

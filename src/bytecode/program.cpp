@@ -166,9 +166,14 @@ template <typename T>
     case CursorStorageKind::kRowIdTable:
     case CursorStorageKind::kIndex:
     case CursorStorageKind::kEphemeralIndex:
+    case CursorStorageKind::kEphemeralTable:
       return true;
   }
   return false;
+}
+
+[[nodiscard]] constexpr bool IsEphemeralCursor(CursorStorageKind kind) noexcept {
+  return kind == CursorStorageKind::kEphemeralIndex || kind == CursorStorageKind::kEphemeralTable;
 }
 
 [[nodiscard]] bool IsValid(WriteCursorStorageKind kind) noexcept {
@@ -547,10 +552,9 @@ template <typename T>
   clone.requires_database_snapshot =
       input.requires_database_snapshot ||
       input.transaction_access == ProgramTransactionAccess::kWrite ||
-      std::ranges::any_of(input.cursors,
-                          [](const ReadCursorDescriptor& cursor) {
-                            return cursor.storage != CursorStorageKind::kEphemeralIndex;
-                          }) ||
+      std::ranges::any_of(
+          input.cursors,
+          [](const ReadCursorDescriptor& cursor) { return !IsEphemeralCursor(cursor.storage); }) ||
       !input.write_cursors.empty();
 
   clone.constants.reserve(input.constants.size());
@@ -781,17 +785,22 @@ template <typename T>
     const bool probe_membership =
         descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
         descriptor.relation_purpose == RelationPurpose::ScopedMembership;
+    const bool materialized = descriptor.relation_purpose == RelationPurpose::kMaterialized;
     if (descriptor.field_count == 0U || descriptor.key_field_count == 0U ||
         descriptor.key_field_count > descriptor.field_count ||
         descriptor.key_columns.size() != descriptor.key_field_count ||
         (descriptor.relation_purpose == RelationPurpose::kLookup &&
          descriptor.key_field_count != descriptor.field_count) ||
         (descriptor.relation_purpose != RelationPurpose::kMembership &&
-         (!relation ||
-          (descriptor.relation_purpose != RelationPurpose::kLookup && !probe_membership))) ||
+         (!relation || (descriptor.relation_purpose != RelationPurpose::kLookup &&
+                        !probe_membership && !materialized))) ||
         (descriptor.track_nulls && !probe_membership) ||
         (probe_membership &&
          (descriptor.field_count != 1U ||
+          descriptor.key_columns.front().order != BytecodeSortOrder::kAscending ||
+          descriptor.key_columns.front().null_placement != BytecodeNullPlacement::kFirst)) ||
+        (materialized &&
+         (descriptor.field_count >= kMaximumRecordFieldCount || descriptor.key_field_count != 1U ||
           descriptor.key_columns.front().order != BytecodeSortOrder::kAscending ||
           descriptor.key_columns.front().null_placement != BytecodeNullPlacement::kFirst)) ||
         (descriptor.index_refill_cursor.has_value() && !sorter)) {
@@ -803,7 +812,7 @@ template <typename T>
 
   for (std::size_t cursor_index = 0; cursor_index < input.cursors.size(); ++cursor_index) {
     const auto& cursor = input.cursors[cursor_index];
-    const bool ephemeral = cursor.storage == CursorStorageKind::kEphemeralIndex;
+    const bool ephemeral = IsEphemeralCursor(cursor.storage);
     if (ephemeral ? cursor.root_page.value() != 0U : cursor.root_page.value() == 0U) {
       return std::unexpected(
           ErrorAt(ProgramErrorCode::kInvalidRootPage, ProgramError::kNoInstruction, cursor_index));
@@ -831,8 +840,13 @@ template <typename T>
                                        ProgramError::kNoInstruction, cursor_index));
       }
       const OrderingRecordDescriptor& owner = input.relations[cursor.relation->value()];
-      if (owner.relation_purpose != RelationPurpose::kLookup ||
-          owner.field_count != cursor.record_field_count) {
+      const bool valid_owner = cursor.storage == CursorStorageKind::kEphemeralIndex
+                                   ? (owner.relation_purpose == RelationPurpose::kLookup &&
+                                      owner.field_count == cursor.record_field_count)
+                                   : (owner.relation_purpose == RelationPurpose::kMaterialized &&
+                                      owner.field_count < kMaximumRecordFieldCount &&
+                                      cursor.record_field_count == owner.field_count + 1U);
+      if (!valid_owner) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
@@ -1519,7 +1533,9 @@ enum class CursorOperandAccess : std::uint8_t {
                 !result) {
               return result;
             }
-            if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kRowIdTable) {
+            if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kRowIdTable &&
+                input.cursors[operation.cursor.value()].storage !=
+                    CursorStorageKind::kEphemeralTable) {
               return std::unexpected(ErrorAt(ProgramErrorCode::kRowIdOperationRequiresRowIdTable,
                                              index, operation.cursor.value()));
             }
@@ -1945,7 +1961,8 @@ enum class CursorOperandAccess : std::uint8_t {
             if (purpose != RelationPurpose::kLookup &&
                 !(std::is_same_v<Operation, SealRelationInstruction> &&
                   (purpose == RelationPurpose::ReusableMembership ||
-                   purpose == RelationPurpose::ScopedMembership))) {
+                   purpose == RelationPurpose::ScopedMembership ||
+                   purpose == RelationPurpose::kMaterialized))) {
               return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
                                              operation.relation.value()));
             }
@@ -1998,6 +2015,11 @@ enum class CursorOperandAccess : std::uint8_t {
             }
             const OrderingRecordDescriptor& descriptor =
                 input.relations[operation.relation.value()];
+            if (descriptor.relation_purpose == RelationPurpose::kMaterialized &&
+                operation.mode != RelationInsertMode::kKeepExisting) {
+              return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+                                             operation.relation.value()));
+            }
             if (operation.value_count != descriptor.field_count) {
               return std::unexpected(
                   ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.value_count));
@@ -2014,6 +2036,10 @@ enum class CursorOperandAccess : std::uint8_t {
             }
             const OrderingRecordDescriptor& descriptor =
                 input.relations[operation.relation.value()];
+            if (descriptor.relation_purpose == RelationPurpose::kMaterialized) {
+              return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+                                             operation.relation.value()));
+            }
             if (operation.key_count != descriptor.key_field_count) {
               return std::unexpected(
                   ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.key_count));
@@ -2030,6 +2056,10 @@ enum class CursorOperandAccess : std::uint8_t {
             }
             const OrderingRecordDescriptor& descriptor =
                 input.relations[operation.relation.value()];
+            if (descriptor.relation_purpose == RelationPurpose::kMaterialized) {
+              return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+                                             operation.relation.value()));
+            }
             if (operation.key_count != descriptor.key_field_count) {
               return std::unexpected(
                   ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.key_count));
@@ -2782,10 +2812,9 @@ constexpr std::uint64_t kCoroutineEnded = 4U;
     return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
   }
   const std::size_t bitset_words = CeilingDivide(instruction_count, kBitsPerWord);
-  const bool has_relation_borrowers =
-      std::ranges::any_of(input.cursors, [](const ReadCursorDescriptor& cursor) {
-        return cursor.storage == CursorStorageKind::kEphemeralIndex;
-      });
+  const bool has_relation_borrowers = std::ranges::any_of(
+      input.cursors,
+      [](const ReadCursorDescriptor& cursor) { return IsEphemeralCursor(cursor.storage); });
   std::size_t borrower_bytes = 0;
   if (!AddArrayBytes<std::optional<CursorId>>(has_relation_borrowers ? input.relations.size() : 0U,
                                               &borrower_bytes)) {
@@ -3988,6 +4017,14 @@ constexpr std::uint64_t kCoroutineEnded = 4U;
             if (auto result = require_open(operation.cursor); !result) {
               return result;
             }
+            if (input.cursors[operation.cursor.value()].storage ==
+                CursorStorageKind::kEphemeralTable) {
+              if (auto result = require_relation_lookup_ready(
+                      *input.cursors[operation.cursor.value()].relation);
+                  !result) {
+                return result;
+              }
+            }
             set_cursor_state(operation.cursor, CursorState::kPositioned);
             if (auto result = fallthrough(); !result) {
               return result;
@@ -3998,6 +4035,14 @@ constexpr std::uint64_t kCoroutineEnded = 4U;
             if (auto result = require_positioned(operation.cursor); !result) {
               return result;
             }
+            if (input.cursors[operation.cursor.value()].storage ==
+                CursorStorageKind::kEphemeralTable) {
+              if (auto result = require_relation_lookup_ready(
+                      *input.cursors[operation.cursor.value()].relation);
+                  !result) {
+                return result;
+              }
+            }
             if (auto result = merge_state(operation.next_target.value(), state); !result) {
               return result;
             }
@@ -4006,6 +4051,14 @@ constexpr std::uint64_t kCoroutineEnded = 4U;
           } else if constexpr (std::is_same_v<Operation, LastInstruction>) {
             if (auto result = require_open(operation.cursor); !result) {
               return result;
+            }
+            if (input.cursors[operation.cursor.value()].storage ==
+                CursorStorageKind::kEphemeralTable) {
+              if (auto result = require_relation_lookup_ready(
+                      *input.cursors[operation.cursor.value()].relation);
+                  !result) {
+                return result;
+              }
             }
             set_cursor_state(operation.cursor, CursorState::kPositioned);
             if (auto result = fallthrough(); !result) {
@@ -4016,6 +4069,14 @@ constexpr std::uint64_t kCoroutineEnded = 4U;
           } else if constexpr (std::is_same_v<Operation, PreviousInstruction>) {
             if (auto result = require_positioned(operation.cursor); !result) {
               return result;
+            }
+            if (input.cursors[operation.cursor.value()].storage ==
+                CursorStorageKind::kEphemeralTable) {
+              if (auto result = require_relation_lookup_ready(
+                      *input.cursors[operation.cursor.value()].relation);
+                  !result) {
+                return result;
+              }
             }
             if (auto result = merge_state(operation.previous_target.value(), state); !result) {
               return result;
@@ -5443,8 +5504,7 @@ ProgramResult<CursorId> ProgramBuilder::AddCursor(ReadCursorDescriptor cursor) {
   try {
     ReserveBuilderAppend(input_.cursors);
     input_.cursors.push_back(std::move(cursor));
-    input_.requires_database_snapshot |=
-        input_.cursors.back().storage != CursorStorageKind::kEphemeralIndex;
+    input_.requires_database_snapshot |= !IsEphemeralCursor(input_.cursors.back().storage);
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;

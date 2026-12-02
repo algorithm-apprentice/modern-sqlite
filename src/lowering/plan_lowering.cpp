@@ -349,8 +349,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   }
 
   [[nodiscard]] bool RequiresReadSnapshot() const noexcept {
-    return streaming_requires_snapshot_ ||
-           (!streaming_query_ && !bound_select_->table_sources().empty());
+    const bool has_persistent_source = std::ranges::any_of(
+        bound_select_->table_sources(),
+        [](const BoundTableSource& source) { return source.kind != BoundSourceKind::kSubquery; });
+    return streaming_requires_snapshot_ || (!streaming_query_ && has_persistent_source);
   }
 
   [[nodiscard]] const BoundSelect* QueryOwner() const noexcept {
@@ -792,7 +794,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     }
     subquery_completion_ = *completed;
     const SubqueryCallBinding& call = statement_.subqueries[bound_select_->query().id.value() - 1U];
-    if (bound_select_->query().destination != BoundQueryDestination::kMembership) {
+    if (bound_select_->query().destination != BoundQueryDestination::kMembership &&
+        bound_select_->query().destination != BoundQueryDestination::kMaterialized) {
       auto initial = bound_select_->query().destination == BoundQueryDestination::kExists
                          ? EnsureZeroConstant()
                          : EnsureNullConstant();
@@ -815,6 +818,47 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     RelationId relation{0};
     TypeAffinity affinity = TypeAffinity::kNone;
   };
+
+  struct MaterializedCursorBinding {
+    CursorId cursor{0};
+    RelationId relation{0};
+    BoundQueryId query{0};
+  };
+
+  [[nodiscard]] LoweringResult<void> EmitMaterializedQuery(PlanLowerer& parent,
+                                                           RelationId relation) {
+    if (bound_select_ == nullptr ||
+        bound_select_->query().destination != BoundQueryDestination::kMaterialized) {
+      return std::unexpected(InternalFailure("materialized query has an invalid destination"));
+    }
+    if (!bound_select_->query().captures.empty()) {
+      if (parent.bound_select_ == nullptr ||
+          bound_select_->query().parent != parent.bound_select_->query().id) {
+        return std::unexpected(
+            InternalFailure("correlated derived query has an invalid lexical parent"));
+      }
+      const auto binding = parent.CurrentReadEmissionBinding();
+      if (native_compound_root_.has_value() && lexical_parent_.has_value() &&
+          *lexical_parent_ != binding) {
+        return std::unexpected(
+            InternalFailure("native query is reused across different lexical read bindings"));
+      }
+      lexical_parent_ = binding;
+    }
+    if (auto descriptors = AddReadDescriptors(); !descriptors.has_value()) {
+      return descriptors;
+    }
+    struct RestoreMaterializedTarget {
+      std::optional<RelationId>& slot;
+      std::optional<RelationId> previous;
+      ~RestoreMaterializedTarget() { slot = previous; }
+    };
+    const RestoreMaterializedTarget restore{
+        .slot = materialized_target_,
+        .previous = std::exchange(materialized_target_, relation),
+    };
+    return EmitNestedQueryBody();
+  }
 
   [[nodiscard]] LoweringResult<void> EmitMembershipQuery(PlanLowerer& parent, RelationId relation,
                                                          TypeAffinity affinity) {
@@ -1725,7 +1769,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
           core.table_scan = scan;
         }
         node_cores[index] = scan->core_index;
-        streaming_requires_snapshot_ = true;
+        if (scan->source_kind != BoundSourceKind::kSubquery) {
+          streaming_requires_snapshot_ = true;
+        }
       } else if (const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&physical.payload);
                  join != nullptr) {
         if (join->core_index >= streaming_cores_.size() || join->left.value() >= index ||
@@ -4711,13 +4757,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
             read_registers_->ordered_full_comparison = *duplicate;
           }
         }
-        if (index == 0U && !producer.merge.has_value() && producer.source_count == 1U) {
-          auto last = CreateLabel();
-          if (!last.has_value()) {
-            return std::unexpected(std::move(last.error()));
-          }
-          read_registers_->row_destination = SelectOutputContext{.final_completion = *last};
-        } else if (index != 0U) {
+        if (index != 0U) {
           auto entry = CreateLabel();
           auto last = CreateLabel();
           if (!entry.has_value()) {
@@ -5336,10 +5376,12 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
     BoundSourceKind source_kind = BoundSourceKind::kCatalogTable;
     std::optional<TableId> access_table;
+    std::optional<BoundQueryId> access_subquery;
     std::uint32_t root_page = 0;
     if (table_scan_ != nullptr) {
       source_kind = table_scan_->source_kind;
       access_table = table_scan_->table;
+      access_subquery = table_scan_->subquery;
       root_page = table_scan_->root_page.value;
     } else if (rowid_lookup_ != nullptr) {
       source_kind = rowid_lookup_->source_kind;
@@ -5364,7 +5406,45 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         .fields = {},
         .index_columns = {},
     };
-    if (source_kind == BoundSourceKind::kSchemaTable) {
+    std::optional<RelationId> materialized_relation;
+    if (source_kind == BoundSourceKind::kSubquery) {
+      if (!access_subquery.has_value() || active_columns.empty() ||
+          active_columns.size() >= kMaximumRecordFieldCount) {
+        return std::unexpected(InternalFailure("derived table cursor shape is invalid"));
+      }
+      auto binary = EnsureBinarySymbol();
+      if (!binary.has_value()) {
+        return std::unexpected(std::move(binary.error()));
+      }
+      OrderingRecordDescriptor relation_desc{
+          .field_count = static_cast<std::uint32_t>(active_columns.size()),
+          .key_field_count = 1U,
+          .key_columns = {OrderingColumnMetadata{.collation = *binary}},
+          .relation_purpose = RelationPurpose::kMaterialized,
+      };
+      auto relation =
+          ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation_desc)),
+                               "unable to add derived table relation descriptor");
+      if (!relation.has_value()) {
+        return std::unexpected(std::move(relation.error()));
+      }
+      materialized_relation = *relation;
+      descriptor.root_page = RootPageNumber(0);
+      descriptor.storage = CursorStorageKind::kEphemeralTable;
+      descriptor.relation = *relation;
+      descriptor.record_field_count = static_cast<std::uint32_t>(active_columns.size() + 1U);
+      descriptor.fields.reserve(active_columns.size());
+      for (std::size_t index = 0; index < active_columns.size(); ++index) {
+        descriptor.fields.push_back(CursorFieldSource{
+            .kind = CursorFieldSourceKind::kRecordField,
+            .record_field = static_cast<std::uint32_t>(index + 1U),
+        });
+        source_field_real_affinity_[active_source_column_begin_ + index] =
+            active_columns[index].affinity == TypeAffinity::kReal;
+        source_cursor_fields_[active_source_column_begin_ + index] =
+            CursorFieldId{static_cast<std::uint32_t>(index)};
+      }
+    } else if (source_kind == BoundSourceKind::kSchemaTable) {
       constexpr std::uint32_t kSchemaFieldCount = 5;
       if (active_columns.size() != kSchemaFieldCount) {
         return std::unexpected(InternalFailure("sqlite_schema source column count is invalid"));
@@ -5474,6 +5554,13 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
                                        "unable to add the read cursor descriptor");
     if (!cursor.has_value()) {
       return std::unexpected(std::move(cursor.error()));
+    }
+    if (materialized_relation.has_value()) {
+      materialized_cursors_.push_back(MaterializedCursorBinding{
+          .cursor = *cursor,
+          .relation = *materialized_relation,
+          .query = AssumeValue(access_subquery),
+      });
     }
     read_registers_->cursor = *cursor;
     return PublishSourceCursor(owner, *cursor, std::nullopt);
@@ -6091,7 +6178,67 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     return *binary_symbol_;
   }
 
+  [[nodiscard]] const MaterializedCursorBinding* FindMaterializedCursor(
+      CursorId cursor) const noexcept {
+    const auto found =
+        std::ranges::find(materialized_cursors_, cursor, &MaterializedCursorBinding::cursor);
+    return found != materialized_cursors_.end() ? &*found : nullptr;
+  }
+
+  [[nodiscard]] LoweringResult<void> EmitOpenReadCursor(CursorId cursor) override {
+    return Append(OpenReadCursorInstruction{.cursor = cursor});
+  }
+
+  [[nodiscard]] LoweringResult<void> EmitCloseReadCursor(CursorId cursor) override {
+    return Append(CloseCursorInstruction{.cursor = cursor});
+  }
+
   [[nodiscard]] LoweringResult<void> Append(Instruction instruction) {
+    if (const auto* open = std::get_if<OpenReadCursorInstruction>(&instruction); open != nullptr) {
+      if (const auto* binding = FindMaterializedCursor(open->cursor); binding != nullptr) {
+        if (binding->query.value() == 0U ||
+            binding->query.value() > statement_.query_frames.size()) {
+          return std::unexpected(InternalFailure("materialized source has invalid query frame"));
+        }
+        if (auto opened =
+                ConvertProgramResult(AssumeValue(builder_).Append(
+                                         OpenRelationInstruction{.relation = binding->relation}),
+                                     "unable to open materialized derived-table relation");
+            !opened.has_value()) {
+          return std::unexpected(std::move(opened.error()));
+        }
+        if (auto populated =
+                statement_.query_frames[binding->query.value() - 1U]->EmitMaterializedQuery(
+                    *this, binding->relation);
+            !populated.has_value()) {
+          return populated;
+        }
+        if (auto sealed =
+                ConvertProgramResult(AssumeValue(builder_).Append(
+                                         SealRelationInstruction{.relation = binding->relation}),
+                                     "unable to seal materialized derived-table relation");
+            !sealed.has_value()) {
+          return std::unexpected(std::move(sealed.error()));
+        }
+      }
+    }
+    if (const auto* close = std::get_if<CloseCursorInstruction>(&instruction); close != nullptr) {
+      if (const auto* binding = FindMaterializedCursor(close->cursor); binding != nullptr) {
+        if (auto closed = ConvertProgramResult(AssumeValue(builder_).Append(instruction),
+                                               "unable to append materialized cursor close");
+            !closed.has_value()) {
+          return std::unexpected(std::move(closed.error()));
+        }
+        if (auto closed_rel =
+                ConvertProgramResult(AssumeValue(builder_).Append(
+                                         CloseRelationInstruction{.relation = binding->relation}),
+                                     "unable to close materialized derived-table relation");
+            !closed_rel.has_value()) {
+          return std::unexpected(std::move(closed_rel.error()));
+        }
+        return {};
+      }
+    }
     if (statement_.write_statement &&
         (std::holds_alternative<CallScalarInstruction>(instruction) ||
          std::holds_alternative<CallColumnScalarInstruction>(instruction) ||
@@ -6179,6 +6326,25 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
               AssumeValue(builder_).EmitInsertRelation(
                   target.relation, key_reg, 1, RelationInsertMode::kKeepExisting, *inserted),
               "unable to emit membership subquery key insertion");
+          if (!insertion.has_value()) {
+            return std::unexpected(std::move(insertion.error()));
+          }
+          return BindLabel(*inserted);
+        } else if (bound_select_->query().destination == BoundQueryDestination::kMaterialized) {
+          if (!materialized_target_.has_value() ||
+              row->count != bound_select_->query().output_columns.size()) {
+            return std::unexpected(
+                InternalFailure("materialized result destination has invalid width or target"));
+          }
+          const RelationId target = *materialized_target_;
+          auto inserted = CreateLabel();
+          if (!inserted.has_value()) {
+            return std::unexpected(std::move(inserted.error()));
+          }
+          auto insertion = ConvertProgramResult(
+              AssumeValue(builder_).EmitInsertRelation(
+                  target, row->first, row->count, RelationInsertMode::kKeepExisting, *inserted),
+              "unable to emit materialized derived-table row insertion");
           if (!insertion.has_value()) {
             return std::unexpected(std::move(insertion.error()));
           }
@@ -6357,9 +6523,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       return std::unexpected(InternalFailure("subquery has no statement query owner"));
     }
     const BoundQuery& target = owner->query(query);
-    if (target.destination == BoundQueryDestination::kMembership) {
+    if (target.destination == BoundQueryDestination::kMembership ||
+        target.destination == BoundQueryDestination::kMaterialized) {
       return std::unexpected(
-          InternalFailure("membership subquery must be lowered through an IN expression"));
+          InternalFailure("non-expression subquery cannot be lowered as an expression value"));
     }
     if (target.destination == BoundQueryDestination::kScalar &&
         target.output_columns.size() != 1U) {
@@ -15683,15 +15850,25 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     if (wrapper_order_layout_ != nullptr) {
       return EmitPlan();
     }
-    if (auto body = EmitNativeProducerBody(0); !body.has_value()) {
+    const NativeProducer& root = native_producers_[0];
+    const bool single_root_source = !root.merge.has_value() && root.source_count == 1U;
+    std::optional<Label> completion;
+    if (single_root_source) {
+      auto last = CreateLabel();
+      if (!last.has_value()) {
+        return std::unexpected(std::move(last.error()));
+      }
+      completion = *last;
+      read_registers_->row_destination = SelectOutputContext{.final_completion = completion};
+    }
+    auto body = EmitNativeProducerBody(0);
+    if (single_root_source) {
+      read_registers_->row_destination.reset();
+    }
+    if (!body.has_value()) {
       return body;
     }
-    if (read_registers_->row_destination.has_value()) {
-      const auto completion = read_registers_->row_destination->final_completion;
-      read_registers_->row_destination.reset();
-      if (!completion.has_value()) {
-        return std::unexpected(InternalFailure("native root source has no closed completion"));
-      }
+    if (completion.has_value()) {
       if (auto bound = BindLabel(*completion); !bound.has_value()) {
         return bound;
       }
@@ -16995,6 +17172,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   StatementLoweringState& statement_;
   std::optional<Label> subquery_completion_;
   std::optional<MembershipTarget> membership_target_;
+  std::optional<RelationId> materialized_target_;
+  std::vector<MaterializedCursorBinding> materialized_cursors_;
   ReadPlanKind read_plan_kind_ = ReadPlanKind::kOrdinary;
   bool read_descriptors_added_ = false;
   // Borrows compiler metadata only; captured SQL values stay at reached read sites.

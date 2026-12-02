@@ -714,7 +714,9 @@ class Validator final {
               query_reference_counts_[subquery.query.value] = 1U;
               const auto previous = query_parent_;
               query_parent_ = index;
+              ++nested_query_depth_;
               const Status status = ValidateSelect(query);
+              --nested_query_depth_;
               query_parent_ = previous;
               return status;
             },
@@ -743,22 +745,57 @@ class Validator final {
     return {};
   }
 
-  [[nodiscard]] Status ValidateTableSource(const TableSource& source,
-                                           SourceSpan statement_span) const {
+  [[nodiscard]] Status ValidateTableSource(const TableSource& source, SourceSpan statement_span) {
     const Status span_status = ValidateContainedSpan(source.span, statement_span);
     if (!span_status.has_value()) {
       return span_status;
     }
-    const Status name_status = ValidateName(source.name, source.span, 2U);
-    if (!name_status.has_value()) {
-      return name_status;
+    ByteOffset target_end{};
+    if (const auto subquery = source.subquery; subquery.has_value()) {
+      if (!source.name.parts.empty() || !source.name.span.empty() ||
+          !source.subquery_span.has_value()) {
+        return Misuse("subquery table source must specify only a subquery and its span");
+      }
+      const SourceSpan subquery_span = *source.subquery_span;
+      const Status subquery_span_status = ValidateContainedSpan(subquery_span, source.span);
+      if (!subquery_span_status.has_value()) {
+        return subquery_span_status;
+      }
+      if (subquery->value >= select_queries_.size()) {
+        return Misuse("subquery table source reference is out of range");
+      }
+      if (query_reference_counts_[subquery->value] != 0U) {
+        return Misuse("nested query must not have multiple owners");
+      }
+      const SelectStatement& query = select_queries_[subquery->value];
+      if (!Contains(subquery_span, query.span) || subquery_span.begin() >= query.span.begin() ||
+          subquery_span.end() <= query.span.end()) {
+        return Misuse("subquery table source span must strictly contain its query");
+      }
+      query_reference_counts_[subquery->value] = 1U;
+      ++nested_query_depth_;
+      const Status query_status = ValidateSelect(query);
+      --nested_query_depth_;
+      if (!query_status.has_value()) {
+        return query_status;
+      }
+      target_end = subquery_span.end();
+    } else {
+      if (source.subquery_span.has_value()) {
+        return Misuse("named table source must not specify a subquery span");
+      }
+      const Status name_status = ValidateName(source.name, source.span, 2U);
+      if (!name_status.has_value()) {
+        return name_status;
+      }
+      target_end = source.name.span.end();
     }
     const Status alias_status = ValidateOptionalSpan(source.alias, source.span);
     if (!alias_status.has_value()) {
       return alias_status;
     }
-    if (source.alias.has_value() && source.name.span.end() > source.alias->begin()) {
-      return Misuse("table alias must follow its name");
+    if (source.alias.has_value() && target_end > source.alias->begin()) {
+      return Misuse("table alias must follow its source");
     }
     return {};
   }
@@ -877,8 +914,10 @@ class Validator final {
         if (!using_status.has_value()) {
           return using_status;
         }
+        const ByteOffset source_target_end =
+            source.subquery_span.has_value() ? source.subquery_span->end() : source.name.span.end();
         const ByteOffset source_name_end =
-            source.alias.has_value() ? source.alias->end() : source.name.span.end();
+            source.alias.has_value() ? source.alias->end() : source_target_end;
         if (using_clause.columns.empty() || using_clause.span.begin() < source_name_end) {
           return Misuse("source USING clause is empty or out of order");
         }
@@ -899,8 +938,10 @@ class Validator final {
         if (!on_status.has_value()) {
           return on_status;
         }
+        const ByteOffset source_target_end =
+            source.subquery_span.has_value() ? source.subquery_span->end() : source.name.span.end();
         const ByteOffset source_name_end =
-            source.alias.has_value() ? source.alias->end() : source.name.span.end();
+            source.alias.has_value() ? source.alias->end() : source_target_end;
         if (expressions_[source.on->value].span.begin() < source_name_end) {
           return Misuse("source ON condition is out of order");
         }
@@ -986,7 +1027,7 @@ class Validator final {
   }
 
   [[nodiscard]] Status ValidateSelect(const SelectStatement& select) {
-    const Status root_status = query_parent_.has_value() ? ValidateRequiredSpan(select.span)
+    const Status root_status = nested_query_depth_ != 0U ? ValidateRequiredSpan(select.span)
                                                          : ValidateRootSpan(select.span);
     if (!root_status.has_value()) {
       return root_status;
@@ -1467,6 +1508,7 @@ class Validator final {
   std::span<const SelectStatement> select_queries_;
   std::vector<std::uint8_t> query_reference_counts_;
   std::optional<std::size_t> query_parent_{};
+  std::size_t nested_query_depth_ = 0;
 };
 
 }  // namespace

@@ -165,6 +165,7 @@ enum class EphemeralRelationPurpose : std::uint8_t {
   kMembership,
   kLookup,
   ReusableMembership,
+  kMaterialized,
 };
 
 struct EphemeralRelationDescriptor {
@@ -214,6 +215,7 @@ class EphemeralRelation final {
   [[nodiscard]] bool file_backed() const noexcept;
 
   [[nodiscard]] Result<EphemeralInsertResult> Insert(ByteBuffer record, EphemeralInsertMode mode);
+  [[nodiscard]] Status AppendRow(std::span<const SqlValue> values);
   [[nodiscard]] Result<bool> Contains(ByteView key);
   [[nodiscard]] Result<bool> Contains(std::span<const SqlValue> key);
   [[nodiscard]] Result<bool> HasNullKey() const;
@@ -221,6 +223,10 @@ class EphemeralRelation final {
   [[nodiscard]] Status SealForLookup();
   [[nodiscard]] Result<bool> SeekPrefix(std::span<const SqlValue> key);
   [[nodiscard]] Result<bool> NextPrefix(std::span<const SqlValue> key);
+  [[nodiscard]] Result<bool> First();
+  [[nodiscard]] Result<bool> Last();
+  [[nodiscard]] Result<bool> Advance();
+  [[nodiscard]] Result<bool> Previous();
   [[nodiscard]] Status ClearPosition();
   [[nodiscard]] Status Rewind();
   // The view is invalidated by seek, advance, clear, reset, close, move

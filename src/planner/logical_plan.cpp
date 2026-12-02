@@ -46,9 +46,11 @@ namespace {
 [[nodiscard]] bool IsValidSource(const BoundTableSource& source) noexcept {
   switch (source.kind) {
     case BoundSourceKind::kCatalogTable:
-      return source.table.has_value();
+      return source.table.has_value() && !source.subquery.has_value();
     case BoundSourceKind::kSchemaTable:
-      return !source.table.has_value();
+      return !source.table.has_value() && !source.subquery.has_value();
+    case BoundSourceKind::kSubquery:
+      return !source.table.has_value() && source.subquery.has_value();
   }
   return false;
 }
@@ -294,7 +296,7 @@ struct AdvancedOrderLayout {
         const auto* scan = std::get_if<LogicalScanNode>(&nodes[index].payload);
         if (scan == nullptr || scan->core_index != core_index || scan->source != source.id ||
             scan->source_kind != source.kind || scan->table != source.table ||
-            !IsValidSource(source)) {
+            scan->subquery != source.subquery || !IsValidSource(source)) {
           return std::unexpected{InvariantError("advanced logical scan does not match bound core")};
         }
         const LogicalNodeId right{static_cast<std::uint32_t>(index++)};
@@ -510,7 +512,8 @@ struct AdvancedOrderLayout {
     }
     const auto* scan = std::get_if<LogicalScanNode>(&nodes[0].payload);
     if (scan == nullptr || scan->core_index != 0U || scan->source != source->id ||
-        scan->source_kind != source->kind || scan->table != source->table) {
+        scan->source_kind != source->kind || scan->table != source->table ||
+        scan->subquery != source->subquery) {
       return std::unexpected{InvariantError("logical scan does not match the bound table source")};
     }
   }
@@ -745,6 +748,7 @@ class LogicalPlanBuilder final {
                   .source = source->id,
                   .source_kind = source->kind,
                   .table = source->table,
+                  .subquery = source->subquery,
               },
       });
     }
@@ -887,6 +891,7 @@ class LogicalPlanBuilder final {
                       .source = source.id,
                       .source_kind = source.kind,
                       .table = source.table,
+                      .subquery = source.subquery,
                   },
           });
           if (source.join == SourceJoinKind::kFirst) {

@@ -45,6 +45,7 @@ struct LogicalScanNode {
   BoundSourceId source{0};
   BoundSourceKind source_kind = BoundSourceKind::kCatalogTable;
   std::optional<TableId> table{};
+  std::optional<BoundQueryId> subquery{};
 };
 
 struct LogicalFilterNode {

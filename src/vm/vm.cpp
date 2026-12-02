@@ -1009,15 +1009,17 @@ struct Vm::Impl {
 
   [[nodiscard]] EphemeralRelationDescriptor RuntimeRelationDescriptor(
       const OrderingRecordDescriptor& descriptor) const {
+    const bool materialized = descriptor.relation_purpose == RelationPurpose::kMaterialized;
     EphemeralRelationDescriptor runtime{
-        .field_count = descriptor.field_count,
+        .field_count = materialized ? descriptor.field_count + 1U : descriptor.field_count,
         .key_field_count = descriptor.key_field_count,
         .purpose = (descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
                     descriptor.relation_purpose == RelationPurpose::ScopedMembership)
                        ? EphemeralRelationPurpose::ReusableMembership
                        : (descriptor.relation_purpose == RelationPurpose::kLookup
                               ? EphemeralRelationPurpose::kLookup
-                              : EphemeralRelationPurpose::kMembership),
+                              : (materialized ? EphemeralRelationPurpose::kMaterialized
+                                              : EphemeralRelationPurpose::kMembership)),
         .track_nulls = descriptor.track_nulls,
     };
     runtime.key_columns = RuntimeOrderingColumns(descriptor.key_columns);
@@ -1684,7 +1686,8 @@ struct Vm::Impl {
         return std::unexpected(std::move(cursor.error()));
       }
       runtime.storage = std::move(*cursor);
-    } else if (descriptor.storage == CursorStorageKind::kEphemeralIndex) {
+    } else if (descriptor.storage == CursorStorageKind::kEphemeralIndex ||
+               descriptor.storage == CursorStorageKind::kEphemeralTable) {
       if (!descriptor.relation.has_value()) {
         return std::unexpected(
             VmError(ErrorCode::kInternal, "ephemeral source has no relation owner"));
@@ -2559,10 +2562,16 @@ struct Vm::Impl {
     RuntimeCursor& runtime = Cursor(operation.cursor);
     runtime.ClearRecordCache();
     auto has_entry = std::visit(
-        [](auto& cursor) -> Result<bool> {
+        [this](auto& cursor) -> Result<bool> {
           using T = std::remove_cvref_t<decltype(cursor)>;
-          if constexpr (std::is_same_v<T, std::monostate> || std::is_same_v<T, RelationId>) {
+          if constexpr (std::is_same_v<T, std::monostate>) {
             return std::unexpected(VmError(ErrorCode::kInternal, "rewind used a closed cursor"));
+          } else if constexpr (std::is_same_v<T, RelationId>) {
+            auto relation = Relation(cursor);
+            if (!relation.has_value()) {
+              return std::unexpected(std::move(relation.error()));
+            }
+            return (*relation)->First();
           } else {
             return cursor.First();
           }
@@ -2589,10 +2598,16 @@ struct Vm::Impl {
     }
     runtime.ClearRecordCache();
     auto has_entry = std::visit(
-        [](auto& cursor) -> Result<bool> {
+        [this](auto& cursor) -> Result<bool> {
           using T = std::remove_cvref_t<decltype(cursor)>;
-          if constexpr (std::is_same_v<T, std::monostate> || std::is_same_v<T, RelationId>) {
+          if constexpr (std::is_same_v<T, std::monostate>) {
             return std::unexpected(VmError(ErrorCode::kInternal, "next used a closed cursor"));
+          } else if constexpr (std::is_same_v<T, RelationId>) {
+            auto relation = Relation(cursor);
+            if (!relation.has_value()) {
+              return std::unexpected(std::move(relation.error()));
+            }
+            return (*relation)->Advance();
           } else {
             return cursor.Next();
           }
@@ -2611,13 +2626,18 @@ struct Vm::Impl {
     RuntimeCursor& runtime = Cursor(operation.cursor);
     runtime.ClearRecordCache();
     auto has_entry = std::visit(
-        [](auto& cursor) -> Result<bool> {
+        [this](auto& cursor) -> Result<bool> {
           using T = std::remove_cvref_t<decltype(cursor)>;
           if constexpr (std::is_same_v<T, std::monostate>) {
             return std::unexpected(VmError(ErrorCode::kInternal, "last used a closed cursor"));
-          } else if constexpr (std::is_same_v<T, TableBtreeMutationCursor> ||
-                               std::is_same_v<T, RelationId>) {
+          } else if constexpr (std::is_same_v<T, TableBtreeMutationCursor>) {
             return std::unexpected(VmError(ErrorCode::kInternal, "last used a mutation cursor"));
+          } else if constexpr (std::is_same_v<T, RelationId>) {
+            auto relation = Relation(cursor);
+            if (!relation.has_value()) {
+              return std::unexpected(std::move(relation.error()));
+            }
+            return (*relation)->Last();
           } else {
             return cursor.Last();
           }
@@ -2644,14 +2664,19 @@ struct Vm::Impl {
     }
     runtime.ClearRecordCache();
     auto has_entry = std::visit(
-        [](auto& cursor) -> Result<bool> {
+        [this](auto& cursor) -> Result<bool> {
           using T = std::remove_cvref_t<decltype(cursor)>;
           if constexpr (std::is_same_v<T, std::monostate>) {
             return std::unexpected(VmError(ErrorCode::kInternal, "previous used a closed cursor"));
-          } else if constexpr (std::is_same_v<T, TableBtreeMutationCursor> ||
-                               std::is_same_v<T, RelationId>) {
+          } else if constexpr (std::is_same_v<T, TableBtreeMutationCursor>) {
             return std::unexpected(
                 VmError(ErrorCode::kInternal, "previous used a mutation cursor"));
+          } else if constexpr (std::is_same_v<T, RelationId>) {
+            auto relation = Relation(cursor);
+            if (!relation.has_value()) {
+              return std::unexpected(std::move(relation.error()));
+            }
+            return (*relation)->Previous();
           } else {
             return cursor.Previous();
           }
@@ -2947,6 +2972,18 @@ struct Vm::Impl {
         return std::unexpected(std::move(rowid.error()));
       }
       return SetRegister(operation.output, *rowid);
+    }
+    if (std::holds_alternative<RelationId>(runtime.storage) &&
+        program_->cursor(operation.cursor).storage == CursorStorageKind::kEphemeralTable) {
+      auto field = ReadRecordField(runtime, 0U, operation.output);
+      if (!field.has_value()) {
+        return std::unexpected(std::move(field.error()));
+      }
+      if (!*field) {
+        return std::unexpected(
+            VmError(ErrorCode::kCorruption, "materialized row is missing its sequence key"));
+      }
+      return std::nullopt;
     }
     return std::unexpected(
         VmError(ErrorCode::kInternal, "rowid read used an invalid table cursor"));
@@ -3288,11 +3325,18 @@ struct Vm::Impl {
     }
     const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
                                                                       operation.value_count);
+    InvalidateRelationBorrower(operation.relation);
+    if (program_->relation(operation.relation).relation_purpose == RelationPurpose::kMaterialized) {
+      auto appended = runtime->AppendRow(values);
+      if (!appended.has_value()) {
+        return std::unexpected(std::move(appended.error()));
+      }
+      return std::nullopt;
+    }
     auto encoded = EncodeRecord(values, record_options_);
     if (!encoded.has_value()) {
       return std::unexpected(std::move(encoded.error()));
     }
-    InvalidateRelationBorrower(operation.relation);
     auto inserted =
         runtime->Insert(std::move(*encoded), operation.mode == RelationInsertMode::kReplaceExisting
                                                  ? EphemeralInsertMode::kReplaceExisting

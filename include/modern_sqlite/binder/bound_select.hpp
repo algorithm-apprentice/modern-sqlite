@@ -70,6 +70,7 @@ using BoundValuesProducerId = BoundId<BoundValuesProducerIdTag>;
 enum class BoundSourceKind : std::uint8_t {
   kCatalogTable,
   kSchemaTable,
+  kSubquery,
 };
 
 enum class BoundUnaryOperation : std::uint8_t {
@@ -109,6 +110,7 @@ struct BoundTableSource {
   BoundSourceId id{0};
   BoundSourceKind kind = BoundSourceKind::kCatalogTable;
   std::optional<TableId> table{};
+  std::optional<BoundQueryId> subquery{};
   SourceSpan span{};
   SourceJoinKind join = SourceJoinKind::kFirst;
   std::size_t source_column_begin = 0;
@@ -759,6 +761,7 @@ enum class BoundQueryDestination : std::uint8_t {
   kScalar,
   kExists,
   kMembership,
+  kMaterialized,
 };
 
 struct BoundQuery {

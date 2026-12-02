@@ -1494,19 +1494,50 @@ class Parser final {
   }
 
   [[nodiscard]] std::expected<TableSource, ParseError> ParseTableSource() {
-    NameResult name = ParseQualifiedName(2U, NameClass::kNm);
-    if (!name.has_value()) {
-      return std::unexpected(name.error());
-    }
+    QualifiedName name;
+    std::optional<SelectQueryId> subquery;
+    std::optional<SourceSpan> subquery_span;
+    SourceSpan target_span;
     if (Peek().kind == TokenKind::kLeftParenthesis) {
-      return std::unexpected(Unsupported(Peek()));
+      const Token left = Peek();
+      if (Peek(1).kind != TokenKind::kSelect && Peek(1).kind != TokenKind::kValues) {
+        return std::unexpected(Unsupported(left));
+      }
+      if (1U >= RemainingParserDepth()) {
+        return std::unexpected(ParserDepth(left));
+      }
+      static_cast<void>(Consume());
+      ++query_recursion_depth_;
+      auto query = ParseSelectQuery();
+      --query_recursion_depth_;
+      if (!query.has_value()) {
+        return std::unexpected(query.error());
+      }
+      auto right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kRightParenthesis);
+      if (!right.has_value()) {
+        return std::unexpected(right.error());
+      }
+      const SelectQueryId id{select_queries_.size()};
+      select_queries_.push_back(std::move(*query));
+      subquery = id;
+      subquery_span = MakeSpan(left.span.begin(), right->span.end());
+      target_span = *subquery_span;
+    } else {
+      NameResult parsed_name = ParseQualifiedName(2U, NameClass::kNm);
+      if (!parsed_name.has_value()) {
+        return std::unexpected(parsed_name.error());
+      }
+      if (Peek().kind == TokenKind::kLeftParenthesis) {
+        return std::unexpected(Unsupported(Peek()));
+      }
+      target_span = parsed_name->span;
+      name = std::move(*parsed_name);
     }
-    const SourceSpan name_span = name->span;
     auto alias = ParseOptionalAlias();
     if (!alias.has_value()) {
       return std::unexpected(alias.error());
     }
-    ByteOffset end = alias->has_value() ? (*alias)->end() : name_span.end();
+    ByteOffset end = alias->has_value() ? (*alias)->end() : target_span.end();
     std::optional<ExpressionId> on;
     std::optional<JoinUsingClause> using_clause;
     if (ConsumeIf(TokenKind::kOn)) {
@@ -1547,8 +1578,10 @@ class Parser final {
       };
     }
     return TableSource{
-        .span = MakeSpan(name_span.begin(), end),
-        .name = std::move(*name),
+        .span = MakeSpan(target_span.begin(), end),
+        .name = std::move(name),
+        .subquery = subquery,
+        .subquery_span = subquery_span,
         .alias = *alias,
         .on = on,
         .using_clause = std::move(using_clause),
@@ -1703,9 +1736,6 @@ class Parser final {
 
     std::vector<TableSource> from;
     if (ConsumeIf(TokenKind::kFrom)) {
-      if (Peek().kind == TokenKind::kLeftParenthesis) {
-        return std::unexpected(Unsupported(Peek()));
-      }
       auto source = ParseTableSource();
       if (!source.has_value()) {
         return std::unexpected(source.error());
@@ -1756,9 +1786,6 @@ class Parser final {
         }
         if (from.size() == kMaximumSelectSources) {
           return std::unexpected(ResourceLimit(Peek()));
-        }
-        if (Peek().kind == TokenKind::kLeftParenthesis) {
-          return std::unexpected(Unsupported(Peek()));
         }
         auto next = ParseTableSource();
         if (!next.has_value()) {
