@@ -778,17 +778,19 @@ template <typename T>
   const auto check_ordering_descriptor = [&](const OrderingRecordDescriptor& descriptor,
                                              std::size_t descriptor_index, bool relation = false,
                                              bool sorter = false) -> ProgramResult<void> {
+    const bool probe_membership =
+        descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
+        descriptor.relation_purpose == RelationPurpose::ScopedMembership;
     if (descriptor.field_count == 0U || descriptor.key_field_count == 0U ||
         descriptor.key_field_count > descriptor.field_count ||
         descriptor.key_columns.size() != descriptor.key_field_count ||
         (descriptor.relation_purpose == RelationPurpose::kLookup &&
          descriptor.key_field_count != descriptor.field_count) ||
         (descriptor.relation_purpose != RelationPurpose::kMembership &&
-         (!relation || (descriptor.relation_purpose != RelationPurpose::kLookup &&
-                        descriptor.relation_purpose != RelationPurpose::ReusableMembership))) ||
-        (descriptor.track_nulls &&
-         descriptor.relation_purpose != RelationPurpose::ReusableMembership) ||
-        (descriptor.relation_purpose == RelationPurpose::ReusableMembership &&
+         (!relation ||
+          (descriptor.relation_purpose != RelationPurpose::kLookup && !probe_membership))) ||
+        (descriptor.track_nulls && !probe_membership) ||
+        (probe_membership &&
          (descriptor.field_count != 1U ||
           descriptor.key_columns.front().order != BytecodeSortOrder::kAscending ||
           descriptor.key_columns.front().null_placement != BytecodeNullPlacement::kFirst)) ||
@@ -1942,7 +1944,8 @@ enum class CursorOperandAccess : std::uint8_t {
             const auto purpose = input.relations[operation.relation.value()].relation_purpose;
             if (purpose != RelationPurpose::kLookup &&
                 !(std::is_same_v<Operation, SealRelationInstruction> &&
-                  purpose == RelationPurpose::ReusableMembership)) {
+                  (purpose == RelationPurpose::ReusableMembership ||
+                   purpose == RelationPurpose::ScopedMembership))) {
               return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
                                              operation.relation.value()));
             }
@@ -1960,7 +1963,11 @@ enum class CursorOperandAccess : std::uint8_t {
               return result;
             }
             const auto& descriptor = input.relations[operation.relation.value()];
-            if (descriptor.relation_purpose != RelationPurpose::ReusableMembership) {
+            const bool valid_purpose =
+                descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
+                (std::is_same_v<Operation, ProbeRelationMembershipInstruction> &&
+                 descriptor.relation_purpose == RelationPurpose::ScopedMembership);
+            if (!valid_purpose) {
               return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
                                              operation.relation.value()));
             }
@@ -3715,8 +3722,9 @@ constexpr std::uint64_t kCoroutineEnded = 4U;
             set_relation_state(operation.relation, CapabilityState::kExhausted);
             return fallthrough();
           } else if constexpr (std::is_same_v<Operation, ResetRelationInstruction>) {
-            if (input.relations[operation.relation.value()].relation_purpose ==
-                RelationPurpose::ReusableMembership) {
+            const auto purpose = input.relations[operation.relation.value()].relation_purpose;
+            if (purpose == RelationPurpose::ReusableMembership ||
+                purpose == RelationPurpose::ScopedMembership) {
               if (auto result = require_relation_writing(operation.relation); !result) {
                 return result;
               }

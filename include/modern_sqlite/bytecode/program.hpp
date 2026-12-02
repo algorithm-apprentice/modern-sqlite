@@ -206,6 +206,7 @@ enum class RelationPurpose : std::uint8_t {
   kMembership,
   kLookup,
   ReusableMembership,
+  ScopedMembership,
 };
 
 struct CursorFieldSource {

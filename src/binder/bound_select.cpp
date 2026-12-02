@@ -1662,10 +1662,12 @@ class NativeExpressionComparison final {
     if (const auto* membership = std::get_if<BoundInExpression>(&left.payload);
         membership != nullptr) {
       const auto& other = std::get<BoundInExpression>(right.payload);
+      if (membership->query.has_value() || other.query.has_value()) {
+        return false;
+      }
       if (membership->negated != other.negated || membership->affinity != other.affinity ||
           membership->collation != other.collation ||
-          membership->rhs_is_constant != other.rhs_is_constant ||
-          membership->query != other.query) {
+          membership->rhs_is_constant != other.rhs_is_constant) {
         return false;
       }
       const std::size_t index = frame.next_child++;
@@ -4592,11 +4594,32 @@ class StatementBinder final {
       result_affinity = Properties(ScalarResultExpression(query_id)).affinity;
     } else if (query.destination == BoundQueryDestination::kMembership &&
                !query.output_columns.empty()) {
-      const BoundResultColumn& column = query.output_columns.front();
-      const ExpressionProperties column_properties = Properties(column.expression);
-      result_affinity = column.affinity;
-      result_collation = column_properties.collation;
-      result_explicit_collation = column_properties.explicit_collation;
+      const BoundQueryCore& last = impl_->query_cores[query.core_begin + query.core_count - 1U];
+      if (const auto* select = std::get_if<BoundSelectCore>(&last); select != nullptr) {
+        const BoundResultColumn& column = select->result_columns.front();
+        const ExpressionProperties column_properties = Properties(column.expression);
+        result_affinity = column.affinity;
+        result_collation = column_properties.collation;
+        result_explicit_collation = column_properties.explicit_collation;
+      } else {
+        const auto& values = std::get<BoundValuesCore>(last);
+        const BoundValuesEvaluationSchedule final_schedule =
+            values.chunks.empty() ? values.schedule : values.chunks.back().schedule;
+        const std::size_t chunk_row_begin =
+            values.chunks.empty() ? 0U : values.chunks.back().row_begin;
+        if (final_schedule == BoundValuesEvaluationSchedule::kProducerEager) {
+          const ExpressionProperties row_properties =
+              Properties(values.rows[chunk_row_begin].front());
+          result_affinity = TypeAffinity::kNone;
+          result_collation = row_properties.collation;
+          result_explicit_collation = row_properties.explicit_collation;
+        } else {
+          const ExpressionProperties row_properties = Properties(values.rows.back().front());
+          result_affinity = row_properties.affinity;
+          result_collation = row_properties.collation;
+          result_explicit_collation = row_properties.explicit_collation;
+        }
+      }
     }
     auto expression =
         AppendExpression(span, BoundSubqueryExpression{.query = query_id},
@@ -10779,7 +10802,12 @@ class StatementBinder final {
         if (!collation.has_value()) {
           return std::unexpected(std::move(collation.error()));
         }
-        auto properties = PropagatedExplicitProperties(std::array{operand, values.front()});
+        auto properties = PropagatedExplicitProperties(std::array{operand});
+        const ExpressionProperties rhs_properties = Properties(values.front());
+        properties.contains_aggregate =
+            properties.contains_aggregate || rhs_properties.contains_aggregate;
+        properties.references_aggregate =
+            properties.references_aggregate || rhs_properties.references_aggregate;
         return AppendExpression(
             span,
             BoundInExpression{
@@ -12042,7 +12070,12 @@ bool BoundExpressionContainsQuery(std::span<const BoundExpression> expressions,
     if (child.has_value()) {
       ++current.next_child;
       assert(child->value() < expressions.size());
-      if (std::holds_alternative<BoundSubqueryExpression>(expressions[child->value()].payload)) {
+      const auto& child_payload = expressions[child->value()].payload;
+      if (std::holds_alternative<BoundSubqueryExpression>(child_payload)) {
+        return true;
+      }
+      if (const auto* child_in = std::get_if<BoundInExpression>(&child_payload);
+          child_in != nullptr && child_in->query.has_value()) {
         return true;
       }
       if (child_at(*child, 0).has_value()) {

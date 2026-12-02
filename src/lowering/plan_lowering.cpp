@@ -6159,14 +6159,12 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
             return std::unexpected(
                 InternalFailure("membership result destination has invalid width or target"));
           }
+          const MembershipTarget target = *membership_target_;
           RegisterId key_reg = row->first;
-          const auto aff = membership_target_->affinity == TypeAffinity::kReal
-                               ? TypeAffinity::kNumeric
-                               : membership_target_->affinity;
-          if (aff != TypeAffinity::kNone && aff != TypeAffinity::kBlob) {
+          if (target.affinity != TypeAffinity::kNone && target.affinity != TypeAffinity::kBlob) {
             auto applied = ConvertProgramResult(
                 AssumeValue(builder_).Append(ApplyAffinityInstruction{
-                    .input = row->first, .affinity = aff, .output = call.result}),
+                    .input = row->first, .affinity = target.affinity, .output = call.result}),
                 "unable to emit membership key affinity");
             if (!applied.has_value()) {
               return std::unexpected(std::move(applied.error()));
@@ -6177,10 +6175,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
           if (!inserted.has_value()) {
             return std::unexpected(std::move(inserted.error()));
           }
-          auto insertion = ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
-                                                    membership_target_->relation, key_reg, 1,
-                                                    RelationInsertMode::kKeepExisting, *inserted),
-                                                "unable to emit membership subquery key insertion");
+          auto insertion = ConvertProgramResult(
+              AssumeValue(builder_).EmitInsertRelation(
+                  target.relation, key_reg, 1, RelationInsertMode::kKeepExisting, *inserted),
+              "unable to emit membership subquery key insertion");
           if (!insertion.has_value()) {
             return std::unexpected(std::move(insertion.error()));
           }
@@ -6359,6 +6357,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       return std::unexpected(InternalFailure("subquery has no statement query owner"));
     }
     const BoundQuery& target = owner->query(query);
+    if (target.destination == BoundQueryDestination::kMembership) {
+      return std::unexpected(
+          InternalFailure("membership subquery must be lowered through an IN expression"));
+    }
     if (target.destination == BoundQueryDestination::kScalar &&
         target.output_columns.size() != 1U) {
       return std::unexpected(UnsupportedFailure("sub-select returns " +
@@ -7104,6 +7106,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<Label> local{};
     bool first_null_edge = false;
     bool right_first = false;
+    bool close_membership_relation = false;
     RegisterId value_register{0};
     RegisterId null_register{0};
     std::optional<RelationId> relation{};
@@ -7802,20 +7805,21 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
             std::unexpected(InternalFailure("membership subquery has invalid query ownership")));
       }
       const bool correlated = !owner->query(query_id).captures.empty();
-      auto created =
-          ConvertProgramResult(AssumeValue(builder_).AddRelation(OrderingRecordDescriptor{
-                                   .field_count = 1,
-                                   .key_field_count = 1,
-                                   .key_columns = {{.collation = frame.collation}},
-                                   .relation_purpose = RelationPurpose::ReusableMembership,
-                                   .track_nulls = targets.missing != targets.unknown,
-                               }),
-                               "unable to add subquery membership relation");
+      auto created = ConvertProgramResult(
+          AssumeValue(builder_).AddRelation(OrderingRecordDescriptor{
+              .field_count = 1,
+              .key_field_count = 1,
+              .key_columns = {{.collation = frame.collation}},
+              .relation_purpose = correlated ? RelationPurpose::ScopedMembership
+                                             : RelationPurpose::ReusableMembership,
+              .track_nulls = targets.missing != targets.unknown,
+          }),
+          "unable to add subquery membership relation");
       if (!created.has_value()) {
         return std::unexpected(std::move(created.error()));
       }
       frame.relation = *created;
-      frame.first_null_edge = correlated;
+      frame.close_membership_relation = correlated;
       if (correlated) {
         if (auto opened = Append(OpenRelationInstruction{.relation = *created});
             !opened.has_value()) {
@@ -8285,12 +8289,11 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         const auto& targets = AssumeValue(frame.request.membership);
         if (frame.relation.has_value()) {
           if (membership.query.has_value()) {
-            const auto aff = membership.affinity == TypeAffinity::kReal ? TypeAffinity::kNumeric
-                                                                        : membership.affinity;
-            if (aff != TypeAffinity::kNone && aff != TypeAffinity::kBlob) {
+            if (membership.affinity != TypeAffinity::kNone &&
+                membership.affinity != TypeAffinity::kBlob) {
               if (auto applied = Append(ApplyAffinityInstruction{
                       .input = frame.first_argument,
-                      .affinity = aff,
+                      .affinity = membership.affinity,
                       .output = frame.first_argument,
                   });
                   !applied.has_value()) {
@@ -8298,7 +8301,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
               }
             }
           }
-          if (frame.first_null_edge) {
+          if (frame.close_membership_relation) {
             auto local_matched = CreateLabel();
             auto local_missing = CreateLabel();
             if (!local_matched.has_value()) {
