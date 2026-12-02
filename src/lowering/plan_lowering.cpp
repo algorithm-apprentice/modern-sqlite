@@ -6175,6 +6175,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     if (std::holds_alternative<BoundBetweenExpression>(expression.payload)) {
       return std::size_t{3U};
     }
+    if (std::holds_alternative<BoundCaseExpression>(expression.payload)) {
+      return std::size_t{2U};
+    }
     return std::nullopt;
   }
 
@@ -6955,6 +6958,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     BetweenOperand,
     BetweenLow,
     BetweenHigh,
+    CaseBase,
+    CaseWhen,
+    CaseThen,
+    CaseElse,
     BinaryLeft,
     BinaryRight,
     LogicalCoercion,
@@ -7307,6 +7314,23 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         frame.phase = EmissionPhase::BetweenOperand;
         return DescendValue(between->operand, frame.first_argument, ValueDestination::Fixed);
       }
+      if (const auto* case_expr = std::get_if<BoundCaseExpression>(&payload);
+          case_expr != nullptr) {
+        auto regs = ArgumentBlock(id);
+        if (!regs.has_value()) {
+          return std::unexpected(std::move(regs.error()));
+        }
+        auto end = CreateLabel();
+        if (!end.has_value()) {
+          return std::unexpected(std::move(end.error()));
+        }
+        frame.first_argument = *regs;
+        frame.value_register = RegisterId{regs->value() + 1U};
+        frame.end = *end;
+        frame.next_argument = 0U;
+        frame.phase = EmissionPhase::CaseBase;
+        return DescendValue(case_expr->base, frame.first_argument, ValueDestination::Fixed);
+      }
       if (const auto* unary = std::get_if<BoundUnaryExpression>(&payload); unary != nullptr) {
         if (unary->operation == BoundUnaryOperation::kNegative) {
           if (const auto operand = NumericLiteralOperand(unary->operand); operand.has_value()) {
@@ -7522,6 +7546,25 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     return DescendValue(
         call.arguments[frame.next_argument],
         RegisterId{frame.first_argument.value() + static_cast<std::uint32_t>(frame.next_argument)});
+  }
+
+  [[nodiscard]] EmissionStepResult NextCaseEmission(EmissionFrame& frame,
+                                                    const BoundCaseExpression& case_expr) {
+    if (frame.next_argument < case_expr.branches.size()) {
+      auto next = CreateLabel();
+      if (!next.has_value()) {
+        return std::unexpected(std::move(next.error()));
+      }
+      frame.next = *next;
+      frame.phase = EmissionPhase::CaseWhen;
+      return DescendPreferred(case_expr.branches[frame.next_argument].when);
+    }
+    if (case_expr.else_expression.has_value()) {
+      frame.phase = EmissionPhase::CaseElse;
+      return DescendValue(*case_expr.else_expression, frame.request.output);
+    }
+    return CompleteValueEmission(
+        frame.request.output, FinishConditionalNull(frame.request.output, AssumeValue(frame.end)));
   }
 
   [[nodiscard]] EmissionStepResult NextConditionalEmission(
@@ -7884,6 +7927,46 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
           }
         }
         return CompleteValueEmission(output);
+      }
+      case EmissionPhase::CaseBase: {
+        return NextCaseEmission(frame, std::get<BoundCaseExpression>(payload));
+      }
+      case EmissionPhase::CaseWhen: {
+        const auto& case_expr = std::get<BoundCaseExpression>(payload);
+        const auto& branch = case_expr.branches[frame.next_argument];
+        auto collation = CollationSymbol(branch.collation);
+        if (!collation.has_value()) {
+          return std::unexpected(std::move(collation.error()));
+        }
+        if (auto compared = Append(CompareInstruction{
+                .comparison = SqlComparison::kEqual,
+                .affinity = branch.affinity,
+                .collation = *collation,
+                .left = frame.first_argument,
+                .right = AssumeValue(child_value),
+                .output = frame.value_register,
+            });
+            !compared.has_value()) {
+          return std::unexpected(std::move(compared.error()));
+        }
+        if (auto branched = EmitRegisterBranch(frame.value_register, AssumeValue(frame.next),
+                                               ConditionalBranch::kFalse, true);
+            !branched.has_value()) {
+          return std::unexpected(std::move(branched.error()));
+        }
+        frame.phase = EmissionPhase::CaseThen;
+        return DescendValue(branch.then, output);
+      }
+      case EmissionPhase::CaseThen: {
+        if (auto finished = FinishConditionalArm(AssumeValue(frame.end), AssumeValue(frame.next));
+            !finished.has_value()) {
+          return std::unexpected(std::move(finished.error()));
+        }
+        ++frame.next_argument;
+        return NextCaseEmission(frame, std::get<BoundCaseExpression>(payload));
+      }
+      case EmissionPhase::CaseElse: {
+        return CompleteValueEmission(AssumeValue(child_value), BindLabel(AssumeValue(frame.end)));
       }
       case EmissionPhase::BinaryLeft: {
         const auto& binary = std::get<BoundBinaryExpression>(payload);

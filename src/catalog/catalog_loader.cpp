@@ -1086,6 +1086,18 @@ class CatalogLoader final {
         pending.push_back(between->operand);
         pending.push_back(between->low);
         pending.push_back(between->high);
+      } else if (const auto* case_expr = std::get_if<CaseExpression>(&expression.payload);
+                 case_expr != nullptr) {
+        if (case_expr->base.has_value()) {
+          pending.push_back(*case_expr->base);
+        }
+        for (const CaseWhenClause& branch : case_expr->branches) {
+          pending.push_back(branch.when);
+          pending.push_back(branch.then);
+        }
+        if (case_expr->else_expression.has_value()) {
+          pending.push_back(*case_expr->else_expression);
+        }
       } else if (const auto* parenthesized =
                      std::get_if<ParenthesizedExpression>(&expression.payload);
                  parenthesized != nullptr) {

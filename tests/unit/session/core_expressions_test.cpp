@@ -270,5 +270,71 @@ TEST(CoreExpressionsTest, IsNullNotNullAndBetweenMatchSQLiteSemantics) {
   EXPECT_EQ(3, *non_nulls[0][0].integer_value());
 }
 
+TEST(CoreExpressionsTest, SearchedAndSimpleCaseMatchSQLiteSemanticsAndShortCircuit) {
+  TempDatabase db{"case-expr"};
+  WriteSession session = Must(WriteSession::Open(db.path().string()));
+
+  const auto searched = Query(
+      session,
+      "SELECT "
+      "CASE WHEN 1 THEN 10 ELSE 20 END, "
+      "CASE WHEN 0 THEN 10 WHEN NULL THEN 20 ELSE 30 END, "
+      "CASE WHEN 0 THEN 10 END, "
+      "CASE WHEN 1 THEN 42 ELSE abs(-9223372036854775808) END, "
+      "CASE WHEN 0 THEN abs(-9223372036854775808) WHEN 1 THEN 99 END");
+  ASSERT_EQ(1U, searched.size());
+  EXPECT_EQ(10, *searched[0][0].integer_value());
+  EXPECT_EQ(30, *searched[0][1].integer_value());
+  EXPECT_EQ(SqlValueType::kNull, searched[0][2].type());
+  EXPECT_EQ(42, *searched[0][3].integer_value());
+  EXPECT_EQ(99, *searched[0][4].integer_value());
+
+  const auto simple = Query(
+      session,
+      "SELECT "
+      "CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'c' END, "
+      "CASE NULL WHEN NULL THEN 'matched' ELSE 'else' END, "
+      "CASE NULL WHEN 1 THEN 'one' END, "
+      "CASE 'a' COLLATE NOCASE WHEN 'A' THEN 1 ELSE 0 END, "
+      "CASE 'a' WHEN 'A' COLLATE NOCASE THEN 1 ELSE 0 END, "
+      "CASE 1 WHEN 1 THEN 42 ELSE abs(-9223372036854775808) END, "
+      "CASE 1 WHEN 1 THEN 10 WHEN abs(-9223372036854775808) THEN 20 END");
+  ASSERT_EQ(1U, simple.size());
+  EXPECT_EQ("b", simple[0][0].text_value()->bytes());
+  EXPECT_EQ("else", simple[0][1].text_value()->bytes());
+  EXPECT_EQ(SqlValueType::kNull, simple[0][2].type());
+  EXPECT_EQ(1, *simple[0][3].integer_value());
+  EXPECT_EQ(1, *simple[0][4].integer_value());
+  EXPECT_EQ(42, *simple[0][5].integer_value());
+  EXPECT_EQ(10, *simple[0][6].integer_value());
+
+  // Nested CASE + table rows + GROUP BY.
+  Exec(session, "CREATE TABLE scores(id INTEGER PRIMARY KEY, pts INTEGER)");
+  Exec(session, "INSERT INTO scores VALUES (1, 95)");
+  Exec(session, "INSERT INTO scores VALUES (2, 75)");
+  Exec(session, "INSERT INTO scores VALUES (3, 45)");
+  Exec(session, "INSERT INTO scores VALUES (4, NULL)");
+
+  const auto grades = Query(
+      session,
+      "SELECT id, "
+      "CASE WHEN pts ISNULL THEN 'N/A' "
+      "     WHEN pts >= 90 THEN 'A' "
+      "     WHEN pts BETWEEN 60 AND 89 THEN 'B' "
+      "     ELSE CASE pts WHEN 45 THEN 'F+' ELSE 'F' END "
+      "END AS grade "
+      "FROM scores ORDER BY id");
+  ASSERT_EQ(4U, grades.size());
+  EXPECT_EQ("A", grades[0][1].text_value()->bytes());
+  EXPECT_EQ("B", grades[1][1].text_value()->bytes());
+  EXPECT_EQ("F+", grades[2][1].text_value()->bytes());
+  EXPECT_EQ("N/A", grades[3][1].text_value()->bytes());
+
+  EXPECT_FALSE(ParseOne(Utf8View{"SELECT CASE END"}).has_value());
+  EXPECT_FALSE(ParseOne(Utf8View{"SELECT CASE 1 END"}).has_value());
+  EXPECT_FALSE(ParseOne(Utf8View{"SELECT CASE WHEN 1 THEN 2"}).has_value());
+  EXPECT_FALSE(ParseOne(Utf8View{"SELECT CASE WHEN 1 2 END"}).has_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

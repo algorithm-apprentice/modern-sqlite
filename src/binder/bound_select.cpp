@@ -1458,6 +1458,40 @@ class NativeExpressionComparison final {
       }
       return EquivalenceChild<BoundExpressionId>{.left = between->high, .right = other.high};
     }
+    if (const auto* case_expr = std::get_if<BoundCaseExpression>(&left.payload);
+        case_expr != nullptr) {
+      const auto& other = std::get<BoundCaseExpression>(right.payload);
+      if (case_expr->branches.size() != other.branches.size() ||
+          case_expr->else_expression.has_value() != other.else_expression.has_value()) {
+        return false;
+      }
+      const std::size_t total =
+          1U + case_expr->branches.size() * 2U + (case_expr->else_expression.has_value() ? 1U : 0U);
+      const std::size_t slot = frame.next_child++;
+      const bool pending = frame.next_child < total;
+      if (slot == 0U) {
+        return EquivalenceChild<BoundExpressionId>{
+            .left = case_expr->base, .right = other.base, .pending_parent = pending};
+      }
+      const std::size_t branch_slot = slot - 1U;
+      const std::size_t branch_index = branch_slot / 2U;
+      if (branch_index < case_expr->branches.size()) {
+        const auto& lhs_b = case_expr->branches[branch_index];
+        const auto& rhs_b = other.branches[branch_index];
+        if (lhs_b.collation != rhs_b.collation) {
+          return false;
+        }
+        return (branch_slot % 2U == 0U)
+                   ? EquivalenceChild<BoundExpressionId>{.left = lhs_b.when,
+                                                         .right = rhs_b.when,
+                                                         .pending_parent = pending}
+                   : EquivalenceChild<BoundExpressionId>{.left = lhs_b.then,
+                                                         .right = rhs_b.then,
+                                                         .pending_parent = pending};
+      }
+      return EquivalenceChild<BoundExpressionId>{.left = *case_expr->else_expression,
+                                                 .right = *other.else_expression};
+    }
     if (const auto* binary = std::get_if<BoundBinaryExpression>(&left.payload); binary != nullptr) {
       const auto& other = std::get<BoundBinaryExpression>(right.payload);
       if (binary->operation != other.operation) {
@@ -6533,6 +6567,16 @@ class StatementBinder final {
       return IdIsValid(between->operand) && IdIsValid(between->low) && IdIsValid(between->high) &&
              SpanIsValid(between->operator_span) && SpanIsValid(between->and_span);
     }
+    if (const auto* case_expr = std::get_if<CaseExpression>(&expression.payload);
+        case_expr != nullptr) {
+      return !case_expr->branches.empty() &&
+             (!case_expr->base.has_value() || IdIsValid(*case_expr->base)) &&
+             std::ranges::all_of(case_expr->branches,
+                                 [this](const CaseWhenClause& branch) {
+                                   return IdIsValid(branch.when) && IdIsValid(branch.then);
+                                 }) &&
+             (!case_expr->else_expression.has_value() || IdIsValid(*case_expr->else_expression));
+    }
     if (const auto* parenthesized = std::get_if<ParenthesizedExpression>(&expression.payload);
         parenthesized != nullptr) {
       return IdIsValid(parenthesized->inner);
@@ -6788,6 +6832,7 @@ class StatementBinder final {
                                std::is_same_v<Payload, CastExpression> ||
                                std::is_same_v<Payload, NullTestExpression> ||
                                std::is_same_v<Payload, BetweenExpression> ||
+                               std::is_same_v<Payload, CaseExpression> ||
                                std::is_same_v<Payload, ParenthesizedExpression>) {
             return std::nullopt;
           } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
@@ -6891,6 +6936,17 @@ class StatementBinder final {
           } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
             return child_has_subquery(payload.operand) || child_has_subquery(payload.low) ||
                    child_has_subquery(payload.high);
+          } else if constexpr (std::is_same_v<Payload, CaseExpression>) {
+            if (payload.base.has_value() && child_has_subquery(*payload.base)) {
+              return true;
+            }
+            for (const CaseWhenClause& branch : payload.branches) {
+              if (child_has_subquery(branch.when) || child_has_subquery(branch.then)) {
+                return true;
+              }
+            }
+            return payload.else_expression.has_value() &&
+                   child_has_subquery(*payload.else_expression);
           } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
             return child_has_subquery(payload.inner);
           } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
@@ -7548,6 +7604,17 @@ class StatementBinder final {
             } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
               height = std::max({expression_height(payload.operand), expression_height(payload.low),
                                  expression_height(payload.high)});
+            } else if constexpr (std::is_same_v<Payload, CaseExpression>) {
+              if (payload.base.has_value()) {
+                height = std::max(height, expression_height(*payload.base));
+              }
+              for (const CaseWhenClause& branch : payload.branches) {
+                height = std::max({height, expression_height(branch.when),
+                                   expression_height(branch.then)});
+              }
+              if (payload.else_expression.has_value()) {
+                height = std::max(height, expression_height(*payload.else_expression));
+              }
             } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
               height = std::max(expression_height(payload.left), expression_height(payload.right));
             } else if constexpr (std::is_same_v<Payload, SubqueryExpression>) {
@@ -7629,6 +7696,20 @@ class StatementBinder final {
               return payload.low;
             }
             return index == 2U ? std::optional{payload.high} : std::nullopt;
+          } else if constexpr (std::is_same_v<Payload, CaseExpression>) {
+            std::size_t slot = index;
+            if (payload.base.has_value()) {
+              if (slot == 0U) {
+                return *payload.base;
+              }
+              --slot;
+            }
+            const std::size_t branch_index = slot / 2U;
+            if (branch_index < payload.branches.size()) {
+              return (slot % 2U == 0U) ? std::optional{payload.branches[branch_index].when}
+                                       : std::optional{payload.branches[branch_index].then};
+            }
+            return slot == payload.branches.size() * 2U ? payload.else_expression : std::nullopt;
           } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
             if (index == 0U) {
               return payload.left;
@@ -8531,6 +8612,7 @@ class StatementBinder final {
     BetweenOperand,
     BetweenLow,
     BetweenHigh,
+    CaseChildren,
     MembershipOperand,
     MembershipValues,
     ScalarArguments,
@@ -9134,6 +9216,15 @@ class StatementBinder final {
           } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
             frame.phase = BindingPhase::BetweenOperand;
             return DescendBinding(payload.operand, frame.scope);
+          } else if constexpr (std::is_same_v<Payload, CaseExpression>) {
+            frame.phase = BindingPhase::CaseChildren;
+            frame.next_argument = 0U;
+            const auto first = CaseChildSyntax(payload, 0U);
+            if (!first.has_value()) {
+              return CompleteBinding(RejectExpression(BindErrorCode::kInternalInvariant,
+                                                      expression.span, "CASE expression is empty"));
+            }
+            return DescendBinding(*first, frame.scope);
           } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
             frame.phase = BindingPhase::Parenthesized;
             return DescendBinding(payload.inner, frame.scope);
@@ -9416,6 +9507,21 @@ class StatementBinder final {
         return CompleteBinding(FinishBetweenBinding(
             std::get<BetweenExpression>(expression.payload), expression.span,
             frame.arguments[0], frame.arguments[1], *child));
+      case BindingPhase::CaseChildren: {
+        const auto& case_expr = std::get<CaseExpression>(expression.payload);
+        if (child != nullptr) {
+          frame.arguments.push_back(*child);
+        }
+        ++frame.next_argument;
+        if (const auto next = CaseChildSyntax(case_expr, frame.next_argument); next.has_value()) {
+          return DescendBinding(*next, frame.scope);
+        }
+        if (!CanProduceBindingValue(frame)) {
+          return CompleteNameBindingWithoutValue();
+        }
+        return CompleteBinding(
+            FinishCaseBinding(case_expr, expression.span, std::move(frame.arguments)));
+      }
       case BindingPhase::MembershipOperand: {
         if (child != nullptr) {
           frame.left = *child;
@@ -11224,6 +11330,61 @@ class StatementBinder final {
     return InternCollation(*name, span);
   }
 
+  [[nodiscard]] static std::optional<ExpressionId> CaseChildSyntax(const CaseExpression& case_expr,
+                                                                   std::size_t index) noexcept {
+    std::size_t slot = index;
+    if (case_expr.base.has_value()) {
+      if (slot == 0U) {
+        return *case_expr.base;
+      }
+      --slot;
+    }
+    const std::size_t branch_index = slot / 2U;
+    if (branch_index < case_expr.branches.size()) {
+      return (slot % 2U == 0U) ? std::optional{case_expr.branches[branch_index].when}
+                               : std::optional{case_expr.branches[branch_index].then};
+    }
+    return slot == case_expr.branches.size() * 2U ? case_expr.else_expression : std::nullopt;
+  }
+
+  [[nodiscard]] BindExpected<BoundExpressionId> FinishCaseBinding(
+      const CaseExpression& case_expr, SourceSpan span, std::vector<BoundExpressionId> bound_children) {
+    const ExpressionProperties properties = PropagatedExplicitProperties(bound_children);
+    if (!case_expr.base.has_value()) {
+      return AppendExpression(span,
+                              BoundConditionalExpression{.arguments = std::move(bound_children)},
+                              properties, ExpressionFlagSource::Syntax);
+    }
+    const BoundExpressionId base = bound_children.front();
+    std::vector<BoundCaseBranch> branches;
+    branches.reserve(case_expr.branches.size());
+    for (std::size_t index = 0; index < case_expr.branches.size(); ++index) {
+      const BoundExpressionId when = bound_children[1U + index * 2U];
+      const BoundExpressionId then = bound_children[1U + index * 2U + 1U];
+      auto collation = SelectComparisonCollation(std::array{base, when}, span);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      branches.push_back(BoundCaseBranch{
+          .when = when,
+          .then = then,
+          .affinity = SelectComparisonAffinity(Properties(base).affinity, Properties(when).affinity),
+          .collation = *collation,
+      });
+    }
+    std::optional<BoundExpressionId> else_expr;
+    if (case_expr.else_expression.has_value()) {
+      else_expr = bound_children.back();
+    }
+    return AppendExpression(span,
+                            BoundCaseExpression{
+                                .base = base,
+                                .branches = std::move(branches),
+                                .else_expression = else_expr,
+                            },
+                            properties, ExpressionFlagSource::Syntax);
+  }
+
   [[nodiscard]] BindExpected<BoundExpressionId> FinishNullTestBinding(
       const NullTestExpression& null_test, SourceSpan span, BoundExpressionId operand) {
     auto null_literal = AppendExpression(null_test.operator_span,
@@ -11871,6 +12032,8 @@ std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept {
       return "cast";
     case BoundExpressionKind::Between:
       return "between";
+    case BoundExpressionKind::Case:
+      return "case";
   }
   return "unknown";
 }

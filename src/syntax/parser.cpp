@@ -797,6 +797,9 @@ class Parser final {
     if (token.kind == TokenKind::kCast && Peek(1).kind == TokenKind::kLeftParenthesis) {
       return ParseCastExpression(recursion_depth);
     }
+    if (token.kind == TokenKind::kCase) {
+      return ParseCaseExpression(recursion_depth);
+    }
     const bool reserved = token.kind == TokenKind::kIllegal ||
                           token.kind == TokenKind::kCurrentTimeKeyword ||
                           token.kind == TokenKind::kCase || token.kind == TokenKind::kSelect ||
@@ -817,8 +820,7 @@ class Parser final {
     if (token.kind == TokenKind::kCurrentTimeKeyword) {
       return ParseLiteral();
     }
-    if (token.kind == TokenKind::kCase || token.kind == TokenKind::kSelect ||
-        token.kind == TokenKind::kValues ||
+    if (token.kind == TokenKind::kSelect || token.kind == TokenKind::kValues ||
         (token.kind == TokenKind::kRaise && Peek(1).kind == TokenKind::kLeftParenthesis)) {
       return std::unexpected(Unsupported(token));
     }
@@ -831,6 +833,63 @@ class Parser final {
     }
 
     return ParseAtomicPrefix(token, options);
+  }
+
+  [[nodiscard]] ExpressionResult ParseCaseExpression(std::size_t recursion_depth) {
+    if (recursion_depth >= RemainingParserDepth()) {
+      return ParserDepthFailure(Peek());
+    }
+    const Token case_keyword = Consume();
+    std::optional<ExpressionId> base;
+    std::size_t max_depth = 0;
+    if (Peek().kind != TokenKind::kWhen) {
+      ExpressionResult parsed_base = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
+      if (!parsed_base.has_value()) {
+        return std::unexpected(parsed_base.error());
+      }
+      max_depth = std::max(max_depth, Depth(*parsed_base));
+      base = *parsed_base;
+    }
+    std::vector<CaseWhenClause> branches;
+    while (ConsumeIf(TokenKind::kWhen)) {
+      ExpressionResult when_expr = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
+      if (!when_expr.has_value()) {
+        return std::unexpected(when_expr.error());
+      }
+      TokenResult then_keyword = Expect(TokenKind::kThen, ParseExpectation::kExpression);
+      if (!then_keyword.has_value()) {
+        return std::unexpected(then_keyword.error());
+      }
+      ExpressionResult then_expr = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
+      if (!then_expr.has_value()) {
+        return std::unexpected(then_expr.error());
+      }
+      max_depth = std::max({max_depth, Depth(*when_expr), Depth(*then_expr)});
+      branches.push_back(CaseWhenClause{.when = *when_expr, .then = *then_expr});
+    }
+    if (branches.empty()) {
+      return std::unexpected(Unexpected(Peek(), ParseExpectation::kExpression));
+    }
+    std::optional<ExpressionId> else_expr;
+    if (ConsumeIf(TokenKind::kElse)) {
+      ExpressionResult parsed_else = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
+      if (!parsed_else.has_value()) {
+        return std::unexpected(parsed_else.error());
+      }
+      max_depth = std::max(max_depth, Depth(*parsed_else));
+      else_expr = *parsed_else;
+    }
+    TokenResult end_keyword = Expect(TokenKind::kEnd, ParseExpectation::kExpression);
+    if (!end_keyword.has_value()) {
+      return std::unexpected(end_keyword.error());
+    }
+    return AppendExpression(MakeSpan(case_keyword.span.begin(), end_keyword->span.end()),
+                            CaseExpression{
+                                .base = base,
+                                .branches = std::move(branches),
+                                .else_expression = else_expr,
+                            },
+                            max_depth + 1U, case_keyword);
   }
 
   [[nodiscard]] ExpressionResult ParseCastExpression(std::size_t recursion_depth) {

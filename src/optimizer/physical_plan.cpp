@@ -640,6 +640,7 @@ class NativeNonNullRowProof final {
                             std::holds_alternative<BoundScalarCallExpression>(payload) ||
                             std::holds_alternative<BoundCoalesceExpression>(payload) ||
                             std::holds_alternative<BoundConditionalExpression>(payload) ||
+                            std::holds_alternative<BoundCaseExpression>(payload) ||
                             std::holds_alternative<BoundLikelihoodExpression>(payload) ||
                             std::holds_alternative<BoundTruthTestExpression>(payload) ||
                             std::holds_alternative<BoundSubqueryExpression>(payload) ||
@@ -911,6 +912,18 @@ template <typename Bound>
           return ExpressionIsDeterministic(bound_select, payload.operand) &&
                  ExpressionIsDeterministic(bound_select, payload.low) &&
                  ExpressionIsDeterministic(bound_select, payload.high);
+        } else if constexpr (std::is_same_v<Payload, BoundCaseExpression>) {
+          if (!ExpressionIsDeterministic(bound_select, payload.base)) {
+            return false;
+          }
+          for (const BoundCaseBranch& branch : payload.branches) {
+            if (!ExpressionIsDeterministic(bound_select, branch.when) ||
+                !ExpressionIsDeterministic(bound_select, branch.then)) {
+              return false;
+            }
+          }
+          return !payload.else_expression.has_value() ||
+                 ExpressionIsDeterministic(bound_select, *payload.else_expression);
         } else if constexpr (std::is_same_v<Payload, BoundAliasReferenceExpression>) {
           return ExpressionIsDeterministic(bound_select, payload.target);
         } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
@@ -3902,6 +3915,28 @@ struct AggregateCorePlan {
            BoundExpressionsEquivalent(bound_select, between->operand, other.operand) &&
            BoundExpressionsEquivalent(bound_select, between->low, other.low) &&
            BoundExpressionsEquivalent(bound_select, between->high, other.high);
+  }
+  if (const auto* case_expr = std::get_if<BoundCaseExpression>(&left.payload);
+      case_expr != nullptr) {
+    const auto& other = std::get<BoundCaseExpression>(right.payload);
+    if (case_expr->branches.size() != other.branches.size() ||
+        case_expr->else_expression.has_value() != other.else_expression.has_value() ||
+        !BoundExpressionsEquivalent(bound_select, case_expr->base, other.base)) {
+      return false;
+    }
+    for (std::size_t index = 0; index < case_expr->branches.size(); ++index) {
+      const auto& lhs_branch = case_expr->branches[index];
+      const auto& rhs_branch = other.branches[index];
+      if (lhs_branch.affinity != rhs_branch.affinity ||
+          lhs_branch.collation != rhs_branch.collation ||
+          !BoundExpressionsEquivalent(bound_select, lhs_branch.when, rhs_branch.when) ||
+          !BoundExpressionsEquivalent(bound_select, lhs_branch.then, rhs_branch.then)) {
+        return false;
+      }
+    }
+    return !case_expr->else_expression.has_value() ||
+           BoundExpressionsEquivalent(bound_select, *case_expr->else_expression,
+                                      *other.else_expression);
   }
   if (const auto* binary = std::get_if<BoundBinaryExpression>(&left.payload); binary != nullptr) {
     const auto& other = std::get<BoundBinaryExpression>(right.payload);

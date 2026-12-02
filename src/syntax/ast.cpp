@@ -592,6 +592,51 @@ class Validator final {
               }
               return Status{};
             },
+            [this, &expression, index](const CaseExpression& case_expr) {
+              if (case_expr.branches.empty()) {
+                return Misuse("CASE expression must have at least one WHEN branch");
+              }
+              ByteOffset cursor = expression.span.begin();
+              if (case_expr.base.has_value()) {
+                if (const Status status =
+                        ReferenceExpression(*case_expr.base, expression.span, index);
+                    !status.has_value()) {
+                  return status;
+                }
+                const SourceSpan span = expressions_[case_expr.base->value].span;
+                if (span.begin() <= cursor) {
+                  return Misuse("CASE base expression span is not ordered");
+                }
+                cursor = span.end();
+              }
+              for (const CaseWhenClause& branch : case_expr.branches) {
+                for (const ExpressionId child : {branch.when, branch.then}) {
+                  if (const Status status = ReferenceExpression(child, expression.span, index);
+                      !status.has_value()) {
+                    return status;
+                  }
+                  const SourceSpan span = expressions_[child.value].span;
+                  if (span.begin() < cursor) {
+                    return Misuse("CASE branch expression spans are not ordered");
+                  }
+                  cursor = span.end();
+                }
+              }
+              if (case_expr.else_expression.has_value()) {
+                if (const Status status =
+                        ReferenceExpression(*case_expr.else_expression, expression.span, index);
+                    !status.has_value()) {
+                  return status;
+                }
+                const SourceSpan span = expressions_[case_expr.else_expression->value].span;
+                if (span.begin() < cursor || span.end() >= expression.span.end()) {
+                  return Misuse("CASE ELSE expression span is not ordered");
+                }
+              } else if (cursor >= expression.span.end()) {
+                return Misuse("CASE expression must end with END");
+              }
+              return Status{};
+            },
             [this, &expression, index](const ParenthesizedExpression& parenthesized) {
               const Status child_status =
                   ReferenceExpression(parenthesized.inner, expression.span, index);
