@@ -1,15 +1,19 @@
 #include <array>
 #include <compare>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
+#include "../runtime/sql_value_access.hpp"
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/storage/btree/writer.hpp"
@@ -81,7 +85,8 @@ namespace {
   }
   if (descriptor.purpose != EphemeralRelationPurpose::kMembership &&
       descriptor.purpose != EphemeralRelationPurpose::kLookup &&
-      descriptor.purpose != EphemeralRelationPurpose::ReusableMembership) {
+      descriptor.purpose != EphemeralRelationPurpose::ReusableMembership &&
+      descriptor.purpose != EphemeralRelationPurpose::kMaterialized) {
     return std::unexpected(Misuse("ephemeral relation descriptor has an invalid purpose"));
   }
   for (const IndexColumnOrder& column : descriptor.key_columns) {
@@ -96,6 +101,13 @@ namespace {
         descriptor.key_columns.front().direction() != IndexSortDirection::kAscending ||
         descriptor.key_columns.front().null_placement() != IndexNullPlacement::kFirst))) {
     return std::unexpected(Misuse("reusable membership requires one ascending NULL-first key"));
+  }
+  if (descriptor.purpose == EphemeralRelationPurpose::kMaterialized &&
+      (descriptor.field_count < 2U || descriptor.key_field_count != 1U ||
+       descriptor.key_columns.front().direction() != IndexSortDirection::kAscending ||
+       descriptor.key_columns.front().null_placement() != IndexNullPlacement::kFirst)) {
+    return std::unexpected(
+        Misuse("materialized relation requires one ascending NULL-first sequence key"));
   }
   return {};
 }
@@ -177,13 +189,16 @@ struct EphemeralRelation::Impl final {
     if (btree.has_value()) {
       return {};
     }
+    const std::size_t extra_fields =
+        (descriptor.purpose == EphemeralRelationPurpose::kMembership ||
+         descriptor.purpose == EphemeralRelationPurpose::ReusableMembership)
+            ? 1U
+            : 0U;
     auto comparison_info = IndexComparisonInfo::CopyOf(
-        descriptor.key_columns,
-        IndexKeyShape{
-            .key_field_count = descriptor.key_field_count,
-            .all_field_count = descriptor.field_count +
-                               (descriptor.purpose != EphemeralRelationPurpose::kLookup ? 1U : 0U),
-        });
+        descriptor.key_columns, IndexKeyShape{
+                                    .key_field_count = descriptor.key_field_count,
+                                    .all_field_count = descriptor.field_count + extra_fields,
+                                });
     if (!comparison_info.has_value()) {
       MarkStatementFailed();
       return std::unexpected(std::move(comparison_info.error()));
@@ -408,7 +423,9 @@ struct EphemeralRelation::Impl final {
   bool physical_file_mode;
   std::optional<BtreeBackend> btree;
   std::optional<RecordView> current_view;
+  std::vector<SqlValue> append_scratch;
   std::size_t count = 0;
+  std::int64_t next_sequence = 0;
   bool has_null_key = false;
   EphemeralRelationState state = EphemeralRelationState::kWriting;
   std::optional<TemporaryMemoryAccount> memory_account;
@@ -482,7 +499,8 @@ bool EphemeralRelation::file_backed() const noexcept {
 
 Result<EphemeralInsertResult> EphemeralRelation::Insert(ByteBuffer record,
                                                         EphemeralInsertMode mode) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized) {
     return std::unexpected(Misuse("ephemeral relation insertion requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -521,8 +539,82 @@ Result<EphemeralInsertResult> EphemeralRelation::Insert(ByteBuffer record,
   return *inserted;
 }
 
+Status EphemeralRelation::AppendRow(std::span<const SqlValue> values) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
+      impl_->descriptor.purpose != EphemeralRelationPurpose::kMaterialized) {
+    return std::unexpected(
+        Misuse("ephemeral materialized append requires a writing materialized relation"));
+  }
+  auto usable = impl_->CheckStorage();
+  if (!usable.has_value()) {
+    Error error = std::move(usable.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  if (values.size() != impl_->descriptor.field_count - 1U) {
+    Error error = Misuse("ephemeral materialized row field count does not match the descriptor");
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  if (impl_->next_sequence == std::numeric_limits<std::int64_t>::max()) {
+    Error error = TooLarge("ephemeral materialized sequence counter is exhausted");
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  auto opened = impl_->EnsureBtree();
+  if (!opened.has_value()) {
+    Error error = std::move(opened.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  try {
+    Result<ByteBuffer> encoded = std::unexpected(Internal("encoded record uninitialized"));
+    {
+      struct ClearScratch {
+        std::vector<SqlValue>& scratch;
+        ~ClearScratch() { scratch.clear(); }
+      };
+      impl_->append_scratch.resize(values.size() + 1U);
+      const ClearScratch clear{.scratch = impl_->append_scratch};
+      impl_->append_scratch[0] = SqlValue::Integer(impl_->next_sequence + 1);
+      for (std::size_t index = 0; index < values.size(); ++index) {
+        SqlValueAccess::BorrowStable(impl_->append_scratch[index + 1U], values[index]);
+      }
+      encoded = EncodeRecord(impl_->append_scratch, impl_->descriptor.record_options);
+    }
+    if (!encoded.has_value()) {
+      Error error = std::move(encoded.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    auto inserted = impl_->InsertBtree(std::move(*encoded), EphemeralInsertMode::kKeepExisting);
+    if (!inserted.has_value()) {
+      Error error = std::move(inserted.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    if (*inserted != EphemeralInsertResult::kInserted) {
+      impl_->MarkBtreeFailure();
+      Close();
+      return std::unexpected(
+          Internal("materialized relation encountered a duplicate sequence key"));
+    }
+    ++impl_->next_sequence;
+    return {};
+  } catch (const std::bad_alloc&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
 Result<bool> EphemeralRelation::Contains(ByteView key) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized) {
     return std::unexpected(Misuse("ephemeral relation membership requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -603,7 +695,8 @@ Result<bool> EphemeralRelation::HasNullKey() const {
 }
 
 Result<bool> EphemeralRelation::Erase(ByteView key) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting) {
+  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kWriting ||
+      impl_->descriptor.purpose == EphemeralRelationPurpose::kMaterialized) {
     return std::unexpected(Misuse("ephemeral relation erase requires the writing state"));
   }
   auto usable = impl_->CheckStorage();
@@ -728,7 +821,8 @@ Result<bool> EphemeralRelation::SeekPrefix(std::span<const SqlValue> key) {
 }
 
 Result<bool> EphemeralRelation::NextPrefix(std::span<const SqlValue> key) {
-  if (impl_ == nullptr || impl_->state != EphemeralRelationState::kLookupPositioned) {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::kLookup ||
+      impl_->state != EphemeralRelationState::kLookupPositioned) {
     return std::unexpected(Misuse("ephemeral prefix next requires a current lookup record"));
   }
   auto usable = impl_->CheckStorage();
@@ -762,6 +856,227 @@ Result<bool> EphemeralRelation::NextPrefix(std::span<const SqlValue> key) {
       return std::unexpected(std::move(error));
     }
     if (*comparison != std::weak_ordering::equivalent) {
+      impl_->ClearPosition();
+      impl_->state = EphemeralRelationState::kLookupReady;
+      return false;
+    }
+    auto loaded = impl_->LoadBtreeCurrent();
+    if (!loaded.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(loaded.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    return true;
+  } catch (const std::bad_alloc&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Result<bool> EphemeralRelation::First() {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::kMaterialized ||
+      (impl_->state != EphemeralRelationState::kLookupReady &&
+       impl_->state != EphemeralRelationState::kLookupPositioned)) {
+    return std::unexpected(Misuse("materialized scan requires a sealed materialized relation"));
+  }
+  auto usable = impl_->CheckStorage();
+  if (!usable.has_value()) {
+    Error error = std::move(usable.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  impl_->ClearBtreeCurrent();
+  impl_->state = EphemeralRelationState::kLookupReady;
+  if (impl_->count == 0U) {
+    impl_->ClearPosition();
+    return false;
+  }
+  if (!impl_->has_btree()) {
+    impl_->MarkStatementFailed();
+    Error error = Internal("nonempty materialized relation has no B-tree");
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  try {
+    auto opened = impl_->OpenBtreeCursor();
+    if (!opened.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(opened.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    auto positioned = (*opened)->First();
+    if (!positioned.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(positioned.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    if (!*positioned) {
+      impl_->ClearPosition();
+      return false;
+    }
+    auto loaded = impl_->LoadBtreeCurrent();
+    if (!loaded.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(loaded.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    impl_->state = EphemeralRelationState::kLookupPositioned;
+    return true;
+  } catch (const std::bad_alloc&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Result<bool> EphemeralRelation::Last() {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::kMaterialized ||
+      (impl_->state != EphemeralRelationState::kLookupReady &&
+       impl_->state != EphemeralRelationState::kLookupPositioned)) {
+    return std::unexpected(Misuse("materialized scan requires a sealed materialized relation"));
+  }
+  auto usable = impl_->CheckStorage();
+  if (!usable.has_value()) {
+    Error error = std::move(usable.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  impl_->ClearBtreeCurrent();
+  impl_->state = EphemeralRelationState::kLookupReady;
+  if (impl_->count == 0U) {
+    impl_->ClearPosition();
+    return false;
+  }
+  if (!impl_->has_btree()) {
+    impl_->MarkStatementFailed();
+    Error error = Internal("nonempty materialized relation has no B-tree");
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  try {
+    auto opened = impl_->OpenBtreeCursor();
+    if (!opened.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(opened.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    auto positioned = (*opened)->Last();
+    if (!positioned.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(positioned.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    if (!*positioned) {
+      impl_->ClearPosition();
+      return false;
+    }
+    auto loaded = impl_->LoadBtreeCurrent();
+    if (!loaded.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(loaded.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    impl_->state = EphemeralRelationState::kLookupPositioned;
+    return true;
+  } catch (const std::bad_alloc&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Result<bool> EphemeralRelation::Advance() {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::kMaterialized ||
+      impl_->state != EphemeralRelationState::kLookupPositioned) {
+    return std::unexpected(
+        Misuse("materialized advance requires a positioned materialized relation"));
+  }
+  auto usable = impl_->CheckStorage();
+  if (!usable.has_value()) {
+    Error error = std::move(usable.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  try {
+    auto advanced = impl_->AdvancePosition();
+    if (!advanced.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(advanced.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    if (!*advanced) {
+      impl_->state = EphemeralRelationState::kLookupReady;
+      return false;
+    }
+    auto loaded = impl_->LoadBtreeCurrent();
+    if (!loaded.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(loaded.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    return true;
+  } catch (const std::bad_alloc&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    impl_->MarkBtreeFailure();
+    Close();
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Result<bool> EphemeralRelation::Previous() {
+  if (impl_ == nullptr || impl_->descriptor.purpose != EphemeralRelationPurpose::kMaterialized ||
+      impl_->state != EphemeralRelationState::kLookupPositioned) {
+    return std::unexpected(
+        Misuse("materialized previous requires a positioned materialized relation"));
+  }
+  auto usable = impl_->CheckStorage();
+  if (!usable.has_value()) {
+    Error error = std::move(usable.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  try {
+    Impl::BtreeBackend& backend = impl_->Btree();
+    if (!backend.cursor.has_value()) {
+      impl_->MarkStatementFailed();
+      Error error = Internal("ephemeral relation B-tree cursor is unavailable");
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    impl_->ClearBtreeCurrent();
+    auto moved = backend.cursor->Previous();
+    if (!moved.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(moved.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    if (!*moved) {
       impl_->ClearPosition();
       impl_->state = EphemeralRelationState::kLookupReady;
       return false;
@@ -947,6 +1262,7 @@ Status EphemeralRelation::Reset() {
     }
   }
   impl_->count = 0;
+  impl_->next_sequence = 0;
   impl_->state = EphemeralRelationState::kWriting;
   return {};
 }

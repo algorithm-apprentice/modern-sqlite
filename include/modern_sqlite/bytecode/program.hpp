@@ -99,6 +99,7 @@ enum class CursorStorageKind : std::uint8_t {
   kRowIdTable,
   kIndex,
   kEphemeralIndex,
+  kEphemeralTable,
 };
 
 enum class WriteCursorStorageKind : std::uint8_t {
@@ -207,6 +208,7 @@ enum class RelationPurpose : std::uint8_t {
   kLookup,
   ReusableMembership,
   ScopedMembership,
+  kMaterialized,
 };
 
 struct CursorFieldSource {

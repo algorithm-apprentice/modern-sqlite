@@ -324,7 +324,9 @@ struct JoinUsingClause {
 
 struct TableSource {
   SourceSpan span;
-  QualifiedName name;
+  QualifiedName name{};
+  std::optional<SelectQueryId> subquery{};
+  std::optional<SourceSpan> subquery_span{};
   std::optional<SourceSpan> alias{};
   SourceJoinKind join = SourceJoinKind::kFirst;
   std::optional<SourceSpan> join_span{};

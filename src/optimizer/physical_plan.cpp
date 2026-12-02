@@ -116,6 +116,7 @@ struct SourceInfo {
   BoundSourceId id{0};
   BoundSourceKind source_kind = BoundSourceKind::kCatalogTable;
   std::optional<TableId> table{};
+  std::optional<BoundQueryId> subquery{};
   RootPageId root_page{};
   std::uint64_t estimated_rows = 0;
   std::uint64_t estimated_row_size = 1;
@@ -1044,6 +1045,19 @@ template <typename Bound>
         .rowid_eligible = true,
     };
   }
+  if (source.kind == BoundSourceKind::kSubquery) {
+    return SourceInfo{
+        .single_row = false,
+        .id = source.id,
+        .source_kind = BoundSourceKind::kSubquery,
+        .table = std::nullopt,
+        .subquery = source.subquery,
+        .root_page = RootPageId{},
+        .estimated_rows = kDefaultEstimatedRows,
+        .estimated_row_size = 1,
+        .rowid_eligible = false,
+    };
+  }
 
   const TableId table_id = source.table.value_or(TableId{});
   const CatalogTable& table = bound_select.catalog()->table(table_id);
@@ -1922,7 +1936,8 @@ struct WhereLoopPlan {
       const SourceMask mask = SourceBit(loop.source_position);
       if ((loop.prerequisites & fact_mask) != 0U && (mask & dimensions) == 0U &&
           (mask & self_joins) == 0U) {
-        if (source.kind == fact_source.kind && source.table == fact_source.table) {
+        if (source.kind == fact_source.kind && source.table == fact_source.table &&
+            source.subquery == fact_source.subquery) {
           self_joins |= fact_mask;
         } else {
           ++dimension_count;
@@ -2153,7 +2168,8 @@ template <typename OrderEvaluator, typename SortCost>
     const auto& declaration = core.table_sources[*source];
     const auto& bound_column = bound.source_columns()[identity->column->value()];
     column =
-        declaration.kind == BoundSourceKind::kSchemaTable
+        (declaration.kind == BoundSourceKind::kSchemaTable ||
+         declaration.kind == BoundSourceKind::kSubquery)
             ? std::optional{ColumnId{identity->column->value() - declaration.source_column_begin}}
             : bound_column.catalog_column;
     if (!column.has_value()) {
@@ -3486,6 +3502,7 @@ struct NonjoinedCoreAccessAnalysis {
       .source = analysis.source.id,
       .source_kind = analysis.source.source_kind,
       .table = analysis.source.table,
+      .subquery = analysis.source.subquery,
       .root_page = analysis.source.root_page,
       .direction = analysis.direction,
   };
@@ -3670,6 +3687,7 @@ struct JoinedCoreAccessAnalysis {
       .source = source_id,
       .source_kind = source.source_kind,
       .table = source.table,
+      .subquery = source.subquery,
       .root_page = source.root_page,
       .direction = selected.direction,
   };
@@ -5054,6 +5072,7 @@ struct NativeCompoundPlan {
                      value->source == aggregate.source.id &&
                      value->source_kind == aggregate.source.source_kind &&
                      value->table == aggregate.source.table &&
+                     value->subquery == aggregate.source.subquery &&
                      value->root_page == aggregate.source.root_page &&
                      value->direction == aggregate.direction;
             }
@@ -5446,6 +5465,9 @@ struct NativeCompoundPlan {
   if (source_kind == BoundSourceKind::kSchemaTable) {
     return "sqlite_schema";
   }
+  if (source_kind == BoundSourceKind::kSubquery) {
+    return "SUBQUERY";
+  }
   return plan.logical_plan().bound_select().catalog()->table(table.value_or(TableId{})).name;
 }
 
@@ -5581,6 +5603,10 @@ class PhysicalPlanBuilder final {
         valid &= record(*core->where, active);
       }
       for (const auto& source : core->table_sources) {
+        if (source.subquery.has_value() && source.subquery->value() < invocations.size() &&
+            !invocations[source.subquery->value()].has_value()) {
+          invocations[source.subquery->value()] = outer_loops;
+        }
         if (source.on.has_value()) {
           valid &= record(*source.on, active);
         }
@@ -6010,6 +6036,7 @@ class PhysicalPlanBuilder final {
                     .source = aggregate.source.id,
                     .source_kind = aggregate.source.source_kind,
                     .table = aggregate.source.table,
+                    .subquery = aggregate.source.subquery,
                     .root_page = aggregate.source.root_page,
                     .direction = aggregate.direction,
                 };
@@ -6977,9 +7004,10 @@ std::string ExplainPhysicalPlan(const PhysicalPlan& plan) {
   for (std::size_t index = 1; index < bound.query_count(); ++index) {
     const BoundQueryId id{static_cast<std::uint32_t>(index)};
     const BoundQueryDestination dest = bound.query(id).destination;
-    explain.append(dest == BoundQueryDestination::kExists       ? "\nEXISTS SUBQUERY "
-                   : dest == BoundQueryDestination::kMembership ? "\nIN SUBQUERY "
-                                                                : "\nSCALAR SUBQUERY ");
+    explain.append(dest == BoundQueryDestination::kExists         ? "\nEXISTS SUBQUERY "
+                   : dest == BoundQueryDestination::kMembership   ? "\nIN SUBQUERY "
+                   : dest == BoundQueryDestination::kMaterialized ? "\nMATERIALIZE "
+                                                                  : "\nSCALAR SUBQUERY ");
     explain.append(std::to_string(index)).push_back('\n');
     explain.append(ExplainPhysicalQuery(PhysicalQueryView{plan, id}));
   }

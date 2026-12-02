@@ -108,6 +108,7 @@ struct PhysicalTableScanNode {
   BoundSourceId source{0};
   BoundSourceKind source_kind = BoundSourceKind::kCatalogTable;
   std::optional<TableId> table{};
+  std::optional<BoundQueryId> subquery{};
   RootPageId root_page{};
   PhysicalScanDirection direction = PhysicalScanDirection::kForward;
 

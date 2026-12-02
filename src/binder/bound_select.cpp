@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <expected>
 #include <limits>
@@ -165,8 +166,10 @@ struct AliasAggregatePermissions {
 struct TableSourceDefinition {
   BoundSourceKind kind;
   std::optional<TableId> table;
+  std::optional<SelectQueryId> subquery{};
   std::string_view name;
   std::optional<std::string> alias;
+  std::vector<std::string> subquery_columns{};
 };
 
 struct SourceState {
@@ -175,6 +178,7 @@ struct SourceState {
   std::optional<std::string> alias;
   std::optional<TableId> table;
   bool schema_table = false;
+  bool subquery = false;
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
 };
@@ -190,6 +194,7 @@ struct SourceBindingScope {
 struct SourceQualification {
   std::optional<std::string_view> schema{};
   std::string_view name;
+  bool subquery_only = false;
 };
 
 enum class AggregateOccurrencePhase : std::uint8_t {
@@ -1739,6 +1744,7 @@ struct BoundSelect::Impl final {
   SyntaxTree syntax;
   CatalogSnapshotPtr catalog;
   std::uint64_t registration_generation = 0;
+  std::deque<std::string> owned_source_strings;
   std::vector<BoundSourceColumn> source_columns;
   std::vector<BoundCollation> collations;
   std::vector<BoundScalarFunction> functions;
@@ -3437,6 +3443,15 @@ class StatementBinder final {
     for (const BoundQueryCore& core : cores) {
       if (const auto* select = std::get_if<BoundSelectCore>(&core); select != nullptr) {
         for (const BoundTableSource& source : select->table_sources) {
+          if (source.subquery.has_value()) {
+            const BoundQuery& subquery = Query(*source.subquery);
+            for (const BoundQueryCapture& capture : subquery.captures) {
+              const auto* leaf = std::get_if<BoundSourceCapture>(&capture);
+              if (leaf != nullptr && leaf->value.has_value()) {
+                valid = valid && visitor(leaf->identity, leaf->value);
+              }
+            }
+          }
           if (source.on.has_value()) {
             consume(*source.on);
           }
@@ -3684,6 +3699,7 @@ class StatementBinder final {
     PreparedSelectCore* prepared;
     const SelectStatement* tail = nullptr;
     const NativeValuesConstruction* values = nullptr;
+    std::size_t next_from_subquery = 0;
     std::size_t next_chunk = 0;
     std::size_t next_child = 0;
     bool entered = false;
@@ -3881,6 +3897,15 @@ class StatementBinder final {
       SourceCorePreparation& frame, std::optional<BindError>& pending_error) {
     if (const auto* select = std::get_if<SelectCore>(frame.syntax); select != nullptr) {
       if (!frame.entered) {
+        while (frame.next_from_subquery < select->from.size()) {
+          const TableSource& source = select->from[frame.next_from_subquery++];
+          if (source.subquery.has_value()) {
+            return std::optional<SourcePreparationFrame>{SourceQueryPreparation{
+                .syntax = &tree_.select_query(*source.subquery),
+                .prepared = &query_source_preparations_[source.subquery->value],
+            }};
+          }
+        }
         if (auto prepared = PrepareSelectCoreSources(*select, *frame.prepared, pending_error);
             !prepared.has_value()) {
           return std::unexpected(std::move(prepared.error()));
@@ -6538,7 +6563,12 @@ class StatementBinder final {
     }
     if (core.from.size() > kMaximumSelectSources ||
         !std::ranges::all_of(core.from, [this](const TableSource& source) {
-          return SpanIsValid(source.span) && QualifiedNameIsValid(source.name) &&
+          const bool valid_target =
+              source.subquery.has_value()
+                  ? (source.subquery->value < tree_.select_queries().size() &&
+                     source.subquery_span.has_value() && SpanIsValid(*source.subquery_span))
+                  : QualifiedNameIsValid(source.name);
+          return SpanIsValid(source.span) && valid_target &&
                  (!source.alias.has_value() || SpanIsValid(*source.alias)) &&
                  (!source.on.has_value() || IdIsValid(*source.on)) &&
                  (!source.using_clause.has_value() ||
@@ -7403,13 +7433,113 @@ class StatementBinder final {
     return BoundSourceId{next_source_id_++};
   }
 
+  [[nodiscard]] std::string_view InternSourceString(std::string value) {
+    impl_->owned_source_strings.push_back(std::move(value));
+    return impl_->owned_source_strings.back();
+  }
+
+  [[nodiscard]] BindExpected<BoundQueryId> BindDerivedTableQuery(SelectQueryId syntax_query,
+                                                                 SourceSpan span) {
+    if (syntax_query.value >= tree_.select_queries().size() ||
+        query_binding_base_ > query_bindings_.size() ||
+        syntax_query.value >= query_bindings_.size() - query_binding_base_) {
+      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+                                         "query binding cache index is invalid"));
+    }
+    const std::size_t binding_index = query_binding_base_ + syntax_query.value;
+    if (!query_bindings_[binding_index].has_value()) {
+      if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
+        return std::unexpected(
+            BinderError(BindErrorCode::kInternalInvariant, span, "bound query identity overflow"));
+      }
+      const BoundQueryId id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
+      impl_->nested_queries.push_back(BoundQuery{
+          .id = id,
+          .parent = active_query_,
+          .destination = BoundQueryDestination::kMaterialized,
+      });
+      BindExpected<void> bound;
+      {
+        QueryBindingScope saved = SaveQueryScope(BindScope{});
+        struct RestoreDerivedScope {
+          StatementBinder& binder;
+          QueryBindingScope& saved;
+          const NameScopeView* definition_scope;
+          ~RestoreDerivedScope() {
+            binder.definition_name_scope_ = definition_scope;
+            binder.RestoreQueryScope(std::move(saved));
+          }
+        };
+        const RestoreDerivedScope restore{
+            .binder = *this,
+            .saved = saved,
+            .definition_scope = std::exchange(definition_name_scope_, nullptr),
+        };
+        // Derived tables may reference enclosing queries, never sibling FROM sources.
+        outer_scope_ = saved.outer;
+        active_query_ = id;
+        active_syntax_query_flag_ = false;
+        active_syntax_function_flag_ = false;
+        active_on_origin_.reset();
+        bound = BindQueryWithSourceTypeInfo(tree_.select_query(syntax_query), false, syntax_query);
+      }
+      if (!bound.has_value()) {
+        return std::unexpected(std::move(bound.error()));
+      }
+      query_bindings_[binding_index] = id;
+    }
+    const BoundQueryId query_id = query_bindings_[binding_index].value_or(BoundQueryId{0});
+    const std::vector<BoundQueryCapture> child_captures = Query(query_id).captures;
+    auto& captures = ActiveQuery().captures;
+    for (const BoundQueryCapture& dependency : child_captures) {
+      if (const auto* source = std::get_if<BoundSourceCapture>(&dependency); source != nullptr) {
+        if (!OwnsActiveSource(source->identity.source) &&
+            FindSourceCapture(std::span{captures}, source->identity) == nullptr) {
+          captures.emplace_back(BoundSourceCapture{.identity = source->identity});
+        }
+      } else if (const auto* context = std::get_if<BoundQueryContextCapture>(&dependency);
+                 context != nullptr) {
+        const bool recorded = std::ranges::any_of(captures, [context](const auto& capture) {
+          const auto* existing = std::get_if<BoundQueryContextCapture>(&capture);
+          return existing != nullptr && existing->query == context->query;
+        });
+        if (context->query != active_query_ && !recorded) {
+          captures.emplace_back(*context);
+        }
+      } else {
+        const auto aggregate = std::get<BoundAggregateContextCapture>(dependency);
+        if (aggregate.query != active_query_) {
+          if (const auto merged = MergeAggregateContextCapture(captures, aggregate);
+              !merged.has_value()) {
+            return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+                                               "derived table aggregate capture is invalid"));
+          }
+        }
+      }
+    }
+    return query_id;
+  }
+
   [[nodiscard]] BindExpected<void> BindSource(const SelectCore& select,
                                               const PreparedSelectCore& prepared) {
     assert(select.from.size() == prepared.sources.size());
+    std::vector<std::optional<BoundQueryId>> bound_subqueries(select.from.size());
+    for (std::size_t index = 0; index < select.from.size(); ++index) {
+      if (select.from[index].subquery.has_value()) {
+        auto query_id =
+            BindDerivedTableQuery(*select.from[index].subquery, select.from[index].span);
+        if (!query_id.has_value()) {
+          return std::unexpected(std::move(query_id.error()));
+        }
+        bound_subqueries[index] = *query_id;
+      }
+    }
+    source_scope_.column_begin = impl_->source_columns.size();
     source_scope_.table_sources.reserve(select.from.size());
     source_scope_.states.reserve(select.from.size());
     for (std::size_t index = 0; index < select.from.size(); ++index) {
-      auto bound = BindTableSource(select.from[index], prepared.sources[index].definition);
+      auto bound = BindTableSource(select.from[index], prepared.sources[index].definition,
+                                   bound_subqueries[index]);
       if (!bound.has_value()) {
         return bound;
       }
@@ -7524,13 +7654,22 @@ class StatementBinder final {
       const auto column = catalog_->FindColumn(*source.table, name);
       return column.has_value() ? std::optional{column->value} : std::nullopt;
     }
+    if (source.kind == BoundSourceKind::kSubquery) {
+      for (std::size_t index = 0; index < source.subquery_columns.size(); ++index) {
+        if (NamesEqual(source.subquery_columns[index], name)) {
+          return index;
+        }
+      }
+      return std::nullopt;
+    }
     assert(source.kind == BoundSourceKind::kSchemaTable);
     return FindNamedSourceColumn(name, std::span<const SchemaColumnDefinition>{kSchemaColumns});
   }
 
   [[nodiscard]] const CatalogTable* SourceCatalogTable(
       const TableSourceDefinition& definition) const noexcept {
-    if (definition.kind == BoundSourceKind::kSchemaTable) {
+    if (definition.kind == BoundSourceKind::kSchemaTable ||
+        definition.kind == BoundSourceKind::kSubquery) {
       assert(!definition.table.has_value());
       return nullptr;
     }
@@ -7541,6 +7680,9 @@ class StatementBinder final {
 
   [[nodiscard]] std::string_view PreparedColumnName(const PreparedTableSource& source,
                                                     std::size_t column) const noexcept {
+    if (source.definition.kind == BoundSourceKind::kSubquery) {
+      return source.definition.subquery_columns[column];
+    }
     const CatalogTable* table = SourceCatalogTable(source.definition);
     return table != nullptr ? table->columns[column].name : kSchemaColumns[column].name;
   }
@@ -7965,12 +8107,18 @@ class StatementBinder final {
     }
     prepared.sources.reserve(core.from.size());
     for (const TableSource& source : core.from) {
+      if (source.subquery.has_value() && pending_error.has_value()) {
+        return std::unexpected(std::move(*pending_error));
+      }
       auto definition = ResolveTableSourceDefinition(source);
       if (!definition.has_value()) {
         return std::unexpected(std::move(definition.error()));
       }
       const CatalogTable* table = SourceCatalogTable(*definition);
-      const std::size_t count = table != nullptr ? table->columns.size() : kSchemaColumns.size();
+      const std::size_t count =
+          definition->kind == BoundSourceKind::kSubquery
+              ? definition->subquery_columns.size()
+              : (table != nullptr ? table->columns.size() : kSchemaColumns.size());
       prepared.sources.push_back(
           PreparedTableSource{.definition = std::move(*definition), .source_column_count = count});
     }
@@ -8074,16 +8222,256 @@ class StatementBinder final {
     return {};
   }
 
+  static void DeduplicateDerivedColumnNames(std::vector<std::string>& names) {
+    for (std::size_t index = 0; index < names.size(); ++index) {
+      const auto collides = [&](std::string_view candidate) {
+        for (std::size_t prev = 0; prev < index; ++prev) {
+          if (NamesEqual(names[prev], candidate)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (!collides(names[index])) {
+        continue;
+      }
+      // Match SQLite's sqlite3ColumnsFromExprList: strip any trailing ":<digits>" (or ":") first.
+      std::string_view base_view{names[index]};
+      std::size_t base_len = base_view.size();
+      while (base_len > 0U && base_view[base_len - 1U] >= '0' && base_view[base_len - 1U] <= '9') {
+        --base_len;
+      }
+      if (base_len > 0U && base_view[base_len - 1U] == ':') {
+        base_view = base_view.substr(0U, base_len - 1U);
+      }
+      const std::string base{base_view};
+      for (std::size_t suffix = 1;; ++suffix) {
+        std::string candidate = base + ":" + std::to_string(suffix);
+        if (!collides(candidate)) {
+          names[index] = std::move(candidate);
+          break;
+        }
+      }
+    }
+  }
+
+  [[nodiscard]] BindExpected<std::vector<std::string>> PrepareDerivedTableColumns(
+      SelectQueryId subquery_id) const {
+    const SelectStatement& query = tree_.select_query(subquery_id);
+    const PreparedQuerySources& sub_prepared = query_source_preparations_[subquery_id.value];
+    std::vector<std::string> names;
+    if (const auto* values = std::get_if<ValuesCore>(&query.first); values != nullptr) {
+      const std::size_t count = values->rows.front().size();
+      names.reserve(count);
+      for (std::size_t index = 0; index < count; ++index) {
+        names.push_back("column" + std::to_string(index + 1U));
+      }
+      return names;
+    }
+    const auto& select = std::get<SelectCore>(query.first);
+    const std::span<const PreparedTableSource> sub_sources{sub_prepared.first.sources};
+    names.reserve(sub_prepared.first.column_count);
+    std::size_t wildcard_index = 0;
+    for (const ResultColumn& result : select.result_columns) {
+      const Expression& expression = tree_.expression(result.expression);
+      if (std::holds_alternative<WildcardExpression>(expression.payload)) {
+        assert(wildcard_index < sub_prepared.first.wildcards.size());
+        const PreparedWildcard& expansion = sub_prepared.first.wildcards[wildcard_index++];
+        auto visited = VisitWildcardColumns(
+            expansion.qualifier, sub_sources,
+            [sub_sources](std::size_t owner, std::size_t column) {
+              return PreparedColumnIsMerged(sub_sources[owner], column);
+            },
+            [&](std::size_t owner, std::size_t column) -> BindExpected<void> {
+              names.emplace_back(PreparedColumnName(sub_sources[owner], column));
+              return {};
+            });
+        if (!visited.has_value()) {
+          return std::unexpected(std::move(visited.error()));
+        }
+        continue;
+      }
+      if (result.alias.has_value()) {
+        auto alias = Dequote(*result.alias);
+        if (!alias.has_value()) {
+          return std::unexpected(std::move(alias.error()));
+        }
+        names.push_back(std::move(*alias));
+        continue;
+      }
+      ExpressionId unwrapped = result.expression;
+      while (true) {
+        const Expression& current = tree_.expression(unwrapped);
+        if (const auto* parens = std::get_if<ParenthesizedExpression>(&current.payload);
+            parens != nullptr) {
+          unwrapped = parens->inner;
+          continue;
+        }
+        if (const auto* collate = std::get_if<CollateExpression>(&current.payload);
+            collate != nullptr) {
+          unwrapped = collate->operand;
+          continue;
+        }
+        break;
+      }
+      if (const auto* ident =
+              std::get_if<IdentifierExpression>(&tree_.expression(unwrapped).payload);
+          ident != nullptr) {
+        auto parts = NameParts(ident->name);
+        if (!parts.has_value()) {
+          return std::unexpected(std::move(parts.error()));
+        }
+        if (!parts->empty()) {
+          names.emplace_back(parts->back());
+          continue;
+        }
+      }
+      names.emplace_back(SpanText(expression.span));
+    }
+    DeduplicateDerivedColumnNames(names);
+    return names;
+  }
+
+  [[nodiscard]] TypeAffinity DerivedColumnAffinity(const BoundQuery& subquery,
+                                                   std::size_t column) const noexcept {
+    enum class SoftKind : std::uint8_t { kNeutral, kNumeric, kText };
+    const auto is_numeric = [](TypeAffinity a) noexcept {
+      return a == TypeAffinity::kInteger || a == TypeAffinity::kReal || a == TypeAffinity::kNumeric;
+    };
+    const auto unwrap = [&](BoundExpressionId id) noexcept -> BoundExpressionId {
+      while (true) {
+        const auto& payload = impl_->expressions[id.value()].payload;
+        if (const auto* alias = std::get_if<BoundAliasReferenceExpression>(&payload);
+            alias != nullptr) {
+          id = alias->target;
+          continue;
+        }
+        if (const auto* collate = std::get_if<BoundCollateExpression>(&payload);
+            collate != nullptr) {
+          id = collate->operand;
+          continue;
+        }
+        return id;
+      }
+    };
+    const auto classify_soft = [&](BoundExpressionId id) noexcept -> SoftKind {
+      id = unwrap(id);
+      while (const auto* unary =
+                 std::get_if<BoundUnaryExpression>(&impl_->expressions[id.value()].payload)) {
+        if (unary->operation == BoundUnaryOperation::kPositive ||
+            unary->operation == BoundUnaryOperation::kNegative ||
+            unary->operation == BoundUnaryOperation::kBitwiseNot) {
+          if (unary->operation == BoundUnaryOperation::kBitwiseNot) {
+            return SoftKind::kNumeric;
+          }
+          id = unwrap(unary->operand);
+          continue;
+        }
+        break;
+      }
+      const auto& payload = impl_->expressions[id.value()].payload;
+      if (const auto* token = std::get_if<BoundLiteralTokenExpression>(&payload);
+          token != nullptr) {
+        return (token->kind == LiteralKind::kInteger || token->kind == LiteralKind::kReal)
+                   ? SoftKind::kNumeric
+                   : SoftKind::kNeutral;
+      }
+      if (const auto* literal = std::get_if<BoundLiteralExpression>(&payload); literal != nullptr) {
+        switch (literal->value.type()) {
+          case SqlValueType::kInteger:
+          case SqlValueType::kReal:
+            return SoftKind::kNumeric;
+          case SqlValueType::kText:
+            return SoftKind::kText;
+          case SqlValueType::kNull:
+          case SqlValueType::kBlob:
+            return SoftKind::kNeutral;
+        }
+      }
+      if (const auto* binary = std::get_if<BoundBinaryExpression>(&payload); binary != nullptr) {
+        switch (binary->operation) {
+          case BoundBinaryOperation::kAdd:
+          case BoundBinaryOperation::kSubtract:
+          case BoundBinaryOperation::kMultiply:
+          case BoundBinaryOperation::kDivide:
+          case BoundBinaryOperation::kRemainder:
+          case BoundBinaryOperation::kShiftLeft:
+          case BoundBinaryOperation::kShiftRight:
+          case BoundBinaryOperation::kBitwiseAnd:
+          case BoundBinaryOperation::kBitwiseOr:
+            return SoftKind::kNumeric;
+          case BoundBinaryOperation::kConcatenate:
+            return SoftKind::kText;
+          case BoundBinaryOperation::kLogicalAnd:
+          case BoundBinaryOperation::kLogicalOr:
+            return SoftKind::kNeutral;
+        }
+      }
+      return SoftKind::kNeutral;
+    };
+
+    const std::span<const BoundQueryCore> cores =
+        std::span<const BoundQueryCore>{impl_->query_cores}.subspan(subquery.core_begin,
+                                                                    subquery.core_count);
+    std::optional<TypeAffinity> established;
+    bool from_table_column = false;
+    bool seen_soft_numeric = false;
+    bool seen_soft_text = false;
+    for (const BoundQueryCore& core : cores) {
+      const auto results = BoundCoreResultColumns(core);
+      if (column >= results.size()) {
+        return TypeAffinity::kNone;
+      }
+      const BoundExpressionId expr = results[column].expression;
+      const TypeAffinity declared = Properties(expr).affinity;
+      if (declared != TypeAffinity::kNone) {
+        const BoundExpressionId inner = unwrap(expr);
+        const bool is_column =
+            std::holds_alternative<BoundColumnExpression>(
+                impl_->expressions[inner.value()].payload) ||
+            std::holds_alternative<BoundRowIdExpression>(impl_->expressions[inner.value()].payload);
+        if (!established.has_value()) {
+          established = declared;
+          from_table_column = is_column;
+        } else if (*established != declared) {
+          if (is_numeric(*established) && is_numeric(declared)) {
+            if (!from_table_column) {
+              established = TypeAffinity::kNumeric;
+            }
+          } else {
+            return TypeAffinity::kNone;
+          }
+        }
+      } else {
+        switch (classify_soft(expr)) {
+          case SoftKind::kNeutral:
+            break;
+          case SoftKind::kNumeric:
+            seen_soft_numeric = true;
+            break;
+          case SoftKind::kText:
+            seen_soft_text = true;
+            break;
+        }
+      }
+    }
+    if (!established.has_value()) {
+      return TypeAffinity::kNone;
+    }
+    if (seen_soft_numeric && !is_numeric(*established)) {
+      return TypeAffinity::kNone;
+    }
+    if (seen_soft_text && *established != TypeAffinity::kText) {
+      return TypeAffinity::kNone;
+    }
+    if (seen_soft_numeric && *established == TypeAffinity::kReal && !from_table_column) {
+      return TypeAffinity::kNumeric;
+    }
+    return *established;
+  }
+
   [[nodiscard]] BindExpected<TableSourceDefinition> ResolveTableSourceDefinition(
       const TableSource& source) {
-    BindExpected<DecodedNameParts> parts = NameParts(source.name);
-    if (!parts.has_value()) {
-      return std::unexpected(std::move(parts.error()));
-    }
-    if (parts->empty() || parts->size() > 2U ||
-        (parts->size() == 2U && !NamesEqual((*parts)[0], catalog_->schema_name()))) {
-      return NoSuchTable(source.name.span);
-    }
     std::optional<std::string> alias;
     if (source.alias.has_value()) {
       BindExpected<std::string> bound_alias = Dequote(*source.alias);
@@ -8091,6 +8479,30 @@ class StatementBinder final {
         return std::unexpected(std::move(bound_alias.error()));
       }
       alias = std::move(*bound_alias);
+    }
+
+    if (source.subquery.has_value()) {
+      auto columns = PrepareDerivedTableColumns(*source.subquery);
+      if (!columns.has_value()) {
+        return std::unexpected(std::move(columns.error()));
+      }
+      return TableSourceDefinition{
+          .kind = BoundSourceKind::kSubquery,
+          .table = std::nullopt,
+          .subquery = *source.subquery,
+          .name = {},
+          .alias = std::move(alias),
+          .subquery_columns = std::move(*columns),
+      };
+    }
+
+    BindExpected<DecodedNameParts> parts = NameParts(source.name);
+    if (!parts.has_value()) {
+      return std::unexpected(std::move(parts.error()));
+    }
+    if (parts->empty() || parts->size() > 2U ||
+        (parts->size() == 2U && !NamesEqual((*parts)[0], catalog_->schema_name()))) {
+      return NoSuchTable(source.name.span);
     }
 
     const std::string_view requested_name = parts->back();
@@ -8115,16 +8527,19 @@ class StatementBinder final {
     };
   }
 
-  [[nodiscard]] BindExpected<void> BindTableSource(const TableSource& source,
-                                                   const TableSourceDefinition& definition) {
+  [[nodiscard]] BindExpected<void> BindTableSource(
+      const TableSource& source, const TableSourceDefinition& definition,
+      std::optional<BoundQueryId> bound_subquery = std::nullopt) {
     const bool schema_table = definition.kind == BoundSourceKind::kSchemaTable;
+    const bool subquery_source = definition.kind == BoundSourceKind::kSubquery;
     const CatalogTable* table = SourceCatalogTable(definition);
     auto source_id = AllocateSourceId(source.span);
     if (!source_id.has_value()) {
       return std::unexpected(std::move(source_id.error()));
     }
     const std::size_t column_count =
-        table != nullptr ? table->columns.size() : kSchemaColumns.size();
+        subquery_source ? definition.subquery_columns.size()
+                        : (table != nullptr ? table->columns.size() : kSchemaColumns.size());
     const std::size_t column_begin = impl_->source_columns.size();
     source_scope_.states.push_back(SourceState{
         .id = *source_id,
@@ -8132,6 +8547,7 @@ class StatementBinder final {
         .alias = definition.alias,
         .table = definition.table,
         .schema_table = schema_table,
+        .subquery = subquery_source,
         .source_column_begin = column_begin,
         .source_column_count = column_count,
     });
@@ -8139,13 +8555,50 @@ class StatementBinder final {
         .id = *source_id,
         .kind = definition.kind,
         .table = definition.table,
+        .subquery = bound_subquery,
         .span = source.span,
         .join = source.join,
         .source_column_begin = column_begin,
         .source_column_count = column_count,
     });
     impl_->source_columns.reserve(column_begin + column_count);
-    if (table == nullptr) {
+    if (subquery_source) {
+      if (!bound_subquery.has_value()) {
+        return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, source.span,
+                                           "derived table source has no bound query"));
+      }
+      const BoundQuery& subquery = Query(*bound_subquery);
+      if (subquery.output_columns.size() != column_count) {
+        return std::unexpected(
+            BinderError(BindErrorCode::kInternalInvariant, source.span,
+                        "derived table column count disagrees with prepared metadata"));
+      }
+      const std::span<const BoundResultColumn> leftmost =
+          BoundCoreResultColumns(impl_->query_cores[subquery.core_begin]);
+      for (std::size_t index = 0; index < column_count; ++index) {
+        const std::string_view column_name = InternSourceString(definition.subquery_columns[index]);
+        std::optional<std::string_view> declared_type;
+        if (subquery.output_columns[index].declared_type.has_value()) {
+          declared_type = InternSourceString(*subquery.output_columns[index].declared_type);
+        }
+        std::string_view collation_name = "BINARY";
+        if (index < leftmost.size()) {
+          if (const auto collation = Properties(leftmost[index].expression).collation;
+              collation.has_value()) {
+            collation_name = InternSourceString(impl_->collations[collation->value()].name);
+          }
+        }
+        impl_->source_columns.push_back(BoundSourceColumn{
+            .source = *source_id,
+            .rowid_alias = false,
+            .name = column_name,
+            .declared_type = declared_type,
+            .affinity = DerivedColumnAffinity(subquery, index),
+            .collation_name = collation_name,
+            .catalog_column = std::nullopt,
+        });
+      }
+    } else if (table == nullptr) {
       for (const SchemaColumnDefinition& column : kSchemaColumns) {
         impl_->source_columns.push_back(BoundSourceColumn{
             .source = *source_id,
@@ -8594,8 +9047,12 @@ class StatementBinder final {
       source_name = *alias;
     }
     BindExpected<std::optional<BoundExpressionId>> resolved = std::optional<BoundExpressionId>{};
-    if (synthetic_value) {
-      auto value = BindJoinedValue(column_id, span, ExpressionFlagSource::ExplicitProperties);
+    if (synthetic_value ||
+        (value_owner->subquery && !alias.has_value() &&
+         !(qualified && WildcardUsesJoinedScope(from, owner_index, column.name)))) {
+      auto value = !qualified
+                       ? BindJoinedValue(column_id, span, ExpressionFlagSource::ExplicitProperties)
+                       : BindColumn(column_id, span, ExpressionFlagSource::ExplicitProperties);
       if (!value.has_value()) {
         return std::unexpected(std::move(value.error()));
       }
@@ -8604,8 +9061,11 @@ class StatementBinder final {
       const std::optional<SourceQualification> qualification =
           qualified && WildcardUsesJoinedScope(from, owner_index, column.name)
               ? std::nullopt
-              : std::optional{
-                    SourceQualification{.schema = catalog_->schema_name(), .name = source_name}};
+              : (value_owner->subquery
+                     ? std::optional{SourceQualification{.name = source_name,
+                                                         .subquery_only = true}}
+                     : std::optional{SourceQualification{.schema = catalog_->schema_name(),
+                                                         .name = source_name}});
       resolved = ResolveSourceName(value_column->name, span, qualification, source_scope_.states,
                                    source_scope_.table_sources);
     }
@@ -8656,10 +9116,13 @@ class StatementBinder final {
 
   [[nodiscard]] bool WildcardQualifierMatches(std::string_view name,
                                               const std::optional<std::string>& alias,
-                                              bool schema_table,
+                                              bool schema_table, bool subquery,
                                               const DecodedNameParts& parts) const noexcept {
     if (parts.empty() || parts.size() > 2U) {
       return false;
+    }
+    if (subquery) {
+      return parts.size() == 1U && alias.has_value() && NamesEqual(parts.back(), *alias);
     }
     if (parts.size() == 2U && !NamesEqual(parts.front(), catalog_->schema_name())) {
       return false;
@@ -8676,14 +9139,16 @@ class StatementBinder final {
 
   [[nodiscard]] bool WildcardQualifierMatches(const SourceState& source,
                                               const DecodedNameParts& parts) const noexcept {
-    return WildcardQualifierMatches(source.name, source.alias, source.schema_table, parts);
+    return WildcardQualifierMatches(source.name, source.alias, source.schema_table, source.subquery,
+                                    parts);
   }
 
   [[nodiscard]] bool WildcardQualifierMatches(const PreparedTableSource& source,
                                               const DecodedNameParts& parts) const noexcept {
     const auto& definition = source.definition;
     return WildcardQualifierMatches(definition.name, definition.alias,
-                                    definition.kind == BoundSourceKind::kSchemaTable, parts);
+                                    definition.kind == BoundSourceKind::kSchemaTable,
+                                    definition.kind == BoundSourceKind::kSubquery, parts);
   }
 
   [[nodiscard]] bool ResolutionHeightAllowed(std::size_t height) const noexcept {
@@ -10408,6 +10873,14 @@ class StatementBinder final {
 
   [[nodiscard]] bool QualifiedSourceMatches(
       const SourceState& source, const SourceQualification& qualification) const noexcept {
+    if (qualification.subquery_only) {
+      return source.subquery && source.alias.has_value() &&
+             NamesEqual(qualification.name, *source.alias);
+    }
+    if (source.subquery) {
+      return !qualification.schema.has_value() && source.alias.has_value() &&
+             NamesEqual(qualification.name, *source.alias);
+    }
     const std::string_view schema =
         source.table.has_value() || source.schema_table ? catalog_->schema_name() : "*";
     if (qualification.schema.has_value() && !NamesEqual(*qualification.schema, schema)) {

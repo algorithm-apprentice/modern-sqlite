@@ -16,6 +16,8 @@ class GlobalAggregateAccessServices {
  public:
   virtual ~GlobalAggregateAccessServices() = default;
 
+  [[nodiscard]] virtual LoweringResult<void> EmitOpenReadCursor(CursorId cursor) = 0;
+  [[nodiscard]] virtual LoweringResult<void> EmitCloseReadCursor(CursorId cursor) = 0;
   [[nodiscard]] virtual LoweringResult<RegisterId> Home(BoundExpressionId id) = 0;
   [[nodiscard]] virtual LoweringResult<void> EmitExpression(BoundExpressionId id,
                                                             RegisterId destination) = 0;
