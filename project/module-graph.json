@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "edgeDirection": "node-to-prerequisite",
-  "currentNode": "implement-advanced-sql",
+  "currentNode": "implement-core-expressions",
   "canonicalOrder": [
     "document-architecture",
     "bootstrap-build",
@@ -45,10 +45,14 @@
     "establish-write-performance-baseline",
     "optimize-one-pass-mutations",
     "implement-index-planning",
-    "implement-advanced-sql",
+    "implement-sql-joins-aggregates-subqueries",
+    "implement-core-expressions",
+    "implement-subqueries-cte-views",
+    "implement-dml-ddl-pragma-constraints",
     "implement-concurrency-locking",
     "implement-wal",
     "implement-c-api-compatibility",
+    "implement-triggers-fk-windows",
     "implement-extensions",
     "harden-engine"
   ],
@@ -359,14 +363,40 @@
       "acceptance": ["Plan and result tests match SQLite for supported index cases and retain scan fallbacks."],
       "performanceSensitive": true
     },
-    "implement-advanced-sql": {
+    "implement-sql-joins-aggregates-subqueries": {
       "layer": "sql",
       "dependsOn": ["implement-index-planning", "implement-dml-ddl"],
-      "deliverable": "Joins, sorting, aggregates, subqueries, CTEs, views, constraints, triggers, and remaining core SQL in reviewed slices.",
+      "deliverable": "ORDER BY/top-N sorter, DISTINCT/VALUES/compounds, GROUP BY/HAVING/aggregates, full JOIN family, scalar/EXISTS/scalar-IN subqueries, and native Windows VFS.",
       "acceptance": [
-        "Each feature slice adds its own differential, malformed, and performance tests.",
-        "Qualify the native Windows platform prerequisite under ADR-0153 before the next SQL feature admission, retaining the shared engine and existing Linux/macOS gates.",
-        "Before feature expansion resumes, every implemented mechanism is classified under ADR-0111 with no unresolved or repair-required entry."
+        "Differential, malformed, and unit tests pass across Linux, macOS, and Windows."
+      ],
+      "performanceSensitive": true
+    },
+    "implement-core-expressions": {
+      "layer": "sql",
+      "dependsOn": ["implement-sql-joins-aggregates-subqueries"],
+      "deliverable": "Modularized binder/lowering plus CASE WHEN, CAST, BETWEEN, IS [NOT] NULL, COALESCE/IFNULL/NULLIF/IIF, and core scalar SQL functions.",
+      "acceptance": [
+        "Binder and lowering god files are split into focused translation units.",
+        "Focused unit and differential tests cover normal, NULL, affinity, and malformed inputs."
+      ],
+      "performanceSensitive": false
+    },
+    "implement-subqueries-cte-views": {
+      "layer": "sql",
+      "dependsOn": ["implement-core-expressions"],
+      "deliverable": "IN (SELECT ...) subqueries, FROM-clause derived tables, ordinary and recursive CTEs, and CREATE/DROP VIEW with lazy expansion.",
+      "acceptance": [
+        "End-to-end session tests match SQLite results, NULL semantics, and cycle detection."
+      ],
+      "performanceSensitive": true
+    },
+    "implement-dml-ddl-pragma-constraints": {
+      "layer": "sql",
+      "dependsOn": ["implement-subqueries-cte-views"],
+      "deliverable": "INSERT SELECT, multi-row VALUES, CTAS, DROP TABLE/INDEX, basic ALTER TABLE, core PRAGMAs, and NOT NULL/CHECK/UNIQUE/PRIMARY KEY/ON CONFLICT/AUTOINCREMENT.",
+      "acceptance": [
+        "Mutation, schema, and constraint tests pass SQLite integrity_check and differential checks."
       ],
       "performanceSensitive": true
     },
@@ -386,23 +416,32 @@
     },
     "implement-c-api-compatibility": {
       "layer": "api",
-      "dependsOn": ["implement-advanced-sql", "implement-concurrency-locking", "implement-wal", "implement-read-session-api"],
-      "deliverable": "Reviewed SQLite-compatible C API subset over the native C++ session layer.",
-      "acceptance": ["API ownership, callback, error-code, reentrancy, and ABI tests cover the declared compatibility matrix."],
+      "dependsOn": ["implement-dml-ddl-pragma-constraints", "implement-concurrency-locking", "implement-wal", "implement-read-session-api"],
+      "deliverable": "Reviewed SQLite-compatible C API subset over the native C++ session layer, :memory: support, and sqllogictest integration.",
+      "acceptance": ["API ownership, callback, error-code, reentrancy, and sqllogictest compatibility matrices pass."],
+      "performanceSensitive": true
+    },
+    "implement-triggers-fk-windows": {
+      "layer": "sql",
+      "dependsOn": ["implement-c-api-compatibility"],
+      "deliverable": "Foreign keys, triggers, window functions, UPSERT, RETURNING, generated columns, and STRICT tables.",
+      "acceptance": [
+        "Each feature slice passes focused unit and differential tests with statement-atomic transaction semantics."
+      ],
       "performanceSensitive": true
     },
     "implement-extensions": {
       "layer": "extensions",
-      "dependsOn": ["implement-c-api-compatibility", "implement-index-planning", "implement-advanced-sql"],
+      "dependsOn": ["implement-c-api-compatibility", "implement-index-planning"],
       "deliverable": "Virtual tables and selected extensions through explicit extension contracts.",
-      "acceptance": ["Each extension is separately scoped, tested, benchmarked, and documented."],
+      "acceptance": ["Each extension is separately scoped, tested, and documented."],
       "performanceSensitive": true
     },
     "harden-engine": {
       "layer": "verification",
-      "dependsOn": ["implement-extensions", "establish-write-performance-baseline", "build-read-performance-baseline", "implement-wal"],
-      "deliverable": "Integrated compatibility, crash, sanitizer, fuzz, compiler, concurrency, and performance gates.",
-      "acceptance": ["The complete declared compatibility matrix passes with reproducible artifacts and no unresolved review finding."],
+      "dependsOn": ["implement-triggers-fk-windows", "implement-extensions", "establish-write-performance-baseline", "build-read-performance-baseline", "implement-wal"],
+      "deliverable": "Profile-driven performance sprint plus integrated compatibility, crash, sanitizer, fuzz, concurrency, and sqllogictest release gates.",
+      "acceptance": ["The V1.0 compatibility and quality matrix passes with reproducible artifacts."],
       "performanceSensitive": true
     }
   }

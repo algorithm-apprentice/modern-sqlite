@@ -1,0 +1,30 @@
+# Known Non-Blocking Divergences
+
+This file tracks P1 (deferred polish/performance) and P2 (explicitly out-of-scope
+internal quirk) differences relative to pinned SQLite 3.54.0. Entries here do
+**not** block feature delivery. P0 correctness, durability, format, or memory
+safety defects must be fixed directly rather than parked here.
+
+## P2 — Explicit Non-Goals (Do Not Patch)
+
+- **Multi-error invalid SQL error precedence and schema-check counts**
+  - Examples: `SELECT 0x10000000000000000, missing_result;`,
+    `SELECT missing_left UNION ALL SELECT absent_right();`,
+    `SELECT missing_left UNION ALL SELECT 2,3 EXCEPT SELECT 4;`.
+  - Both Modern SQLite and SQLite reject these invalid queries with typed errors.
+    Matching SQLite's exact right-to-left / two-pass error precedence across
+    simultaneous errors requires double-pass binding and invasive state machines
+    for zero user value. Historical WIP is preserved on branch
+    `archive/pr340-adr0268-wip`.
+- **Internal failure-path construction and register allocation order**
+  - Order of internal expression construction, temporary storage allocation, or
+    schema-validation callbacks prior to returning a typed syntax/bind error.
+
+## P1 — Deferred Improvements (Post-Feature / Hardening Pass)
+
+- **Performance gaps recorded in earlier baselines** (scheduled for `harden-engine`):
+  - High-cardinality `DISTINCT` / `UNION` ephemeral relation overhead (~8–17x vs SQLite).
+  - Explicit batched `INSERT` (~5x vs SQLite) and unselective covering index scans (~5–6x vs SQLite).
+- **Deferred SQLite quirks & long-tail features**:
+  - `WITHOUT ROWID` write support and `reverse_unordered_selects`.
+  - Connection-local UTF-16 collation/function adapters and value subtypes.

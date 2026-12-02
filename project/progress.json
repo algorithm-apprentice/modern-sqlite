@@ -42,8 +42,9 @@
     "build-writable-mvp-harness",
     "establish-write-performance-baseline",
     "optimize-one-pass-mutations",
-    "implement-index-planning"
+    "implement-index-planning",
+    "implement-sql-joins-aggregates-subqueries"
   ],
-  "activeNode": "implement-advanced-sql",
+  "activeNode": "implement-core-expressions",
   "activeNodeState": "in_progress"
 }
