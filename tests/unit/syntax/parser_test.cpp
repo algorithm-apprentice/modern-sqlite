@@ -1724,7 +1724,6 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
           .first_unsupported = TokenKind::kBetween,
       },
       Case{.sql = "SELECT 1 IN (SELECT 1)", .first_unsupported = TokenKind::kSelect},
-      Case{.sql = "SELECT CAST(1 AS TEXT)", .first_unsupported = TokenKind::kCast},
       Case{
           .sql = "CREATE TABLE t(a DEFERRABLE)",
           .first_unsupported = TokenKind::kDeferrable,

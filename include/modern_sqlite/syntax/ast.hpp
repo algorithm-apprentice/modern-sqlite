@@ -152,6 +152,12 @@ struct CollateExpression {
   SourceSpan collation;
 };
 
+struct CastExpression {
+  ExpressionId operand;
+  SourceSpan as_keyword;
+  SourceSpan type_name;
+};
+
 struct ParenthesizedExpression {
   ExpressionId inner;
 };
@@ -178,7 +184,7 @@ struct InExpression {
 using ExpressionPayload =
     std::variant<LiteralExpression, VariableExpression, IdentifierExpression, WildcardExpression,
                  UnaryExpression, BinaryExpression, FunctionCallExpression, CollateExpression,
-                 ParenthesizedExpression, SubqueryExpression, InExpression>;
+                 CastExpression, ParenthesizedExpression, SubqueryExpression, InExpression>;
 
 struct Expression {
   SourceSpan span;
@@ -198,7 +204,8 @@ template <typename ChildPresence>
           return payload.kind == LiteralKind::kCurrentDate ||
                  payload.kind == LiteralKind::kCurrentTime ||
                  payload.kind == LiteralKind::kCurrentTimestamp;
-        } else if constexpr (std::is_same_v<Payload, UnaryExpression>) {
+        } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
+                             std::is_same_v<Payload, CastExpression>) {
           return child_presence(payload.operand);
         } else if constexpr (std::is_same_v<Payload, CollateExpression>) {
           // Native COLLATE initializes flags instead of propagating its operand's flags.

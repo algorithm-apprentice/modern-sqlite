@@ -40,6 +40,7 @@ add_executable(
   unit/runtime/collation_test.cpp
   unit/runtime/function_registry_test.cpp
   unit/runtime/sql_value_test.cpp
+  unit/session/core_expressions_test.cpp
   unit/session/read_session_test.cpp
   unit/session/write_session_test.cpp
   unit/storage/btree/cursor_test.cpp

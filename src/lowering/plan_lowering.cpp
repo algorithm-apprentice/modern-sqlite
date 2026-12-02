@@ -6947,6 +6947,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     ReachedOnceValue,
     UnaryOperand,
     GeneralUnaryOperand,
+    CastOperand,
     BinaryLeft,
     BinaryRight,
     LogicalCoercion,
@@ -7283,6 +7284,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       if (const auto* collate = std::get_if<BoundCollateExpression>(&payload); collate != nullptr) {
         frame.request.expression = collate->operand;
         continue;
+      }
+      if (const auto* cast = std::get_if<BoundCastExpression>(&payload); cast != nullptr) {
+        frame.phase = EmissionPhase::CastOperand;
+        return DescendPreferred(cast->operand);
       }
       if (const auto* unary = std::get_if<BoundUnaryExpression>(&payload); unary != nullptr) {
         if (unary->operation == BoundUnaryOperation::kNegative) {
@@ -7793,6 +7798,15 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         return CompleteValueEmission(
             output, EmitBinaryResult(BinaryOperation::kSubtract,
                                      {frame.first_argument, AssumeValue(child_value)}, output));
+      }
+      case EmissionPhase::CastOperand: {
+        const auto& cast = std::get<BoundCastExpression>(payload);
+        return CompleteValueEmission(
+            output, Append(CastInstruction{
+                        .input = AssumeValue(child_value),
+                        .target = cast.target,
+                        .output = output,
+                    }));
       }
       case EmissionPhase::BinaryLeft: {
         const auto& binary = std::get<BoundBinaryExpression>(payload);

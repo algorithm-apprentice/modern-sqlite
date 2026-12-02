@@ -524,6 +524,29 @@ class Validator final {
               }
               return Status{};
             },
+            [this, &expression, index](const CastExpression& cast) {
+              const Status as_status = ValidateContainedSpan(cast.as_keyword, expression.span);
+              if (!as_status.has_value()) {
+                return as_status;
+              }
+              const Status type_status = ValidateContainedSpan(cast.type_name, expression.span);
+              if (!type_status.has_value()) {
+                return type_status;
+              }
+              const Status operand_status =
+                  ReferenceExpression(cast.operand, expression.span, index);
+              if (!operand_status.has_value()) {
+                return operand_status;
+              }
+              const SourceSpan operand_span = expressions_[cast.operand.value].span;
+              if (expression.span.begin() >= operand_span.begin() ||
+                  operand_span.end() > cast.as_keyword.begin() ||
+                  cast.as_keyword.end() > cast.type_name.begin() ||
+                  cast.type_name.end() >= expression.span.end()) {
+                return Misuse("CAST expression spans are not ordered");
+              }
+              return Status{};
+            },
             [this, &expression, index](const ParenthesizedExpression& parenthesized) {
               const Status child_status =
                   ReferenceExpression(parenthesized.inner, expression.span, index);

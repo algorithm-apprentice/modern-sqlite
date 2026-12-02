@@ -1075,6 +1075,9 @@ class CatalogLoader final {
       } else if (const auto* collate = std::get_if<CollateExpression>(&expression.payload);
                  collate != nullptr) {
         pending.push_back(collate->operand);
+      } else if (const auto* cast = std::get_if<CastExpression>(&expression.payload);
+                 cast != nullptr) {
+        pending.push_back(cast->operand);
       } else if (const auto* parenthesized =
                      std::get_if<ParenthesizedExpression>(&expression.payload);
                  parenthesized != nullptr) {

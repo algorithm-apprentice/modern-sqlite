@@ -677,6 +677,10 @@ class NativeNonNullRowProof final {
                    collate != nullptr) {
           id = collate->operand;
           continue;
+        } else if (const auto* cast = std::get_if<BoundCastExpression>(&payload);
+                   cast != nullptr) {
+          id = cast->operand;
+          continue;
         } else if (const auto* alias = std::get_if<BoundAliasReferenceExpression>(&payload);
                    alias != nullptr) {
           id = alias->target;
@@ -892,7 +896,8 @@ template <typename Bound>
         } else if constexpr (std::is_same_v<Payload, BoundUnaryExpression> ||
                              std::is_same_v<Payload, BoundTruthTestExpression> ||
                              std::is_same_v<Payload, BoundLikelihoodExpression> ||
-                             std::is_same_v<Payload, BoundCollateExpression>) {
+                             std::is_same_v<Payload, BoundCollateExpression> ||
+                             std::is_same_v<Payload, BoundCastExpression>) {
           return ExpressionIsDeterministic(bound_select, payload.operand);
         } else if constexpr (std::is_same_v<Payload, BoundBinaryExpression> ||
                              std::is_same_v<Payload, BoundComparisonExpression>) {
@@ -3873,6 +3878,11 @@ struct AggregateCorePlan {
     const auto& other = std::get<BoundUnaryExpression>(right.payload);
     return unary->operation == other.operation &&
            BoundExpressionsEquivalent(bound_select, unary->operand, other.operand);
+  }
+  if (const auto* cast = std::get_if<BoundCastExpression>(&left.payload); cast != nullptr) {
+    const auto& other = std::get<BoundCastExpression>(right.payload);
+    return cast->target == other.target &&
+           BoundExpressionsEquivalent(bound_select, cast->operand, other.operand);
   }
   if (const auto* binary = std::get_if<BoundBinaryExpression>(&left.payload); binary != nullptr) {
     const auto& other = std::get<BoundBinaryExpression>(right.payload);

@@ -1432,6 +1432,13 @@ class NativeExpressionComparison final {
       }
       return EquivalenceChild<BoundExpressionId>{.left = unary->operand, .right = other.operand};
     }
+    if (const auto* cast = std::get_if<BoundCastExpression>(&left.payload); cast != nullptr) {
+      const auto& other = std::get<BoundCastExpression>(right.payload);
+      if (cast->target != other.target) {
+        return false;
+      }
+      return EquivalenceChild<BoundExpressionId>{.left = cast->operand, .right = other.operand};
+    }
     if (const auto* binary = std::get_if<BoundBinaryExpression>(&left.payload); binary != nullptr) {
       const auto& other = std::get<BoundBinaryExpression>(right.payload);
       if (binary->operation != other.operation) {
@@ -6494,6 +6501,10 @@ class StatementBinder final {
       return IdIsValid(collate->operand) && SpanIsValid(collate->keyword) &&
              SpanIsValid(collate->collation);
     }
+    if (const auto* cast = std::get_if<CastExpression>(&expression.payload); cast != nullptr) {
+      return IdIsValid(cast->operand) && SpanIsValid(cast->as_keyword) &&
+             SpanIsValid(cast->type_name);
+    }
     if (const auto* parenthesized = std::get_if<ParenthesizedExpression>(&expression.payload);
         parenthesized != nullptr) {
       return IdIsValid(parenthesized->inner);
@@ -6746,6 +6757,7 @@ class StatementBinder final {
             return false;
           } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
                                std::is_same_v<Payload, CollateExpression> ||
+                               std::is_same_v<Payload, CastExpression> ||
                                std::is_same_v<Payload, ParenthesizedExpression>) {
             return std::nullopt;
           } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
@@ -6842,7 +6854,8 @@ class StatementBinder final {
           };
           if constexpr (std::is_same_v<Payload, SubqueryExpression>) {
             return true;
-          } else if constexpr (std::is_same_v<Payload, UnaryExpression>) {
+          } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
+                               std::is_same_v<Payload, CastExpression>) {
             return child_has_subquery(payload.operand);
           } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
             return child_has_subquery(payload.inner);
@@ -7495,6 +7508,8 @@ class StatementBinder final {
                   syntax_normalization_[payload.operand.value].unary_positive) {
                 return height;
               }
+            } else if constexpr (std::is_same_v<Payload, CastExpression>) {
+              height = expression_height(payload.operand);
             } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
               height = std::max(expression_height(payload.left), expression_height(payload.right));
             } else if constexpr (std::is_same_v<Payload, SubqueryExpression>) {
@@ -7564,7 +7579,8 @@ class StatementBinder final {
           if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
             return index == 0U ? std::optional{payload.inner} : std::nullopt;
           } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
-                               std::is_same_v<Payload, CollateExpression>) {
+                               std::is_same_v<Payload, CollateExpression> ||
+                               std::is_same_v<Payload, CastExpression>) {
             return index == 0U ? std::optional{payload.operand} : std::nullopt;
           } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
             if (index == 0U) {
@@ -8463,6 +8479,7 @@ class StatementBinder final {
     NameIsRight,
     NameIsLeft,
     CollationOperand,
+    CastOperand,
     MembershipOperand,
     MembershipValues,
     ScalarArguments,
@@ -9057,6 +9074,9 @@ class StatementBinder final {
           } else if constexpr (std::is_same_v<Payload, CollateExpression>) {
             frame.phase = BindingPhase::CollationOperand;
             return DescendBinding(payload.operand, frame.scope);
+          } else if constexpr (std::is_same_v<Payload, CastExpression>) {
+            frame.phase = BindingPhase::CastOperand;
+            return DescendBinding(payload.operand, frame.scope);
           } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
             frame.phase = BindingPhase::Parenthesized;
             return DescendBinding(payload.inner, frame.scope);
@@ -9305,6 +9325,13 @@ class StatementBinder final {
         assert(child != nullptr);
         return CompleteBinding(FinishCollationBinding(
             std::get<CollateExpression>(expression.payload), expression.span, *child));
+      case BindingPhase::CastOperand:
+        if (!CanProduceBindingValue(frame)) {
+          return CompleteNameBindingWithoutValue();
+        }
+        assert(child != nullptr);
+        return CompleteBinding(FinishCastBinding(
+            std::get<CastExpression>(expression.payload), expression.span, *child));
       case BindingPhase::MembershipOperand: {
         if (child != nullptr) {
           frame.left = *child;
@@ -11113,6 +11140,41 @@ class StatementBinder final {
     return InternCollation(*name, span);
   }
 
+  [[nodiscard]] BindExpected<BoundExpressionId> FinishCastBinding(
+      const CastExpression& cast, SourceSpan span, BoundExpressionId operand) {
+    const TypeAffinity affinity = DetermineTypeAffinity(SpanText(cast.type_name));
+    CastTarget target = CastTarget::kNumeric;
+    switch (affinity) {
+      case TypeAffinity::kInteger:
+        target = CastTarget::kInteger;
+        break;
+      case TypeAffinity::kReal:
+        target = CastTarget::kReal;
+        break;
+      case TypeAffinity::kText:
+        target = CastTarget::kText;
+        break;
+      case TypeAffinity::kBlob:
+      case TypeAffinity::kNone:
+        target = CastTarget::kBlob;
+        break;
+      case TypeAffinity::kNumeric:
+        target = CastTarget::kNumeric;
+        break;
+    }
+    const ExpressionProperties operand_properties = Properties(operand);
+    ExpressionProperties properties{};
+    properties.affinity = affinity;
+    properties.contains_aggregate = operand_properties.contains_aggregate;
+    properties.references_aggregate = operand_properties.references_aggregate;
+    return AppendExpression(span,
+                            BoundCastExpression{
+                                .operand = operand,
+                                .target = target,
+                            },
+                            properties, ExpressionFlagSource::Syntax);
+  }
+
   [[nodiscard]] BindExpected<BoundExpressionId> FinishCollationBinding(
       const CollateExpression& collate, SourceSpan span, BoundExpressionId operand) {
     BindExpected<BoundCollationId> id = InternSyntaxCollation(collate.collation);
@@ -11678,6 +11740,8 @@ std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept {
       return "likelihood";
     case BoundExpressionKind::kCollate:
       return "collate";
+    case BoundExpressionKind::Cast:
+      return "cast";
   }
   return "unknown";
 }
