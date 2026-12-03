@@ -55,15 +55,21 @@ template <typename T>
 inline constexpr bool kIsMutationOrSchemaOp =
     std::is_same_v<T, BuildTableRecordInstruction> ||
     std::is_same_v<T, CheckInsertRowIdInstruction> ||
+    std::is_same_v<T, CheckRowIdExistsInstruction> ||
     std::is_same_v<T, CheckUniqueIndexInstruction> ||
     std::is_same_v<T, CheckUpdateRowIdInstruction> || std::is_same_v<T, ClearStat1Instruction> ||
     std::is_same_v<T, CreateIndexRootInstruction> ||
     std::is_same_v<T, CreateTableRootInstruction> ||
+    std::is_same_v<T, DeleteConflictingRowInstruction> ||
     std::is_same_v<T, DeleteCurrentTableInstruction> || std::is_same_v<T, DeleteIndexInstruction> ||
     std::is_same_v<T, DeleteTableInstruction> ||
     std::is_same_v<T, EnsureDatabaseInitializedInstruction> ||
+    std::is_same_v<T, FindUniqueIndexConflictInstruction> ||
     std::is_same_v<T, InsertIndexInstruction> || std::is_same_v<T, InsertTableInstruction> ||
+    std::is_same_v<T, LoadAutoIncrementInstruction> ||
     std::is_same_v<T, ResolveInsertRowIdInstruction> ||
+    std::is_same_v<T, StoreAutoIncrementInstruction> ||
+    std::is_same_v<T, UpdateAutoIncrementMaxInstruction> ||
     std::is_same_v<T, UpdateCurrentTableInstruction> || std::is_same_v<T, UpdateTableInstruction>;
 
 template <typename T>
@@ -73,7 +79,8 @@ inline constexpr bool kIsValueOrControlOp =
     std::is_same_v<T, CancelCoroutineInstruction> || std::is_same_v<T, CastInstruction> ||
     std::is_same_v<T, CompareInstruction> || std::is_same_v<T, ComputeIndexStat1Instruction> ||
     std::is_same_v<T, ComputeTableStat1Instruction> || std::is_same_v<T, CopyInstruction> ||
-    std::is_same_v<T, EncodeRecordInstruction> || std::is_same_v<T, EndCoroutineInstruction> ||
+    std::is_same_v<T, CurrentTimeInstruction> || std::is_same_v<T, EncodeRecordInstruction> ||
+    std::is_same_v<T, EndCoroutineInstruction> || std::is_same_v<T, HaltConstraintInstruction> ||
     std::is_same_v<T, HaltInstruction> || std::is_same_v<T, IncrementSchemaCookieInstruction> ||
     std::is_same_v<T, InitCoroutineInstruction> || std::is_same_v<T, JumpIfInstruction> ||
     std::is_same_v<T, JumpInstruction> || std::is_same_v<T, LoadConstantInstruction> ||
@@ -1189,7 +1196,85 @@ ProgramResult<void> ProgramAnalyzer::TransferMutationOrSchemaOp(const Operation&
     if (auto result = RequireInitialized(operation.input); !result) {
       return result;
     }
+    if (operation.autoinc_max.has_value()) {
+      if (auto result = RequireInitialized(*operation.autoinc_max); !result) {
+        return result;
+      }
+      InitializeRegister(*operation.autoinc_max);
+    }
     InitializeRegister(operation.output);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, CheckRowIdExistsInstruction>) {
+    if (auto result = RequireWriteOpen(operation.cursor); !result) {
+      return result;
+    }
+    if (auto result = RequireInitialized(operation.rowid); !result) {
+      return result;
+    }
+    if (operation.ignored_rowid.has_value()) {
+      if (auto result = RequireInitialized(*operation.ignored_rowid); !result) {
+        return result;
+      }
+    }
+    if (auto result = Fallthrough(); !result) {
+      return result;
+    }
+    return MergeState(operation.not_found_target.value(), state);
+  } else if constexpr (std::is_same_v<Operation, FindUniqueIndexConflictInstruction>) {
+    if (auto result = RequireWriteOpen(operation.cursor); !result) {
+      return result;
+    }
+    if (auto result = RequireRange(operation.first_key, operation.key_count); !result) {
+      return result;
+    }
+    if (operation.ignored_rowid.has_value()) {
+      if (auto result = RequireInitialized(*operation.ignored_rowid); !result) {
+        return result;
+      }
+    }
+    if (auto result = MergeState(operation.no_conflict_target.value(), state); !result) {
+      return result;
+    }
+    InitializeRegister(operation.conflict_rowid_output);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, DeleteConflictingRowInstruction>) {
+    const ConflictDeleteDescriptor& desc = input.conflict_deletes[operation.descriptor.value()];
+    if (auto result = RequireWriteOpen(desc.table_cursor); !result) {
+      return result;
+    }
+    for (const ConflictDeleteIndexEntry& entry : desc.indexes) {
+      if (auto result = RequireWriteOpen(entry.index_cursor); !result) {
+        return result;
+      }
+    }
+    if (auto result = RequireInitialized(operation.rowid); !result) {
+      return result;
+    }
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, LoadAutoIncrementInstruction>) {
+    if (auto result = RequireWriteOpen(operation.sequence_cursor); !result) {
+      return result;
+    }
+    for (std::uint32_t offset = 0; offset < 3U; ++offset) {
+      InitializeRegister(RegisterId{operation.first_output.value() + offset});
+    }
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, UpdateAutoIncrementMaxInstruction>) {
+    if (auto result = RequireInitialized(operation.max_register); !result) {
+      return result;
+    }
+    if (auto result = RequireInitialized(operation.candidate_rowid); !result) {
+      return result;
+    }
+    InitializeRegister(operation.max_register);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, StoreAutoIncrementInstruction>) {
+    if (auto result = RequireWriteOpen(operation.sequence_cursor); !result) {
+      return result;
+    }
+    if (auto result = RequireRange(operation.first_state, 3U); !result) {
+      return result;
+    }
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CheckInsertRowIdInstruction>) {
     if (auto result = RequireWriteOpen(operation.cursor); !result) {
@@ -1299,7 +1384,8 @@ ProgramResult<void> ProgramAnalyzer::TransferMutationOrSchemaOp(const Operation&
 }
 template <typename Operation>
 ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& operation) {
-  if constexpr (std::is_same_v<Operation, HaltInstruction>) {
+  if constexpr (std::is_same_v<Operation, HaltInstruction> ||
+                std::is_same_v<Operation, HaltConstraintInstruction>) {
     for (std::size_t aggregate = 0; aggregate < input.aggregates.size(); ++aggregate) {
       if (AggregateState(AggregateId(static_cast<std::uint32_t>(aggregate))) ==
           AggregateCapabilityState::kAccumulating) {
@@ -1310,6 +1396,7 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
     return {};
   } else if constexpr (std::is_same_v<Operation, LoadConstantInstruction> ||
                        std::is_same_v<Operation, LoadParameterInstruction> ||
+                       std::is_same_v<Operation, CurrentTimeInstruction> ||
                        std::is_same_v<Operation, ComputeIndexStat1Instruction> ||
                        std::is_same_v<Operation, ComputeTableStat1Instruction> ||
                        std::is_same_v<Operation, IncrementSchemaCookieInstruction>) {

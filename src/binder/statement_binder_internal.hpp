@@ -778,7 +778,10 @@ struct BoundSelect::Impl final {
 struct BoundInsert::Impl final {
   std::optional<BoundSelect> query_owner;
   BoundMutationTarget target;
+  ConflictAction conflict = ConflictAction::kDefault;
   std::vector<BoundInsertValue> values;
+  std::optional<BoundQueryId> source_query;
+  std::vector<BoundInsertTargetField> target_fields;
   bool default_values = false;
   bool explicit_columns = false;
 };
@@ -786,6 +789,7 @@ struct BoundInsert::Impl final {
 struct BoundUpdate::Impl final {
   std::optional<BoundSelect> query_owner;
   BoundMutationTarget target;
+  ConflictAction conflict = ConflictAction::kDefault;
   std::vector<BoundUpdateAssignment> assignments;
   std::optional<BoundExpressionId> where;
   bool changes_rowid = false;
@@ -806,6 +810,9 @@ struct BoundCreateTable::Impl final {
   std::string canonical_sql;
   std::vector<BoundCreateColumn> columns;
   std::optional<ColumnId> rowid_alias;
+  std::vector<BoundCreateAutoIndex> auto_indexes;
+  bool autoincrement = false;
+  bool creates_sqlite_sequence = false;
 };
 
 struct BoundCreateIndex::Impl final {
@@ -892,7 +899,22 @@ class StatementBinder final {
 
   static void MarkInsertEffectiveness(std::span<BoundInsertValue> values) noexcept;
 
+  static void MarkInsertTargetEffectiveness(std::span<BoundInsertTargetField> fields) noexcept;
+
   static void MarkUpdateEffectiveness(std::span<BoundUpdateAssignment> assignments) noexcept;
+
+  [[nodiscard]] BindExpected<BoundExpressionId> BindSchemaExpression(
+      const SyntaxTree& schema_tree, ExpressionId root, SourceSpan owner_span,
+      const BoundMutationTarget* target, bool allow_columns,
+      std::vector<bool>* references_column = nullptr, bool* references_rowid = nullptr);
+
+  [[nodiscard]] BindExpected<void> BindTargetCheckConstraints(BoundMutationTarget& target,
+                                                              bool publish_source);
+
+  [[nodiscard]] BindExpected<void> BindUpdateNotNullDefaults(BoundUpdate::Impl& update);
+
+  [[nodiscard]] BindExpected<void> ValidateCreateCheckExpression(
+      ExpressionId root, std::span<const std::string> column_names) const;
 
   [[nodiscard]] static bool HasSqlitePrefix(std::string_view name) noexcept;
 

@@ -1,3 +1,6 @@
+#include <chrono>
+#include <cstdio>
+
 #include "vm_internal.hpp"
 
 namespace modern_sqlite {
@@ -383,6 +386,7 @@ Status Vm::Impl::Reset() {
   rowid_list_index_ = 0;
   rowid_list_positioned_ = false;
   state_ = VmState::kReady;
+  failure_action_ = VmFailureAction::kAbort;
   database_ = nullptr;
   pager_ = nullptr;
   catalog_generation_.reset();
@@ -558,6 +562,58 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const LoadParameterInstruction& 
   SqlValueAccess::BorrowStable(registers_[operation.output.value()],
                                parameters_[operation.parameter.value()]);
   return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CurrentTimeInstruction& operation) {
+  const auto now = std::chrono::system_clock::now();
+  const auto days = std::chrono::floor<std::chrono::days>(now);
+  const std::chrono::year_month_day ymd{days};
+  const std::chrono::hh_mm_ss<std::chrono::seconds> hms{
+      std::chrono::floor<std::chrono::seconds>(now - days)};
+  std::array<char, 32> buffer{};
+  int written = 0;
+  const int year = static_cast<int>(ymd.year());
+  const unsigned month = static_cast<unsigned>(ymd.month());
+  const unsigned day = static_cast<unsigned>(ymd.day());
+  const auto hours = static_cast<long long>(hms.hours().count());
+  const auto minutes = static_cast<long long>(hms.minutes().count());
+  const auto seconds = static_cast<long long>(hms.seconds().count());
+  switch (operation.kind) {
+    case CurrentTimeKind::kDate:
+      written = std::snprintf(buffer.data(), buffer.size(), "%04d-%02u-%02u", year, month, day);
+      break;
+    case CurrentTimeKind::kTime:
+      written = std::snprintf(buffer.data(), buffer.size(), "%02lld:%02lld:%02lld", hours, minutes,
+                              seconds);
+      break;
+    case CurrentTimeKind::kTimestamp:
+      written = std::snprintf(buffer.data(), buffer.size(), "%04d-%02u-%02u %02lld:%02lld:%02lld",
+                              year, month, day, hours, minutes, seconds);
+      break;
+  }
+  if (written <= 0 || static_cast<std::size_t>(written) >= buffer.size()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "failed to format current UTC timestamp"));
+  }
+  return SetRegister(operation.output,
+                     SqlValue::Text(std::string(buffer.data(), static_cast<std::size_t>(written))));
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const HaltConstraintInstruction& operation) {
+  switch (operation.action) {
+    case BytecodeConflictAction::kAbort:
+      failure_action_ = VmFailureAction::kAbort;
+      break;
+    case BytecodeConflictAction::kRollback:
+      failure_action_ = VmFailureAction::kRollback;
+      break;
+    case BytecodeConflictAction::kFail:
+      failure_action_ = VmFailureAction::kFail;
+      break;
+  }
+  const SqlValue& msg_val = program_->constant(operation.message);
+  std::string message{"constraint failed"};
+  if (const auto text = msg_val.text_value(); text.has_value()) {
+    message.assign(text->bytes());
+  }
+  return std::unexpected(VmError(ErrorCode::kConstraint, std::move(message)));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CopyInstruction& operation) {
   return CopyRegister(operation.output, Register(operation.input));
@@ -1321,6 +1377,10 @@ std::uint64_t Vm::change_count() const noexcept {
 
 std::optional<std::int64_t> Vm::last_insert_rowid_event() const noexcept {
   return impl_ == nullptr ? std::nullopt : impl_->last_insert_rowid_event_;
+}
+
+VmFailureAction Vm::failure_action() const noexcept {
+  return impl_ == nullptr ? VmFailureAction::kAbort : impl_->failure_action_;
 }
 
 }  // namespace modern_sqlite

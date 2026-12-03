@@ -4911,7 +4911,7 @@ TEST(BytecodeProgramTest, RejectsInstructionsOutsideTheirStatementFamily) {
                       .old_rowid = Reg(0),
                       .new_rowid = Reg(1),
                   });
-  expect_rejected(ProgramStatementKind::kCreateTable, {},
+  expect_rejected(ProgramStatementKind::kInsert, kInsertResults,
                   CreateIndexRootInstruction{
                       .cursor = WriteCursor(0),
                       .output = Reg(0),

@@ -119,7 +119,8 @@ class TransactionStatement final {
   [[nodiscard]] TransactionWriter* writer() noexcept;
 
   [[nodiscard]] Status Succeed();
-  [[nodiscard]] Status Rollback(std::optional<ErrorCode> cause = std::nullopt);
+  [[nodiscard]] Status Rollback(std::optional<ErrorCode> cause = std::nullopt,
+                                std::optional<StatementRollbackMode> mode_override = std::nullopt);
 
  private:
   friend class TransactionCoordinator;

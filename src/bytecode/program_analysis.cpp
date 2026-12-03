@@ -30,6 +30,7 @@ enum class SubroutineVisitState : std::uint8_t {
   switch (InstructionKindOf(instruction)) {
     case InstructionKind::kLoadConstant:
     case InstructionKind::kLoadParameter:
+    case InstructionKind::kCurrentTime:
     case InstructionKind::kCopy:
     case InstructionKind::EncodeRecord:
     case InstructionKind::Move:

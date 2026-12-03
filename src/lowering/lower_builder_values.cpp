@@ -965,6 +965,20 @@ LoweringResult<std::optional<PlanLowerer::DirectColumnSource>> PlanLowerer::Find
 
 LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& column,
                                                   RegisterId destination) {
+  if (check_register_binding_.has_value()) {
+    const CheckRegisterBinding& binding = *check_register_binding_;
+    if (column.column.value() >= binding.source_column_begin &&
+        column.column.value() < binding.source_column_begin + binding.column_count) {
+      const std::size_t col_index = column.column.value() - binding.source_column_begin;
+      if (binding.rowid_alias.has_value() && binding.rowid_alias->value == col_index) {
+        return Append(CopyInstruction{.input = binding.rowid_register, .output = destination});
+      }
+      return Append(CopyInstruction{
+          .input = RegisterId{binding.values_first.value() + static_cast<std::uint32_t>(col_index)},
+          .output = destination,
+      });
+    }
+  }
   if (bound_select_ != nullptr) {
     const BoundExpression expression{.payload = column};
     const auto identity = BoundSourceLeafIdentityOf(expression, bound_select_->source_columns());
@@ -1028,6 +1042,12 @@ LoweringResult<void> PlanLowerer::EmitCursorRowIdValue(BoundSourceId source,
 
 LoweringResult<void> PlanLowerer::EmitRowIdValue(const BoundRowIdExpression& rowid,
                                                  RegisterId destination) {
+  if (check_register_binding_.has_value()) {
+    return Append(CopyInstruction{
+        .input = check_register_binding_->rowid_register,
+        .output = destination,
+    });
+  }
   auto owner = SourceFrame(BoundSourceLeafIdentity{.source = rowid.source});
   if (!owner.has_value()) {
     return std::unexpected(std::move(owner.error()));

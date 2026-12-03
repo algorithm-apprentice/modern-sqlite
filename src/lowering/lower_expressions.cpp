@@ -1371,6 +1371,7 @@ PlanLowerer::ExpressionEmitter PlanLowerer::SelectExpressionEmitter(BoundExpress
         if constexpr (std::is_same_v<Payload, BoundLiteralExpression> ||
                       std::is_same_v<Payload, BoundLiteralTokenExpression> ||
                       std::is_same_v<Payload, BoundParameterExpression> ||
+                      std::is_same_v<Payload, BoundCurrentTimeExpression> ||
                       std::is_same_v<Payload, BoundColumnExpression> ||
                       std::is_same_v<Payload, BoundRowIdExpression> ||
                       std::is_same_v<Payload, BoundAggregateCallExpression> ||

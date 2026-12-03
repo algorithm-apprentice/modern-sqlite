@@ -137,6 +137,7 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
 
   auto output = std::make_unique<BoundInsert::Impl>();
   output->target = std::move(*target);
+  output->conflict = insert.conflict;
   output->explicit_columns = !insert.columns.empty();
   if (std::holds_alternative<InsertDefaultValuesSource>(insert.source)) {
     if (!insert.columns.empty()) {
@@ -147,6 +148,72 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
     output->default_values = true;
     if (auto defaults = MaterializeInsertDefaults(*output); !defaults.has_value()) {
       return std::unexpected(std::move(defaults.error()));
+    }
+    if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
+      return std::unexpected(std::move(checks.error()));
+    }
+    MoveCommon(*output);
+    return BoundInsert(std::move(output));
+  }
+
+  if (const auto* select_source = std::get_if<InsertSelectSource>(&insert.source);
+      select_source != nullptr) {
+    if (select_source->query.value >= tree_.select_queries().size()) {
+      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, select_source->span,
+                                         "INSERT SELECT query reference is out of range"));
+    }
+    if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
+      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, select_source->span,
+                                         "bound query identity overflow"));
+    }
+    const BoundQueryId source_id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
+    impl_->nested_queries.push_back(BoundQuery{
+        .id = source_id,
+        .parent = active_query_,
+        .destination = BoundQueryDestination::kMaterialized,
+    });
+    BindExpected<void> bound_select;
+    {
+      QueryBindingScope saved = SaveQueryScope(BindScope{});
+      active_query_ = source_id;
+      active_syntax_query_flag_ = false;
+      active_syntax_function_flag_ = false;
+      active_on_origin_.reset();
+      bound_select = BindQueryWithSourceTypeInfo(tree_.select_query(select_source->query), false,
+                                                 select_source->query);
+      RestoreQueryScope(std::move(saved));
+    }
+    if (!bound_select.has_value()) {
+      return std::unexpected(std::move(bound_select.error()));
+    }
+    const std::size_t source_column_count = Query(source_id).output_columns.size();
+    const std::size_t target_count =
+        insert.columns.empty() ? output->target.columns.size() : insert.columns.size();
+    if (source_column_count != target_count) {
+      return std::unexpected(BinderError(BindErrorCode::kColumnCountMismatch, insert.span,
+                                         std::to_string(source_column_count) + " values for " +
+                                             std::to_string(target_count) + " columns"));
+    }
+    output->source_query = source_id;
+    output->target_fields.reserve(target_count);
+    for (std::size_t index = 0; index < target_count; ++index) {
+      BindExpected<BoundMutationField> field =
+          insert.columns.empty() ? BindExpected<BoundMutationField>{BoundMutationField{
+                                       .column = ColumnId{index},
+                                       .rowid = output->target.rowid_alias == ColumnId{index},
+                                   }}
+                                 : ResolveMutationField(output->target, insert.columns[index]);
+      if (!field.has_value()) {
+        return std::unexpected(std::move(field.error()));
+      }
+      output->target_fields.push_back(BoundInsertTargetField{.target = *field});
+    }
+    MarkInsertTargetEffectiveness(output->target_fields);
+    if (auto defaults = MaterializeInsertDefaults(*output); !defaults.has_value()) {
+      return std::unexpected(std::move(defaults.error()));
+    }
+    if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
+      return std::unexpected(std::move(checks.error()));
     }
     MoveCommon(*output);
     return BoundInsert(std::move(output));
@@ -191,6 +258,9 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
   if (auto defaults = MaterializeInsertDefaults(*output); !defaults.has_value()) {
     return std::unexpected(std::move(defaults.error()));
   }
+  if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
+    return std::unexpected(std::move(checks.error()));
+  }
   MoveCommon(*output);
   return BoundInsert(std::move(output));
 }
@@ -217,6 +287,9 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
 
   auto output = std::make_unique<BoundUpdate::Impl>();
   output->target = std::move(*target);
+  output->conflict = update.conflict;
+  output->target.check_source_column_begin = 0U;
+  output->target.check_source_id = source_scope_.table_sources.front().id;
   output->assignments.reserve(update.assignments.size());
   std::optional<std::size_t> missing_target;
   for (const UpdateAssignment& assignment : update.assignments) {
@@ -292,6 +365,12 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
   }
   if (value_error.has_value()) {
     return std::unexpected(std::move(value_error->second));
+  }
+  if (auto defaults = BindUpdateNotNullDefaults(*output); !defaults.has_value()) {
+    return std::unexpected(std::move(defaults.error()));
+  }
+  if (auto checks = BindTargetCheckConstraints(output->target, false); !checks.has_value()) {
+    return std::unexpected(std::move(checks.error()));
   }
   MoveCommon(*output);
   return BoundUpdate(std::move(output));
@@ -373,7 +452,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
     return BoundCreateTable(std::move(output));
   }
 
-  if (table.temporary || table.without_rowid || table.strict || !table.constraints.empty()) {
+  if (table.temporary || table.without_rowid || table.strict) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, table.span,
                                        "CREATE TABLE shape is not supported"));
   }
@@ -387,7 +466,9 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
 
   std::vector<std::string> column_names;
   column_names.reserve(table.columns.size());
-  std::optional<ColumnId> rowid_alias;
+  std::vector<std::string> column_collations;
+  column_collations.reserve(table.columns.size());
+  std::vector<bool> column_not_null(table.columns.size(), false);
   for (std::size_t index = 0; index < table.columns.size(); ++index) {
     const ColumnDefinition& column = table.columns[index];
     BindExpected<std::string> column_name = Dequote(column.name);
@@ -413,39 +494,27 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
     const TypeAffinity affinity = DetermineTypeAffinity(
         declared_type.has_value() ? std::optional<std::string_view>{*declared_type} : std::nullopt);
     bool not_null = false;
-    bool primary_key = false;
+    std::string collation_name = "BINARY";
     std::optional<SourceSpan> default_expression;
     for (const ColumnConstraint& constraint : column.constraints) {
-      if (constraint.name.has_value()) {
-        return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, constraint.span,
-                                           "named constraints are not supported"));
-      }
-      if (const auto* null_value = std::get_if<NullColumnConstraint>(&constraint.payload);
-          null_value != nullptr) {
-        if (!IsDefaultAbort(null_value->conflict)) {
-          return std::unexpected(UnsupportedConflict(constraint.span));
-        }
+      if (std::holds_alternative<NullColumnConstraint>(constraint.payload)) {
         continue;
       }
-      if (const auto* not_null_constraint =
-              std::get_if<NotNullColumnConstraint>(&constraint.payload);
-          not_null_constraint != nullptr) {
-        if (!IsDefaultAbort(not_null_constraint->conflict)) {
-          return std::unexpected(UnsupportedConflict(constraint.span));
-        }
+      if (std::holds_alternative<NotNullColumnConstraint>(constraint.payload)) {
         not_null = true;
         continue;
       }
-      if (const auto* key = std::get_if<PrimaryKeyColumnConstraint>(&constraint.payload);
-          key != nullptr) {
-        if (primary_key || rowid_alias.has_value() || key->order == SortOrder::kDescending ||
-            !IsDefaultAbort(key->conflict) || key->autoincrement || !declared_type.has_value() ||
-            !NamesEqual(*declared_type, "INTEGER")) {
-          return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, constraint.span,
-                                             "only one INTEGER PRIMARY KEY column is supported"));
+      if (const auto* collate = std::get_if<CollateColumnConstraint>(&constraint.payload);
+          collate != nullptr) {
+        BindExpected<std::string> decoded = Dequote(collate->collation);
+        if (!decoded.has_value()) {
+          return std::unexpected(std::move(decoded.error()));
         }
-        primary_key = true;
-        rowid_alias = ColumnId{index};
+        if (FindRegisteredCollation(*decoded) == nullptr) {
+          return std::unexpected(BinderError(BindErrorCode::kNoSuchCollation, collate->collation,
+                                             "no such collation sequence: " + *decoded));
+        }
+        collation_name = std::move(*decoded);
         continue;
       }
       if (const auto* default_constraint =
@@ -458,10 +527,17 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         default_expression = tree_.expression(default_constraint->expression).span;
         continue;
       }
+      if (std::holds_alternative<PrimaryKeyColumnConstraint>(constraint.payload) ||
+          std::holds_alternative<UniqueColumnConstraint>(constraint.payload) ||
+          std::holds_alternative<CheckColumnConstraint>(constraint.payload)) {
+        continue;
+      }
       return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, constraint.span,
                                          "column constraint is not supported"));
     }
 
+    column_collations.push_back(std::move(collation_name));
+    column_not_null[index] = not_null;
     output->columns.push_back(BoundCreateColumn{
         .column = ColumnId{index},
         .name = std::move(*column_name),
@@ -469,10 +545,271 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         .affinity = affinity,
         .not_null = not_null,
         .default_expression = default_expression,
-        .rowid_alias = primary_key,
+        .rowid_alias = false,
+    });
+  }
+
+  struct PendingAutoIndex {
+    std::string name;
+    bool is_primary_key = false;
+    ConflictAction conflict = ConflictAction::kDefault;
+    std::vector<BoundCreateIndexTerm> terms;
+  };
+  std::vector<PendingAutoIndex> pending_indexes;
+  bool primary_seen = false;
+  std::optional<ColumnId> rowid_alias;
+  bool autoincrement = false;
+
+  const auto add_auto_index = [&](bool is_pk, ConflictAction conflict,
+                                  std::vector<BoundCreateIndexTerm> terms,
+                                  SourceSpan span) -> BindExpected<void> {
+    for (PendingAutoIndex& existing : pending_indexes) {
+      if (existing.terms.size() != terms.size()) {
+        continue;
+      }
+      bool same = true;
+      for (std::size_t t = 0; t < terms.size(); ++t) {
+        if (existing.terms[t].column != terms[t].column ||
+            !NamesEqual(existing.terms[t].collation_name, terms[t].collation_name)) {
+          same = false;
+          break;
+        }
+      }
+      if (!same) {
+        continue;
+      }
+      if (existing.conflict == ConflictAction::kDefault) {
+        existing.conflict = conflict;
+      } else if (conflict != ConflictAction::kDefault && conflict != existing.conflict) {
+        return std::unexpected(
+            BinderError(BindErrorCode::kInvalidInput, span,
+                        "conflicting ON CONFLICT clauses on equivalent constraints"));
+      }
+      if (is_pk) {
+        existing.is_primary_key = true;
+      }
+      return {};
+    }
+    const std::size_t ordinal = pending_indexes.size() + 1U;
+    pending_indexes.push_back(PendingAutoIndex{
+        .name = "sqlite_autoindex_" + std::string{table_name} + "_" + std::to_string(ordinal),
+        .is_primary_key = is_pk,
+        .conflict = conflict,
+        .terms = std::move(terms),
+    });
+    return {};
+  };
+
+  const auto resolve_constraint_term =
+      [&](const IndexedTerm& term) -> BindExpected<BoundCreateIndexTerm> {
+    ExpressionId expr_id = term.expression;
+    std::optional<SourceSpan> collation_span = term.collation;
+    while (true) {
+      const Expression& expr = tree_.expression(expr_id);
+      if (const auto* paren = std::get_if<ParenthesizedExpression>(&expr.payload);
+          paren != nullptr) {
+        expr_id = paren->inner;
+        continue;
+      }
+      if (const auto* collate = std::get_if<CollateExpression>(&expr.payload); collate != nullptr) {
+        if (!collation_span.has_value()) {
+          collation_span = collate->collation;
+        }
+        expr_id = collate->operand;
+        continue;
+      }
+      break;
+    }
+    const Expression& expr = tree_.expression(expr_id);
+    std::optional<std::string> col_name;
+    if (const auto* ident = std::get_if<IdentifierExpression>(&expr.payload); ident != nullptr) {
+      BindExpected<DecodedNameParts> col_parts = NameParts(ident->name);
+      if (!col_parts.has_value()) {
+        return std::unexpected(std::move(col_parts.error()));
+      }
+      if (col_parts->size() != 1U) {
+        return std::unexpected(
+            BinderError(BindErrorCode::kInvalidInput, term.span,
+                        "qualified column names are not allowed in constraints"));
+      }
+      col_name = std::string{col_parts->front()};
+    } else if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload);
+               lit != nullptr && lit->kind == LiteralKind::kString) {
+      BindExpected<std::string> decoded = Dequote(lit->token);
+      if (!decoded.has_value()) {
+        return std::unexpected(std::move(decoded.error()));
+      }
+      col_name = std::move(*decoded);
+    } else {
+      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, term.span,
+                                         "expressions prohibited in PRIMARY KEY and UNIQUE"));
+    }
+    std::optional<ColumnId> col_id;
+    for (std::size_t idx = 0; idx < column_names.size(); ++idx) {
+      if (NamesEqual(column_names[idx], *col_name)) {
+        col_id = ColumnId{idx};
+        break;
+      }
+    }
+    if (!col_id.has_value()) {
+      return std::unexpected(
+          BinderError(BindErrorCode::kNoSuchColumn, term.span, "no such column: " + *col_name));
+    }
+    std::string collation = column_collations[col_id->value];
+    if (collation_span.has_value()) {
+      BindExpected<std::string> decoded = Dequote(*collation_span);
+      if (!decoded.has_value()) {
+        return std::unexpected(std::move(decoded.error()));
+      }
+      if (FindRegisteredCollation(*decoded) == nullptr) {
+        return std::unexpected(BinderError(BindErrorCode::kNoSuchCollation, *collation_span,
+                                           "no such collation sequence: " + *decoded));
+      }
+      collation = std::move(*decoded);
+    }
+    return BoundCreateIndexTerm{
+        .column = *col_id,
+        .affinity = output->columns[col_id->value].affinity,
+        .collation_name = std::move(collation),
+        .order =
+            term.order == SortOrder::kDescending ? SortOrder::kDescending : SortOrder::kAscending,
+        .rowid = false,
+    };
+  };
+
+  const auto register_primary = [&](std::vector<BoundCreateIndexTerm> terms,
+                                    ConflictAction conflict, bool has_autoinc,
+                                    std::optional<ColumnId> possible_alias, bool declared_desc,
+                                    SourceSpan span) -> BindExpected<void> {
+    if (primary_seen) {
+      return std::unexpected(
+          BinderError(BindErrorCode::kDuplicateColumn, span,
+                      "table \"" + std::string{table_name} + "\" has more than one primary key"));
+    }
+    primary_seen = true;
+    bool is_rowid_alias = false;
+    if (possible_alias.has_value() && terms.size() == 1U && !declared_desc) {
+      const BoundCreateColumn& col = output->columns[possible_alias->value];
+      is_rowid_alias = col.declared_type.has_value() && NamesEqual(*col.declared_type, "INTEGER");
+    }
+    if (has_autoinc && !is_rowid_alias) {
+      return std::unexpected(
+          BinderError(BindErrorCode::kInvalidInput, span,
+                      "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"));
+    }
+    if (is_rowid_alias) {
+      rowid_alias = *possible_alias;
+      autoincrement = has_autoinc;
+      output->columns[possible_alias->value].rowid_alias = true;
+      return {};
+    }
+    return add_auto_index(true, conflict, std::move(terms), span);
+  };
+
+  for (std::size_t col_idx = 0; col_idx < table.columns.size(); ++col_idx) {
+    for (const ColumnConstraint& constraint : table.columns[col_idx].constraints) {
+      if (const auto* key = std::get_if<PrimaryKeyColumnConstraint>(&constraint.payload);
+          key != nullptr) {
+        std::vector<BoundCreateIndexTerm> terms{BoundCreateIndexTerm{
+            .column = ColumnId{col_idx},
+            .affinity = output->columns[col_idx].affinity,
+            .collation_name = column_collations[col_idx],
+            .order = key->order == SortOrder::kDescending ? SortOrder::kDescending
+                                                          : SortOrder::kAscending,
+            .rowid = false,
+        }};
+        if (auto ok = register_primary(std::move(terms), key->conflict, key->autoincrement,
+                                       ColumnId{col_idx}, key->order == SortOrder::kDescending,
+                                       constraint.span);
+            !ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+      } else if (const auto* unique = std::get_if<UniqueColumnConstraint>(&constraint.payload);
+                 unique != nullptr) {
+        std::vector<BoundCreateIndexTerm> terms{BoundCreateIndexTerm{
+            .column = ColumnId{col_idx},
+            .affinity = output->columns[col_idx].affinity,
+            .collation_name = column_collations[col_idx],
+            .order = SortOrder::kAscending,
+            .rowid = false,
+        }};
+        if (auto ok = add_auto_index(false, unique->conflict, std::move(terms), constraint.span);
+            !ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+      } else if (const auto* check = std::get_if<CheckColumnConstraint>(&constraint.payload);
+                 check != nullptr) {
+        if (auto ok = ValidateCreateCheckExpression(check->expression, column_names);
+            !ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+      }
+    }
+  }
+
+  for (const TableConstraint& constraint : table.constraints) {
+    if (const auto* primary = std::get_if<PrimaryKeyTableConstraint>(&constraint.payload);
+        primary != nullptr) {
+      std::vector<BoundCreateIndexTerm> terms;
+      terms.reserve(primary->terms.size());
+      for (const IndexedTerm& term : primary->terms) {
+        auto resolved = resolve_constraint_term(term);
+        if (!resolved.has_value()) {
+          return std::unexpected(std::move(resolved.error()));
+        }
+        terms.push_back(std::move(*resolved));
+      }
+      const std::optional<ColumnId> alias =
+          terms.size() == 1U ? std::optional<ColumnId>{terms.front().column} : std::nullopt;
+      if (auto ok = register_primary(std::move(terms), primary->conflict, primary->autoincrement,
+                                     alias, false, constraint.span);
+          !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+    } else if (const auto* unique = std::get_if<UniqueTableConstraint>(&constraint.payload);
+               unique != nullptr) {
+      std::vector<BoundCreateIndexTerm> terms;
+      terms.reserve(unique->terms.size());
+      for (const IndexedTerm& term : unique->terms) {
+        auto resolved = resolve_constraint_term(term);
+        if (!resolved.has_value()) {
+          return std::unexpected(std::move(resolved.error()));
+        }
+        terms.push_back(std::move(*resolved));
+      }
+      if (auto ok = add_auto_index(false, unique->conflict, std::move(terms), constraint.span);
+          !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+    } else if (const auto* check = std::get_if<CheckTableConstraint>(&constraint.payload);
+               check != nullptr) {
+      if (auto ok = ValidateCreateCheckExpression(check->expression, column_names);
+          !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+    }
+  }
+
+  output->auto_indexes.reserve(pending_indexes.size());
+  for (PendingAutoIndex& pending : pending_indexes) {
+    bool all_not_null = true;
+    for (BoundCreateIndexTerm& term : pending.terms) {
+      term.rowid = rowid_alias.has_value() && term.column == *rowid_alias;
+      if (!term.rowid && !column_not_null[term.column.value]) {
+        all_not_null = false;
+      }
+    }
+    output->auto_indexes.push_back(BoundCreateAutoIndex{
+        .name = std::move(pending.name),
+        .is_primary_key = pending.is_primary_key,
+        .unique_not_null = all_not_null,
+        .terms = std::move(pending.terms),
     });
   }
   output->rowid_alias = rowid_alias;
+  output->autoincrement = autoincrement;
+  output->creates_sqlite_sequence =
+      autoincrement && !catalog_->FindTable("sqlite_sequence").has_value();
   return BoundCreateTable(std::move(output));
 }
 
@@ -901,36 +1238,39 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
                                              "no such table: " + std::string{requested_name}));
   }
   const CatalogTable& table = catalog_->table(*table_id);
-  if (table.without_rowid || table.strict || table.autoincrement ||
-      !table.check_constraints.empty()) {
+  if (table.without_rowid || table.strict) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, name.span,
                                        "table shape is not supported for mutation"));
   }
-  if (table.rowid_primary_key_conflict != ConflictAction::kDefault &&
-      table.rowid_primary_key_conflict != ConflictAction::kAbort) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, name.span,
-                                       "rowid conflict action is not supported"));
+
+  std::optional<RootPageId> sequence_root_page;
+  if (table.autoincrement) {
+    const std::optional<TableId> seq_id = catalog_->FindTable("sqlite_sequence");
+    if (!seq_id.has_value()) {
+      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, name.span,
+                                         "sqlite_sequence table is missing"));
+    }
+    const CatalogTable& seq_table = catalog_->table(*seq_id);
+    if (seq_table.without_rowid || seq_table.columns.size() != 2U) {
+      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, name.span,
+                                         "sqlite_sequence table has an invalid schema"));
+    }
+    sequence_root_page = seq_table.root_page;
   }
 
   BoundMutationTarget target{
       .table = *table_id,
       .root_page = table.root_page,
+      .table_name = table.name,
       .span = name.span,
       .rowid_alias = table.rowid_alias,
+      .rowid_primary_key_conflict = table.rowid_primary_key_conflict,
+      .autoincrement = table.autoincrement,
+      .sequence_root_page = sequence_root_page,
   };
   target.columns.reserve(table.columns.size());
   for (std::size_t index = 0; index < table.columns.size(); ++index) {
     const CatalogColumn& column = table.columns[index];
-    if (column.effective_not_null_conflict.has_value() &&
-        *column.effective_not_null_conflict != ConflictAction::kDefault &&
-        *column.effective_not_null_conflict != ConflictAction::kAbort) {
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, name.span,
-                                         "NOT NULL conflict action is not supported"));
-    }
-    if (column.default_expression.has_value() && column.missing_record_value == nullptr) {
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, name.span,
-                                         "non-constant column defaults are not supported"));
-    }
     target.columns.push_back(BoundMutationColumn{
         .column = ColumnId{index},
         .name = column.name,
@@ -939,6 +1279,9 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
                              : std::nullopt,
         .affinity = column.affinity,
         .not_null = column.effective_not_null_conflict.has_value(),
+        .not_null_conflict = column.effective_not_null_conflict.value_or(ConflictAction::kDefault),
+        .has_default = column.default_expression.has_value(),
+        .missing_record_value = column.missing_record_value,
         .rowid_alias = table.rowid_alias == ColumnId{index},
     });
   }
@@ -946,12 +1289,9 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
   target.indexes.reserve(table_indexes.size());
   for (const IndexId index_id : table_indexes) {
     const CatalogIndex& index = catalog_->index(index_id);
-    const bool conflict_supported = !index.conflict_action.has_value() ||
-                                    *index.conflict_action == ConflictAction::kDefault ||
-                                    *index.conflict_action == ConflictAction::kAbort;
     if (index.partial_predicate.has_value() || index.key_term_count == 0U ||
         index.key_term_count > std::numeric_limits<std::uint32_t>::max() ||
-        index.terms.size() != index.key_term_count + 1U || !conflict_supported ||
+        index.terms.size() != index.key_term_count + 1U ||
         !std::holds_alternative<RowIdIndexTerm>(index.terms.back().target)) {
       return std::unexpected(BinderError(BindErrorCode::kIndexedTableUnsupported, name.span,
                                          "index shape is not supported for mutation"));
@@ -961,6 +1301,8 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
         .root_page = index.root_page,
         .unique = index.unique,
         .unique_not_null = index.unique_not_null,
+        .is_primary_key = index.origin == IndexOrigin::kPrimaryKey,
+        .conflict_action = index.conflict_action.value_or(ConflictAction::kDefault),
         .key_term_count = static_cast<std::uint32_t>(index.key_term_count),
     };
     maintenance.terms.reserve(index.terms.size());
@@ -1097,6 +1439,26 @@ void StatementBinder::MarkInsertEffectiveness(std::span<BoundInsertValue> values
   }
 }
 
+void StatementBinder::MarkInsertTargetEffectiveness(
+    std::span<BoundInsertTargetField> fields) noexcept {
+  for (std::size_t current = 0; current < fields.size(); ++current) {
+    if (fields[current].target.rowid) {
+      for (std::size_t prior = 0; prior < current; ++prior) {
+        if (SameMutationField(fields[prior].target, fields[current].target)) {
+          fields[prior].effective = false;
+        }
+      }
+      continue;
+    }
+    for (std::size_t prior = 0; prior < current; ++prior) {
+      if (SameMutationField(fields[prior].target, fields[current].target)) {
+        fields[current].effective = false;
+        break;
+      }
+    }
+  }
+}
+
 void StatementBinder::MarkUpdateEffectiveness(
     std::span<BoundUpdateAssignment> assignments) noexcept {
   for (std::size_t current = 0; current < assignments.size(); ++current) {
@@ -1129,188 +1491,6 @@ bool StatementBinder::IsDefaultAbort(ConflictAction conflict) noexcept {
 BindError StatementBinder::UnsupportedConflict(SourceSpan span) {
   return BinderError(BindErrorCode::kUnsupportedFeature, span,
                      "non-default conflict actions are not supported");
-}
-
-BindExpected<void> StatementBinder::ValidateCreateDefault(ExpressionId id,
-                                                          std::string_view column_name) const {
-  const SourceSpan span = tree_.expression(id).span;
-  while (true) {
-    const auto& payload = tree_.expression(id).payload;
-    if (const auto* parenthesized = std::get_if<ParenthesizedExpression>(&payload);
-        parenthesized != nullptr) {
-      id = parenthesized->inner;
-      continue;
-    }
-    if (const auto* unary = std::get_if<UnaryExpression>(&payload);
-        unary != nullptr &&
-        (unary->op == UnaryOperator::kPositive || unary->op == UnaryOperator::kNegative)) {
-      id = unary->operand;
-      continue;
-    }
-    if (const auto* literal = std::get_if<LiteralExpression>(&payload); literal != nullptr) {
-      auto validated = ValidateLiteralToken(*literal, true);
-      if (!validated.has_value()) {
-        return std::unexpected(std::move(validated.error()));
-      }
-      if (literal->kind == LiteralKind::kCurrentDate ||
-          literal->kind == LiteralKind::kCurrentTime ||
-          literal->kind == LiteralKind::kCurrentTimestamp) {
-        return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, span,
-                                           "current-time defaults are not supported"));
-      }
-      return {};
-    }
-    const auto* identifier = std::get_if<IdentifierExpression>(&payload);
-    if (identifier != nullptr && internal::DefaultBooleanValue(tree_, *identifier).has_value()) {
-      return {};
-    }
-    if (identifier != nullptr || std::holds_alternative<VariableExpression>(payload)) {
-      return std::unexpected(BinderError(
-          BindErrorCode::InvalidDefault, span,
-          "default value of column [" + std::string{column_name} + "] is not constant"));
-    }
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, span,
-                                       "default value must be a constant literal"));
-  }
-}
-
-BindExpected<void> StatementBinder::MaterializeInsertDefaults(BoundInsert::Impl& insert) {
-  if (!insert.default_values && !insert.explicit_columns) {
-    return {};
-  }
-  std::vector<bool> supplied(insert.explicit_columns ? insert.target.columns.size() : 0U, false);
-  if (insert.explicit_columns) {
-    for (const BoundInsertValue& value : insert.values) {
-      if (value.target.column.has_value()) {
-        supplied[value.target.column->value] = true;
-      }
-    }
-  }
-  std::optional<BindError> value_error;
-  for (BoundMutationColumn& column : insert.target.columns) {
-    if (column.rowid_alias || (!supplied.empty() && supplied[column.column.value])) {
-      continue;
-    }
-    const auto& expression =
-        catalog_->column(insert.target.table, column.column).default_expression;
-    if (!expression.has_value()) {
-      continue;
-    }
-    auto materialized = MaterializeConstantDefault(catalog_->definition(expression->definition),
-                                                   expression->expression, column.affinity,
-                                                   ConstantSyntaxOrigin::Schema);
-    if (!materialized.has_value()) {
-      BindError error = std::move(materialized.error());
-      error.span = insert.target.span;
-      if (!error.value_requirement) {
-        return std::unexpected(std::move(error));
-      }
-      value_error = std::move(error);
-      continue;
-    }
-    column.default_value = std::move(*materialized);
-  }
-  if (value_error.has_value()) {
-    return std::unexpected(std::move(*value_error));
-  }
-  return {};
-}
-
-BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstant(const SyntaxTree& tree,
-                                                                  ExpressionId id,
-                                                                  ConstantSyntaxOrigin origin) {
-  compiler_detail::ContinuationStack<ExpressionId> negations;
-  std::optional<SqlValue> signed_literal;
-  while (true) {
-    const auto& payload = tree.expression(id).payload;
-    if (const auto* parenthesized = std::get_if<ParenthesizedExpression>(&payload);
-        parenthesized != nullptr) {
-      id = parenthesized->inner;
-      continue;
-    }
-    const auto* unary = std::get_if<UnaryExpression>(&payload);
-    if (unary == nullptr ||
-        (unary->op != UnaryOperator::kPositive && unary->op != UnaryOperator::kNegative)) {
-      break;
-    }
-    if (unary->op == UnaryOperator::kNegative) {
-      const auto* literal = internal::UnaryNumericLiteral(tree, unary->operand);
-      if (literal != nullptr &&
-          (literal->kind == LiteralKind::kInteger || literal->kind == LiteralKind::kReal)) {
-        if (auto validated = ValidateLiteralToken(tree, *literal, true); !validated.has_value()) {
-          return std::unexpected(std::move(validated.error()));
-        }
-        auto materialized = MaterializeBoundLiteral(
-            {.kind = literal->kind, .token = Utf8View{SpanText(tree, literal->token)}},
-            literal->token, true);
-        if (!materialized.has_value()) {
-          return std::unexpected(std::move(materialized.error()));
-        }
-        signed_literal.emplace(std::move(*materialized));
-        break;
-      }
-      negations.Push(ExpressionId{id});
-    }
-    id = unary->operand;
-  }
-  BindExpected<SqlValue> value = signed_literal.has_value()
-                                     ? std::move(*signed_literal)
-                                     : MaterializeSyntaxConstantLeaf(tree, id, origin);
-  if (!value.has_value()) {
-    return std::unexpected(std::move(value.error()));
-  }
-  if (!negations.empty()) {
-    const SqlValue zero = SqlValue::Integer(0);
-    while (!negations.empty()) {
-      static_cast<void>(negations.Pop());
-      SqlValue result;
-      SqlValueAccess::Subtract(result, zero, *value);
-      value = std::move(result);
-    }
-  }
-  return value;
-}
-
-BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstantLeaf(const SyntaxTree& tree,
-                                                                      ExpressionId id,
-                                                                      ConstantSyntaxOrigin origin) {
-  const Expression& expression = tree.expression(id);
-  if (const auto* literal = std::get_if<LiteralExpression>(&expression.payload);
-      literal != nullptr) {
-    const std::string_view token = SpanText(tree, literal->token);
-    if (origin == ConstantSyntaxOrigin::Schema && literal->kind == LiteralKind::kNull &&
-        IsExactlyTokenKind(token, TokenKind::kVariable)) {
-      return SqlValue{};
-    }
-    BindExpected<void> validated = ValidateLiteralToken(tree, *literal, true);
-    if (!validated.has_value()) {
-      return std::unexpected(std::move(validated.error()));
-    }
-    if (literal->kind == LiteralKind::kCurrentDate || literal->kind == LiteralKind::kCurrentTime ||
-        literal->kind == LiteralKind::kCurrentTimestamp) {
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, expression.span,
-                                         "current-time defaults are not supported"));
-    }
-    return MaterializeLiteralValue(literal->kind, token, literal->token);
-  }
-  if (const auto* identifier = std::get_if<IdentifierExpression>(&expression.payload);
-      identifier != nullptr) {
-    if (const auto boolean = internal::DefaultBooleanValue(tree, *identifier);
-        boolean.has_value()) {
-      return SqlValue::Integer(*boolean ? 1 : 0);
-    }
-  }
-  return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, expression.span,
-                                     "default value must be a constant literal"));
-}
-
-BindExpected<std::shared_ptr<const SqlValue>> StatementBinder::MaterializeConstantDefault(
-    const SyntaxTree& tree, ExpressionId id, TypeAffinity affinity, ConstantSyntaxOrigin origin) {
-  BindExpected<SqlValue> value = MaterializeSyntaxConstant(tree, id, origin);
-  if (!value.has_value()) {
-    return std::unexpected(std::move(value.error()));
-  }
-  return std::make_shared<const SqlValue>(ApplyAffinity(std::move(*value), affinity));
 }
 
 bool StatementBinder::LimitsAreRepresentable() const noexcept {

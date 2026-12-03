@@ -637,14 +637,21 @@ struct InsertValuesSource {
   std::vector<ExpressionId> values;
 };
 
+struct InsertSelectSource {
+  SourceSpan span;
+  SelectQueryId query;
+};
+
 struct InsertDefaultValuesSource {
   SourceSpan span;
 };
 
-using InsertSource = std::variant<InsertValuesSource, InsertDefaultValuesSource>;
+using InsertSource =
+    std::variant<InsertValuesSource, InsertSelectSource, InsertDefaultValuesSource>;
 
 struct InsertStatement {
   SourceSpan span;
+  ConflictAction conflict = ConflictAction::kDefault;
   QualifiedName table;
   std::vector<SourceSpan> columns;
   InsertSource source;
@@ -659,6 +666,7 @@ struct UpdateAssignment {
 
 struct UpdateStatement {
   SourceSpan span;
+  ConflictAction conflict = ConflictAction::kDefault;
   QualifiedName table;
   std::vector<UpdateAssignment> assignments;
   std::optional<ExpressionId> where{};

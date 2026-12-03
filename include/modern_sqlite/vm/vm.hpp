@@ -35,6 +35,12 @@ enum class VmStep : std::uint8_t {
   kDone,
 };
 
+enum class VmFailureAction : std::uint8_t {
+  kAbort,
+  kRollback,
+  kFail,
+};
+
 struct VmLimits {
   std::size_t maximum_value_bytes = 1'000'000'000;
   std::uint64_t maximum_instructions_per_step = std::numeric_limits<std::uint64_t>::max();
@@ -113,6 +119,7 @@ class Vm final {
   [[nodiscard]] std::uint64_t executed_instruction_count() const noexcept;
   [[nodiscard]] std::uint64_t change_count() const noexcept;
   [[nodiscard]] std::optional<std::int64_t> last_insert_rowid_event() const noexcept;
+  [[nodiscard]] VmFailureAction failure_action() const noexcept;
 
  private:
   struct Impl;

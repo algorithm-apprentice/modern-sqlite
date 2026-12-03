@@ -1566,6 +1566,9 @@ class Validator final {
     if (!root_status.has_value()) {
       return root_status;
     }
+    if (!IsValid(insert.conflict)) {
+      return Misuse("insert conflict action is invalid");
+    }
     if (insert.with_clause.has_value()) {
       const SourceSpan with_span = insert.with_clause->span;
       const Status with_status = ValidateWithClause(*insert.with_clause, insert.span);
@@ -1623,6 +1626,27 @@ class Validator final {
               }
               return Status{};
             },
+            [this, &insert](const InsertSelectSource& select_source) {
+              const Status span_status = ValidateContainedSpan(select_source.span, insert.span);
+              if (!span_status.has_value()) {
+                return span_status;
+              }
+              if (select_source.query.value >= select_queries_.size()) {
+                return Misuse("insert select query reference is out of range");
+              }
+              if (query_reference_counts_[select_source.query.value] != 0U) {
+                return Misuse("nested query must not have multiple owners");
+              }
+              const SelectStatement& query = select_queries_[select_source.query.value];
+              if (query.span != select_source.span) {
+                return Misuse("insert select source span must match its query");
+              }
+              query_reference_counts_[select_source.query.value] = 1U;
+              ++nested_query_depth_;
+              const Status query_status = ValidateSelect(query);
+              --nested_query_depth_;
+              return query_status;
+            },
             [this, &insert](const InsertDefaultValuesSource& defaults) {
               return ValidateContainedSpan(defaults.span, insert.span);
             },
@@ -1641,6 +1665,9 @@ class Validator final {
     const Status root_status = ValidateRootSpan(update.span);
     if (!root_status.has_value()) {
       return root_status;
+    }
+    if (!IsValid(update.conflict)) {
+      return Misuse("update conflict action is invalid");
     }
     if (update.with_clause.has_value()) {
       const SourceSpan with_span = update.with_clause->span;

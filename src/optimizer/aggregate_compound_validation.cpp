@@ -119,6 +119,10 @@ struct AggregateGroupingChoice {
       parameter != nullptr) {
     return parameter->parameter == std::get<BoundParameterExpression>(right.payload).parameter;
   }
+  if (const auto* current_time = std::get_if<BoundCurrentTimeExpression>(&left.payload);
+      current_time != nullptr) {
+    return current_time->kind == std::get<BoundCurrentTimeExpression>(right.payload).kind;
+  }
   if (const auto* unary = std::get_if<BoundUnaryExpression>(&left.payload); unary != nullptr) {
     const auto& other = std::get<BoundUnaryExpression>(right.payload);
     return unary->operation == other.operation &&

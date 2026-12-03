@@ -1053,6 +1053,14 @@ class PhysicalStatementPlanBuilder final {
     bool valid = true;
     const BoundStatement& statement = impl.logical_plan.bound_statement();
     if (const auto* insert = std::get_if<BoundInsert>(&statement); insert != nullptr) {
+      if (insert->source_query().has_value()) {
+        const std::size_t idx = insert->source_query()->value();
+        if (idx >= invocations.size()) {
+          valid = false;
+        } else {
+          invocations[idx] = 0;
+        }
+      }
       for (const BoundInsertValue& value : insert->values()) {
         if (value.effective) {
           valid &= record(value.expression, 0);

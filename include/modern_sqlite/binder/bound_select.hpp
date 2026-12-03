@@ -231,6 +231,10 @@ struct BoundParameterExpression {
   BoundParameterId parameter;
 };
 
+struct BoundCurrentTimeExpression {
+  LiteralKind kind = LiteralKind::kCurrentTimestamp;
+};
+
 struct BoundUnaryExpression {
   BoundUnaryOperation operation = BoundUnaryOperation::kPositive;
   BoundExpressionId operand;
@@ -349,7 +353,7 @@ using BoundExpressionPayload =
                  BoundLikelihoodExpression, BoundCollateExpression, BoundAggregateCallExpression,
                  BoundWindowCallExpression, BoundSubqueryExpression, BoundInExpression,
                  BoundLiteralTokenExpression, BoundCastExpression, BoundBetweenExpression,
-                 BoundCaseExpression>;
+                 BoundCaseExpression, BoundCurrentTimeExpression>;
 
 struct BoundExpression {
   SourceSpan span{};
@@ -499,7 +503,9 @@ template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::
         using Payload = std::decay_t<decltype(payload)>;
         if constexpr (std::is_same_v<Payload, BoundLiteralExpression> ||
                       std::is_same_v<Payload, BoundLiteralTokenExpression> ||
-                      std::is_same_v<Payload, BoundParameterExpression>) {
+                      std::is_same_v<Payload, BoundParameterExpression> ||
+                      std::is_same_v<Payload, BoundCurrentTimeExpression> ||
+                      std::is_same_v<Payload, BoundWindowCallExpression>) {
           return ExpressionWalkControl::Prune;
         } else if constexpr (std::is_same_v<Payload, BoundAggregateCallExpression>) {
           return visitor(BoundQueryCapture{BoundAggregateContextCapture{
@@ -508,8 +514,6 @@ template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::
                  }})
                      ? ExpressionWalkControl::Prune
                      : ExpressionWalkControl::Abort;
-        } else if constexpr (std::is_same_v<Payload, BoundWindowCallExpression>) {
-          return ExpressionWalkControl::Prune;
         } else if constexpr (std::is_same_v<Payload, BoundSubqueryExpression>) {
           const auto inputs = captures(payload.query);
           if (!inputs.has_value()) {
@@ -661,6 +665,7 @@ enum class BoundExpressionKind : std::uint8_t {
   Cast,
   Between,
   Case,
+  kCurrentTime,
 };
 
 [[nodiscard]] BoundExpressionKind BoundExpressionKindOf(const BoundExpression& expression) noexcept;

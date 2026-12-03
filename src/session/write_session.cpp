@@ -407,7 +407,9 @@ struct WriteStatement::Impl final {
     pending_changes.reset();
   }
 
-  [[nodiscard]] Status RollbackActiveStatement(std::optional<ErrorCode> cause = std::nullopt) {
+  [[nodiscard]] Status RollbackActiveStatement(
+      std::optional<ErrorCode> cause = std::nullopt,
+      std::optional<StatementRollbackMode> mode_override = std::nullopt) {
     if (!active_statement.has_value()) {
       if (!transaction.has_value() ||
           (cause != ErrorCode::kOutOfMemory && cause != ErrorCode::kFull &&
@@ -428,7 +430,7 @@ struct WriteStatement::Impl final {
       }
       return state->coordinator.Rollback();
     }
-    Status rolled_back = active_statement->Rollback(cause);
+    Status rolled_back = active_statement->Rollback(cause, mode_override);
     if (!active_statement->valid()) {
       if (pending_changes.has_value()) {
         state->changes = 0;
@@ -438,20 +440,40 @@ struct WriteStatement::Impl final {
     return rolled_back;
   }
 
-  [[nodiscard]] Result<WriteStep> FailAndRollback(Error error) {
+  [[nodiscard]] Result<WriteStep> FailAndRollback(
+      Error error, std::optional<StatementRollbackMode> mode_override = std::nullopt) {
     if (execution != nullptr && execution->vm.has_execution_context()) {
       auto detached = execution->vm.DetachExecutionContext();
       if (!detached.has_value()) {
         error = CombineErrors(error, detached.error(), "VM execution-context cleanup");
       }
     }
-    auto rolled_back = RollbackActiveStatement(error.code());
+    auto rolled_back = RollbackActiveStatement(error.code(), mode_override);
     if (!rolled_back.has_value()) {
       error = CombineErrors(error, rolled_back.error(), "statement rollback");
     }
     if (execution != nullptr && execution->program->mutation_result().publishes_changes &&
         !execution->vm.schema_expired()) {
       state->changes = 0;
+    }
+    return Fail(std::move(error));
+  }
+
+  [[nodiscard]] Result<WriteStep> FailPreservingPriorWork(Error error) {
+    if (execution != nullptr && execution->vm.has_execution_context()) {
+      auto detached = execution->vm.DetachExecutionContext();
+      if (!detached.has_value()) {
+        error = CombineErrors(error, detached.error(), "VM execution-context cleanup");
+        return FailAndRollback(std::move(error));
+      }
+    }
+    if (execution != nullptr && execution->program->mutation_result().publishes_changes) {
+      pending_changes = execution->vm.change_count();
+    }
+    success_pending = true;
+    auto completed = CompletePendingSuccess();
+    if (!completed.has_value()) {
+      error = CombineErrors(error, completed.error(), "OR FAIL statement completion");
     }
     return Fail(std::move(error));
   }
@@ -692,8 +714,17 @@ struct WriteStatement::Impl final {
       if (const auto event = execution->vm.last_insert_rowid_event(); event.has_value()) {
         state->last_insert_rowid = *event;
       }
+      const VmFailureAction failure_action = execution->vm.failure_action();
       Error error = session_detail::ReconcileSchemaGuardFailure(
           *state, execution->vm.schema_expired(), std::move(stepped.error()));
+      if (!execution->vm.schema_expired() && error.code() == ErrorCode::kConstraint) {
+        if (failure_action == VmFailureAction::kFail) {
+          return FailPreservingPriorWork(std::move(error));
+        }
+        if (failure_action == VmFailureAction::kRollback) {
+          return FailAndRollback(std::move(error), StatementRollbackMode::kTransaction);
+        }
+      }
       return FailAndRollback(std::move(error));
     }
     if (*stepped == VmStep::kRow) {

@@ -177,6 +177,17 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
     if (!rowid.has_value()) {
       return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
     }
+    if (operation.autoinc_max.has_value()) {
+      const std::int64_t current =
+          CastValue(Register(*operation.autoinc_max).Clone(), CastTarget::kInteger)
+              .integer_value()
+              .value_or(0);
+      if (*rowid > current) {
+        if (auto updated = SetRegister(*operation.autoinc_max, *rowid); !updated.has_value()) {
+          return updated;
+        }
+      }
+    }
     return SetRegister(operation.output, *rowid);
   }
 
@@ -197,6 +208,33 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
   auto has_last = cursor->Last();
   if (!has_last.has_value()) {
     return std::unexpected(std::move(has_last.error()));
+  }
+  if (operation.autoinc_max.has_value()) {
+    std::int64_t next = 1;
+    if (*has_last) {
+      auto maximum = cursor->rowid();
+      if (!maximum.has_value()) {
+        return std::unexpected(std::move(maximum.error()));
+      }
+      if (*maximum >= std::numeric_limits<std::int64_t>::max()) {
+        return std::unexpected(VmError(ErrorCode::kFull, "database or disk is full"));
+      }
+      next = *maximum + 1;
+    }
+    const std::int64_t seq_max =
+        CastValue(Register(*operation.autoinc_max).Clone(), CastTarget::kInteger)
+            .integer_value()
+            .value_or(0);
+    if (seq_max >= std::numeric_limits<std::int64_t>::max()) {
+      return std::unexpected(VmError(ErrorCode::kFull, "database or disk is full"));
+    }
+    if (next < seq_max + 1) {
+      next = seq_max + 1;
+    }
+    if (auto updated = SetRegister(*operation.autoinc_max, next); !updated.has_value()) {
+      return updated;
+    }
+    return SetRegister(operation.output, next);
   }
   if (!*has_last) {
     return SetRegister(operation.output, std::int64_t{1});
@@ -228,6 +266,283 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
     }
   }
   return std::unexpected(VmError(ErrorCode::kFull, "database or disk is full"));
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckRowIdExistsInstruction& operation) {
+  const std::optional<std::int64_t> rowid = LosslessRowId(Register(operation.rowid));
+  if (!rowid.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+  }
+  if (operation.ignored_rowid.has_value()) {
+    const std::optional<std::int64_t> ignored = LosslessRowId(Register(*operation.ignored_rowid));
+    if (!ignored.has_value()) {
+      return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+    }
+    if (*rowid == *ignored) {
+      program_counter_ = operation.not_found_target.value();
+      return std::nullopt;
+    }
+  }
+  const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
+  auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
+  if (!cursor.has_value()) {
+    return std::unexpected(std::move(cursor.error()));
+  }
+  auto found = cursor->Seek(*rowid, BtreeSeekMode::kEqual);
+  if (!found.has_value()) {
+    return std::unexpected(std::move(found.error()));
+  }
+  if (!*found) {
+    program_counter_ = operation.not_found_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t,
+                                 const FindUniqueIndexConflictInstruction& operation) {
+  RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
+  if (!runtime.index.has_value()) {
+    return std::unexpected(
+        VmError(ErrorCode::kInternal, "unique conflict check used a closed index write cursor"));
+  }
+  const std::span<const SqlValue> key = std::span<const SqlValue>{registers_}.subspan(
+      operation.first_key.value(), operation.key_count);
+  if (std::ranges::any_of(
+          key, [](const SqlValue& value) { return value.type() == SqlValueType::kNull; })) {
+    program_counter_ = operation.no_conflict_target.value();
+    return std::nullopt;
+  }
+  auto matched = runtime.index->FindPrefixRowId(key);
+  if (!matched.has_value()) {
+    return std::unexpected(std::move(matched.error()));
+  }
+  if (!matched->has_value()) {
+    program_counter_ = operation.no_conflict_target.value();
+    return std::nullopt;
+  }
+  if (operation.ignored_rowid.has_value()) {
+    const std::optional<std::int64_t> ignored = Register(*operation.ignored_rowid).integer_value();
+    if (!ignored.has_value()) {
+      return std::unexpected(
+          VmError(ErrorCode::kInternal, "unique conflict check ignored rowid is not an integer"));
+    }
+    if (**matched == *ignored) {
+      program_counter_ = operation.no_conflict_target.value();
+      return std::nullopt;
+    }
+  }
+  return SetRegister(operation.conflict_rowid_output, **matched);
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstruction& operation) {
+  const std::optional<std::int64_t> target_rowid = LosslessRowId(Register(operation.rowid));
+  if (!target_rowid.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+  }
+  const ConflictDeleteDescriptor& desc = program_->conflict_delete(operation.descriptor);
+  RuntimeWriteCursor& table_runtime = WriteCursor(desc.table_cursor);
+  if (!table_runtime.table.has_value()) {
+    return std::unexpected(
+        VmError(ErrorCode::kInternal, "conflict delete used a closed table write cursor"));
+  }
+  const WriteCursorDescriptor& table_desc = program_->write_cursor(desc.table_cursor);
+  std::vector<SqlValue> decoded_fields;
+  bool row_exists = false;
+  {
+    auto cursor = TableBtreeCursor::Open(*database_, PageNumber(table_desc.root_page.value()));
+    if (!cursor.has_value()) {
+      return std::unexpected(std::move(cursor.error()));
+    }
+    auto found = cursor->Seek(*target_rowid, BtreeSeekMode::kEqual);
+    if (!found.has_value()) {
+      return std::unexpected(std::move(found.error()));
+    }
+    row_exists = *found;
+    if (row_exists && !desc.indexes.empty()) {
+      auto payload = cursor->CopyPayload();
+      if (!payload.has_value()) {
+        return std::unexpected(std::move(payload.error()));
+      }
+      if (payload->size().value() > limits_.maximum_value_bytes) {
+        return std::unexpected(
+            VmError(ErrorCode::kTooLarge, "conflicting row payload exceeds VM value limit"));
+      }
+      auto decoded = DecodeRecord(payload->view(), record_options_);
+      if (!decoded.has_value()) {
+        return std::unexpected(std::move(decoded.error()));
+      }
+      decoded_fields = std::move(*decoded);
+    }
+  }
+  if (!row_exists) {
+    return std::nullopt;
+  }
+  for (const ConflictDeleteIndexEntry& entry : desc.indexes) {
+    RuntimeWriteCursor& index_runtime = WriteCursor(entry.index_cursor);
+    if (!index_runtime.index.has_value()) {
+      return std::unexpected(
+          VmError(ErrorCode::kInternal, "conflict delete used a closed index write cursor"));
+    }
+    std::vector<SqlValue> key;
+    key.reserve(entry.term_columns.size());
+    for (const std::optional<std::uint32_t>& col : entry.term_columns) {
+      if (!col.has_value()) {
+        key.push_back(SqlValue::Integer(*target_rowid));
+        continue;
+      }
+      SqlValue field_value;
+      if (*col < decoded_fields.size()) {
+        field_value = decoded_fields[*col].Clone();
+        if (table_desc.columns[*col].affinity == TypeAffinity::kReal) {
+          field_value = vm_detail::ApplyRealStorageAffinity(std::move(field_value));
+        }
+      } else if (const std::optional<ConstantId> missing_const =
+                     desc.missing_column_constants[*col];
+                 missing_const.has_value()) {
+        field_value = program_->constant(*missing_const).Clone();
+      }
+      key.push_back(std::move(field_value));
+    }
+    auto deleted = index_runtime.index->Delete(key);
+    if (!deleted.has_value()) {
+      return std::unexpected(std::move(deleted.error()));
+    }
+    if (!*deleted) {
+      return std::unexpected(
+          VmError(ErrorCode::kCorruption, "conflicting index key does not exist"));
+    }
+  }
+  auto deleted = table_runtime.table->Delete(*target_rowid);
+  if (!deleted.has_value()) {
+    return std::unexpected(std::move(deleted.error()));
+  }
+  ++column_write_counter_;
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const LoadAutoIncrementInstruction& operation) {
+  const WriteCursorDescriptor& seq_desc = program_->write_cursor(operation.sequence_cursor);
+  const auto table_name = program_->constant(operation.table_name).text_value();
+  if (!table_name.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "autoincrement table name is not text"));
+  }
+  auto cursor = TableBtreeCursor::Open(*database_, PageNumber(seq_desc.root_page.value()));
+  if (!cursor.has_value()) {
+    return std::unexpected(std::move(cursor.error()));
+  }
+  auto has_row = cursor->First();
+  if (!has_row.has_value()) {
+    return std::unexpected(std::move(has_row.error()));
+  }
+  const RegisterId max_reg{operation.first_output.value()};
+  const RegisterId rowid_reg{operation.first_output.value() + 1U};
+  const RegisterId orig_reg{operation.first_output.value() + 2U};
+  while (*has_row) {
+    auto payload = cursor->CopyPayload();
+    if (!payload.has_value()) {
+      return std::unexpected(std::move(payload.error()));
+    }
+    if (payload->size().value() > limits_.maximum_value_bytes) {
+      return std::unexpected(
+          VmError(ErrorCode::kTooLarge, "sqlite_sequence row exceeds VM value limit"));
+    }
+    auto fields = DecodeRecord(payload->view(), record_options_);
+    if (!fields.has_value()) {
+      return std::unexpected(std::move(fields.error()));
+    }
+    if (fields->size() >= 2U) {
+      if (const auto name = (*fields)[0].text_value();
+          name.has_value() && name->bytes() == table_name->bytes()) {
+        auto seq_rowid = cursor->rowid();
+        if (!seq_rowid.has_value()) {
+          return std::unexpected(std::move(seq_rowid.error()));
+        }
+        const std::int64_t seq_val =
+            CastValue((*fields)[1].Clone(), CastTarget::kInteger).integer_value().value_or(0);
+        if (auto s = SetRegister(max_reg, seq_val); !s.has_value()) {
+          return s;
+        }
+        if (auto s = SetRegister(rowid_reg, *seq_rowid); !s.has_value()) {
+          return s;
+        }
+        return SetRegister(orig_reg, seq_val);
+      }
+    }
+    has_row = cursor->Next();
+    if (!has_row.has_value()) {
+      return std::unexpected(std::move(has_row.error()));
+    }
+  }
+  if (auto s = SetRegister(max_reg, std::int64_t{0}); !s.has_value()) {
+    return s;
+  }
+  if (auto s = SetNullRegister(rowid_reg); !s.has_value()) {
+    return s;
+  }
+  return SetNullRegister(orig_reg);
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t,
+                                 const UpdateAutoIncrementMaxInstruction& operation) {
+  const std::int64_t current =
+      CastValue(Register(operation.max_register).Clone(), CastTarget::kInteger)
+          .integer_value()
+          .value_or(0);
+  const std::optional<std::int64_t> candidate = LosslessRowId(Register(operation.candidate_rowid));
+  if (candidate.has_value() && *candidate > current) {
+    return SetRegister(operation.max_register, *candidate);
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const StoreAutoIncrementInstruction& operation) {
+  const RegisterId max_reg{operation.first_state.value()};
+  const RegisterId rowid_reg{operation.first_state.value() + 1U};
+  const RegisterId orig_reg{operation.first_state.value() + 2U};
+  const std::int64_t max_val = Register(max_reg).integer_value().value_or(0);
+  const SqlValue& orig_val = Register(orig_reg);
+  if (orig_val.type() == SqlValueType::kInteger &&
+      max_val <= orig_val.integer_value().value_or(0)) {
+    return std::nullopt;
+  }
+  RuntimeWriteCursor& seq_runtime = WriteCursor(operation.sequence_cursor);
+  if (!seq_runtime.table.has_value()) {
+    return std::unexpected(
+        VmError(ErrorCode::kInternal, "autoincrement store used a closed table write cursor"));
+  }
+  const WriteCursorDescriptor& seq_desc = program_->write_cursor(operation.sequence_cursor);
+  std::int64_t target_rowid = 1;
+  if (const auto existing = Register(rowid_reg).integer_value(); existing.has_value()) {
+    target_rowid = *existing;
+  } else {
+    auto cursor = TableBtreeCursor::Open(*database_, PageNumber(seq_desc.root_page.value()));
+    if (!cursor.has_value()) {
+      return std::unexpected(std::move(cursor.error()));
+    }
+    auto has_last = cursor->Last();
+    if (!has_last.has_value()) {
+      return std::unexpected(std::move(has_last.error()));
+    }
+    if (*has_last) {
+      auto last_id = cursor->rowid();
+      if (!last_id.has_value()) {
+        return std::unexpected(std::move(last_id.error()));
+      }
+      if (*last_id >= std::numeric_limits<std::int64_t>::max()) {
+        return std::unexpected(VmError(ErrorCode::kFull, "database or disk is full"));
+      }
+      target_rowid = *last_id + 1;
+    }
+  }
+  std::array<SqlValue, 2> fields{
+      program_->constant(operation.table_name).Clone(),
+      SqlValue::Integer(max_val),
+  };
+  auto encoded = EncodeRecord(fields, record_options_);
+  if (!encoded.has_value()) {
+    return std::unexpected(std::move(encoded.error()));
+  }
+  Status written =
+      seq_runtime.table->Insert(target_rowid, encoded->view(), BtreeInsertMode::kReplace);
+  ++column_write_counter_;
+  if (!written.has_value()) {
+    return std::unexpected(std::move(written.error()));
+  }
+  return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstruction& operation) {
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);

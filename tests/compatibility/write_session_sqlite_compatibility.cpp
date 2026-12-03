@@ -2168,6 +2168,345 @@ void VerifyWindowFunctionsDifferential(const std::filesystem::path& path) {
   }
 }
 
+void VerifyConstraintsAndInsertSelectDifferential(
+    const std::filesystem::path& modern_path, const std::filesystem::path& sqlite_path,
+    const std::filesystem::path& sqlite_created_path) {
+  struct StepOutcome {
+    bool ok = false;
+    std::vector<std::string> rows{};
+    std::uint64_t changes = 0;
+    std::int64_t last_insert_rowid = 0;
+    bool autocommit = true;
+  };
+
+  {
+    const Database sqlite{sqlite_path, kCreateFlags};
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(modern_path.string()));
+
+    const auto run_sqlite = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      sqlite3_stmt* stmt = nullptr;
+      const int rc = sqlite3_prepare_v2(sqlite.get(), sql.data(), static_cast<int>(sql.size()),
+                                        &stmt, nullptr);
+      if (rc != SQLITE_OK || stmt == nullptr) {
+        if (stmt != nullptr) {
+          sqlite3_finalize(stmt);
+        }
+        out.ok = false;
+        out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+        out.last_insert_rowid = sqlite3_last_insert_rowid(sqlite.get());
+        out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+        return out;
+      }
+      const int cols = sqlite3_column_count(stmt);
+      int step_rc = SQLITE_ROW;
+      while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        std::string line;
+        for (int c = 0; c < cols; ++c) {
+          if (c > 0) {
+            line.push_back('|');
+          }
+          line.append(FormatSqliteCell(stmt, c));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      const int fin_rc = sqlite3_finalize(stmt);
+      out.ok = (step_rc == SQLITE_DONE && fin_rc == SQLITE_OK);
+      out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+      out.last_insert_rowid = sqlite3_last_insert_rowid(sqlite.get());
+      out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+      return out;
+    };
+
+    const auto run_modern = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      auto prepared = modern.Prepare(modern_sqlite::Utf8View{sql});
+      if (!prepared.has_value() || !prepared->statement.has_value()) {
+        out.ok = false;
+        out.changes = modern.changes();
+        out.last_insert_rowid = modern.last_insert_rowid();
+        out.autocommit = modern.autocommit();
+        return out;
+      }
+      bool ok = true;
+      while (true) {
+        auto step = prepared->statement->Step();
+        if (!step.has_value()) {
+          ok = false;
+          break;
+        }
+        if (*step != modern_sqlite::WriteStep::kRow) {
+          break;
+        }
+        std::string line;
+        const auto row = prepared->statement->row();
+        for (std::size_t c = 0; c < row.size(); ++c) {
+          if (c > 0U) {
+            line.push_back('|');
+          }
+          line.append(FormatModernCell(row[c]));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      const auto fin = prepared->statement->Finalize();
+      out.ok = ok && fin.has_value();
+      out.changes = modern.changes();
+      out.last_insert_rowid = modern.last_insert_rowid();
+      out.autocommit = modern.autocommit();
+      return out;
+    };
+
+    const auto statements = std::to_array<std::string_view>({
+        // 1. Autoindexes: non-rowid PK, composite UNIQUE, COLLATE NOCASE, named constraints, CHECK,
+        //    non-literal defaults
+        "CREATE TABLE items("
+        "  id INTEGER PRIMARY KEY,"
+        "  code TEXT COLLATE NOCASE CONSTRAINT uq_code UNIQUE,"
+        "  tag TEXT NOT NULL ON CONFLICT REPLACE DEFAULT ('def_' || lower('OK')),"
+        "  qty INT DEFAULT (2 * 5) CHECK(qty >= 0),"
+        "  CHECK(code IS NULL OR length(code) >= 2)"
+        ")",
+        "CREATE TABLE pairs("
+        "  k1 TEXT,"
+        "  k2 INT,"
+        "  v TEXT,"
+        "  CONSTRAINT pk_pairs PRIMARY KEY(k1, k2)"
+        ")",
+        "CREATE TABLE auto_t("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  label TEXT UNIQUE ON CONFLICT IGNORE,"
+        "  val INT CHECK(val <> 0)"
+        ")",
+        // Inspect sqlite_schema structure (autoindexes + sqlite_sequence)
+        "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY rowid",
+        // 2. Multi-row INSERT VALUES + expression defaults
+        "INSERT INTO items(id, code) VALUES (1, 'aa'), (2, 'bb'), (3, 'cc')",
+        "SELECT id, code, tag, qty FROM items ORDER BY id",
+        // Self-reading INSERT INTO ... SELECT
+        "INSERT INTO items(code, tag, qty) "
+        "SELECT code || '2', tag, qty + id FROM items ORDER BY id",
+        "SELECT id, code, tag, qty FROM items ORDER BY id",
+        // WITH RECURSIVE + INSERT SELECT
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4) "
+        "INSERT INTO pairs(k1, k2, v) SELECT 'k', n, 'v' || n FROM r",
+        "SELECT k1, k2, v FROM pairs ORDER BY k1, k2",
+        // Duplicate composite PK fails
+        "INSERT INTO pairs VALUES ('k', 2, 'dup')",
+        // NULLs allowed multiple times in non-rowid composite PK
+        "INSERT INTO pairs VALUES (NULL, 1, 'n1'), (NULL, 1, 'n2')",
+        "SELECT k1, k2, v FROM pairs ORDER BY rowid",
+        // COLLATE NOCASE unique violation
+        "INSERT INTO items(id, code) VALUES (99, 'AA')",
+        // CHECK violation (qty < 0)
+        "INSERT INTO items(id, code, qty) VALUES (99, 'zz', -1)",
+        // CHECK violation (length(code) < 2)
+        "INSERT INTO items(id, code) VALUES (99, 'x')",
+        // CHECK passes on NULL
+        "INSERT INTO items(id, code, qty) VALUES (10, NULL, NULL), (11, NULL, NULL)",
+        "SELECT id, code, tag, qty FROM items ORDER BY id",
+        // 3. NOT NULL ON CONFLICT REPLACE (expression default on INSERT and UPDATE)
+        "INSERT INTO items(id, code, tag, qty) VALUES (12, 'dd', NULL, 5)",
+        "UPDATE items SET tag = NULL WHERE id = 1",
+        "SELECT id, code, tag, qty FROM items WHERE id IN (1, 12) ORDER BY id",
+        // 4. ON CONFLICT ABORT inside explicit transaction
+        "BEGIN",
+        "INSERT INTO items(id, code) VALUES (20, 'ee')",
+        "INSERT INTO items(id, code) VALUES (21, 'ff'), (22, 'AA')",
+        "SELECT id, code FROM items WHERE id >= 20 ORDER BY id",
+        "COMMIT",
+        // 5. ON CONFLICT ROLLBACK inside explicit transaction
+        "BEGIN",
+        "INSERT INTO items(id, code) VALUES (30, 'gg')",
+        "INSERT OR ROLLBACK INTO items(id, code) VALUES (31, 'hh'), (32, 'bb')",
+        "SELECT id, code FROM items WHERE id >= 20 ORDER BY id",
+        // 6. ON CONFLICT FAIL in autocommit (prior row persists!)
+        "INSERT OR FAIL INTO items(id, code) VALUES (40, 'ii'), (41, 'cc'), (42, 'jj')",
+        "SELECT id, code FROM items WHERE id >= 40 ORDER BY id",
+        // 7. ON CONFLICT FAIL inside explicit transaction
+        "BEGIN",
+        "INSERT OR FAIL INTO items(id, code) VALUES (43, 'kk'), (44, 'ii')",
+        "SELECT id, code FROM items WHERE id >= 40 ORDER BY id",
+        "COMMIT",
+        // 8. ON CONFLICT IGNORE
+        "INSERT OR IGNORE INTO items(id, code, qty) "
+        "VALUES (1, 'ok1', 1), (50, 'aa', 1), (51, 'mm', -5), (52, 'nn', 7)",
+        "SELECT id, code, qty FROM items WHERE id >= 50 ORDER BY id",
+        // 9. REPLACE INTO conflicting with BOTH rowid AND unique index (2 existing rows!)
+        "REPLACE INTO items(id, code, tag, qty) VALUES (2, 'cc', NULL, 99)",
+        "SELECT id, code, tag, qty FROM items WHERE id IN (1, 2, 3, 4) ORDER BY id",
+        // REPLACE INTO violating CHECK must ABORT (and NOT delete row 1!)
+        "REPLACE INTO items(id, code, qty) VALUES (1, 'aa', -99)",
+        "SELECT id, code, qty FROM items WHERE id = 1",
+        // 10. Phase A (IGNORE) before Phase B (REPLACE)
+        "CREATE TABLE phase_t("
+        "  id INTEGER PRIMARY KEY,"
+        "  a INT UNIQUE ON CONFLICT REPLACE,"
+        "  b INT UNIQUE ON CONFLICT IGNORE"
+        ")",
+        "INSERT INTO phase_t VALUES (1, 10, 100), (2, 20, 200)",
+        "INSERT INTO phase_t VALUES (3, 10, 200)",
+        "SELECT id, a, b FROM phase_t ORDER BY id",
+        // Statement-level override: INSERT OR REPLACE overrides b's IGNORE
+        "INSERT OR REPLACE INTO phase_t VALUES (3, 10, 200)",
+        "SELECT id, a, b FROM phase_t ORDER BY id",
+        // 11. UPDATE OR REPLACE / UPDATE OR IGNORE / UPDATE OR FAIL / UPDATE OR ROLLBACK
+        "CREATE TABLE u_t(id INTEGER PRIMARY KEY, x INT UNIQUE, y INT CHECK(y > 0))",
+        "INSERT INTO u_t VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3)",
+        "UPDATE OR IGNORE u_t SET y = CASE WHEN id = 2 THEN 0 ELSE y + 10 END",
+        "SELECT id, x, y FROM u_t ORDER BY id",
+        "UPDATE OR REPLACE u_t SET x = x + 10",
+        "SELECT id, x, y FROM u_t ORDER BY id",
+        "BEGIN",
+        "UPDATE OR ROLLBACK u_t SET y = -1 WHERE id = 1",
+        "SELECT id, x, y FROM u_t ORDER BY id",
+        "UPDATE OR FAIL u_t SET y = CASE WHEN id = 3 THEN -1 ELSE y + 1 END",
+        "SELECT id, x, y FROM u_t ORDER BY id",
+        // 12. AUTOINCREMENT + sqlite_sequence + INT64_MAX FULL
+        "INSERT INTO auto_t(label, val) VALUES ('x', 1), ('y', 2), ('x', 3), ('z', 4)",
+        "SELECT id, label, val FROM auto_t ORDER BY id",
+        "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+        "DELETE FROM auto_t WHERE id = 3",
+        "INSERT INTO auto_t(label, val) VALUES ('w', 5)",
+        "SELECT id, label, val FROM auto_t ORDER BY id",
+        "INSERT INTO auto_t(id, label, val) VALUES (100, 'h', 6)",
+        "INSERT INTO auto_t(label, val) VALUES ('h2', 7)",
+        "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+        "INSERT INTO auto_t(id, label, val) VALUES (9223372036854775807, 'max', 8)",
+        "INSERT INTO auto_t(label, val) VALUES ('overflow', 9)",
+        "SELECT id, label FROM auto_t WHERE id >= 100 ORDER BY id",
+        // 13. Deduplicated autoindex + composite UNIQUE with DESC
+        "CREATE TABLE dedup_t(a TEXT UNIQUE, b INT, UNIQUE(a), UNIQUE(a, b DESC))",
+        "INSERT INTO dedup_t VALUES ('p', 1), ('p', 2), ('q', 1)",
+        "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE tbl_name='dedup_t' ORDER BY "
+        "rowid",
+        // 14. Adversarial review P0 regressions verified against pinned SQLite 3.54.0 +
+        // integrity_check
+        "CREATE TABLE adv_c1(id INTEGER PRIMARY KEY, a INT UNIQUE, b INT UNIQUE)",
+        "INSERT INTO adv_c1 VALUES (1, 10, 100), (2, 20, 200)",
+        "UPDATE OR REPLACE adv_c1 SET a = 20 WHERE id = 1",
+        "INSERT INTO adv_c1 VALUES (3, 30, 200)",
+        "SELECT id, a, b FROM adv_c1 ORDER BY id",
+        "CREATE TABLE adv_c2(a INT CHECK(a > -10 AND a < 10.5), b INT DEFAULT (1 + -5))",
+        "INSERT INTO adv_c2(a) VALUES (1)",
+        "INSERT INTO adv_c2(a) VALUES (-10)",
+        "SELECT a, b FROM adv_c2",
+        "CREATE TABLE adv_h1(id INTEGER PRIMARY KEY, a INT NOT NULL, b INT UNIQUE ON CONFLICT "
+        "IGNORE)",
+        "INSERT INTO adv_h1 VALUES (1, 10, 100)",
+        "INSERT INTO adv_h1 VALUES (2, NULL, 100)",
+        "CREATE TABLE adv_h2(id INTEGER PRIMARY KEY AUTOINCREMENT, x INT NOT NULL)",
+        "INSERT OR IGNORE INTO adv_h2(id, x) VALUES (100, NULL), (NULL, 2)",
+        "SELECT id, x FROM adv_h2 ORDER BY id",
+        "CREATE TABLE adv_h6(a TEXT COLLATE NOCASE, CHECK(CAST(a AS TEXT) = 'ABC'))",
+        "INSERT INTO adv_h6 VALUES ('abc')",
+    });
+
+    for (std::size_t idx = 0; idx < statements.size(); ++idx) {
+      const std::string_view sql = statements[idx];
+      const StepOutcome expected = run_sqlite(sql);
+      const StepOutcome actual = run_modern(sql);
+      if (expected.ok != actual.ok) {
+        throw std::runtime_error{"constraints differential ok mismatch at #" + std::to_string(idx) +
+                                 " (" + std::string{sql} +
+                                 "): sqlite=" + (expected.ok ? "ok" : "err") +
+                                 " modern=" + (actual.ok ? "ok" : "err")};
+      }
+      if (expected.autocommit != actual.autocommit) {
+        throw std::runtime_error{"constraints differential autocommit mismatch at #" +
+                                 std::to_string(idx) + " (" + std::string{sql} + ")"};
+      }
+      if (expected.ok && expected.rows != actual.rows) {
+        throw std::runtime_error{"constraints differential rows mismatch at #" +
+                                 std::to_string(idx) + " (" + std::string{sql} + ")"};
+      }
+      const bool is_dml = sql.starts_with("INSERT") || sql.starts_with("REPLACE") ||
+                          sql.starts_with("UPDATE") || sql.starts_with("DELETE") ||
+                          sql.starts_with("WITH");
+      if (is_dml && expected.ok && expected.changes != actual.changes) {
+        throw std::runtime_error{"constraints differential changes mismatch at #" +
+                                 std::to_string(idx) + " (" + std::string{sql} +
+                                 "): sqlite=" + std::to_string(expected.changes) +
+                                 " modern=" + std::to_string(actual.changes)};
+      }
+      if (is_dml && !expected.ok && sql.find("OR FAIL") != std::string_view::npos &&
+          expected.changes != actual.changes) {
+        throw std::runtime_error{"constraints differential OR FAIL changes mismatch at #" +
+                                 std::to_string(idx) + " (" + std::string{sql} +
+                                 "): sqlite=" + std::to_string(expected.changes) +
+                                 " modern=" + std::to_string(actual.changes)};
+      }
+      if ((sql.starts_with("INSERT") || sql.starts_with("REPLACE")) && expected.ok &&
+          expected.changes > 0U && expected.last_insert_rowid != actual.last_insert_rowid) {
+        throw std::runtime_error{"constraints differential last_insert_rowid mismatch at #" +
+                                 std::to_string(idx) + " (" + std::string{sql} +
+                                 "): sqlite=" + std::to_string(expected.last_insert_rowid) +
+                                 " modern=" + std::to_string(actual.last_insert_rowid)};
+      }
+    }
+  }
+
+  {
+    const Database modern_in_sqlite{modern_path, kReadOnlyFlags};
+    VerifyIntegrity(modern_in_sqlite.get());
+    const Database ref_sqlite{sqlite_path, kReadOnlyFlags};
+    VerifyIntegrity(ref_sqlite.get());
+    for (const std::string_view check_sql : {
+             "SELECT group_concat(type||':'||name||':'||tbl_name||':'||coalesce(sql,'<NULL>'),';') "
+             "FROM sqlite_schema",
+             "SELECT group_concat(name||':'||seq,',') FROM sqlite_sequence",
+             "SELECT "
+             "group_concat(id||':'||coalesce(code,'N')||':'||tag||':'||coalesce(qty,'N'),',') "
+             "FROM (SELECT id, code, tag, qty FROM items ORDER BY id)",
+             "SELECT group_concat(id||':'||label||':'||val,',') "
+             "FROM (SELECT id, label, val FROM auto_t ORDER BY id)",
+         }) {
+      const std::string expected = QueryText(ref_sqlite.get(), check_sql);
+      const std::string actual = QueryText(modern_in_sqlite.get(), check_sql);
+      if (expected != actual) {
+        throw std::runtime_error{"constraints forward interop mismatch on " +
+                                 std::string{check_sql} + ": sqlite=[" + expected + "] modern=[" +
+                                 actual + "]"};
+      }
+    }
+  }
+
+  {
+    const Database sqlite{sqlite_created_path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(),
+                  "CREATE TABLE rev("
+                  "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  "  k TEXT COLLATE NOCASE UNIQUE,"
+                  "  v INT NOT NULL ON CONFLICT REPLACE DEFAULT (3 + 4) CHECK(v > 0)"
+                  ");"
+                  "INSERT INTO rev(k, v) VALUES ('alpha', 10), ('beta', 20);");
+    VerifyIntegrity(sqlite.get());
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(sqlite_created_path.string()));
+    ExecuteModern(modern, "INSERT OR REPLACE INTO rev(k, v) VALUES ('ALPHA', NULL), ('gamma', 30)");
+    ExecuteModern(modern,
+                  "UPDATE OR IGNORE rev SET v = CASE WHEN k = 'beta' THEN -1 ELSE v + 1 END");
+  }
+  {
+    const Database sqlite{sqlite_created_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    const std::string rows = QueryText(
+        sqlite.get(),
+        "SELECT group_concat(id||':'||k||':'||v,',') FROM (SELECT id, k, v FROM rev ORDER BY id)");
+    if (rows != "2:beta:20,3:ALPHA:8,4:gamma:31") {
+      throw std::runtime_error{"constraints reverse interop rows mismatch: got [" + rows + "]"};
+    }
+    const std::string seq =
+        QueryText(sqlite.get(), "SELECT name||':'||seq FROM sqlite_sequence WHERE name='rev'");
+    if (seq != "rev:4") {
+      throw std::runtime_error{"constraints reverse interop sqlite_sequence mismatch: got [" + seq +
+                               "]"};
+    }
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -2191,19 +2530,27 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 10> kNonPageCaseIds{
-    "analyze-stored-indexes", "concurrent-locking",     "differential-trace",
-    "modern-created",         "real-affinity-rounding", "sqlite-created",
-    "alternating-ownership",  "unsupported-boundaries", "wal-interop",
+constexpr std::array<std::string_view, 11> kNonPageCaseIds{
+    "analyze-stored-indexes",
+    "concurrent-locking",
+    "constraints-and-insert-select",
+    "differential-trace",
+    "modern-created",
+    "real-affinity-rounding",
+    "sqlite-created",
+    "alternating-ownership",
+    "unsupported-boundaries",
+    "wal-interop",
     "window-functions",
 };
 
-constexpr std::array<std::string_view, 34> kAllCaseIds{
+constexpr std::array<std::string_view, 35> kAllCaseIds{
     "alternating-ownership",
     "analyze-existing-stat1",
     "analyze-stored-indexes",
     "concurrent-locking",
     "constraint-then-commit",
+    "constraints-and-insert-select",
     "create-full-rollback",
     "create-rollback-to",
     "differential-trace",
@@ -2364,6 +2711,10 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
                      directory, executable);
   } else if (case_id == "window-functions") {
     VerifyWindowFunctionsDifferential(directory.DatabasePath("window-functions"));
+  } else if (case_id == "constraints-and-insert-select") {
+    VerifyConstraintsAndInsertSelectDifferential(directory.DatabasePath("constraints-modern"),
+                                                 directory.DatabasePath("constraints-sqlite"),
+                                                 directory.DatabasePath("constraints-reverse"));
   } else if (case_id == "unsupported-boundaries") {
     VerifyUnsupportedMutationBoundaries(directory.DatabasePath("unsupported-boundaries"));
   } else if (case_id == "analyze-stored-indexes") {

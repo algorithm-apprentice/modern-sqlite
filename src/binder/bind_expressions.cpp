@@ -947,6 +947,13 @@ BindExpected<BoundExpressionId> StatementBinder::BindLiteral(const LiteralExpres
   if (!validated.has_value()) {
     return std::unexpected(std::move(validated.error()));
   }
+  if (literal.kind == LiteralKind::kCurrentDate || literal.kind == LiteralKind::kCurrentTime ||
+      literal.kind == LiteralKind::kCurrentTimestamp) {
+    ExpressionProperties properties;
+    properties.has_function_flag = true;
+    return AppendExpression(span, BoundCurrentTimeExpression{.kind = literal.kind}, properties,
+                            ExpressionFlagSource::Syntax);
+  }
   const std::string_view token = SpanText(literal.token);
   if (literal.kind == LiteralKind::kTrue || literal.kind == LiteralKind::kFalse) {
     BindExpected<std::optional<BoundExpressionId>> resolved = ResolveSingleName(token, span, scope);
