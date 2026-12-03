@@ -1006,9 +1006,6 @@ class WindowsFile final : public File {
     if (kind_ != FileKind::kMainDatabase) {
       return std::unexpected(Failure(ErrorCode::kMisuse, "shared memory requires a main database"));
     }
-    if (auto writable = RequireWritable(); !writable.has_value()) {
-      return writable;
-    }
     if (shared_memory_ != nullptr) {
       return {};
     }

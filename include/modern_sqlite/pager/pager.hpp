@@ -18,6 +18,7 @@
 #include "modern_sqlite/storage/cache/page_cache.hpp"
 #include "modern_sqlite/storage/journal/journal.hpp"
 #include "modern_sqlite/storage/journal/rollback_journal.hpp"
+#include "modern_sqlite/storage/journal/wal.hpp"
 #include "modern_sqlite/storage/page_bitvec.hpp"
 
 namespace modern_sqlite {
@@ -183,6 +184,16 @@ class Pager final {
     ByteCount page_size;
     std::uint32_t page_count = 0;
     std::optional<std::array<std::byte, 16>> change_token;
+    bool attach_wal = false;
+  };
+
+  struct WalSavepointRecord {
+    JournalSavepointId id;
+    WalSavepoint wal_savepoint;
+    std::uint32_t page_count = 0;
+    bool transaction_modified = false;
+    bool image_size_changed = false;
+    std::optional<DatabaseHeader> header;
   };
 
  public:
@@ -219,6 +230,18 @@ class Pager final {
   [[nodiscard]] bool IsInterrupted() const noexcept;
   [[nodiscard]] Result<bool> WaitBusy(std::uint32_t prior_invocations);
   [[nodiscard]] DatabaseLock database_lock() const noexcept { return database_lock_; }
+  [[nodiscard]] JournalMode journal_mode() const noexcept {
+    return wal_ != nullptr ? JournalMode::kWal : JournalMode::kDelete;
+  }
+  [[nodiscard]] Result<JournalMode> SetJournalMode(JournalMode mode);
+  [[nodiscard]] Result<WalCheckpointResult> CheckpointWal(
+      WalCheckpointMode mode = WalCheckpointMode::kPassive);
+  void SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept {
+    wal_auto_checkpoint_frames_ = frame_threshold;
+  }
+  [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept {
+    return wal_auto_checkpoint_frames_;
+  }
   [[nodiscard]] Status Commit();
   [[nodiscard]] Status Rollback();
   [[nodiscard]] Result<JournalSavepointId> CreateSavepoint();
@@ -287,6 +310,16 @@ class Pager final {
   }
 
   [[nodiscard]] Result<Snapshot> ReadSnapshot();
+  [[nodiscard]] Result<Snapshot> ReadWalSnapshot();
+  [[nodiscard]] Status AttachWal(ByteCount page_size);
+  [[nodiscard]] Status BeginWalRead();
+  [[nodiscard]] Status CommitWal();
+  [[nodiscard]] Status RollbackWal();
+  [[nodiscard]] Status SpillWalPage(PageNumber page_number, PageCache::Pin& pin);
+  [[nodiscard]] Result<JournalSavepointId> CreateWalSavepoint();
+  [[nodiscard]] Status ReleaseWalSavepoint(JournalSavepointId savepoint);
+  [[nodiscard]] Status RollbackToWalSavepoint(JournalSavepointId savepoint);
+  [[nodiscard]] Status FlushAllDirtyPagesToWal();
   [[nodiscard]] Result<bool> CheckHotJournal(FileSize database_size);
   [[nodiscard]] Status CheckWal();
   [[nodiscard]] Status SetPageSize(ByteCount page_size);
@@ -330,6 +363,12 @@ class Pager final {
   std::optional<FileProperties> file_properties_;
   std::unique_ptr<RollbackJournal> rollback_journal_;
   ByteCount journal_sector_size_;
+  std::unique_ptr<Wal> wal_;
+  std::vector<WalSavepointRecord> wal_savepoints_;
+  std::uint64_t next_wal_savepoint_id_ = 1U;
+  std::uint32_t wal_auto_checkpoint_frames_ = 1000U;
+  bool wal_needs_auto_checkpoint_ = false;
+  bool switching_to_wal_ = false;
   std::unique_ptr<PageCache> cache_;
   ByteBuffer page_scratch_;
   std::unique_ptr<JournalTransaction> journal_transaction_;

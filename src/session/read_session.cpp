@@ -820,4 +820,8 @@ DatabaseLock ReadSession::database_lock() const noexcept {
   return valid() ? state_->pager->database_lock() : DatabaseLock::kNone;
 }
 
+bool ReadSession::wal_mode() const noexcept {
+  return valid() && state_->pager->journal_mode() == JournalMode::kWal;
+}
+
 }  // namespace modern_sqlite

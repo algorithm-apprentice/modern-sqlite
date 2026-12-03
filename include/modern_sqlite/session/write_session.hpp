@@ -70,6 +70,21 @@ struct WriteSessionOptions {
 
 class WriteSession final {
  public:
+  enum class CheckpointMode : std::uint8_t {
+    kPassive = 0,
+    kFull = 1,
+    kRestart = 2,
+    kTruncate = 3,
+  };
+
+  struct CheckpointResult {
+    bool busy = false;
+    std::uint32_t log_frames = 0;
+    std::uint32_t checkpointed_frames = 0;
+
+    constexpr bool operator==(const CheckpointResult&) const noexcept = default;
+  };
+
   [[nodiscard]] static Result<WriteSession> Open(std::string_view path,
                                                  WriteSessionOptions options = {});
   [[nodiscard]] static Result<WriteSession> Open(std::unique_ptr<Vfs> vfs, std::string_view path,
@@ -91,6 +106,12 @@ class WriteSession final {
   void Interrupt() noexcept;
   [[nodiscard]] bool is_interrupted() const noexcept;
   [[nodiscard]] DatabaseLock database_lock() const noexcept;
+  [[nodiscard]] bool wal_mode() const noexcept;
+  [[nodiscard]] Result<bool> SetWalMode(bool enabled);
+  [[nodiscard]] Result<CheckpointResult> CheckpointWal(
+      CheckpointMode mode = CheckpointMode::kPassive);
+  void SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept;
+  [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept;
 
  private:
   friend class WriteStatement;

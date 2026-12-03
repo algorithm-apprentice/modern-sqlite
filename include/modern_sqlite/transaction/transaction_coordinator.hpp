@@ -149,6 +149,12 @@ class TransactionCoordinator final {
   [[nodiscard]] std::size_t savepoint_count() const noexcept;
   [[nodiscard]] std::optional<PagerState> pager_state() const noexcept;
   [[nodiscard]] DatabaseLock database_lock() const noexcept;
+  [[nodiscard]] JournalMode journal_mode() const noexcept;
+  [[nodiscard]] Result<JournalMode> SetJournalMode(JournalMode mode);
+  [[nodiscard]] Result<WalCheckpointResult> CheckpointWal(
+      WalCheckpointMode mode = WalCheckpointMode::kPassive);
+  void SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept;
+  [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept;
   [[nodiscard]] TransactionWorkCounters work_counters() const noexcept;
   [[nodiscard]] bool TakeSchemaResetRequest() noexcept;
   void SetBusyHandler(BusyHandler handler);

@@ -42,6 +42,7 @@ add_executable(
   unit/runtime/sql_value_test.cpp
   unit/session/concurrency_locking_test.cpp
   unit/session/core_expressions_test.cpp
+  unit/session/wal_mode_test.cpp
   unit/session/read_session_test.cpp
   unit/session/write_session_test.cpp
   unit/storage/btree/cursor_test.cpp
@@ -53,6 +54,7 @@ add_executable(
   unit/storage/database_format_test.cpp
   unit/storage/journal/journal_test.cpp
   unit/storage/journal/rollback_journal_test.cpp
+  unit/storage/journal/wal_format_test.cpp
   unit/storage/page_bitvec_test.cpp
   unit/syntax/ast_test.cpp
   unit/syntax/lexer_test.cpp

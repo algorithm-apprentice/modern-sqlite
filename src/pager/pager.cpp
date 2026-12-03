@@ -278,6 +278,10 @@ Pager::Pager(ConstructionKey, Vfs& vfs, std::string path, std::unique_ptr<File> 
 }
 
 Pager::~Pager() {
+  if (wal_ != nullptr) {
+    [[maybe_unused]] const auto closed = wal_->Close(true);
+    wal_.reset();
+  }
   lifetime_token_->pager = nullptr;
   assert(cache_ == nullptr || cache_->pin_count() == 0);
 }
@@ -424,6 +428,13 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
     state_ = PagerState::kReader;
     return {};
   }
+  if (wal_ != nullptr) {
+    try {
+      return BeginWalRead();
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error::OutOfMemory());
+    }
+  }
   auto retained_cleanup = ReleaseRetainedLock();
   if (!retained_cleanup.has_value()) {
     return retained_cleanup;
@@ -481,6 +492,21 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
       if (!snapshot.has_value()) {
         return FailBegin(std::move(snapshot.error()));
       }
+      if (snapshot->attach_wal) {
+        auto attached = AttachWal(snapshot->page_size);
+        if (!attached.has_value()) {
+          return FailBegin(std::move(attached.error()));
+        }
+        auto wal_read = BeginWalRead();
+        if (!wal_read.has_value()) {
+          Error err = std::move(wal_read.error());
+          wal_->Detach();
+          wal_.reset();
+          SyncDatabaseLock();
+          return std::unexpected(std::move(err));
+        }
+        return {};
+      }
       auto applied = ApplySnapshot(*snapshot);
       if (!applied.has_value()) {
         return FailBegin(std::move(applied.error()));
@@ -523,6 +549,24 @@ Status Pager::CleanupReadState() {
     state_ = PagerState::kOpen;
     current_header_.reset();
     current_page_count_ = 0;
+    return {};
+  }
+  if (wal_ != nullptr) {
+    if (cache_ != nullptr && cache_->pin_count() != 0) {
+      return std::unexpected(Busy("cannot clean up read state with pinned pages"));
+    }
+    auto ended = wal_->EndReadTransaction();
+    if (!ended.has_value()) {
+      return ended;
+    }
+    state_ = PagerState::kOpen;
+    current_header_.reset();
+    current_page_count_ = 0;
+    if (wal_needs_auto_checkpoint_) {
+      wal_needs_auto_checkpoint_ = false;
+      [[maybe_unused]] const auto ckpt = wal_->Checkpoint(WalCheckpointMode::kPassive, nullptr,
+                                                          interrupt_flag_, SyncMode::kNormal);
+    }
     return {};
   }
   if (database_lock_ == DatabaseLock::kNone) {
@@ -592,7 +636,7 @@ Result<bool> Pager::ReadOverflowDirect(PageNumber page_number,
       link_and_payload.size() > page_size().value()) {
     return std::unexpected(Misuse("direct overflow read must contain a link and page payload"));
   }
-  if (file_ == nullptr || cache_->dirty_page_count() != 0U) {
+  if (file_ == nullptr || cache_->dirty_page_count() != 0U || wal_ != nullptr) {
     return false;
   }
   if (!file_properties_.has_value()) {
@@ -647,9 +691,47 @@ Result<Pager::Snapshot> Pager::ReadSnapshot() {
   }
 
   if (database_size->value() == 0) {
-    auto wal = CheckWal();
-    if (!wal.has_value()) {
-      return std::unexpected(std::move(wal.error()));
+    auto wal_exists = vfs_->Access(wal_path_, FileAccessQuery::kExists);
+    if (!wal_exists.has_value()) {
+      return std::unexpected(std::move(wal_exists.error()));
+    }
+    if (*wal_exists) {
+      auto wal = vfs_->Open(wal_path_, FileOpenOptions{
+                                           .kind = FileKind::kWriteAheadLog,
+                                           .access = FileAccessMode::kReadOnly,
+                                       });
+      if (!wal.has_value()) {
+        return std::unexpected(std::move(wal.error()));
+      }
+      auto size = wal->file->Size();
+      if (!size.has_value()) {
+        return std::unexpected(std::move(size.error()));
+      }
+      if (size->value() != 0U) {
+        if (size->value() >= kWalHeaderSize) {
+          std::array<std::byte, kWalHeaderSize> raw_wal_hdr{};
+          auto hdr_read = wal->file->ReadAt(raw_wal_hdr, FileOffset{0});
+          if (!hdr_read.has_value()) {
+            return std::unexpected(std::move(hdr_read.error()));
+          }
+          if (hdr_read->bytes_read().value() == kWalHeaderSize) {
+            auto decoded = DecodeWalHeader(raw_wal_hdr);
+            if (!decoded.has_value()) {
+              return std::unexpected(std::move(decoded.error()));
+            }
+            if (decoded->has_value()) {
+              return Snapshot{
+                  .header = std::nullopt,
+                  .page_size = (*decoded)->page_size,
+                  .page_count = 0U,
+                  .change_token = std::nullopt,
+                  .attach_wal = true,
+              };
+            }
+          }
+        }
+        return std::unexpected(Protocol("WAL sidecar requires WAL snapshot support"));
+      }
     }
     return Snapshot{
         .header = std::nullopt,
@@ -672,8 +754,17 @@ Result<Pager::Snapshot> Pager::ReadSnapshot() {
   if (!header.has_value()) {
     return std::unexpected(std::move(header.error()));
   }
-  if (header->read_version() == 2) {
-    return std::unexpected(Protocol("WAL database snapshots are not implemented"));
+  if (header->read_version() == 2U) {
+    if (header->write_version() == 2U) {
+      return Snapshot{
+          .header = *header,
+          .page_size = header->page_size(),
+          .page_count = 0U,
+          .change_token = header->change_token_,
+          .attach_wal = true,
+      };
+    }
+    return std::unexpected(Protocol("WAL database snapshots require matching format version 2"));
   }
 
   auto wal = CheckWal();
@@ -871,6 +962,23 @@ Result<PageCache::Pin> Pager::AcquirePage(PageNumber page_number, bool exclusive
     return std::unexpected(std::move(fill.error()));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kPagesRead, 1U);
+  if (wal_ != nullptr) {
+    auto frame = wal_->FindFrame(page_number);
+    if (!frame.has_value()) {
+      return std::unexpected(std::move(frame.error()));
+    }
+    if (frame->has_value()) {
+      auto read = wal_->ReadFrame(**frame, fill->mutable_bytes());
+      if (!read.has_value()) {
+        return std::unexpected(std::move(read.error()));
+      }
+      auto published = fill->Publish(exclusive);
+      if (!published.has_value()) {
+        return std::unexpected(std::move(published.error()));
+      }
+      return std::move(*published);
+    }
+  }
   auto read = file_->ReadAt(fill->mutable_bytes(), FileOffset{offset});
   if (!read.has_value()) {
     return std::unexpected(std::move(read.error()));

@@ -1453,6 +1453,93 @@ class ChildLockWorker final {
     }
     return 0;
   }
+  if (role == "sqlite-wal-seed-hold") {
+    const Database sqlite{db_path, kCreateFlags};
+    static_cast<void>(sqlite3_busy_timeout(sqlite.get(), 10000));
+    ExecuteSqlite(sqlite.get(), "PRAGMA journal_mode=WAL");
+    ExecuteSqlite(sqlite.get(), "PRAGMA wal_autocheckpoint=0");
+    ExecuteSqlite(sqlite.get(), "CREATE TABLE Items(id INTEGER PRIMARY KEY, label TEXT)");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO Items VALUES(1, 'sqlite-wal-1')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO Items VALUES(2, 'sqlite-wal-2')");
+    TouchSignalFile(ready_file);
+    WaitForSignalFile(release_file, std::chrono::milliseconds{10000});
+    // Verify SQLite sees Modern's newly appended WAL frames cleanly!
+    VerifyIntegrity(sqlite.get());
+    if (QueryInteger(sqlite.get(), "SELECT count(*) FROM Items") != 4) {
+      throw std::runtime_error{"SQLite did not observe Modern WAL commits"};
+    }
+    if (QueryText(sqlite.get(), "SELECT label FROM Items WHERE id=4") != "modern-wal-4") {
+      throw std::runtime_error{"SQLite read wrong Modern WAL row payload"};
+    }
+    return 0;
+  }
+  if (role == "sqlite-wal-read-and-append") {
+    const Database sqlite{db_path, kCreateFlags};
+    static_cast<void>(sqlite3_busy_timeout(sqlite.get(), 10000));
+    ExecuteSqlite(sqlite.get(), "PRAGMA wal_autocheckpoint=0");
+    VerifyIntegrity(sqlite.get());
+    if (QueryInteger(sqlite.get(), "SELECT count(*) FROM Items") != 2) {
+      throw std::runtime_error{"SQLite did not read Modern uncheckpointed WAL rows"};
+    }
+    if (QueryText(sqlite.get(), "SELECT label FROM Items WHERE id=2") != "modern-only-2") {
+      throw std::runtime_error{"SQLite read wrong Modern uncheckpointed WAL payload"};
+    }
+    ExecuteSqlite(sqlite.get(), "INSERT INTO Items VALUES(3, 'sqlite-on-modern-wal')");
+    TouchSignalFile(ready_file);
+    WaitForSignalFile(release_file, std::chrono::milliseconds{10000});
+    return 0;
+  }
+  if (role == "sqlite-wal-hold-snapshot") {
+    const Database sqlite{db_path, kCreateFlags};
+    static_cast<void>(sqlite3_busy_timeout(sqlite.get(), 10000));
+    ExecuteSqlite(sqlite.get(), "BEGIN");
+    const std::int64_t initial_count = QueryInteger(sqlite.get(), "SELECT count(*) FROM Items");
+    if (initial_count != 3) {
+      throw std::runtime_error{"sqlite-wal-hold-snapshot expected 3 initial rows"};
+    }
+    TouchSignalFile(ready_file);
+    WaitForSignalFile(release_file, std::chrono::milliseconds{10000});
+    const std::int64_t snapshot_count = QueryInteger(sqlite.get(), "SELECT count(*) FROM Items");
+    if (snapshot_count != initial_count) {
+      throw std::runtime_error{"SQLite MVCC snapshot was violated by Modern WAL writes"};
+    }
+    ExecuteSqlite(sqlite.get(), "COMMIT");
+    return 0;
+  }
+  if (role == "modern-wal-writer-batch") {
+    modern_sqlite::WriteSession session =
+        TakeValue(modern_sqlite::WriteSession::Open(db_path.string()));
+    session.SetBusyTimeout(std::chrono::milliseconds{10000});
+    for (int i = 0; i < 20; ++i) {
+      ExecuteModern(
+          session, "INSERT INTO Items VALUES(" + std::to_string(1000 + i) + ", 'modern-wal-race')");
+    }
+    return 0;
+  }
+  if (role == "sqlite-wal-writer-batch") {
+    const Database sqlite{db_path, kCreateFlags};
+    static_cast<void>(sqlite3_busy_timeout(sqlite.get(), 10000));
+    for (int i = 0; i < 20; ++i) {
+      ExecuteSqlite(sqlite.get(), "INSERT INTO Items VALUES(" + std::to_string(2000 + i) +
+                                      ", 'sqlite-wal-race')");
+    }
+    return 0;
+  }
+  if (role == "sqlite-wal-reader-loop") {
+    const Database sqlite{db_path, kReadOnlyFlags};
+    static_cast<void>(sqlite3_busy_timeout(sqlite.get(), 10000));
+    std::int64_t prev = QueryInteger(sqlite.get(), "SELECT count(*) FROM Items");
+    TouchSignalFile(ready_file);
+    while (!std::filesystem::exists(release_file)) {
+      const std::int64_t cur = QueryInteger(sqlite.get(), "SELECT count(*) FROM Items");
+      if (cur < prev) {
+        throw std::runtime_error{"SQLite concurrent WAL reader observed non-monotonic count"};
+      }
+      prev = cur;
+      std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    }
+    return 0;
+  }
   throw std::runtime_error{"unknown lock worker role: " + std::string{role}};
 }
 
@@ -1580,6 +1667,141 @@ void VerifyConcurrentLocking(const std::filesystem::path& path, const TemporaryD
   }
 }
 
+void VerifyWalInterop(const std::filesystem::path& sqlite_wal_path,
+                      const std::filesystem::path& modern_wal_path,
+                      const TemporaryDirectory& directory, std::string_view executable) {
+  // 1. SQLite 3.54.0 creates WAL DB with uncheckpointed rows -> Modern reads & appends into
+  // the live SQLite -wal/-shm -> SQLite verifies integrity and reads Modern's commits.
+  {
+    const auto ready = directory.RootPath() / "w1.ready";
+    const auto release = directory.RootPath() / "w1.release";
+    ChildLockWorker sqlite_worker{executable, "sqlite-wal-seed-hold", sqlite_wal_path, ready,
+                                  release};
+    WaitForSignalFile(ready, std::chrono::milliseconds{10000});
+
+    modern_sqlite::ReadSession reader =
+        TakeValue(modern_sqlite::ReadSession::Open(sqlite_wal_path.string()));
+    auto select = TakeValue(reader.Prepare(modern_sqlite::Utf8View{"SELECT count(*) FROM Items"}));
+    if (!select.statement.has_value() ||
+        TakeValue(select.statement->Step()) != modern_sqlite::ReadStep::kRow ||
+        select.statement->row()[0].integer_value() != 2 || !reader.wal_mode()) {
+      throw std::runtime_error{"Modern ReadSession failed to read live SQLite WAL snapshot"};
+    }
+    RequireStatus(select.statement->Finalize());
+
+    modern_sqlite::WriteSession writer =
+        TakeValue(modern_sqlite::WriteSession::Open(sqlite_wal_path.string()));
+    writer.SetWalAutoCheckpoint(0U);
+    ExecuteModern(writer, "INSERT INTO Items VALUES(3, 'modern-wal-3')");
+    ExecuteModern(writer, "INSERT INTO Items VALUES(4, 'modern-wal-4')");
+    if (!writer.wal_mode()) {
+      throw std::runtime_error{"Modern WriteSession did not detect SQLite WAL mode"};
+    }
+
+    TouchSignalFile(release);
+    if (sqlite_worker.WaitForExit() != 0) {
+      throw std::runtime_error{"sqlite-wal-seed-hold worker failed"};
+    }
+  }
+
+  // 2. Modern creates WAL DB with uncheckpointed rows -> SQLite reads & appends -> live
+  // cross-engine MVCC read-mark clamping -> TRUNCATE checkpoint -> 3-process WAL stress race.
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(modern_wal_path.string()));
+    if (!TakeValue(modern.SetWalMode(true))) {
+      throw std::runtime_error{"Modern SetWalMode(true) failed"};
+    }
+    modern.SetWalAutoCheckpoint(0U);
+    ExecuteModern(modern, "CREATE TABLE Items(id INTEGER PRIMARY KEY, label TEXT)");
+    ExecuteModern(modern, "INSERT INTO Items VALUES(1, 'modern-only-1')");
+    ExecuteModern(modern, "INSERT INTO Items VALUES(2, 'modern-only-2')");
+
+    // Live SQLite child reads Modern's uncheckpointed -wal/-shm and appends row 3!
+    {
+      const auto ready = directory.RootPath() / "w2.ready";
+      const auto release = directory.RootPath() / "w2.release";
+      ChildLockWorker worker{executable, "sqlite-wal-read-and-append", modern_wal_path, ready,
+                             release};
+      WaitForSignalFile(ready, std::chrono::milliseconds{10000});
+
+      auto select =
+          TakeValue(modern.Prepare(modern_sqlite::Utf8View{"SELECT count(*) FROM Items"}));
+      if (!select.statement.has_value() ||
+          TakeValue(select.statement->Step()) != modern_sqlite::WriteStep::kRow ||
+          select.statement->row()[0].integer_value() != 3) {
+        throw std::runtime_error{"Modern did not observe SQLite WAL commit on Modern WAL"};
+      }
+      RequireStatus(select.statement->Finalize());
+
+      TouchSignalFile(release);
+      if (worker.WaitForExit() != 0) {
+        throw std::runtime_error{"sqlite-wal-read-and-append worker failed"};
+      }
+    }
+
+    // Live cross-engine MVCC: SQLite child holds a read snapshot at 3 rows while Modern commits
+    // 3 more rows AND verifies PASSIVE checkpoint clamps at SQLite's -shm read mark!
+    {
+      const auto ready = directory.RootPath() / "w3.ready";
+      const auto release = directory.RootPath() / "w3.release";
+      ChildLockWorker snapshot_worker{executable, "sqlite-wal-hold-snapshot", modern_wal_path,
+                                      ready, release};
+      WaitForSignalFile(ready, std::chrono::milliseconds{10000});
+
+      ExecuteModern(modern, "INSERT INTO Items VALUES(4, 'after-sqlite-snap-4')");
+      ExecuteModern(modern, "INSERT INTO Items VALUES(5, 'after-sqlite-snap-5')");
+      ExecuteModern(modern, "INSERT INTO Items VALUES(6, 'after-sqlite-snap-6')");
+
+      const auto passive =
+          TakeValue(modern.CheckpointWal(modern_sqlite::WriteSession::CheckpointMode::kPassive));
+      if (!passive.busy || passive.checkpointed_frames >= passive.log_frames) {
+        throw std::runtime_error{
+            "Modern PASSIVE checkpoint did not respect SQLite live -shm read mark"};
+      }
+
+      TouchSignalFile(release);
+      if (snapshot_worker.WaitForExit() != 0) {
+        throw std::runtime_error{"sqlite-wal-hold-snapshot worker failed"};
+      }
+
+      const auto trunc =
+          TakeValue(modern.CheckpointWal(modern_sqlite::WriteSession::CheckpointMode::kTruncate));
+      if (trunc.busy || trunc.log_frames != 0U ||
+          std::filesystem::file_size(modern_wal_path.string() + "-wal") != 0U) {
+        throw std::runtime_error{"Modern TRUNCATE checkpoint did not truncate WAL to 0 bytes"};
+      }
+    }
+  }
+
+  // 3. Simultaneous 3-process WAL race: Modern writer + SQLite writer + SQLite concurrent reader.
+  {
+    const auto reader_ready = directory.RootPath() / "w4.ready";
+    const auto unused = directory.RootPath() / "w4.unused";
+    const auto stop_reader = directory.RootPath() / "w4.stop";
+    ChildLockWorker reader_worker{executable, "sqlite-wal-reader-loop", modern_wal_path,
+                                  reader_ready, stop_reader};
+    WaitForSignalFile(reader_ready, std::chrono::milliseconds{10000});
+    ChildLockWorker modern_writer{executable, "modern-wal-writer-batch", modern_wal_path, unused,
+                                  stop_reader};
+    ChildLockWorker sqlite_writer{executable, "sqlite-wal-writer-batch", modern_wal_path, unused,
+                                  stop_reader};
+    const int rc_m = modern_writer.WaitForExit();
+    const int rc_s = sqlite_writer.WaitForExit();
+    TouchSignalFile(stop_reader);
+    const int rc_r = reader_worker.WaitForExit();
+    if (rc_m != 0 || rc_s != 0 || rc_r != 0) {
+      throw std::runtime_error{"3-process cross-engine WAL stress race failed"};
+    }
+  }
+
+  const Database sqlite{modern_wal_path, kReadOnlyFlags};
+  VerifyIntegrity(sqlite.get());
+  if (QueryInteger(sqlite.get(), "SELECT count(*) FROM Items") != 46) {
+    throw std::runtime_error{"unexpected row count after cross-process WAL interop"};
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -1603,13 +1825,13 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 8> kNonPageCaseIds{
+constexpr std::array<std::string_view, 9> kNonPageCaseIds{
     "analyze-stored-indexes", "concurrent-locking",     "differential-trace",
     "modern-created",         "real-affinity-rounding", "sqlite-created",
-    "alternating-ownership",  "unsupported-boundaries",
+    "alternating-ownership",  "unsupported-boundaries", "wal-interop",
 };
 
-constexpr std::array<std::string_view, 32> kAllCaseIds{
+constexpr std::array<std::string_view, 33> kAllCaseIds{
     "alternating-ownership",
     "analyze-existing-stat1",
     "analyze-stored-indexes",
@@ -1642,6 +1864,7 @@ constexpr std::array<std::string_view, 32> kAllCaseIds{
     "sqlite-created",
     "transaction-savepoint-release",
     "unsupported-boundaries",
+    "wal-interop",
 };
 
 struct CommandLineOptions {
@@ -1768,6 +1991,9 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
     VerifyAlternatingOwnership(directory.DatabasePath("alternating-ownership"));
   } else if (case_id == "concurrent-locking") {
     VerifyConcurrentLocking(directory.DatabasePath("concurrent-locking"), directory, executable);
+  } else if (case_id == "wal-interop") {
+    VerifyWalInterop(directory.DatabasePath("sqlite-wal"), directory.DatabasePath("modern-wal"),
+                     directory, executable);
   } else if (case_id == "unsupported-boundaries") {
     VerifyUnsupportedMutationBoundaries(directory.DatabasePath("unsupported-boundaries"));
   } else if (case_id == "analyze-stored-indexes") {

@@ -231,12 +231,23 @@ Status Pager::BeginWrite() {
   if (IsInterrupted()) {
     return std::unexpected(MakeError(ErrorCode::kInterrupted, "write transaction was interrupted"));
   }
-  if (current_header_.has_value() &&
-      (current_header_->write_version() != 1U || current_header_->read_version() != 1U)) {
-    return std::unexpected(Protocol("database format does not permit rollback-journal writes"));
+  if (current_header_.has_value()) {
+    const bool rollback_ok = wal_ == nullptr && current_header_->write_version() == 1U &&
+                             current_header_->read_version() == 1U;
+    const bool wal_ok = wal_ != nullptr && current_header_->write_version() == 2U &&
+                        current_header_->read_version() == 2U;
+    if (!rollback_ok && !wal_ok) {
+      return std::unexpected(Protocol("database format does not permit writes in current mode"));
+    }
   }
 
-  if (storage_mode_ != StorageMode::kEphemeral) {
+  if (wal_ != nullptr) {
+    auto wal_write = wal_->BeginWriteTransaction();
+    if (!wal_write.has_value()) {
+      return wal_write;
+    }
+    wal_savepoints_.clear();
+  } else if (storage_mode_ != StorageMode::kEphemeral) {
     auto locked = file_->Lock(DatabaseLock::kReserved);
     SyncDatabaseLock();
     if (!locked.has_value()) {
@@ -471,7 +482,7 @@ Status Pager::MarkPageDontWrite(WritePagePin& write_pin) {
       !write_pin.frame().dirty()) {
     return std::unexpected(Misuse("DONT_WRITE requires a dirty exclusive pin"));
   }
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr) {
     return {};
   }
   if (journal_transaction_ == nullptr) {
@@ -498,7 +509,7 @@ Status Pager::MarkPageDontWrite(PageNumber page_number) {
   if (!valid.has_value()) {
     return valid;
   }
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr) {
     return {};
   }
   if (journal_transaction_ == nullptr) {
@@ -803,6 +814,9 @@ Result<JournalSavepointId> Pager::CreateSavepoint() {
   if (cache_ != nullptr && cache_->exclusive_pin_count() != 0U) {
     return std::unexpected(Busy("savepoint creation requires all write pins to be released"));
   }
+  if (wal_ != nullptr) {
+    return CreateWalSavepoint();
+  }
   auto journal = EnsureJournalTransaction();
   if (!journal.has_value()) {
     return std::unexpected(std::move(journal.error()));
@@ -818,7 +832,7 @@ Status Pager::ReleaseSavepoint(JournalSavepointId savepoint) {
     return std::unexpected(Misuse("ephemeral pager does not support savepoints"));
   }
   if (!in_write_transaction() || state_ == PagerState::kWriterFinished || final_image_ ||
-      journal_transaction_ == nullptr) {
+      (wal_ == nullptr && journal_transaction_ == nullptr)) {
     return std::unexpected(Misuse("savepoint release requires a mutable write transaction"));
   }
   if (const auto failure = write_failure_code(); failure.has_value()) {
@@ -826,6 +840,9 @@ Status Pager::ReleaseSavepoint(JournalSavepointId savepoint) {
   }
   if (write_attempt_sealed_) {
     return std::unexpected(Misuse("savepoint release requires commit or rollback cleanup"));
+  }
+  if (wal_ != nullptr) {
+    return ReleaseWalSavepoint(savepoint);
   }
   return journal_transaction_->ReleaseSavepoint(savepoint);
 }
@@ -838,11 +855,14 @@ Status Pager::RollbackToSavepoint(JournalSavepointId savepoint) {
     return std::unexpected(Misuse("ephemeral pager does not support savepoints"));
   }
   if (!in_write_transaction() || state_ == PagerState::kWriterFinished || final_image_ ||
-      journal_transaction_ == nullptr) {
+      (wal_ == nullptr && journal_transaction_ == nullptr)) {
     return std::unexpected(Misuse("savepoint rollback requires a mutable write transaction"));
   }
   if (cache_ != nullptr && cache_->pin_count() != 0) {
     return std::unexpected(Busy("savepoint rollback requires all page pins to be released"));
+  }
+  if (wal_ != nullptr) {
+    return RollbackToWalSavepoint(savepoint);
   }
   write_attempt_sealed_ = true;
   AdvanceWriteTransactionGeneration();
@@ -887,6 +907,9 @@ Status Pager::Commit() {
   }
   if (cache_ != nullptr && cache_->pin_count() != 0) {
     return std::unexpected(Busy("commit requires all page pins to be released"));
+  }
+  if (wal_ != nullptr) {
+    return CommitWal();
   }
 
   if (!transaction_modified_) {
@@ -985,6 +1008,9 @@ Status Pager::Rollback() {
   }
   if (cache_ != nullptr && cache_->pin_count() != 0) {
     return std::unexpected(Busy("rollback requires all page pins to be released"));
+  }
+  if (wal_ != nullptr) {
+    return RollbackWal();
   }
 
   write_attempt_sealed_ = true;
@@ -1151,7 +1177,7 @@ Status Pager::EnsureJournalTransaction() {
 
 Status Pager::PreparePageWrite(PageNumber page_number, PageCache::Pin& target,
                                std::uint32_t logical_page_count) {
-  if (storage_mode_ == StorageMode::kEphemeral) {
+  if (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr) {
     return {};
   }
   auto journal = EnsureJournalTransaction();
@@ -1288,7 +1314,8 @@ Status Pager::AcquireExclusiveLock(std::uint32_t initial_busy_attempts) {
   if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
     return std::unexpected(Misuse("exclusive lock requires an active write transaction"));
   }
-  if (storage_mode_ == StorageMode::kEphemeral || database_lock_ == DatabaseLock::kExclusive) {
+  if (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr ||
+      database_lock_ == DatabaseLock::kExclusive) {
     return {};
   }
   return AcquireLockWithBusy(DatabaseLock::kExclusive, initial_busy_attempts);
@@ -1359,6 +1386,10 @@ Status Pager::SpillPage(PageNumber page_number) {
   }
   if (!(**pin)->dirty()) {
     return std::unexpected(Internal("writeback candidate is not dirty"));
+  }
+
+  if (wal_ != nullptr) {
+    return SpillWalPage(page_number, **pin);
   }
 
   if (storage_mode_ == StorageMode::kEphemeral) {
@@ -1451,7 +1482,7 @@ Status Pager::UpdateChangeCounter() {
     if (!dirty.has_value()) {
       return dirty;
     }
-  } else if (storage_mode_ != StorageMode::kEphemeral &&
+  } else if (storage_mode_ != StorageMode::kEphemeral && wal_ == nullptr &&
              journal_transaction_->NeedsCapture(PageNumber{1})) {
     auto captured = CaptureSector(PageNumber{1}, *page_one, current_page_count_);
     if (!captured.has_value()) {
@@ -1463,11 +1494,20 @@ Status Pager::UpdateChangeCounter() {
   if (!mutable_bytes.has_value()) {
     return std::unexpected(std::move(mutable_bytes.error()));
   }
+  if (wal_ != nullptr) {
+    (*mutable_bytes)[18U] = std::byte{2};
+    (*mutable_bytes)[19U] = std::byte{2};
+  }
   auto parsed = ParseDatabaseHeader(*mutable_bytes);
   if (!parsed.has_value()) {
     return std::unexpected(std::move(parsed.error()));
   }
-  if (parsed->write_version() != 1U || parsed->read_version() != 1U) {
+  const bool allow_wal_header = wal_ != nullptr || switching_to_wal_;
+  if (allow_wal_header) {
+    if (parsed->write_version() != 2U || parsed->read_version() != 2U) {
+      return std::unexpected(Protocol("committed WAL database header must use WAL format"));
+    }
+  } else if (parsed->write_version() != 1U || parsed->read_version() != 1U) {
     return std::unexpected(Protocol("committed database header must use rollback-journal format"));
   }
   if (parsed->page_size() != page_size()) {
