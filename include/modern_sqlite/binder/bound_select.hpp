@@ -194,6 +194,7 @@ struct BoundExpressionProperties {
   // Native construction properties, not semantic containment.
   bool has_subquery_flag : 1 = false;
   bool has_function_flag : 1 = false;
+  bool contains_window : 1 = false;
   // Native ON owner and whether join reduction visits this syntax position.
   std::optional<BoundOnOrigin> on_origin{};
   std::optional<BoundCollationId> collation{};
@@ -271,6 +272,13 @@ struct BoundAggregateCallExpression {
   BoundQueryId owner{0};
 };
 
+// Transient expression node during SelectCore binding; RewriteWindowSelectCore replaces every
+// BoundWindowCallExpression with a column reference on the rewritten window source query.
+struct BoundWindowCallExpression {
+  std::uint32_t invocation = 0;
+  BoundQueryId owner{0};
+};
+
 struct BoundSubqueryExpression {
   BoundQueryId query;
 };
@@ -339,8 +347,9 @@ using BoundExpressionPayload =
                  BoundComparisonExpression, BoundTruthTestExpression, BoundAliasReferenceExpression,
                  BoundScalarCallExpression, BoundCoalesceExpression, BoundConditionalExpression,
                  BoundLikelihoodExpression, BoundCollateExpression, BoundAggregateCallExpression,
-                 BoundSubqueryExpression, BoundInExpression, BoundLiteralTokenExpression,
-                 BoundCastExpression, BoundBetweenExpression, BoundCaseExpression>;
+                 BoundWindowCallExpression, BoundSubqueryExpression, BoundInExpression,
+                 BoundLiteralTokenExpression, BoundCastExpression, BoundBetweenExpression,
+                 BoundCaseExpression>;
 
 struct BoundExpression {
   SourceSpan span{};
@@ -499,6 +508,8 @@ template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::
                  }})
                      ? ExpressionWalkControl::Prune
                      : ExpressionWalkControl::Abort;
+        } else if constexpr (std::is_same_v<Payload, BoundWindowCallExpression>) {
+          return ExpressionWalkControl::Prune;
         } else if constexpr (std::is_same_v<Payload, BoundSubqueryExpression>) {
           const auto inputs = captures(payload.query);
           if (!inputs.has_value()) {
@@ -643,6 +654,7 @@ enum class BoundExpressionKind : std::uint8_t {
   kLikelihood,
   kCollate,
   kAggregateCall,
+  kWindowCall,
   kSubquery,
   In,
   LiteralToken,
@@ -783,6 +795,53 @@ struct BoundRecursiveQuery {
   std::optional<BoundLimit> limit{};
 };
 
+enum class BoundWindowFunctionKind : std::uint8_t {
+  kAggregate,
+  kRowNumber,
+  kRank,
+  kDenseRank,
+  kPercentRank,
+  kCumeDist,
+  kNtile,
+  kFirstValue,
+  kLastValue,
+  kNthValue,
+  kLag,
+  kLead,
+};
+
+struct BoundWindowColumnKey {
+  std::uint32_t field_index = 0;
+  BoundCollationId collation{0};
+  SortOrder order = SortOrder::kAscending;
+  BoundNullPlacement null_placement = BoundNullPlacement::kFirst;
+
+  constexpr auto operator<=>(const BoundWindowColumnKey&) const noexcept = default;
+};
+
+struct BoundWindowInvocation {
+  BoundWindowFunctionKind kind = BoundWindowFunctionKind::kAggregate;
+  std::optional<BoundAggregateFunctionId> aggregate_function{};
+  BoundCollationId aggregate_collation{0};
+  std::vector<BoundWindowColumnKey> partition_by{};
+  std::vector<BoundWindowColumnKey> order_by{};
+  std::vector<std::uint32_t> argument_fields{};
+  std::optional<std::uint32_t> filter_field{};
+  WindowFrameUnits frame_units = WindowFrameUnits::kRange;
+  WindowFrameBoundKind start_kind = WindowFrameBoundKind::kUnboundedPreceding;
+  std::optional<BoundExpressionId> start_offset{};
+  WindowFrameBoundKind end_kind = WindowFrameBoundKind::kCurrentRow;
+  std::optional<BoundExpressionId> end_offset{};
+  WindowFrameExclude exclude = WindowFrameExclude::kNoOthers;
+};
+
+struct BoundWindowQuery {
+  BoundQueryId input_query{0};
+  std::uint32_t input_column_count = 0;
+  std::uint32_t passthrough_count = 0;
+  std::vector<BoundWindowInvocation> invocations{};
+};
+
 struct BoundQuery {
   BoundQueryId id{0};
   std::optional<BoundQueryId> parent{};
@@ -796,6 +855,7 @@ struct BoundQuery {
   std::vector<BoundOrderingTerm> order_by{};
   std::optional<BoundLimit> limit{};
   std::unique_ptr<BoundRecursiveQuery> recursive{};
+  std::unique_ptr<BoundWindowQuery> window{};
 };
 
 [[nodiscard]] bool BoundExpressionContainsQuery(

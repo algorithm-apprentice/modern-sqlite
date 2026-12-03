@@ -617,6 +617,9 @@ StatementBinder::BindingStepResult StatementBinder::BeginFunctionBinding(
   }
   frame.name = std::move(*part);
   const std::string_view name = frame.name.value();
+  if (call.over.has_value()) {
+    return CompleteBinding(BindWindowFunctionCall(call, span, name, frame.scope));
+  }
   frame.special = SelectSpecialScalar(name);
   const bool has_wildcard = HasWildcardArgument(call);
   const std::size_t argument_count = has_wildcard ? 0U : call.arguments.size();
@@ -668,6 +671,14 @@ StatementBinder::BindingStepResult StatementBinder::BeginFunctionBinding(
              aggregate != nullptr) {
     frame.aggregate = aggregate;
     return BeginAggregateBinding(frame, call, span, has_wildcard);
+  } else if (const auto builtin_window = LookupBuiltinWindowFunction(name);
+             builtin_window.has_value()) {
+    if (has_wildcard || !BuiltinWindowFunctionAcceptsArity(*builtin_window, argument_count)) {
+      return CompleteBinding(WrongArity(call.name.span, name));
+    }
+    return CompleteBinding(
+        RejectExpression(BindErrorCode::kAggregateMisuse, span,
+                         "misuse of window function " + std::string{name} + "()"));
   } else {
     frame.phase = BindingPhase::InvalidArguments;
     frame.wrong_arity = FunctionNameExists(name) || AggregateFunctionNameExists(name) ||
@@ -1070,6 +1081,7 @@ BindExpected<BoundExpressionId> StatementBinder::AppendBoundUnary(
   const ExpressionProperties child = Properties(operand);
   properties.contains_aggregate = child.contains_aggregate;
   properties.references_aggregate = child.references_aggregate;
+  properties.contains_window = child.contains_window;
   if (operation == BoundUnaryOperation::kPositive) {
     properties = child;
     properties.affinity = TypeAffinity::kNone;
@@ -1248,6 +1260,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishInBinding(
           properties.contains_aggregate || rhs_properties.contains_aggregate;
       properties.references_aggregate =
           properties.references_aggregate || rhs_properties.references_aggregate;
+      properties.contains_window = properties.contains_window || rhs_properties.contains_window;
       return AppendExpression(
           span,
           BoundInExpression{
@@ -1727,6 +1740,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishCastBinding(const CastExp
   properties.explicit_collation = operand_properties.explicit_collation;
   properties.contains_aggregate = operand_properties.contains_aggregate;
   properties.references_aggregate = operand_properties.references_aggregate;
+  properties.contains_window = operand_properties.contains_window;
   return AppendExpression(span,
                           BoundCastExpression{
                               .operand = operand,
@@ -1765,6 +1779,7 @@ ExpressionProperties StatementBinder::Properties(BoundExpressionId id) const noe
       .truth_hint = properties.truth_hint,
       .contains_aggregate = properties.contains_aggregate,
       .references_aggregate = properties.references_aggregate,
+      .contains_window = properties.contains_window,
   };
 }
 
@@ -1781,6 +1796,7 @@ void StatementBinder::PropagateExplicitProperties(ExpressionProperties& result,
                                                   const ExpressionProperties& properties) noexcept {
   result.contains_aggregate = result.contains_aggregate || properties.contains_aggregate;
   result.references_aggregate = result.references_aggregate || properties.references_aggregate;
+  result.contains_window = result.contains_window || properties.contains_window;
   if (!result.explicit_collation && properties.explicit_collation) {
     result.collation = properties.collation;
     result.explicit_collation = true;

@@ -111,6 +111,7 @@ enum class SubroutineVisitState : std::uint8_t {
     case InstructionKind::kFinalizeAggregate:
     case InstructionKind::kResetAggregate:
     case InstructionKind::kCloseAggregate:
+    case InstructionKind::kEvaluateWindow:
       return true;
     default:
       return false;

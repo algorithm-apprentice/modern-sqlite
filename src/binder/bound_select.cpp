@@ -311,6 +311,8 @@ std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept {
       return "scalar_call";
     case BoundExpressionKind::kAggregateCall:
       return "aggregate_call";
+    case BoundExpressionKind::kWindowCall:
+      return "window_call";
     case BoundExpressionKind::kSubquery:
       return "subquery";
     case BoundExpressionKind::In:

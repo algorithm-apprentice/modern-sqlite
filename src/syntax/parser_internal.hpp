@@ -280,7 +280,14 @@ class Parser final {
   [[nodiscard]] ExpressionResult FinishFunctionCall(
       const Token& name_token, const QualifiedName& name, std::vector<ExpressionId> arguments,
       bool distinct, std::vector<OrderingTerm> order_by, std::optional<ExpressionId> filter,
-      ByteOffset end);
+      std::optional<WindowSpecification> over, ByteOffset end);
+  [[nodiscard]] std::expected<WindowFrameBound, ParseError> ParseWindowFrameBound(
+      bool is_start, std::size_t recursion_depth);
+  [[nodiscard]] std::expected<WindowFrameSpec, ParseError> ParseWindowFrameSpec(
+      std::size_t recursion_depth);
+  [[nodiscard]] std::expected<WindowSpecification, ParseError> ParseWindowSpecification(
+      std::size_t recursion_depth);
+  [[nodiscard]] std::expected<std::vector<NamedWindowDefinition>, ParseError> ParseWindowClause();
   [[nodiscard]] ExpressionResult ParserDepthFailure(const Token& token) const;
   [[nodiscard]] static constexpr bool IsQueryStart(TokenKind kind) noexcept {
     return kind == TokenKind::kSelect || kind == TokenKind::kValues || kind == TokenKind::kWith;
@@ -319,7 +326,8 @@ class Parser final {
       ByteOffset begin, ExpressionResult expression);
   [[nodiscard]] std::expected<std::vector<OrderingTerm>, ParseError> ParseOrderByClause(
       std::size_t recursion_depth = 1U);
-  [[nodiscard]] std::expected<std::vector<ExpressionId>, ParseError> ParseNonemptyExpressionList();
+  [[nodiscard]] std::expected<std::vector<ExpressionId>, ParseError> ParseNonemptyExpressionList(
+      std::size_t recursion_depth = 1U);
   [[nodiscard]] QueryCoreResult ParseSimpleSelectCore();
   [[nodiscard]] std::expected<std::vector<ExpressionId>, ParseError> ParseValuesRow();
   [[nodiscard]] QueryCoreResult ParseValuesCore();

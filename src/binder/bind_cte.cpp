@@ -119,7 +119,24 @@ std::optional<ExpressionId> StatementBinder::SourceExpressionChild(ExpressionId 
   if (index < function->arguments.size()) {
     return function->arguments[index];
   }
-  return index == function->arguments.size() ? function->filter : std::nullopt;
+  index -= function->arguments.size();
+  if (function->filter.has_value()) {
+    if (index == 0U) {
+      return function->filter;
+    }
+    --index;
+  }
+  if (function->over.has_value()) {
+    const WindowSpecification& over = *function->over;
+    if (index < over.partition_by.size()) {
+      return over.partition_by[index];
+    }
+    index -= over.partition_by.size();
+    if (index < over.order_by.size()) {
+      return over.order_by[index].expression;
+    }
+  }
+  return std::nullopt;
 }
 
 bool StatementBinder::SyntaxHasConstructionCollation(ExpressionId id) const {
@@ -228,6 +245,17 @@ std::optional<ExpressionId> StatementBinder::SourceCoreChild(const SelectCore& c
       return SourceGroupChild(core, index);
     }
     index -= count;
+  }
+  for (const NamedWindowDefinition& window : core.windows) {
+    const WindowSpecification& spec = window.specification;
+    if (index < spec.partition_by.size()) {
+      return spec.partition_by[index];
+    }
+    index -= spec.partition_by.size();
+    if (index < spec.order_by.size()) {
+      return spec.order_by[index].expression;
+    }
+    index -= spec.order_by.size();
   }
   return tail != nullptr ? SourceQueryTailChild(*tail, false, index) : std::nullopt;
 }
@@ -1095,6 +1123,10 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
       if (active_core_is_aggregate_) {
         return std::unexpected(BinderError(BindErrorCode::kAggregateMisuse, step_core.span,
                                            "recursive aggregate queries not supported"));
+      }
+      if (!active_windows_.empty()) {
+        return std::unexpected(BinderError(BindErrorCode::kAggregateMisuse, step_core.span,
+                                           "cannot use window functions in recursive queries"));
       }
       if (auto group = BindGroupBy(step_core); !group.has_value()) {
         return std::unexpected(std::move(group.error()));

@@ -52,6 +52,6 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
 - [ ] **4.2 `sqllogictest` integration**: run large real-world SQL suites against pinned SQLite to surface genuine P0 semantic bugs quickly
 
 ### Phase 5: Remaining Advanced SQL, Performance & V1.0 Hardening
-- [ ] **5.1 Advanced SQL completion** (`implement-triggers-fk-windows`): `FOREIGN KEY` constraints & actions, `CREATE/DROP TRIGGER` (`BEFORE`/`AFTER`/`INSTEAD OF`, `OLD`/`NEW`, `RAISE`), Window functions (`OVER`, `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`/aggregates), `UPSERT`, `RETURNING`, generated columns, `STRICT`
+- [ ] **5.1 Advanced SQL completion** (`implement-triggers-fk-windows`): `FOREIGN KEY` constraints & actions, `CREATE/DROP TRIGGER` (`BEFORE`/`AFTER`/`INSTEAD OF`, `OLD`/`NEW`, `RAISE`), ~~Window functions~~ [x] (`OVER`, `WINDOW`, `PARTITION BY`/`ORDER BY`, `ROWS`/`RANGE`/`GROUPS`, `EXCLUDE`, `FILTER`, all 11 built-in window functions + all aggregate window functions), `UPSERT`, `RETURNING`, generated columns, `STRICT`
 - [ ] **5.2 Optional extensions** (`implement-extensions`): virtual table contract & selected built-in extensions
 - [ ] **5.3 Performance sprint & V1.0 release hardening** (`harden-engine`): profile-driven optimization of major benchmark gaps, full multi-compiler sanitizer/fuzz/crash/`sqllogictest` verification

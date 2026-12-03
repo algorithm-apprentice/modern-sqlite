@@ -192,6 +192,7 @@ class AggregateFunction final {
   [[nodiscard]] Result<AggregateStepEffect> Step(AggregateState& state,
                                                  const AggregateFunctionContext& context,
                                                  std::span<const SqlValue> arguments) const;
+  [[nodiscard]] Result<SqlValue> CurrentValue(const AggregateState& state) const;
   [[nodiscard]] Result<SqlValue> Finalize(AggregateState& state) const;
 
  private:

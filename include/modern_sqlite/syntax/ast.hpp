@@ -138,12 +138,63 @@ struct BinaryExpression {
   ExpressionId right;
 };
 
+enum class WindowFrameUnits : std::uint8_t {
+  kRange,
+  kRows,
+  kGroups,
+};
+
+enum class WindowFrameBoundKind : std::uint8_t {
+  kUnboundedPreceding,
+  kPreceding,
+  kCurrentRow,
+  kFollowing,
+  kUnboundedFollowing,
+};
+
+enum class WindowFrameExclude : std::uint8_t {
+  kNoOthers,
+  kCurrentRow,
+  kGroup,
+  kTies,
+};
+
+struct WindowFrameBound {
+  SourceSpan span{};
+  WindowFrameBoundKind kind = WindowFrameBoundKind::kCurrentRow;
+  std::optional<ExpressionId> offset{};
+};
+
+struct WindowFrameSpec {
+  SourceSpan span{};
+  WindowFrameUnits units = WindowFrameUnits::kRange;
+  WindowFrameBound start{};
+  WindowFrameBound end{};
+  WindowFrameExclude exclude = WindowFrameExclude::kNoOthers;
+};
+
+struct WindowSpecification {
+  SourceSpan span{};
+  bool bare_name = false;
+  std::optional<SourceSpan> base_name{};
+  std::vector<ExpressionId> partition_by{};
+  std::vector<OrderingTerm> order_by{};
+  std::optional<WindowFrameSpec> frame{};
+};
+
+struct NamedWindowDefinition {
+  SourceSpan span{};
+  SourceSpan name{};
+  WindowSpecification specification{};
+};
+
 struct FunctionCallExpression {
   QualifiedName name;
   std::vector<ExpressionId> arguments{};
   bool distinct = false;
   std::vector<OrderingTerm> order_by{};
   std::optional<ExpressionId> filter{};
+  std::optional<WindowSpecification> over{};
 };
 
 struct CollateExpression {
@@ -367,6 +418,7 @@ struct SelectCore {
   std::optional<ExpressionId> where{};
   std::vector<ExpressionId> group_by{};
   std::optional<ExpressionId> having{};
+  std::vector<NamedWindowDefinition> windows{};
 };
 
 struct ValuesCore {
@@ -435,6 +487,22 @@ template <typename ExpressionHeight>
             }
             if (value.having.has_value()) {
               include(*value.having);
+            }
+            for (const NamedWindowDefinition& window : value.windows) {
+              for (const ExpressionId partition : window.specification.partition_by) {
+                include(partition);
+              }
+              for (const OrderingTerm& order : window.specification.order_by) {
+                include(order.expression);
+              }
+              if (window.specification.frame.has_value()) {
+                if (window.specification.frame->start.offset.has_value()) {
+                  include(*window.specification.frame->start.offset);
+                }
+                if (window.specification.frame->end.offset.has_value()) {
+                  include(*window.specification.frame->end.offset);
+                }
+              }
             }
           } else {
             for (const auto& row : value.rows) {

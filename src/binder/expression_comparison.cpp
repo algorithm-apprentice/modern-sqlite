@@ -1049,6 +1049,10 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
     }
     return CompareAggregateNode(frame);
   }
+  if (const auto* call = std::get_if<BoundWindowCallExpression>(&left.payload); call != nullptr) {
+    const auto& other = std::get<BoundWindowCallExpression>(right.payload);
+    return call->owner == other.owner && call->invocation == other.invocation;
+  }
   if (const auto* coalesce = std::get_if<BoundCoalesceExpression>(&left.payload);
       coalesce != nullptr) {
     if (frame.next_child == 0U) {

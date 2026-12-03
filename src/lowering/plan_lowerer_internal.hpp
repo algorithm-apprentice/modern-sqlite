@@ -297,6 +297,21 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RelationId> seen_relation{};
   };
 
+  struct WindowRegisters {
+    std::optional<RegisterId> first_bound{};
+    std::uint32_t bound_count = 0;
+  };
+
+  struct WindowResources {
+    RelationId input_relation{0};
+    WindowId window_id{0};
+  };
+
+  [[nodiscard]] LoweringResult<void> PrepareWindowLayout();
+
+  [[nodiscard]] LoweringResult<void> EmitWindowMaterialization(PlanLowerer& parent,
+                                                               RelationId output_relation);
+
   [[nodiscard]] LoweringResult<void> EmitQueueQuery(PlanLowerer& parent,
                                                     RecursiveQueueTarget queue_target,
                                                     std::optional<RelationId> working_relation);
@@ -2236,6 +2251,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::optional<RelationId> recursive_working_relation_;
   std::optional<RecursiveRegisters> recursive_registers_;
   std::optional<RecursiveRelations> recursive_relations_;
+  std::optional<WindowRegisters> window_registers_;
+  std::optional<WindowResources> window_resources_;
   std::vector<MaterializedCursorBinding> materialized_cursors_;
   ReadPlanKind read_plan_kind_ = ReadPlanKind::kOrdinary;
   bool read_descriptors_added_ = false;

@@ -315,6 +315,28 @@ BindExpected<void> StatementBinder::FinalizeQueryCaptures() {
     }
     return {};
   }
+  if (query.window != nullptr) {
+    const BoundQueryId input_id = query.window->input_query;
+    for (const BoundQueryCapture& capture : Query(input_id).captures) {
+      const auto* leaf = std::get_if<BoundSourceCapture>(&capture);
+      if (leaf != nullptr && leaf->value.has_value()) {
+        valid = valid && visitor(leaf->identity, leaf->value);
+      }
+    }
+    for (const BoundWindowInvocation& inv : query.window->invocations) {
+      if (inv.start_offset.has_value()) {
+        consume(*inv.start_offset);
+      }
+      if (inv.end_offset.has_value()) {
+        consume(*inv.end_offset);
+      }
+    }
+    if (!valid) {
+      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, {},
+                                         "window query has invalid capture ownership"));
+    }
+    return {};
+  }
   const bool needs_values = BoundQueryRequiresResultValues(query, impl_->expressions);
   const auto cores = ActiveCores();
   for (const BoundQueryCore& core : cores) {
@@ -621,6 +643,9 @@ BindExpected<void> StatementBinder::BindQuery(const SelectStatement& select,
   ActiveQuery().core_begin = begin;
   ActiveQuery().core_count = count;
   ActiveQuery().compound_operators.reserve(select.compounds.size());
+  active_query_has_set_compound_ = std::ranges::any_of(
+      select.compounds,
+      [](const CompoundTerm& term) { return term.operation != CompoundOperator::kUnionAll; });
   impl_->query_cores.resize(begin + count);
   core_metadata_.resize(begin + count);
   active_core_ = begin;
@@ -800,6 +825,7 @@ BindingArenaCheckpoint StatementBinder::SaveBindingArena() const noexcept {
       .registered_collations = impl_->registered_collations.size(),
       .next_source = next_source_id_,
       .captures = ActiveQuery().captures.size(),
+      .active_windows = active_windows_.size(),
   };
 }
 
@@ -810,6 +836,9 @@ void StatementBinder::RestoreBindingArena(const BindingArenaCheckpoint& checkpoi
   impl_->expression_origins.resize(checkpoint.expressions);
   while (pending_aggregates_.size() > checkpoint.pending_aggregates) {
     pending_aggregates_.pop_back();
+  }
+  if (active_windows_.size() > checkpoint.active_windows) {
+    active_windows_.resize(checkpoint.active_windows);
   }
   if (!preserve_deferred_aggregates) {
     deferred_aggregate_replays_.resize(checkpoint.deferred_aggregates);
@@ -873,7 +902,14 @@ BindExpected<void> StatementBinder::BindQueryOrdering(const SelectStatement& sel
       .rolls_back = true,
   });
   const AggregateOccurrencePhase phase = active_aggregate_phase_;
+  const std::size_t windows_before = active_windows_.size();
   auto bound = compound ? BindCompoundOrderBy(select) : BindOrderBy(select);
+  if (bound.has_value() && active_windows_.size() > windows_before) {
+    active_aggregate_phase_ = phase;
+    discarded_order_bindings_.pop_back();
+    deferred_aggregate_replays_.resize(replay_begin);
+    return {};
+  }
   ActiveQuery().order_by.clear();
   RestoreBindingArena(checkpoint, true, true);
   active_aggregate_phase_ = phase;
@@ -988,6 +1024,10 @@ QueryBindingScope StatementBinder::SaveQueryScope(BindScope scope) {
       .is_aggregate = active_core_is_aggregate_,
       .group_by = std::move(active_group_by_),
       .having = std::exchange(active_having_, std::nullopt),
+      .named_windows = std::move(active_named_windows_),
+      .windows = std::move(active_windows_),
+      .has_set_compound = std::exchange(active_query_has_set_compound_, false),
+      .discarded_order_saw_aggregate = std::exchange(discarded_order_saw_aggregate_, false),
       .outer = outer_scope_,
       .binding_only = binding_only_,
       .has_subquery_flag = active_syntax_query_flag_,
@@ -1007,6 +1047,10 @@ void StatementBinder::RestoreQueryScope(QueryBindingScope scope) {
   active_core_is_aggregate_ = scope.is_aggregate;
   active_group_by_ = std::move(scope.group_by);
   active_having_ = scope.having;
+  active_named_windows_ = std::move(scope.named_windows);
+  active_windows_ = std::move(scope.windows);
+  active_query_has_set_compound_ = scope.has_set_compound;
+  discarded_order_saw_aggregate_ = scope.discarded_order_saw_aggregate;
   outer_scope_ = scope.outer;
   binding_only_ = scope.binding_only;
   active_syntax_query_flag_ = scope.has_subquery_flag;
@@ -1242,6 +1286,9 @@ void StatementBinder::BeginQueryCore() {
   active_core_is_aggregate_ = false;
   active_group_by_.clear();
   active_having_.reset();
+  active_named_windows_.clear();
+  active_windows_.clear();
+  discarded_order_saw_aggregate_ = false;
 }
 
 void StatementBinder::RetainRegisteredCollations() {
@@ -1273,6 +1320,19 @@ BindExpected<void> StatementBinder::FinishSelectQueryCore(SelectQuantifier quant
   auto aggregate = FinalizeAggregateProgram();
   if (!aggregate.has_value()) {
     return std::unexpected(std::move(aggregate.error()));
+  }
+  if (!active_windows_.empty()) {
+    const bool order_has_aggregate =
+        ActiveQuery().core_count == 1U &&
+        std::ranges::any_of(ActiveQuery().order_by, [this](const BoundOrderingTerm& term) {
+          return Properties(term.expression).contains_aggregate;
+        });
+    if (!active_core_is_aggregate_ &&
+        (aggregate->has_value() || order_has_aggregate || discarded_order_saw_aggregate_)) {
+      return std::unexpected(
+          BinderError(BindErrorCode::kAggregateMisuse, {}, "misuse of aggregate function"));
+    }
+    return RewriteWindowSelectCore(quantifier, pre_having_where, std::move(*aggregate));
   }
   if (aggregate->has_value()) {
     BindExpected<void> analyzed =
@@ -1365,6 +1425,9 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
     return joined;
   }
   RegisterActiveSourceCollations();
+  if (auto windows = PrepareNamedWindows(core); !windows.has_value()) {
+    return windows;
+  }
   ReserveOutputStorage(core);
   BindExpected<void> results = BindResults(core, prepared);
   if (!results.has_value()) {

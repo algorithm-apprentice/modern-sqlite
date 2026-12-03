@@ -47,6 +47,39 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
   return false;
 }
 
+[[nodiscard]] constexpr bool IsValid(WindowFrameUnits value) noexcept {
+  switch (value) {
+    case WindowFrameUnits::kRange:
+    case WindowFrameUnits::kRows:
+    case WindowFrameUnits::kGroups:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] constexpr bool IsValid(WindowFrameBoundKind value) noexcept {
+  switch (value) {
+    case WindowFrameBoundKind::kUnboundedPreceding:
+    case WindowFrameBoundKind::kPreceding:
+    case WindowFrameBoundKind::kCurrentRow:
+    case WindowFrameBoundKind::kFollowing:
+    case WindowFrameBoundKind::kUnboundedFollowing:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] constexpr bool IsValid(WindowFrameExclude value) noexcept {
+  switch (value) {
+    case WindowFrameExclude::kNoOthers:
+    case WindowFrameExclude::kCurrentRow:
+    case WindowFrameExclude::kGroup:
+    case WindowFrameExclude::kTies:
+      return true;
+  }
+  return false;
+}
+
 [[nodiscard]] constexpr bool IsValid(UnaryOperator value) noexcept {
   switch (value) {
     case UnaryOperator::kPositive:
@@ -337,6 +370,93 @@ class Validator final {
     return {};
   }
 
+  [[nodiscard]] Status ValidateWindowFrameBound(const WindowFrameBound& bound, SourceSpan owner,
+                                                std::optional<std::size_t> parent) {
+    if (!IsValid(bound.kind)) {
+      return Misuse("window frame bound kind is invalid");
+    }
+    const Status span_status = ValidateContainedSpan(bound.span, owner);
+    if (!span_status.has_value()) {
+      return span_status;
+    }
+    const bool needs_offset = bound.kind == WindowFrameBoundKind::kPreceding ||
+                              bound.kind == WindowFrameBoundKind::kFollowing;
+    if (needs_offset != bound.offset.has_value()) {
+      return Misuse("window frame bound offset presence does not match its kind");
+    }
+    if (bound.offset.has_value()) {
+      return ReferenceExpression(*bound.offset, bound.span, parent);
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status ValidateWindowSpecification(const WindowSpecification& spec,
+                                                   SourceSpan owner,
+                                                   std::optional<std::size_t> parent) {
+    const Status span_status = ValidateContainedSpan(spec.span, owner);
+    if (!span_status.has_value()) {
+      return span_status;
+    }
+    if (spec.bare_name) {
+      if (!spec.base_name.has_value() || !spec.partition_by.empty() || !spec.order_by.empty() ||
+          spec.frame.has_value()) {
+        return Misuse("bare window name OVER clause must only specify a window name");
+      }
+      return ValidateContainedSpan(*spec.base_name, spec.span);
+    }
+    ByteOffset previous_end = spec.span.begin();
+    if (spec.base_name.has_value()) {
+      const Status base_status = ValidateContainedSpan(*spec.base_name, spec.span);
+      if (!base_status.has_value()) {
+        return base_status;
+      }
+      previous_end = spec.base_name->end();
+    }
+    for (const ExpressionId partition : spec.partition_by) {
+      const Status status = ReferenceExpression(partition, spec.span, parent);
+      if (!status.has_value()) {
+        return status;
+      }
+      const SourceSpan expr_span = expressions_[partition.value].span;
+      if (expr_span.begin() < previous_end) {
+        return Misuse("window PARTITION BY expressions must be in source order");
+      }
+      previous_end = expr_span.end();
+    }
+    for (const OrderingTerm& term : spec.order_by) {
+      const Status status = ValidateOrderingTerm(term, spec.span, parent);
+      if (!status.has_value()) {
+        return status;
+      }
+      if (term.span.begin() < previous_end) {
+        return Misuse("window ORDER BY terms must be in source order");
+      }
+      previous_end = term.span.end();
+    }
+    if (spec.frame.has_value()) {
+      const WindowFrameSpec& frame = *spec.frame;
+      if (!IsValid(frame.units) || !IsValid(frame.exclude)) {
+        return Misuse("window frame units or exclude mode is invalid");
+      }
+      const Status frame_span_status = ValidateContainedSpan(frame.span, spec.span);
+      if (!frame_span_status.has_value()) {
+        return frame_span_status;
+      }
+      if (frame.span.begin() < previous_end) {
+        return Misuse("window frame must follow PARTITION BY and ORDER BY");
+      }
+      const Status start_status = ValidateWindowFrameBound(frame.start, frame.span, parent);
+      if (!start_status.has_value()) {
+        return start_status;
+      }
+      const Status end_status = ValidateWindowFrameBound(frame.end, frame.span, parent);
+      if (!end_status.has_value()) {
+        return end_status;
+      }
+    }
+    return {};
+  }
+
   [[nodiscard]] Status ValidateExpression(std::size_t index) {
     const Expression& expression = expressions_[index];
     const Status span_status = ValidateRequiredSpan(expression.span);
@@ -497,6 +617,17 @@ class Validator final {
                 }
                 if (expressions_[call.filter->value].span.begin() < previous_end) {
                   return Misuse("function FILTER must follow arguments and ordering");
+                }
+                previous_end = expressions_[call.filter->value].span.end();
+              }
+              if (call.over.has_value()) {
+                const Status over_status =
+                    ValidateWindowSpecification(*call.over, expression.span, index);
+                if (!over_status.has_value()) {
+                  return over_status;
+                }
+                if (call.over->span.begin() < previous_end) {
+                  return Misuse("function OVER must follow arguments, ordering, and FILTER");
                 }
               }
               return Status{};
@@ -975,9 +1106,33 @@ class Validator final {
       if (!having_status.has_value()) {
         return having_status;
       }
-      if (expressions_[core.having->value].span.begin() < clause_end) {
+      const SourceSpan having_span = expressions_[core.having->value].span;
+      if (having_span.begin() < clause_end) {
         return Misuse("select HAVING clause is out of order");
       }
+      clause_end = having_span.end();
+    }
+    for (const NamedWindowDefinition& window : core.windows) {
+      const Status win_span = ValidateContainedSpan(window.span, core.span);
+      if (!win_span.has_value()) {
+        return win_span;
+      }
+      if (window.span.begin() < clause_end) {
+        return Misuse("select WINDOW definitions are out of order");
+      }
+      const Status name_status = ValidateContainedSpan(window.name, window.span);
+      if (!name_status.has_value()) {
+        return name_status;
+      }
+      const Status spec_status =
+          ValidateWindowSpecification(window.specification, window.span, std::nullopt);
+      if (!spec_status.has_value()) {
+        return spec_status;
+      }
+      if (window.specification.bare_name || window.specification.span.begin() < window.name.end()) {
+        return Misuse("select WINDOW definition specification is invalid");
+      }
+      clause_end = window.span.end();
     }
     return {};
   }

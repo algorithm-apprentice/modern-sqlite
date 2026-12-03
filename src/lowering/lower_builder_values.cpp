@@ -133,7 +133,8 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
       (std::holds_alternative<CallScalarInstruction>(instruction) ||
        std::holds_alternative<CallColumnScalarInstruction>(instruction) ||
        std::holds_alternative<CheckInsertRowIdInstruction>(instruction) ||
-       std::holds_alternative<CheckUniqueIndexInstruction>(instruction))) {
+       std::holds_alternative<CheckUniqueIndexInstruction>(instruction) ||
+       std::holds_alternative<EvaluateWindowInstruction>(instruction))) {
     auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
                                        "unable to mark abortable mutation");
     if (!marked.has_value()) {

@@ -94,6 +94,7 @@ struct ExpressionProperties {
   BoundTruthHint truth_hint = BoundTruthHint::kNone;
   bool contains_aggregate = false;
   bool references_aggregate = false;
+  bool contains_window = false;
 };
 
 enum class ExpressionFlagSource : std::uint8_t {
@@ -126,11 +127,17 @@ enum class BindingPurpose : std::uint8_t {
   OrdinaryNames,
 };
 
+enum class WindowPermission : std::uint8_t {
+  kProhibited,
+  kAllowed,
+};
+
 struct BindScope {
   bool source_columns = true;
   bool result_aliases = false;
   bool outer_names = true;
   AggregatePermission aggregates = AggregatePermission::kProhibited;
+  WindowPermission windows = WindowPermission::kProhibited;
   bool requires_value = true;
   bool requires_scalar_width = true;
   std::optional<BoundOnOrigin> on_origin{};
@@ -296,6 +303,43 @@ struct DiscardedOrderBinding {
   bool rolls_back = false;
 };
 
+struct ResolvedNamedWindow {
+  std::string name{};
+  std::vector<ExpressionId> partition_by{};
+  std::vector<OrderingTerm> order_by{};
+  std::optional<WindowFrameSpec> frame{};
+  bool has_explicit_frame = false;
+};
+
+struct PendingWindowPartitionTerm {
+  BoundExpressionId expression;
+  BoundCollationId collation;
+};
+
+struct PendingWindowOrderTerm {
+  BoundExpressionId expression;
+  BoundCollationId collation;
+  SortOrder order = SortOrder::kAscending;
+  BoundNullPlacement null_placement = BoundNullPlacement::kFirst;
+};
+
+struct PendingWindowInvocation {
+  SourceSpan span{};
+  BoundWindowFunctionKind kind = BoundWindowFunctionKind::kAggregate;
+  std::optional<BoundAggregateFunctionId> aggregate_function{};
+  BoundCollationId aggregate_collation{0};
+  std::vector<PendingWindowPartitionTerm> partition_by{};
+  std::vector<PendingWindowOrderTerm> order_by{};
+  std::vector<BoundExpressionId> arguments{};
+  std::optional<BoundExpressionId> filter{};
+  WindowFrameUnits frame_units = WindowFrameUnits::kRange;
+  WindowFrameBoundKind start_kind = WindowFrameBoundKind::kUnboundedPreceding;
+  std::optional<BoundExpressionId> start_offset{};
+  WindowFrameBoundKind end_kind = WindowFrameBoundKind::kCurrentRow;
+  std::optional<BoundExpressionId> end_offset{};
+  WindowFrameExclude exclude = WindowFrameExclude::kNoOthers;
+};
+
 struct QueryBindingScope {
   BoundQueryId query{0};
   std::size_t core = 0;
@@ -308,6 +352,10 @@ struct QueryBindingScope {
   bool is_aggregate = false;
   std::vector<BoundGroupingTerm> group_by;
   std::optional<BoundExpressionId> having;
+  std::vector<ResolvedNamedWindow> named_windows;
+  std::vector<PendingWindowInvocation> windows;
+  bool has_set_compound = false;
+  bool discarded_order_saw_aggregate = false;
   const NameScopeView* outer = nullptr;
   bool binding_only = false;
   bool has_subquery_flag = false;
@@ -329,6 +377,7 @@ struct BindingArenaCheckpoint {
   std::size_t registered_collations;
   std::uint32_t next_source;
   std::size_t captures;
+  std::size_t active_windows;
 };
 
 struct DecodedNamePart {
@@ -2117,6 +2166,7 @@ class StatementBinder final {
         .affinity = properties.affinity,
         .has_subquery_flag = construction.has_subquery_flag,
         .has_function_flag = construction.has_function_flag,
+        .contains_window = properties.contains_window,
         .on_origin = construction.on_origin,
         .collation = properties.collation,
         .has_explicit_collation = properties.explicit_collation,
@@ -2171,6 +2221,17 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<BoundCollationId> SelectComparisonCollation(
       const std::array<BoundExpressionId, 2>& operands, SourceSpan span);
 
+  [[nodiscard]] static std::optional<BoundWindowFunctionKind> LookupBuiltinWindowFunction(
+      std::string_view name) noexcept;
+  [[nodiscard]] static bool BuiltinWindowFunctionAcceptsArity(BoundWindowFunctionKind kind,
+                                                              std::size_t arity) noexcept;
+  [[nodiscard]] BindExpected<void> PrepareNamedWindows(const SelectCore& core);
+  [[nodiscard]] BindExpected<BoundExpressionId> BindWindowFunctionCall(
+      const FunctionCallExpression& call, SourceSpan span, std::string_view name, BindScope scope);
+  [[nodiscard]] BindExpected<void> RewriteWindowSelectCore(
+      SelectQuantifier quantifier, std::optional<BoundExpressionId> pre_having_where,
+      std::optional<BoundAggregateProgram> aggregate);
+
   [[nodiscard]] BindExpected<BoundCollationId> SelectFunctionCollation(
       std::span<const BoundExpressionId> arguments, SourceSpan span);
 
@@ -2211,6 +2272,10 @@ class StatementBinder final {
   bool active_core_is_aggregate_ = false;
   std::vector<BoundGroupingTerm> active_group_by_;
   std::optional<BoundExpressionId> active_having_;
+  std::vector<ResolvedNamedWindow> active_named_windows_;
+  std::vector<PendingWindowInvocation> active_windows_;
+  bool active_query_has_set_compound_ = false;
+  bool discarded_order_saw_aggregate_ = false;
   std::vector<PendingAggregateInvocation> pending_aggregates_;
   std::vector<DeferredAggregateReplay> deferred_aggregate_replays_;
   std::vector<DiscardedOrderBinding> discarded_order_bindings_;

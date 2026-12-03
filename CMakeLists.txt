@@ -136,6 +136,7 @@ set(
     src/binder/bind_ordering_aggregates.cpp
     src/binder/bind_query.cpp
     src/binder/bind_sources.cpp
+    src/binder/bind_window.cpp
     src/binder/bound_select.cpp
     src/binder/expression_comparison.cpp
     src/bytecode/program.cpp
@@ -159,6 +160,7 @@ set(
     src/lowering/lower_mutations.cpp
     src/lowering/lower_registers.cpp
     src/lowering/lower_streaming_joins.cpp
+    src/lowering/lower_window.cpp
     src/lowering/plan_lowering.cpp
     src/optimizer/aggregate_compound_validation.cpp
     src/optimizer/physical_plan.cpp
@@ -203,6 +205,7 @@ set(
     src/vm/vm.cpp
     src/vm/vm_capabilities.cpp
     src/vm/vm_cursor_mutation.cpp
+    src/vm/vm_window.cpp
 )
 
 add_library(
@@ -919,6 +922,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/binder/bind_ordering_aggregates.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_query.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_sources.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bound_select.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/constant_expression.hpp"
   "${PROJECT_SOURCE_DIR}/src/binder/expression_comparison.cpp"
@@ -951,6 +955,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_mutations.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_registers.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_streaming_joins.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowerer_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering_internal.hpp"
@@ -1011,6 +1016,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/vm.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_capabilities.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_cursor_mutation.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_internal.hpp"
   "${PROJECT_SOURCE_DIR}/benchmarks/read_performance.cpp"
   "${PROJECT_SOURCE_DIR}/benchmarks/native_parser_adapter.c"
@@ -1079,6 +1085,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/session/concurrency_locking_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/read_session_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/wal_mode_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/window_function_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/write_session_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/read_session_oom_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/write_session_oom_test.cpp"

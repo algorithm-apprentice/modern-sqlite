@@ -170,6 +170,9 @@ LoweringResult<void> PlanLowerer::PrepareReadLayout() {
     recursive_registers_.emplace(regs);
     return FinishRegisterLayout();
   }
+  if (bound_select_->query().window != nullptr) {
+    return PrepareWindowLayout();
+  }
   std::optional<PhysicalNodeId> compound_root;
   bool native = false;
   for (std::size_t index = 0; index < read_plan_->nodes().size(); ++index) {
@@ -234,7 +237,7 @@ LoweringResult<void> PlanLowerer::PrepareReadLayout() {
 }
 
 bool PlanLowerer::RequiresReadSnapshot() const noexcept {
-  if (bound_select_->query().recursive != nullptr) {
+  if (bound_select_->query().recursive != nullptr || bound_select_->query().window != nullptr) {
     return false;
   }
   const bool has_persistent_source =
@@ -1107,6 +1110,9 @@ LoweringResult<void> PlanLowerer::EmitMaterializedQuery(PlanLowerer& parent, Rel
   }
   if (bound_select_->query().recursive != nullptr) {
     return EmitRecursiveMaterialization(parent, relation);
+  }
+  if (bound_select_->query().window != nullptr) {
+    return EmitWindowMaterialization(parent, relation);
   }
   if (!bound_select_->query().captures.empty()) {
     if (parent.bound_select_ == nullptr ||

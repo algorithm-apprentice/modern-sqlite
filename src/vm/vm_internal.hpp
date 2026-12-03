@@ -373,6 +373,17 @@ struct RuntimeAggregate {
   std::optional<AggregateState> state{};
 };
 
+struct RuntimeWindowInvocation {
+  const AggregateFunction* aggregate_function = nullptr;
+  const Collation* aggregate_collation = nullptr;
+  std::vector<const Collation*> partition_collations{};
+  std::vector<const Collation*> order_collations{};
+};
+
+struct RuntimeWindow {
+  std::vector<RuntimeWindowInvocation> invocations{};
+};
+
 struct RuntimeColumnCache {
   std::shared_ptr<const ByteBuffer> bytes;
   FileOffset payload_offset{};
@@ -665,6 +676,9 @@ struct Vm::Impl {
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
                                                   const CloseAggregateInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const EvaluateWindowInstruction& operation);
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const JumpInstruction& operation);
 
@@ -1035,6 +1049,7 @@ struct Vm::Impl {
   std::vector<std::optional<BoundedTopN>> top_ns_;
   std::vector<std::optional<EphemeralRelation>> relations_;
   std::vector<vm_detail::RuntimeAggregate> aggregates_;
+  std::vector<vm_detail::RuntimeWindow> windows_;
   std::vector<std::vector<RecordValueComparisonKey>> record_comparison_columns_;
   std::vector<CoroutineContinuation> coroutines_;
   std::vector<std::uint32_t> once_epochs_;

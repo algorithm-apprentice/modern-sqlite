@@ -404,16 +404,244 @@ ExpressionResult Parser::ParseFunctionCallSuffix(const Token& name_token, const 
     filter = *predicate;
     end = filter_right->span.end();
   }
-  if (Peek().kind == TokenKind::kOver) {
-    return std::unexpected(Unsupported(Peek()));
+  std::optional<WindowSpecification> over;
+  if (ConsumeIf(TokenKind::kOver)) {
+    if (Peek().kind == TokenKind::kLeftParenthesis) {
+      if (recursion_depth >= RemainingParserDepth()) {
+        return ParserDepthFailure(Peek());
+      }
+      auto spec = ParseWindowSpecification(recursion_depth + 1U);
+      if (!spec.has_value()) {
+        return std::unexpected(spec.error());
+      }
+      end = spec->span.end();
+      over = std::move(*spec);
+    } else {
+      TokenResult window_name = ParseNameToken(NameClass::kNm);
+      if (!window_name.has_value()) {
+        return std::unexpected(window_name.error());
+      }
+      end = window_name->span.end();
+      over = WindowSpecification{
+          .span = window_name->span,
+          .bare_name = true,
+          .base_name = window_name->span,
+      };
+    }
   }
   return FinishFunctionCall(name_token, name, std::move(arguments), distinct, std::move(order_by),
-                            filter, end);
+                            filter, std::move(over), end);
+}
+std::expected<WindowFrameBound, ParseError> Parser::ParseWindowFrameBound(
+    bool is_start, std::size_t recursion_depth) {
+  if (Peek().kind == TokenKind::kUnbounded) {
+    const Token unbounded = Consume();
+    if (is_start) {
+      TokenResult preceding = Expect(TokenKind::kPreceding, ParseExpectation::kExpression);
+      if (!preceding.has_value()) {
+        return std::unexpected(preceding.error());
+      }
+      return WindowFrameBound{
+          .span = MakeSpan(unbounded.span.begin(), preceding->span.end()),
+          .kind = WindowFrameBoundKind::kUnboundedPreceding,
+      };
+    }
+    TokenResult following = Expect(TokenKind::kFollowing, ParseExpectation::kExpression);
+    if (!following.has_value()) {
+      return std::unexpected(following.error());
+    }
+    return WindowFrameBound{
+        .span = MakeSpan(unbounded.span.begin(), following->span.end()),
+        .kind = WindowFrameBoundKind::kUnboundedFollowing,
+    };
+  }
+  if (Peek().kind == TokenKind::kCurrent && Peek(1).kind == TokenKind::kRow) {
+    const Token current = Consume();
+    const Token row = Consume();
+    return WindowFrameBound{
+        .span = MakeSpan(current.span.begin(), row.span.end()),
+        .kind = WindowFrameBoundKind::kCurrentRow,
+    };
+  }
+  ExpressionResult offset = ParseExpression(0, ExpressionOptions{}, recursion_depth);
+  if (!offset.has_value()) {
+    return std::unexpected(offset.error());
+  }
+  const ByteOffset begin = expressions_[offset->value].span.begin();
+  if (Peek().kind == TokenKind::kPreceding) {
+    const Token keyword = Consume();
+    return WindowFrameBound{
+        .span = MakeSpan(begin, keyword.span.end()),
+        .kind = WindowFrameBoundKind::kPreceding,
+        .offset = *offset,
+    };
+  }
+  if (Peek().kind == TokenKind::kFollowing) {
+    const Token keyword = Consume();
+    return WindowFrameBound{
+        .span = MakeSpan(begin, keyword.span.end()),
+        .kind = WindowFrameBoundKind::kFollowing,
+        .offset = *offset,
+    };
+  }
+  return std::unexpected(Unexpected(Peek(), ParseExpectation::kExpression));
+}
+std::expected<WindowFrameSpec, ParseError> Parser::ParseWindowFrameSpec(
+    std::size_t recursion_depth) {
+  const Token units_token = Consume();
+  const WindowFrameUnits units = units_token.kind == TokenKind::kRows ? WindowFrameUnits::kRows
+                                 : units_token.kind == TokenKind::kGroups
+                                     ? WindowFrameUnits::kGroups
+                                     : WindowFrameUnits::kRange;
+  WindowFrameBound start;
+  WindowFrameBound end;
+  if (ConsumeIf(TokenKind::kBetween)) {
+    auto parsed_start = ParseWindowFrameBound(true, recursion_depth);
+    if (!parsed_start.has_value()) {
+      return std::unexpected(parsed_start.error());
+    }
+    TokenResult and_token = Expect(TokenKind::kAnd, ParseExpectation::kExpression);
+    if (!and_token.has_value()) {
+      return std::unexpected(and_token.error());
+    }
+    auto parsed_end = ParseWindowFrameBound(false, recursion_depth);
+    if (!parsed_end.has_value()) {
+      return std::unexpected(parsed_end.error());
+    }
+    start = *parsed_start;
+    end = *parsed_end;
+  } else {
+    auto parsed_start = ParseWindowFrameBound(true, recursion_depth);
+    if (!parsed_start.has_value()) {
+      return std::unexpected(parsed_start.error());
+    }
+    start = *parsed_start;
+    end = WindowFrameBound{
+        .span = start.span,
+        .kind = WindowFrameBoundKind::kCurrentRow,
+    };
+  }
+  WindowFrameExclude exclude = WindowFrameExclude::kNoOthers;
+  if (ConsumeIf(TokenKind::kExclude)) {
+    if (ConsumeIf(TokenKind::kNo)) {
+      TokenResult others = Expect(TokenKind::kOthers, ParseExpectation::kExpression);
+      if (!others.has_value()) {
+        return std::unexpected(others.error());
+      }
+      exclude = WindowFrameExclude::kNoOthers;
+    } else if (ConsumeIf(TokenKind::kCurrent)) {
+      TokenResult row = Expect(TokenKind::kRow, ParseExpectation::kExpression);
+      if (!row.has_value()) {
+        return std::unexpected(row.error());
+      }
+      exclude = WindowFrameExclude::kCurrentRow;
+    } else if (ConsumeIf(TokenKind::kGroup)) {
+      exclude = WindowFrameExclude::kGroup;
+    } else if (ConsumeIf(TokenKind::kTies)) {
+      exclude = WindowFrameExclude::kTies;
+    } else {
+      return std::unexpected(Unexpected(Peek(), ParseExpectation::kExpression));
+    }
+  }
+  return WindowFrameSpec{
+      .span = MakeSpan(units_token.span.begin(), last_consumed_end_),
+      .units = units,
+      .start = start,
+      .end = end,
+      .exclude = exclude,
+  };
+}
+std::expected<WindowSpecification, ParseError> Parser::ParseWindowSpecification(
+    std::size_t recursion_depth) {
+  TokenResult left = Expect(TokenKind::kLeftParenthesis, ParseExpectation::kExpression);
+  if (!left.has_value()) {
+    return std::unexpected(left.error());
+  }
+  std::optional<SourceSpan> base_name;
+  std::vector<ExpressionId> partition_by;
+  std::vector<OrderingTerm> order_by;
+  std::optional<WindowFrameSpec> frame;
+
+  const auto is_frame_unit = [](TokenKind kind) noexcept {
+    return kind == TokenKind::kRange || kind == TokenKind::kRows || kind == TokenKind::kGroups;
+  };
+  const auto starts_frame = [&](Token first, Token second, Token third) noexcept {
+    if (!is_frame_unit(first.kind)) {
+      return false;
+    }
+    if (second.kind == TokenKind::kRightParenthesis) {
+      return false;
+    }
+    if (second.kind == TokenKind::kPartition && third.kind == TokenKind::kBy) {
+      return false;
+    }
+    if (second.kind == TokenKind::kOrder && third.kind == TokenKind::kBy) {
+      return false;
+    }
+    if (is_frame_unit(second.kind) && third.kind != TokenKind::kPreceding &&
+        third.kind != TokenKind::kFollowing) {
+      return false;
+    }
+    return true;
+  };
+
+  if (Peek().kind != TokenKind::kRightParenthesis) {
+    const bool starts_partition =
+        Peek().kind == TokenKind::kPartition && Peek(1).kind == TokenKind::kBy;
+    const bool starts_order = Peek().kind == TokenKind::kOrder && Peek(1).kind == TokenKind::kBy;
+    if (!starts_partition && !starts_order && !starts_frame(Peek(), Peek(1), Peek(2)) &&
+        IsNameToken(Peek().kind, NameClass::kNm)) {
+      TokenResult base = ParseNameToken(NameClass::kNm);
+      if (!base.has_value()) {
+        return std::unexpected(base.error());
+      }
+      base_name = base->span;
+    }
+    if (ConsumeIf(TokenKind::kPartition)) {
+      TokenResult by = Expect(TokenKind::kBy, ParseExpectation::kExpression);
+      if (!by.has_value()) {
+        return std::unexpected(by.error());
+      }
+      auto partitions = ParseNonemptyExpressionList(recursion_depth);
+      if (!partitions.has_value()) {
+        return std::unexpected(partitions.error());
+      }
+      partition_by = std::move(*partitions);
+    }
+    if (Peek().kind == TokenKind::kOrder) {
+      auto parsed_order = ParseOrderByClause(recursion_depth);
+      if (!parsed_order.has_value()) {
+        return std::unexpected(parsed_order.error());
+      }
+      order_by = std::move(*parsed_order);
+    }
+    if (is_frame_unit(Peek().kind)) {
+      auto parsed_frame = ParseWindowFrameSpec(recursion_depth);
+      if (!parsed_frame.has_value()) {
+        return std::unexpected(parsed_frame.error());
+      }
+      frame = *parsed_frame;
+    }
+  }
+  TokenResult right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kRightParenthesis);
+  if (!right.has_value()) {
+    return std::unexpected(right.error());
+  }
+  return WindowSpecification{
+      .span = MakeSpan(left->span.begin(), right->span.end()),
+      .bare_name = false,
+      .base_name = base_name,
+      .partition_by = std::move(partition_by),
+      .order_by = std::move(order_by),
+      .frame = frame,
+  };
 }
 ExpressionResult Parser::FinishFunctionCall(const Token& name_token, const QualifiedName& name,
                                             std::vector<ExpressionId> arguments, bool distinct,
                                             std::vector<OrderingTerm> order_by,
-                                            std::optional<ExpressionId> filter, ByteOffset end) {
+                                            std::optional<ExpressionId> filter,
+                                            std::optional<WindowSpecification> over,
+                                            ByteOffset end) {
   std::size_t depth = 1U;
   for (const ExpressionId argument : arguments) {
     depth = std::max(depth, Depth(argument) + 1U);
@@ -424,6 +652,22 @@ ExpressionResult Parser::FinishFunctionCall(const Token& name_token, const Quali
   if (filter.has_value()) {
     depth = std::max(depth, Depth(*filter) + 1U);
   }
+  if (over.has_value()) {
+    for (const ExpressionId partition : over->partition_by) {
+      depth = std::max(depth, Depth(partition) + 1U);
+    }
+    for (const OrderingTerm& term : over->order_by) {
+      depth = std::max(depth, Depth(term.expression) + 1U);
+    }
+    if (over->frame.has_value()) {
+      if (over->frame->start.offset.has_value()) {
+        depth = std::max(depth, Depth(*over->frame->start.offset) + 1U);
+      }
+      if (over->frame->end.offset.has_value()) {
+        depth = std::max(depth, Depth(*over->frame->end.offset) + 1U);
+      }
+    }
+  }
   return AppendExpression(MakeSpan(name_token.span.begin(), end),
                           FunctionCallExpression{
                               .name = name,
@@ -431,6 +675,7 @@ ExpressionResult Parser::FinishFunctionCall(const Token& name_token, const Quali
                               .distinct = distinct,
                               .order_by = std::move(order_by),
                               .filter = filter,
+                              .over = std::move(over),
                           },
                           depth, name_token);
 }
@@ -859,8 +1104,6 @@ bool Parser::IsUnsupportedInfix(TokenKind kind) const noexcept {
   switch (kind) {
     case TokenKind::kPointer:
     case TokenKind::kEscape:
-    case TokenKind::kOver:
-    case TokenKind::kWindow:
       return true;
     default:
       return false;
