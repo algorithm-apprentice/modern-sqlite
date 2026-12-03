@@ -179,6 +179,8 @@ set(
     src/storage/btree/database.cpp
     src/storage/btree/page.cpp
     src/storage/btree/writer.cpp
+    src/storage/btree/writer_balance.cpp
+    src/storage/btree/writer_cursor.cpp
     src/storage/btree/writer_internal.cpp
     src/storage/cache/page_cache.cpp
     src/storage/database_format.cpp
@@ -188,7 +190,9 @@ set(
     src/syntax/ast.cpp
     src/syntax/lexer.cpp
     src/syntax/parser.cpp
+    src/temporary_storage/bounded_top_n.cpp
     src/temporary_storage/ephemeral_relation.cpp
+    src/temporary_storage/record_sorter.cpp
     src/temporary_storage/temporary_storage.cpp
     src/text/text.cpp
     src/transaction/transaction_coordinator.cpp
@@ -968,8 +972,11 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/storage/btree/database.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/page.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer.cpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_balance.cpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_cursor.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_internal.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/btree/writer_internal_helpers.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/cache/page_cache.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/database_format.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/journal/journal.cpp"
@@ -979,8 +986,11 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/syntax/lexer.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/literal_expression.hpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/parser.cpp"
+  "${PROJECT_SOURCE_DIR}/src/temporary_storage/bounded_top_n.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation.cpp"
+  "${PROJECT_SOURCE_DIR}/src/temporary_storage/record_sorter.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/temporary_storage.cpp"
+  "${PROJECT_SOURCE_DIR}/src/temporary_storage/temporary_storage_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/token_text.hpp"
   "${PROJECT_SOURCE_DIR}/src/text/text.cpp"
   "${PROJECT_SOURCE_DIR}/src/transaction/transaction_coordinator.cpp"
