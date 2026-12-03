@@ -128,7 +128,16 @@ set(
     src/base/bytes.cpp
     src/base/coding.cpp
     src/base/result.cpp
+    src/binder/bind_construction.cpp
+    src/binder/bind_cte.cpp
+    src/binder/bind_ddl_dml.cpp
+    src/binder/bind_expressions.cpp
+    src/binder/bind_names.cpp
+    src/binder/bind_ordering_aggregates.cpp
+    src/binder/bind_query.cpp
+    src/binder/bind_sources.cpp
     src/binder/bound_select.cpp
+    src/binder/expression_comparison.cpp
     src/bytecode/program.cpp
     src/catalog/catalog.cpp
     src/catalog/catalog_loader.cpp
@@ -874,9 +883,19 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/base/bytes.cpp"
   "${PROJECT_SOURCE_DIR}/src/base/coding.cpp"
   "${PROJECT_SOURCE_DIR}/src/base/result.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_construction.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_cte.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_ddl_dml.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_expressions.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_names.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_ordering_aggregates.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_query.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_sources.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bound_select.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/constant_expression.hpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/expression_comparison.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/native_truth.hpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/statement_binder_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program.cpp"
   "${PROJECT_SOURCE_DIR}/src/catalog/catalog.cpp"
   "${PROJECT_SOURCE_DIR}/src/catalog/catalog_loader.cpp"

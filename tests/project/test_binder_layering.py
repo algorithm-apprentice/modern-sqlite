@@ -38,12 +38,13 @@ class BinderLayeringTest(unittest.TestCase):
 
     def test_source_does_not_reach_into_planning_or_execution_layers(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[2]
-        source = (root / "src/binder/bound_select.cpp").read_text(
-            encoding="utf-8"
+        binder_dir = root / "src/binder"
+        sources = sorted(
+            path
+            for path in binder_dir.iterdir()
+            if path.is_file() and path.suffix in {".cpp", ".hpp"}
         )
-        includes = set(
-            re.findall(r'^#include "([^"]+)"', source, flags=re.MULTILINE)
-        )
+        self.assertGreater(len(sources), 0)
         forbidden_prefixes = (
             "modern_sqlite/api/",
             "modern_sqlite/bytecode/",
@@ -57,8 +58,16 @@ class BinderLayeringTest(unittest.TestCase):
             "modern_sqlite/storage/",
             "modern_sqlite/vm/",
         )
-        for include in includes:
-            self.assertFalse(include.startswith(forbidden_prefixes), include)
+        for path in sources:
+            source = path.read_text(encoding="utf-8")
+            includes = set(
+                re.findall(r'^#include "([^"]+)"', source, flags=re.MULTILINE)
+            )
+            for include in includes:
+                self.assertFalse(
+                    include.startswith(forbidden_prefixes),
+                    f"{path.name}: {include}",
+                )
 
 
 if __name__ == "__main__":
