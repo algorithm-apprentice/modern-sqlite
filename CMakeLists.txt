@@ -1068,6 +1068,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/function_registry_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/sql_value_allocation_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/sql_value_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/concurrency_locking_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/read_session_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/write_session_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/read_session_oom_test.cpp"

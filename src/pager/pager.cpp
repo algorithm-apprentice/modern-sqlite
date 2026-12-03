@@ -60,6 +60,10 @@ constexpr std::array<std::byte, 16> kDatabaseMagic{
   return Error::Create(ErrorCode::kBusy, std::move(message));
 }
 
+[[nodiscard]] Error Interrupted(std::string message) {
+  return Error::Create(ErrorCode::kInterrupted, std::move(message));
+}
+
 [[nodiscard]] bool IsValidPageSize(ByteCount page_size) noexcept {
   return page_size.value() >= 512 && page_size.value() <= 65536 &&
          std::has_single_bit(page_size.value());
@@ -280,12 +284,128 @@ Pager::~Pager() {
 
 Status Pager::RandomBytes(MutableByteView output) { return vfs_->RandomBytes(output); }
 
+void Pager::SetBusyHandler(BusyHandler handler) { busy_handler_ = std::move(handler); }
+
+void Pager::SetBusyTimeout(std::chrono::milliseconds timeout) {
+  if (timeout <= std::chrono::milliseconds{0}) {
+    busy_handler_ = nullptr;
+    return;
+  }
+  const std::int64_t timeout_ms = timeout.count();
+  busy_handler_ = [this, timeout_ms](std::uint32_t prior_invocations) -> bool {
+    static constexpr std::array<std::int64_t, 12> kDelaysMs = {
+        1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100,
+    };
+    static constexpr std::array<std::int64_t, 12> kTotalsMs = {
+        0, 1, 3, 8, 18, 33, 53, 78, 103, 128, 178, 228,
+    };
+    std::int64_t delay_ms = 0;
+    std::int64_t prior_ms = 0;
+    if (prior_invocations < kDelaysMs.size()) {
+      delay_ms = kDelaysMs[prior_invocations];
+      prior_ms = kTotalsMs[prior_invocations];
+    } else {
+      delay_ms = kDelaysMs.back();
+      prior_ms = kTotalsMs.back() +
+                 static_cast<std::int64_t>(prior_invocations - (kDelaysMs.size() - 1U)) * delay_ms;
+    }
+    if (prior_ms >= timeout_ms) {
+      return false;
+    }
+    if (prior_ms + delay_ms > timeout_ms) {
+      delay_ms = timeout_ms - prior_ms;
+    }
+    if (delay_ms <= 0) {
+      return false;
+    }
+    constexpr std::int64_t kMaxSleepSliceMs = 25;
+    std::int64_t remaining_ms = delay_ms;
+    while (remaining_ms > 0) {
+      if (IsInterrupted()) {
+        return false;
+      }
+      const std::int64_t slice_ms = std::min(remaining_ms, kMaxSleepSliceMs);
+      const auto slept = vfs_->SleepFor(std::chrono::microseconds{slice_ms * 1000});
+      if (!slept.has_value()) {
+        return false;
+      }
+      remaining_ms -= slice_ms;
+    }
+    return !IsInterrupted();
+  };
+}
+
+void Pager::SetInterruptFlag(const std::atomic<bool>* flag) noexcept { interrupt_flag_ = flag; }
+
+bool Pager::IsInterrupted() const noexcept {
+  return interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_acquire);
+}
+
+Result<bool> Pager::WaitBusy(std::uint32_t prior_invocations) {
+  if (IsInterrupted()) {
+    return std::unexpected(Interrupted("database operation was interrupted"));
+  }
+  if (!busy_handler_) {
+    return false;
+  }
+  const bool retry = busy_handler_(prior_invocations);
+  if (IsInterrupted()) {
+    return std::unexpected(Interrupted("database operation was interrupted"));
+  }
+  return retry;
+}
+
+void Pager::SyncDatabaseLock() noexcept {
+  if (file_ == nullptr) {
+    return;
+  }
+  if (const auto observed = file_->current_lock(); observed.has_value()) {
+    database_lock_ = *observed;
+  }
+}
+
+Status Pager::AcquireLockWithBusy(DatabaseLock target, std::uint32_t initial_busy_attempts) {
+  std::uint32_t busy_attempts = initial_busy_attempts;
+  while (true) {
+    if (IsInterrupted()) {
+      return std::unexpected(Interrupted("database lock acquisition was interrupted"));
+    }
+    auto locked = file_->Lock(target);
+    SyncDatabaseLock();
+    if (locked.has_value()) {
+      database_lock_ = target;
+      return {};
+    }
+    if (locked.error().code() != ErrorCode::kBusy) {
+      return locked;
+    }
+    auto retry = WaitBusy(busy_attempts);
+    if (!retry.has_value()) {
+      return std::unexpected(std::move(retry.error()));
+    }
+    if (!*retry) {
+      return locked;
+    }
+    if (busy_attempts < std::numeric_limits<std::uint32_t>::max()) {
+      ++busy_attempts;
+    }
+  }
+}
+
 Status Pager::BeginRead() {
+  std::uint32_t busy_attempts = 0;
+  return BeginRead(busy_attempts);
+}
+
+Status Pager::BeginRead(std::uint32_t& busy_attempts) {
   if (state_ == PagerState::kError) {
     return StoredError();
   }
   if (state_ != PagerState::kOpen) {
     return std::unexpected(Misuse("a read transaction is already active"));
+  }
+  if (IsInterrupted()) {
+    return std::unexpected(Interrupted("read transaction was interrupted"));
   }
   if (storage_mode_ == StorageMode::kEphemeral) {
     try {
@@ -309,31 +429,69 @@ Status Pager::BeginRead() {
     return retained_cleanup;
   }
 
-  auto locked = file_->Lock(DatabaseLock::kShared);
-  if (!locked.has_value()) {
-    return std::unexpected(std::move(locked.error()));
-  }
-  database_lock_ = DatabaseLock::kShared;
+  while (true) {
+    if (IsInterrupted()) {
+      return std::unexpected(Interrupted("read transaction was interrupted"));
+    }
+    auto locked = file_->Lock(DatabaseLock::kShared);
+    SyncDatabaseLock();
+    if (!locked.has_value()) {
+      if (locked.error().code() == ErrorCode::kBusy) {
+        auto retry = WaitBusy(busy_attempts);
+        if (!retry.has_value()) {
+          return std::unexpected(std::move(retry.error()));
+        }
+        if (*retry) {
+          if (busy_attempts < std::numeric_limits<std::uint32_t>::max()) {
+            ++busy_attempts;
+          }
+          continue;
+        }
+      }
+      return std::unexpected(std::move(locked.error()));
+    }
+    database_lock_ = DatabaseLock::kShared;
 
-  try {
-    auto recovered = RecoverHotJournalIfNeeded();
-    if (!recovered.has_value()) {
-      return FailBegin(std::move(recovered.error()));
+    try {
+      auto recovered = RecoverHotJournalIfNeeded();
+      if (!recovered.has_value()) {
+        if (recovered.error().code() == ErrorCode::kBusy) {
+          Error busy_error = std::move(recovered.error());
+          if (database_lock_ != DatabaseLock::kNone) {
+            auto cleaned = FailBegin(std::move(busy_error));
+            busy_error = std::move(cleaned.error());
+          }
+          if (database_lock_ == DatabaseLock::kNone && busy_error.code() == ErrorCode::kBusy) {
+            auto retry = WaitBusy(busy_attempts);
+            if (!retry.has_value()) {
+              return std::unexpected(std::move(retry.error()));
+            }
+            if (*retry) {
+              if (busy_attempts < std::numeric_limits<std::uint32_t>::max()) {
+                ++busy_attempts;
+              }
+              continue;
+            }
+          }
+          return std::unexpected(std::move(busy_error));
+        }
+        return FailBegin(std::move(recovered.error()));
+      }
+      auto snapshot = ReadSnapshot();
+      if (!snapshot.has_value()) {
+        return FailBegin(std::move(snapshot.error()));
+      }
+      auto applied = ApplySnapshot(*snapshot);
+      if (!applied.has_value()) {
+        return FailBegin(std::move(applied.error()));
+      }
+    } catch (const std::bad_alloc&) {
+      return FailBegin(Error::OutOfMemory());
     }
-    auto snapshot = ReadSnapshot();
-    if (!snapshot.has_value()) {
-      return FailBegin(std::move(snapshot.error()));
-    }
-    auto applied = ApplySnapshot(*snapshot);
-    if (!applied.has_value()) {
-      return FailBegin(std::move(applied.error()));
-    }
-  } catch (const std::bad_alloc&) {
-    return FailBegin(Error::OutOfMemory());
-  }
 
-  state_ = PagerState::kReader;
-  return {};
+    state_ = PagerState::kReader;
+    return {};
+  }
 }
 
 Status Pager::EndRead() {
@@ -376,6 +534,7 @@ Status Pager::CleanupReadState() {
 
   auto unlocked = file_->Unlock(DatabaseLock::kNone);
   if (!unlocked.has_value()) {
+    SyncDatabaseLock();
     return std::unexpected(std::move(unlocked.error()));
   }
   database_lock_ = DatabaseLock::kNone;
@@ -572,6 +731,12 @@ Result<bool> Pager::CheckHotJournal(FileSize database_size) {
                                                .access = FileAccessMode::kReadOnly,
                                            });
   if (!journal.has_value()) {
+    if (journal.error().code() == ErrorCode::kCannotOpen) {
+      auto still_exists = vfs_->Access(journal_path_, FileAccessQuery::kExists);
+      if (still_exists.has_value() && !*still_exists) {
+        return false;
+      }
+    }
     return std::unexpected(std::move(journal.error()));
   }
   std::array<std::byte, 1> first{};
@@ -665,6 +830,7 @@ Status Pager::FailBegin(Error setup_error) {
     database_lock_ = DatabaseLock::kNone;
     return std::unexpected(std::move(setup_error));
   }
+  SyncDatabaseLock();
   if (setup_error.code() == ErrorCode::kOutOfMemory) {
     return std::unexpected(std::move(unlocked.error()));
   }

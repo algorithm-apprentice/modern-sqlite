@@ -406,6 +406,7 @@ struct DeferredDescriptor {
 struct InodeState {
   std::mutex mutex;
   DatabaseLock process_lock = DatabaseLock::kNone;
+  bool reserved_held = false;
   std::size_t shared_count = 0;
   std::optional<std::uint64_t> elevated_owner;
   std::unique_ptr<DeferredDescriptor> deferred_descriptors;
@@ -847,6 +848,9 @@ class PosixFile final : public File {
   [[nodiscard]] Status DoLock(DatabaseLock lock) override;
   [[nodiscard]] Status DoUnlock(DatabaseLock lock) override;
   [[nodiscard]] Result<bool> DoHasReservedLock() override;
+  [[nodiscard]] std::optional<DatabaseLock> DoCurrentLock() const noexcept override {
+    return lock_;
+  }
   [[nodiscard]] FileProperties DoProperties() const noexcept override;
 
   [[nodiscard]] Result<std::optional<MutableByteView>> DoMapSharedMemory(
@@ -1074,6 +1078,7 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
     }
     lock_ = DatabaseLock::kReserved;
     state.process_lock = DatabaseLock::kReserved;
+    state.reserved_held = true;
     state.elevated_owner = connection_id_;
     return {};
   }
@@ -1082,7 +1087,7 @@ Status PosixFile::DoLock(DatabaseLock requested_lock) {
     return std::unexpected(MisuseError("the database lock transition is invalid"));
   }
 
-  if (lock_ == DatabaseLock::kReserved) {
+  if (lock_ == DatabaseLock::kShared || lock_ == DatabaseLock::kReserved) {
     auto pending = SetAdvisoryLock(descriptor_.get(),
                                    AdvisoryLockRange{
                                        .type = F_WRLCK,
@@ -1141,6 +1146,7 @@ Status PosixFile::DowngradeToSharedLocked(InodeState& state) {
   }
   lock_ = DatabaseLock::kShared;
   state.process_lock = DatabaseLock::kShared;
+  state.reserved_held = false;
   state.elevated_owner.reset();
   return {};
 }
@@ -1187,6 +1193,7 @@ Status PosixFile::DoUnlock(DatabaseLock target_lock) {
   }
   state.shared_count = 0;
   state.process_lock = DatabaseLock::kNone;
+  state.reserved_held = false;
   state.elevated_owner.reset();
   CloseDeferredDescriptorsLocked(state);
   lock_ = DatabaseLock::kNone;
@@ -1215,6 +1222,7 @@ void PosixFile::BestEffortUnlockDatabase() noexcept {
                                                      .length = 2,
                                                  });
     state.process_lock = DatabaseLock::kShared;
+    state.reserved_held = false;
     state.elevated_owner.reset();
   }
 
@@ -1228,6 +1236,7 @@ void PosixFile::BestEffortUnlockDatabase() noexcept {
                                                      .length = 0,
                                                  });
     state.process_lock = DatabaseLock::kNone;
+    state.reserved_held = false;
     state.elevated_owner.reset();
     CloseDeferredDescriptorsLocked(state);
   }
@@ -1242,7 +1251,7 @@ Result<bool> PosixFile::DoHasReservedLock() {
 
   InodeState& state = *descriptor_.state();
   const std::scoped_lock guard{state.mutex};
-  if (LockRank(state.process_lock) > LockRank(DatabaseLock::kShared)) {
+  if (state.reserved_held) {
     return true;
   }
   auto lock = QueryAdvisoryLock(descriptor_.get(),
@@ -1252,32 +1261,6 @@ Result<bool> PosixFile::DoHasReservedLock() {
                                     .length = 1,
                                 },
                                 path_);
-  if (!lock.has_value()) {
-    return std::unexpected(std::move(lock.error()));
-  }
-  if (*lock != F_UNLCK) {
-    return true;
-  }
-  lock = QueryAdvisoryLock(descriptor_.get(),
-                           AdvisoryLockRange{
-                               .type = F_RDLCK,
-                               .start = kPendingByte,
-                               .length = 1,
-                           },
-                           path_);
-  if (!lock.has_value()) {
-    return std::unexpected(std::move(lock.error()));
-  }
-  if (*lock != F_UNLCK) {
-    return true;
-  }
-  lock = QueryAdvisoryLock(descriptor_.get(),
-                           AdvisoryLockRange{
-                               .type = F_RDLCK,
-                               .start = kSharedFirst,
-                               .length = kSharedSize,
-                           },
-                           path_);
   if (!lock.has_value()) {
     return std::unexpected(std::move(lock.error()));
   }

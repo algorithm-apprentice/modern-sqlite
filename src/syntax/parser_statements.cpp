@@ -902,8 +902,8 @@ StatementResult Parser::ParseBegin() {
     mode = BeginTransactionMode::kDeferred;
   } else if (ConsumeIf(TokenKind::kImmediate)) {
     mode = BeginTransactionMode::kImmediate;
-  } else if (Peek().kind == TokenKind::kExclusive) {
-    return std::unexpected(Unsupported(Peek()));
+  } else if (ConsumeIf(TokenKind::kExclusive)) {
+    mode = BeginTransactionMode::kExclusive;
   }
   const bool transaction_keyword = ConsumeIf(TokenKind::kTransaction);
   if (transaction_keyword && IsNameToken(Peek().kind, NameClass::kNm)) {

@@ -191,6 +191,7 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
   catalog_generation_ = context.catalog_generation_;
   writer_ = context.writer_;
   temporary_storage_ = context.temporary_storage_;
+  interrupt_flag_ = context.interrupt_flag_;
   return {};
 }
 Status Vm::Impl::DetachExecutionContext() {
@@ -207,6 +208,7 @@ Status Vm::Impl::DetachExecutionContext() {
   catalog_generation_.reset();
   writer_ = nullptr;
   temporary_storage_ = nullptr;
+  interrupt_flag_ = nullptr;
   return {};
 }
 Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
@@ -296,11 +298,18 @@ Result<VmStep> Vm::Impl::Step() {
   }
 
   std::uint64_t step_instruction_count = 0;
+  if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_acquire)) {
+    return Fail(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+  }
   while (true) {
     if (step_instruction_count >= limits_.maximum_instructions_per_step) {
       return Fail(VmError(ErrorCode::kInterrupted, "VM instruction budget exhausted"));
     }
     ++step_instruction_count;
+    if ((step_instruction_count & 0xffU) == 0U && interrupt_flag_ != nullptr &&
+        interrupt_flag_->load(std::memory_order_relaxed)) {
+      return Fail(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+    }
     if (executed_instruction_count_ != std::numeric_limits<std::uint64_t>::max()) {
       ++executed_instruction_count_;
     }
@@ -336,6 +345,7 @@ Status Vm::Impl::Reset() {
   catalog_generation_.reset();
   writer_ = nullptr;
   temporary_storage_ = nullptr;
+  interrupt_flag_ = nullptr;
   return {};
 }
 std::span<const SqlValue> Vm::Impl::row() const noexcept {
@@ -1092,26 +1102,33 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const JumpIfInstruction& operati
 }
 
 VmExecutionContext::VmExecutionContext(BtreeDatabase& database,
-                                       std::optional<std::uint64_t> catalog_generation) noexcept
-    : database_(&database), pager_(&database.pager()), catalog_generation_(catalog_generation) {}
+                                       std::optional<std::uint64_t> catalog_generation,
+                                       const std::atomic<bool>* interrupt_flag) noexcept
+    : database_(&database),
+      pager_(&database.pager()),
+      catalog_generation_(catalog_generation),
+      interrupt_flag_(interrupt_flag) {}
 
 VmExecutionContext::VmExecutionContext(BtreeDatabase& database,
                                        std::optional<std::uint64_t> catalog_generation,
-                                       const TemporaryStorageFactory& temporary_storage) noexcept
-    : VmExecutionContext(database, catalog_generation) {
+                                       const TemporaryStorageFactory& temporary_storage,
+                                       const std::atomic<bool>* interrupt_flag) noexcept
+    : VmExecutionContext(database, catalog_generation, interrupt_flag) {
   temporary_storage_ = &temporary_storage;
 }
 
 VmExecutionContext::VmExecutionContext(TransactionWriter& writer,
-                                       std::optional<std::uint64_t> catalog_generation) noexcept
-    : VmExecutionContext(writer.database(), catalog_generation) {
+                                       std::optional<std::uint64_t> catalog_generation,
+                                       const std::atomic<bool>* interrupt_flag) noexcept
+    : VmExecutionContext(writer.database(), catalog_generation, interrupt_flag) {
   writer_ = &writer;
 }
 
 VmExecutionContext::VmExecutionContext(TransactionWriter& writer,
                                        std::optional<std::uint64_t> catalog_generation,
-                                       const TemporaryStorageFactory& temporary_storage) noexcept
-    : VmExecutionContext(writer, catalog_generation) {
+                                       const TemporaryStorageFactory& temporary_storage,
+                                       const std::atomic<bool>* interrupt_flag) noexcept
+    : VmExecutionContext(writer, catalog_generation, interrupt_flag) {
   temporary_storage_ = &temporary_storage;
 }
 

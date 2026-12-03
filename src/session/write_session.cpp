@@ -1,5 +1,7 @@
 #include "modern_sqlite/session/write_session.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -168,9 +170,14 @@ struct WriteSession::State final {
         database(&owned_database),
         pager(&owned_database.pager()),
         coordinator(std::move(owned_coordinator)),
-        temporary_storage(std::move(owned_temporary_storage)) {}
+        temporary_storage(std::move(owned_temporary_storage)) {
+    coordinator.SetInterruptFlag(&interrupted);
+  }
 
   ~State() {
+    if (coordinator.valid()) {
+      coordinator.SetInterruptFlag(nullptr);
+    }
     if (coordinator.valid() && (!coordinator.autocommit() || coordinator.statement_active())) {
       try {
         [[maybe_unused]] const Status rolled_back = coordinator.Rollback();
@@ -335,6 +342,7 @@ struct WriteSession::State final {
   std::uint64_t expired_catalog_generation = 0;
   std::uint64_t changes = 0;
   std::int64_t last_insert_rowid = 0;
+  std::atomic<bool> interrupted{false};
 };
 
 struct WriteStatement::Impl final {
@@ -385,6 +393,9 @@ struct WriteStatement::Impl final {
   }
 
   [[nodiscard]] Result<WriteStep> Fail(Error error) {
+    if (error.code() == ErrorCode::kInterrupted && !state->coordinator.statement_active()) {
+      state->interrupted.store(false, std::memory_order_release);
+    }
     last_error = error;
     lifecycle = StatementState::kError;
     return std::unexpected(std::move(error));
@@ -398,8 +409,9 @@ struct WriteStatement::Impl final {
 
   [[nodiscard]] Status RollbackActiveStatement(std::optional<ErrorCode> cause = std::nullopt) {
     if (!active_statement.has_value()) {
-      if (!transaction.has_value() || (cause != ErrorCode::kOutOfMemory &&
-                                       cause != ErrorCode::kFull && cause != ErrorCode::kIo)) {
+      if (!transaction.has_value() ||
+          (cause != ErrorCode::kOutOfMemory && cause != ErrorCode::kFull &&
+           cause != ErrorCode::kIo && cause != ErrorCode::kInterrupted)) {
         return {};
       }
       const auto completion = state->coordinator.pending_completion();
@@ -484,9 +496,13 @@ struct WriteStatement::Impl final {
         [&](const auto& command) -> Status {
           using T = std::decay_t<decltype(command)>;
           if constexpr (std::is_same_v<T, BoundBeginTransaction>) {
-            return state->coordinator.Begin(command.mode == BeginTransactionMode::kImmediate
-                                                ? TransactionMode::kImmediate
-                                                : TransactionMode::kDeferred);
+            TransactionMode mode = TransactionMode::kDeferred;
+            if (command.mode == BeginTransactionMode::kImmediate) {
+              mode = TransactionMode::kImmediate;
+            } else if (command.mode == BeginTransactionMode::kExclusive) {
+              mode = TransactionMode::kExclusive;
+            }
+            return state->coordinator.Begin(mode);
           } else if constexpr (std::is_same_v<T, BoundCommitTransaction>) {
             return state->coordinator.Commit();
           } else if constexpr (std::is_same_v<T, BoundRollbackTransaction>) {
@@ -561,7 +577,15 @@ struct WriteStatement::Impl final {
           }
           prepared_before_entry = true;
         }
-        if (transaction.has_value() && state->coordinator.pending_completion().has_value()) {
+        const auto pending = state->coordinator.pending_completion();
+        const bool completes_transaction =
+            transaction.has_value() &&
+            (std::holds_alternative<BoundCommitTransaction>(*transaction) ||
+             std::holds_alternative<BoundRollbackTransaction>(*transaction) ||
+             std::holds_alternative<BoundReleaseSavepoint>(*transaction) ||
+             (pending == TransactionCompletionKind::Commit &&
+              std::holds_alternative<BoundRollbackToSavepoint>(*transaction)));
+        if (transaction.has_value() && !completes_transaction && pending.has_value()) {
           auto refreshed = state->RefreshCatalog();
           if (!refreshed.has_value()) {
             return Fail(std::move(refreshed.error()));
@@ -569,9 +593,16 @@ struct WriteStatement::Impl final {
         }
       }
       if (transaction.has_value()) {
+        const bool is_rollback = std::holds_alternative<BoundRollbackTransaction>(*transaction);
+        if (!is_rollback && state->interrupted.load(std::memory_order_acquire)) {
+          return Fail(SessionError(ErrorCode::kInterrupted, "transaction command was interrupted"));
+        }
         auto executed = ExecuteTransactionCommand();
         if (!executed.has_value()) {
           return FailAndRollback(std::move(executed.error()));
+        }
+        if (is_rollback) {
+          state->interrupted.store(false, std::memory_order_release);
         }
         lifecycle = StatementState::kDone;
         return WriteStep::kDone;
@@ -618,6 +649,10 @@ struct WriteStatement::Impl final {
             .read_only = program.read_only(),
         });
         if (!statement.has_value()) {
+          if (statement.error().code() == ErrorCode::kInterrupted) {
+            state->interrupted.store(false, std::memory_order_release);
+            return Fail(std::move(statement.error()));
+          }
           return statement.error().code() == ErrorCode::kBusy
                      ? Fail(std::move(statement.error()))
                      : FailAndRollback(std::move(statement.error()));
@@ -637,10 +672,10 @@ struct WriteStatement::Impl final {
           return FailAndRollback(Internal("write execution requires a transaction writer"));
         }
         attached = execution->vm.AttachExecutionContext(
-            VmExecutionContext{*writer, generation, state->temporary_storage});
+            VmExecutionContext{*writer, generation, state->temporary_storage, &state->interrupted});
       } else {
-        attached = execution->vm.AttachExecutionContext(
-            VmExecutionContext{*state->database, generation, state->temporary_storage});
+        attached = execution->vm.AttachExecutionContext(VmExecutionContext{
+            *state->database, generation, state->temporary_storage, &state->interrupted});
       }
       if (!attached.has_value()) {
         Error error = session_detail::ReconcileSchemaGuardFailure(
@@ -702,6 +737,7 @@ struct WriteStatement::Impl final {
   }
 
   [[nodiscard]] Status ResetForReexecution(bool report_previous_error) {
+    const bool had_active = active_statement.has_value() || lifecycle == StatementState::kRow;
     std::optional<Error> previous;
     if (lifecycle == StatementState::kError && last_error.has_value()) {
       previous = std::move(last_error);
@@ -732,6 +768,9 @@ struct WriteStatement::Impl final {
                    : rolled_back;
       }
     }
+    if (had_active && !state->coordinator.statement_active()) {
+      state->interrupted.store(false, std::memory_order_release);
+    }
     lifecycle = StatementState::kReady;
     candidate_generation.reset();
     if (report_previous_error && previous.has_value()) {
@@ -751,6 +790,7 @@ struct WriteStatement::Impl final {
     if (lifecycle == StatementState::kFinalized) {
       return {};
     }
+    const bool had_active = active_statement.has_value() || lifecycle == StatementState::kRow;
     std::optional<Error> error;
     if (lifecycle == StatementState::kError && last_error.has_value()) {
       error = std::move(last_error);
@@ -778,6 +818,9 @@ struct WriteStatement::Impl final {
                                                                        "finalize rollback")}
                                   : std::optional<Error>{std::move(rolled_back.error())};
       }
+    }
+    if (had_active && state != nullptr && !state->coordinator.statement_active()) {
+      state->interrupted.store(false, std::memory_order_release);
     }
     execution.reset();
     transaction.reset();
@@ -828,6 +871,7 @@ struct WriteStatement::Impl final {
     if (lifecycle == StatementState::kFinalized) {
       return;
     }
+    const bool had_active = active_statement.has_value() || lifecycle == StatementState::kRow;
     try {
       if (execution != nullptr) {
         [[maybe_unused]] const Status reset = execution->vm.Reset();
@@ -839,6 +883,9 @@ struct WriteStatement::Impl final {
       return;
     } catch (const std::length_error&) {
       return;
+    }
+    if (had_active && state != nullptr && !state->coordinator.statement_active()) {
+      state->interrupted.store(false, std::memory_order_release);
     }
     active_statement.reset();
     execution.reset();
@@ -1043,9 +1090,22 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source) {
     if (!cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
     }
-    auto compiled = session_detail::CompilePreparedStatement(*state_, std::move(*parsed->tree),
-                                                             Utf8View{retained_sql});
+    const auto pending = state_->coordinator.pending_completion();
+    const bool completes_transaction =
+        std::holds_alternative<CommitTransactionStatement>(parsed->tree->statement()) ||
+        std::holds_alternative<RollbackTransactionStatement>(parsed->tree->statement()) ||
+        std::holds_alternative<ReleaseSavepointStatement>(parsed->tree->statement()) ||
+        (pending == TransactionCompletionKind::Commit &&
+         std::holds_alternative<RollbackToSavepointStatement>(parsed->tree->statement()));
+    auto compiled = completes_transaction && pending.has_value() && state_->catalog != nullptr
+                        ? state_->Compile(std::move(*parsed->tree))
+                        : session_detail::CompilePreparedStatement(
+                              *state_, std::move(*parsed->tree), Utf8View{retained_sql});
     if (!compiled.has_value()) {
+      if (compiled.error().code() == ErrorCode::kInterrupted &&
+          !state_->coordinator.statement_active()) {
+        state_->interrupted.store(false, std::memory_order_release);
+      }
       return std::unexpected(std::move(compiled.error()));
     }
     auto impl = std::make_unique<WriteStatement::Impl>(state_, std::move(retained_sql),
@@ -1072,6 +1132,32 @@ std::int64_t WriteSession::last_insert_rowid() const noexcept {
 
 bool WriteSession::autocommit() const noexcept {
   return valid() && state_->coordinator.autocommit();
+}
+
+void WriteSession::SetBusyHandler(BusyHandler handler) {
+  if (valid()) {
+    state_->coordinator.SetBusyHandler(std::move(handler));
+  }
+}
+
+void WriteSession::SetBusyTimeout(std::chrono::milliseconds timeout) {
+  if (valid()) {
+    state_->coordinator.SetBusyTimeout(timeout);
+  }
+}
+
+void WriteSession::Interrupt() noexcept {
+  if (state_ != nullptr) {
+    state_->interrupted.store(true, std::memory_order_release);
+  }
+}
+
+bool WriteSession::is_interrupted() const noexcept {
+  return state_ != nullptr && state_->interrupted.load(std::memory_order_acquire);
+}
+
+DatabaseLock WriteSession::database_lock() const noexcept {
+  return valid() ? state_->coordinator.database_lock() : DatabaseLock::kNone;
 }
 
 }  // namespace modern_sqlite

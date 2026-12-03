@@ -607,6 +607,7 @@ struct DeleteStatement {
 enum class BeginTransactionMode : std::uint8_t {
   kDeferred,
   kImmediate,
+  kExclusive,
 };
 
 enum class CommitTransactionSyntax : std::uint8_t {

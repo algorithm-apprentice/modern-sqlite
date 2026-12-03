@@ -161,6 +161,7 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
   switch (value) {
     case BeginTransactionMode::kDeferred:
     case BeginTransactionMode::kImmediate:
+    case BeginTransactionMode::kExclusive:
       return true;
   }
   return false;

@@ -1,6 +1,7 @@
 #ifndef MODERN_SQLITE_SESSION_WRITE_SESSION_HPP_
 #define MODERN_SQLITE_SESSION_WRITE_SESSION_HPP_
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -85,6 +86,11 @@ class WriteSession final {
   [[nodiscard]] std::uint64_t changes() const noexcept;
   [[nodiscard]] std::int64_t last_insert_rowid() const noexcept;
   [[nodiscard]] bool autocommit() const noexcept;
+  void SetBusyHandler(BusyHandler handler);
+  void SetBusyTimeout(std::chrono::milliseconds timeout);
+  void Interrupt() noexcept;
+  [[nodiscard]] bool is_interrupted() const noexcept;
+  [[nodiscard]] DatabaseLock database_lock() const noexcept;
 
  private:
   friend class WriteStatement;

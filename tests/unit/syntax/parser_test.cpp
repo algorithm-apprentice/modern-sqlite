@@ -367,6 +367,24 @@ TEST(ParserTransactions, ParsesTransactionAndSavepointStatements) {
     EXPECT_TRUE(begin->transaction_keyword);
   }
   {
+    SCOPED_TRACE("begin exclusive");
+    const ParseOutput output = ParseOrThrow("BEGIN EXCLUSIVE TRANSACTION");
+    const Statement& statement = RequiredTree(output).statement();
+    const auto* begin = std::get_if<BeginTransactionStatement>(&statement);
+    ASSERT_NE(nullptr, begin);
+    EXPECT_EQ(BeginTransactionMode::kExclusive, begin->mode);
+    EXPECT_TRUE(begin->transaction_keyword);
+  }
+  {
+    SCOPED_TRACE("begin exclusive without transaction keyword");
+    const ParseOutput output = ParseOrThrow("BEGIN EXCLUSIVE");
+    const Statement& statement = RequiredTree(output).statement();
+    const auto* begin = std::get_if<BeginTransactionStatement>(&statement);
+    ASSERT_NE(nullptr, begin);
+    EXPECT_EQ(BeginTransactionMode::kExclusive, begin->mode);
+    EXPECT_FALSE(begin->transaction_keyword);
+  }
+  {
     SCOPED_TRACE("commit");
     const ParseOutput output = ParseOrThrow("COMMIT");
     const Statement& statement = RequiredTree(output).statement();
@@ -463,7 +481,6 @@ TEST(ParserDml, RejectsDeferredWritableSqlExtensions) {
            "DELETE FROM t NOT INDEXED",
            "DELETE FROM t LIMIT 1",
            "DELETE FROM t RETURNING a",
-           "BEGIN EXCLUSIVE",
            "BEGIN TRANSACTION tx",
            "BEGIN IMMEDIATE TRANSACTION tx",
            "COMMIT TRANSACTION tx",

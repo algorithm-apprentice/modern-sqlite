@@ -217,7 +217,9 @@ template <typename State>
     auto changed = CheckPrepareSchema(*state.pager, state.catalog, state.catalog_initialized,
                                       state.prepare_read);
     if (!changed.has_value()) {
-      return changed.error().code() == ErrorCode::kOutOfMemory
+      const ErrorCode code = changed.error().code();
+      return (code == ErrorCode::kOutOfMemory || code == ErrorCode::kBusy ||
+              code == ErrorCode::kInterrupted)
                  ? CompilationResult{std::unexpected(std::move(changed.error()))}
                  : CompilationResult{std::unexpected(
                        CombineErrors(failure, changed.error(), "schema validation"))};

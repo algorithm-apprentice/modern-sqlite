@@ -1022,6 +1022,7 @@ struct Vm::Impl {
   std::optional<std::uint64_t> catalog_generation_;
   TransactionWriter* writer_ = nullptr;
   const TemporaryStorageFactory* temporary_storage_ = nullptr;
+  const std::atomic<bool>* interrupt_flag_ = nullptr;
   const FunctionRegistry* functions_;
   std::span<const Collation* const> available_collations_;
   VmLimits limits_;

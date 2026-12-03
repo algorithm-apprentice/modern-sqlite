@@ -13,6 +13,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <sstream>
@@ -20,12 +21,24 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#if defined(_WIN32)
+#include "tests/support/windows_process.hpp"
+#else
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#endif
+
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/session/read_session.hpp"
 #include "modern_sqlite/session/write_session.hpp"
 #include "modern_sqlite/text/text.hpp"
 #include "tests/compatibility/write_session_crash_harness.hpp"
@@ -672,6 +685,11 @@ void VerifyDifferentialTrace(const std::filesystem::path& modern_path,
       {.sql = "SELECT id,Name,Score,Payload FROM Items"},
       {.sql = "ROLLBACK"},
       {.sql = "SELECT id,Name,Score,Payload FROM Items"},
+      {.sql = "BEGIN EXCLUSIVE"},
+      {.sql = "INSERT INTO Items VALUES(22,'exclusive',22,NULL)"},
+      {.sql = "COMMIT"},
+      {.sql = "SELECT id,Name,Score,Payload FROM Items"},
+      {.sql = "DELETE FROM Items WHERE id=22"},
       {.sql = "SAVEPOINT outer"},
       {.sql = "INSERT INTO Items VALUES(30,'savepoint',30,NULL)"},
       {.sql = "SAVEPOINT inner"},
@@ -1217,6 +1235,351 @@ void VerifyRealAffinityRounding(const std::filesystem::path& path) {
   }
 }
 
+void TouchSignalFile(const std::filesystem::path& path) {
+  std::ofstream stream{path, std::ios::binary | std::ios::trunc};
+  if (!stream) {
+    throw std::runtime_error{"failed to create signal file: " + path.string()};
+  }
+  stream << "1\n";
+  stream.flush();
+}
+
+void WaitForSignalFile(const std::filesystem::path& path, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!std::filesystem::exists(path)) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      throw std::runtime_error{"timed out waiting for signal file: " + path.string()};
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+  }
+}
+
+class ChildLockWorker final {
+ public:
+  ChildLockWorker(std::string_view executable, std::string_view role,
+                  const std::filesystem::path& db_path, const std::filesystem::path& ready_file,
+                  const std::filesystem::path& release_file) {
+#if defined(_WIN32)
+    static_cast<void>(executable);
+    const std::wstring w_role = std::filesystem::path{role}.native();
+    const std::wstring w_db = db_path.native();
+    const std::wstring w_ready = ready_file.native();
+    const std::wstring w_release = release_file.native();
+    process_.emplace(modern_sqlite::test_support::WindowsProcessExecutable(),
+                     std::initializer_list<std::wstring_view>{L"--lock-worker", w_role, w_db,
+                                                              w_ready, w_release});
+#else
+    std::vector<std::string> args{
+        std::string{executable}, "--lock-worker",     std::string{role},
+        db_path.string(),        ready_file.string(), release_file.string(),
+    };
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1U);
+    for (std::string& arg : args) {
+      argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+    const pid_t child = ::fork();
+    if (child < 0) {
+      throw std::runtime_error{"fork failed while launching lock worker"};
+    }
+    if (child == 0) {
+      ::execvp(argv[0], argv.data());
+      ::_exit(127);
+    }
+    pid_ = child;
+#endif
+  }
+
+  ChildLockWorker(const ChildLockWorker&) = delete;
+  ChildLockWorker& operator=(const ChildLockWorker&) = delete;
+
+  ~ChildLockWorker() noexcept {
+#if !defined(_WIN32)
+    if (pid_ > 0) {
+      static_cast<void>(::kill(pid_, SIGKILL));
+      int status = 0;
+      while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
+      }
+      pid_ = -1;
+    }
+#endif
+  }
+
+  [[nodiscard]] int WaitForExit() {
+#if defined(_WIN32)
+    return static_cast<int>(process_->WaitForExit(15000));
+#else
+    if (pid_ <= 0) {
+      throw std::runtime_error{"lock worker already waited"};
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{15000};
+    int status = 0;
+    while (true) {
+      const pid_t waited = ::waitpid(pid_, &status, WNOHANG);
+      if (waited == pid_) {
+        pid_ = -1;
+        break;
+      }
+      if (waited < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        throw std::runtime_error{"waitpid failed for lock worker"};
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        static_cast<void>(::kill(pid_, SIGKILL));
+        while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
+        }
+        pid_ = -1;
+        throw std::runtime_error{"lock worker timed out after 15000 ms"};
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    if (!WIFEXITED(status)) {
+      throw std::runtime_error{"lock worker terminated abnormally"};
+    }
+    return WEXITSTATUS(status);
+#endif
+  }
+
+ private:
+#if defined(_WIN32)
+  std::optional<modern_sqlite::test_support::OwnedWindowsProcess> process_;
+#else
+  pid_t pid_ = -1;
+#endif
+};
+
+[[nodiscard]] modern_sqlite::Result<modern_sqlite::WriteStep> TryExecuteModern(
+    modern_sqlite::WriteSession& session, std::string_view sql) {
+  auto prepared = session.Prepare(modern_sqlite::Utf8View{sql});
+  if (!prepared.has_value()) {
+    return std::unexpected(std::move(prepared.error()));
+  }
+  if (!prepared->statement.has_value()) {
+    return modern_sqlite::WriteStep::kDone;
+  }
+  modern_sqlite::Result<modern_sqlite::WriteStep> step = modern_sqlite::WriteStep::kDone;
+  while (true) {
+    step = prepared->statement->Step();
+    if (!step.has_value() || *step == modern_sqlite::WriteStep::kDone) {
+      break;
+    }
+  }
+  static_cast<void>(prepared->statement->Finalize());
+  return step;
+}
+
+[[nodiscard]] int RunLockWorker(std::string_view role, const std::filesystem::path& db_path,
+                                const std::filesystem::path& ready_file,
+                                const std::filesystem::path& release_file) {
+  if (role == "sqlite-hold-immediate") {
+    const Database sqlite{db_path, kCreateFlags};
+    static_cast<void>(sqlite3_busy_timeout(sqlite.get(), 5000));
+    ExecuteSqlite(sqlite.get(), "BEGIN IMMEDIATE");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO Items VALUES(10, 'from-sqlite')");
+    TouchSignalFile(ready_file);
+    WaitForSignalFile(release_file, std::chrono::milliseconds{10000});
+    ExecuteSqlite(sqlite.get(), "COMMIT");
+    return 0;
+  }
+  if (role == "sqlite-hold-shared") {
+    const Database sqlite{db_path, kReadOnlyFlags};
+    sqlite3_stmt* raw_statement = nullptr;
+    if (sqlite3_prepare_v2(sqlite.get(), "SELECT id FROM Items ORDER BY id", -1, &raw_statement,
+                           nullptr) != SQLITE_OK) {
+      throw std::runtime_error{"sqlite-hold-shared failed to prepare SELECT"};
+    }
+    const auto finalize = [](sqlite3_stmt* s) noexcept { static_cast<void>(sqlite3_finalize(s)); };
+    const std::unique_ptr<sqlite3_stmt, decltype(finalize)> statement{raw_statement, finalize};
+    if (sqlite3_step(statement.get()) != SQLITE_ROW) {
+      throw std::runtime_error{"sqlite-hold-shared expected a row"};
+    }
+    TouchSignalFile(ready_file);
+    WaitForSignalFile(release_file, std::chrono::milliseconds{10000});
+    while (sqlite3_step(statement.get()) == SQLITE_ROW) {
+    }
+    return 0;
+  }
+  if (role == "sqlite-probe-read-busy") {
+    const Database sqlite{db_path, kReadOnlyFlags};
+    static_cast<void>(sqlite3_busy_timeout(sqlite.get(), 0));
+    sqlite3_stmt* raw_statement = nullptr;
+    const int prep_rc =
+        sqlite3_prepare_v2(sqlite.get(), "SELECT count(*) FROM Items", -1, &raw_statement, nullptr);
+    const auto finalize = [](sqlite3_stmt* s) noexcept { static_cast<void>(sqlite3_finalize(s)); };
+    const std::unique_ptr<sqlite3_stmt, decltype(finalize)> statement{raw_statement, finalize};
+    if (prep_rc == SQLITE_BUSY) {
+      return 0;
+    }
+    if (prep_rc != SQLITE_OK) {
+      throw std::runtime_error{"sqlite-probe-read-busy unexpected prepare rc=" +
+                               std::to_string(prep_rc)};
+    }
+    const int step_rc = sqlite3_step(statement.get());
+    if (step_rc != SQLITE_BUSY) {
+      throw std::runtime_error{"sqlite-probe-read-busy expected SQLITE_BUSY, got " +
+                               std::to_string(step_rc)};
+    }
+    return 0;
+  }
+  if (role == "sqlite-hold-exclusive") {
+    const Database sqlite{db_path, kCreateFlags};
+    static_cast<void>(sqlite3_busy_timeout(sqlite.get(), 5000));
+    ExecuteSqlite(sqlite.get(), "BEGIN EXCLUSIVE");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO Items VALUES(20, 'exclusive-sqlite')");
+    TouchSignalFile(ready_file);
+    WaitForSignalFile(release_file, std::chrono::milliseconds{10000});
+    ExecuteSqlite(sqlite.get(), "COMMIT");
+    return 0;
+  }
+  if (role == "modern-writer-batch") {
+    modern_sqlite::WriteSession session =
+        TakeValue(modern_sqlite::WriteSession::Open(db_path.string()));
+    session.SetBusyTimeout(std::chrono::milliseconds{10000});
+    for (int i = 0; i < 15; ++i) {
+      ExecuteModern(session,
+                    "INSERT INTO Items VALUES(" + std::to_string(100 + i) + ", 'modern-batch')");
+    }
+    return 0;
+  }
+  if (role == "sqlite-writer-batch") {
+    const Database sqlite{db_path, kCreateFlags};
+    static_cast<void>(sqlite3_busy_timeout(sqlite.get(), 10000));
+    for (int i = 0; i < 15; ++i) {
+      ExecuteSqlite(sqlite.get(),
+                    "INSERT INTO Items VALUES(" + std::to_string(200 + i) + ", 'sqlite-batch')");
+    }
+    return 0;
+  }
+  throw std::runtime_error{"unknown lock worker role: " + std::string{role}};
+}
+
+void VerifyConcurrentLocking(const std::filesystem::path& path, const TemporaryDirectory& directory,
+                             std::string_view executable) {
+  {
+    modern_sqlite::WriteSession setup = TakeValue(modern_sqlite::WriteSession::Open(path.string()));
+    ExecuteModern(setup, "CREATE TABLE Items(id INTEGER PRIMARY KEY, label TEXT)");
+    ExecuteModern(setup, "INSERT INTO Items VALUES(1, 'seed')");
+  }
+
+  // 1. Cross-process SQLite RESERVED lock: Modern sees kBusy on write, succeeds on concurrent read,
+  // and cleanly retries fresh write once SQLite commits (no deadlock).
+  {
+    const auto ready = directory.RootPath() / "r1.ready";
+    const auto release = directory.RootPath() / "r1.release";
+    ChildLockWorker worker{executable, "sqlite-hold-immediate", path, ready, release};
+    WaitForSignalFile(ready, std::chrono::milliseconds{5000});
+
+    modern_sqlite::WriteSession writer =
+        TakeValue(modern_sqlite::WriteSession::Open(path.string()));
+    const auto blocked = TryExecuteModern(writer, "BEGIN IMMEDIATE");
+    if (blocked.has_value() || blocked.error().code() != modern_sqlite::ErrorCode::kBusy ||
+        writer.database_lock() != modern_sqlite::DatabaseLock::kNone) {
+      throw std::runtime_error{
+          "Modern BEGIN IMMEDIATE must fail with kBusy against SQLite RESERVED"};
+    }
+
+    modern_sqlite::ReadSession reader = TakeValue(modern_sqlite::ReadSession::Open(path.string()));
+    auto select = TakeValue(reader.Prepare(modern_sqlite::Utf8View{"SELECT count(*) FROM Items"}));
+    if (!select.statement.has_value() ||
+        TakeValue(select.statement->Step()) != modern_sqlite::ReadStep::kRow ||
+        select.statement->row()[0].integer_value() != 1) {
+      throw std::runtime_error{"Modern ReadSession must read concurrently against SQLite RESERVED"};
+    }
+    if (TakeValue(select.statement->Step()) != modern_sqlite::ReadStep::kDone) {
+      throw std::runtime_error{"unexpected extra row during SQLite RESERVED read"};
+    }
+    RequireStatus(select.statement->Finalize());
+
+    bool released = false;
+    writer.SetBusyHandler([&](std::uint32_t prior_invocations) {
+      if (!released) {
+        TouchSignalFile(release);
+        released = true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{10});
+      return prior_invocations < 500U;
+    });
+    ExecuteModern(writer, "INSERT INTO Items VALUES(2, 'modern-after-sqlite')");
+    if (worker.WaitForExit() != 0) {
+      throw std::runtime_error{"sqlite-hold-immediate worker failed"};
+    }
+  }
+
+  // 2. Cross-process SQLite SHARED lock: Modern COMMIT transitions to PENDING + kBusy, which
+  // blocks a new SQLite reader process (proving cross-engine PENDING byte-range compatibility),
+  // then succeeds on retry once the SQLite reader drains.
+  {
+    const auto ready = directory.RootPath() / "r2.ready";
+    const auto release = directory.RootPath() / "r2.release";
+    ChildLockWorker reader_worker{executable, "sqlite-hold-shared", path, ready, release};
+    WaitForSignalFile(ready, std::chrono::milliseconds{5000});
+
+    modern_sqlite::WriteSession writer =
+        TakeValue(modern_sqlite::WriteSession::Open(path.string()));
+    ExecuteModern(writer, "BEGIN IMMEDIATE");
+    ExecuteModern(writer, "INSERT INTO Items VALUES(11, 'modern-pending')");
+    const auto busy_commit = TryExecuteModern(writer, "COMMIT");
+    if (busy_commit.has_value() || busy_commit.error().code() != modern_sqlite::ErrorCode::kBusy ||
+        writer.database_lock() != modern_sqlite::DatabaseLock::kPending || writer.autocommit()) {
+      throw std::runtime_error{"Modern COMMIT must hold PENDING and stay open on SQLite SHARED"};
+    }
+
+    const auto probe_ready = directory.RootPath() / "r2p.ready";
+    const auto probe_release = directory.RootPath() / "r2p.release";
+    ChildLockWorker probe{executable, "sqlite-probe-read-busy", path, probe_ready, probe_release};
+    if (probe.WaitForExit() != 0) {
+      throw std::runtime_error{"SQLite reader was NOT blocked by Modern PENDING lock"};
+    }
+
+    TouchSignalFile(release);
+    if (reader_worker.WaitForExit() != 0) {
+      throw std::runtime_error{"sqlite-hold-shared worker failed"};
+    }
+    ExecuteModern(writer, "COMMIT");
+    if (!writer.autocommit() || writer.database_lock() != modern_sqlite::DatabaseLock::kNone) {
+      throw std::runtime_error{"Modern retry COMMIT did not release locks cleanly"};
+    }
+  }
+
+  // 3. Cross-process SQLite EXCLUSIVE lock: Modern ReadSession sees kBusy until SQLite commits.
+  {
+    const auto ready = directory.RootPath() / "r3.ready";
+    const auto release = directory.RootPath() / "r3.release";
+    ChildLockWorker worker{executable, "sqlite-hold-exclusive", path, ready, release};
+    WaitForSignalFile(ready, std::chrono::milliseconds{5000});
+
+    modern_sqlite::ReadSession reader = TakeValue(modern_sqlite::ReadSession::Open(path.string()));
+    const auto blocked = reader.Prepare(modern_sqlite::Utf8View{"SELECT count(*) FROM Items"});
+    if (blocked.has_value() || blocked.error().code() != modern_sqlite::ErrorCode::kBusy) {
+      throw std::runtime_error{"Modern ReadSession must see kBusy against SQLite EXCLUSIVE"};
+    }
+    TouchSignalFile(release);
+    if (worker.WaitForExit() != 0) {
+      throw std::runtime_error{"sqlite-hold-exclusive worker failed"};
+    }
+  }
+
+  // 4. Simultaneous cross-process Modern + SQLite writers racing with busy timeouts.
+  {
+    const auto unused1 = directory.RootPath() / "r4a";
+    const auto unused2 = directory.RootPath() / "r4b";
+    ChildLockWorker modern_worker{executable, "modern-writer-batch", path, unused1, unused2};
+    ChildLockWorker sqlite_worker{executable, "sqlite-writer-batch", path, unused1, unused2};
+    if (modern_worker.WaitForExit() != 0 || sqlite_worker.WaitForExit() != 0) {
+      throw std::runtime_error{"concurrent cross-process writer batch failed"};
+    }
+  }
+
+  const Database sqlite{path, kReadOnlyFlags};
+  VerifyIntegrity(sqlite.get());
+  if (QueryInteger(sqlite.get(), "SELECT count(*) FROM Items") != 35) {
+    throw std::runtime_error{"unexpected total row count after cross-process concurrent locking"};
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -1240,16 +1603,17 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 7> kNonPageCaseIds{
-    "analyze-stored-indexes", "differential-trace", "modern-created",
-    "real-affinity-rounding", "sqlite-created",     "alternating-ownership",
-    "unsupported-boundaries",
+constexpr std::array<std::string_view, 8> kNonPageCaseIds{
+    "analyze-stored-indexes", "concurrent-locking",     "differential-trace",
+    "modern-created",         "real-affinity-rounding", "sqlite-created",
+    "alternating-ownership",  "unsupported-boundaries",
 };
 
-constexpr std::array<std::string_view, 31> kAllCaseIds{
+constexpr std::array<std::string_view, 32> kAllCaseIds{
     "alternating-ownership",
     "analyze-existing-stat1",
     "analyze-stored-indexes",
+    "concurrent-locking",
     "constraint-then-commit",
     "create-full-rollback",
     "create-rollback-to",
@@ -1391,7 +1755,8 @@ void RunCrashCases(const TemporaryDirectory& directory, const CommandLineOptions
   modern_sqlite::test::RunWriteSessionTransactionCrashHarness(crash_verification);
 }
 
-void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directory) {
+void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directory,
+                     std::string_view executable) {
   if (case_id == "differential-trace") {
     VerifyDifferentialTrace(directory.DatabasePath("modern-trace"),
                             directory.DatabasePath("sqlite-trace"));
@@ -1401,6 +1766,8 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
     VerifySqliteCreated(directory.DatabasePath("sqlite-created"));
   } else if (case_id == "alternating-ownership") {
     VerifyAlternatingOwnership(directory.DatabasePath("alternating-ownership"));
+  } else if (case_id == "concurrent-locking") {
+    VerifyConcurrentLocking(directory.DatabasePath("concurrent-locking"), directory, executable);
   } else if (case_id == "unsupported-boundaries") {
     VerifyUnsupportedMutationBoundaries(directory.DatabasePath("unsupported-boundaries"));
   } else if (case_id == "analyze-stored-indexes") {
@@ -1416,7 +1783,7 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
 void RunNamedNonCrashCase(std::string_view case_id, const TemporaryDirectory& directory,
                           std::string_view executable) {
   try {
-    RunNonCrashCase(case_id, directory);
+    RunNonCrashCase(case_id, directory, executable);
   } catch (const std::exception& error) {
     throw std::runtime_error{"case " + std::string{case_id} + ": " + error.what() +
                              "\nreproduce: " + ShellQuote(executable) + " --case " +
@@ -1455,6 +1822,10 @@ void RunAllCases(const TemporaryDirectory& directory, std::string_view executabl
 }  // namespace
 
 int main(int argument_count, char* const* arguments) try {
+  if (argument_count == 6 && std::string_view{arguments[1]} == "--lock-worker") {
+    return RunLockWorker(arguments[2], std::filesystem::path{arguments[3]},
+                         std::filesystem::path{arguments[4]}, std::filesystem::path{arguments[5]});
+  }
   const CommandLineOptions options = ParseCommandLine(argument_count, arguments);
   modern_sqlite::test_support::TestProgress progress{"write-session-progress"};
   const TemporaryDirectory directory;

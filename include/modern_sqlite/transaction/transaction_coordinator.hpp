@@ -1,6 +1,8 @@
 #ifndef MODERN_SQLITE_TRANSACTION_TRANSACTION_COORDINATOR_HPP_
 #define MODERN_SQLITE_TRANSACTION_TRANSACTION_COORDINATOR_HPP_
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -9,6 +11,7 @@
 
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
+#include "modern_sqlite/platform/vfs.hpp"
 #include "modern_sqlite/storage/btree/writer.hpp"
 #include "modern_sqlite/storage/page_number.hpp"
 #include "modern_sqlite/text/text.hpp"
@@ -28,6 +31,7 @@ class CoordinatorState;
 enum class TransactionMode : std::uint8_t {
   kDeferred,
   kImmediate,
+  kExclusive,
 };
 
 enum class TransactionState : std::uint8_t {
@@ -144,8 +148,12 @@ class TransactionCoordinator final {
   [[nodiscard]] std::optional<TransactionCompletionKind> pending_completion() const noexcept;
   [[nodiscard]] std::size_t savepoint_count() const noexcept;
   [[nodiscard]] std::optional<PagerState> pager_state() const noexcept;
+  [[nodiscard]] DatabaseLock database_lock() const noexcept;
   [[nodiscard]] TransactionWorkCounters work_counters() const noexcept;
   [[nodiscard]] bool TakeSchemaResetRequest() noexcept;
+  void SetBusyHandler(BusyHandler handler);
+  void SetBusyTimeout(std::chrono::milliseconds timeout);
+  void SetInterruptFlag(const std::atomic<bool>* flag) noexcept;
 
   [[nodiscard]] Status Begin(TransactionMode mode = TransactionMode::kDeferred);
   [[nodiscard]] Status Commit();
