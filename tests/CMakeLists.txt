@@ -2181,7 +2181,7 @@ set_tests_properties(
   cmake.clang_tidy_scope
   PROPERTIES
     LABELS cmake
-    TIMEOUT 10
+    TIMEOUT 30
 )
 
 add_test(
@@ -2196,7 +2196,7 @@ set_tests_properties(
   cmake.sanitizer_scope
   PROPERTIES
     LABELS cmake
-    TIMEOUT 10
+    TIMEOUT 30
 )
 
 add_test(

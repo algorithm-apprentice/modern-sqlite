@@ -13,6 +13,19 @@ BTREE_WRITER_TESTS = (
 )
 MARKER = "BYTE_VECTOR_RESIZABLE_SCRATCH"
 RAW_BYTE_VECTOR = "std::vector<std::byte>"
+MAX_PRODUCTION_CPP_LINES = 2500
+
+
+def check_production_tu_line_limits() -> list[str]:
+    errors: list[str] = []
+    for path in sorted((ROOT / "src").rglob("*.cpp")):
+        line_count = len(path.read_text(encoding="utf-8").splitlines())
+        if line_count > MAX_PRODUCTION_CPP_LINES:
+            errors.append(
+                f"{path.relative_to(ROOT).as_posix()}: {line_count} lines exceeds "
+                f"the {MAX_PRODUCTION_CPP_LINES}-line translation unit limit"
+            )
+    return errors
 
 
 def check_byte_ownership(path: Path) -> list[str]:
@@ -38,6 +51,7 @@ def main() -> int:
     errors: list[str] = []
     for path in BTREE_WRITER_TESTS:
         errors.extend(check_byte_ownership(path))
+    errors.extend(check_production_tu_line_limits())
 
     cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
     if "set(CMAKE_CXX_EXTENSIONS OFF)" not in cmake:

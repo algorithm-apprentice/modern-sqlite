@@ -1,0 +1,1063 @@
+#ifndef MODERN_SQLITE_SRC_VM_VM_INTERNAL_HPP_
+#define MODERN_SQLITE_SRC_VM_VM_INTERNAL_HPP_
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <compare>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <new>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "../runtime/sql_value_access.hpp"
+#include "invocation_epoch.hpp"
+#include "modern_sqlite/base/bytes.hpp"
+#include "modern_sqlite/base/coding.hpp"
+#include "modern_sqlite/format/record_codec.hpp"
+#include "modern_sqlite/instrumentation/counters.hpp"
+#include "modern_sqlite/pager/pager.hpp"
+#include "modern_sqlite/runtime/collation.hpp"
+#include "modern_sqlite/runtime/function_registry.hpp"
+#include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/storage/btree/cursor.hpp"
+#include "modern_sqlite/storage/database_format.hpp"
+#include "modern_sqlite/storage/page_number.hpp"
+#include "modern_sqlite/temporary_storage/temporary_storage.hpp"
+#include "modern_sqlite/transaction/transaction_coordinator.hpp"
+#include "modern_sqlite/vm/vm.hpp"
+
+namespace modern_sqlite {
+namespace vm_detail {
+
+using DispatchResult = Result<std::optional<VmStep>>;
+inline constexpr std::size_t kSharedColumnThresholdBytes = 4'000U;
+
+[[nodiscard]] inline Error VmError(ErrorCode code, std::string message) {
+  return Error::Create(code, std::move(message));
+}
+
+[[nodiscard]] inline bool EqualAsciiCaseInsensitive(std::string_view left,
+                                                    std::string_view right) noexcept {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  for (std::size_t index = 0; index < left.size(); ++index) {
+    auto left_byte = static_cast<unsigned char>(left[index]);
+    auto right_byte = static_cast<unsigned char>(right[index]);
+    if (left_byte >= static_cast<unsigned char>('A') &&
+        left_byte <= static_cast<unsigned char>('Z')) {
+      left_byte = static_cast<unsigned char>(left_byte + static_cast<unsigned char>('a' - 'A'));
+    }
+    if (right_byte >= static_cast<unsigned char>('A') &&
+        right_byte <= static_cast<unsigned char>('Z')) {
+      right_byte = static_cast<unsigned char>(right_byte + static_cast<unsigned char>('a' - 'A'));
+    }
+    if (left_byte != right_byte) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] inline std::size_t ValueByteSize(const SqlValue& value) noexcept {
+  if (const auto text = value.text_value(); text.has_value()) {
+    return text->bytes().size();
+  }
+  if (const auto blob = value.blob_value(); blob.has_value()) {
+    return blob->size();
+  }
+  return 0;
+}
+
+[[nodiscard]] inline double NumericAsDouble(const SqlValue& value) noexcept {
+  if (const auto integer = value.integer_value(); integer.has_value()) {
+    return static_cast<double>(*integer);
+  }
+  return value.real_value().value_or(0.0);
+}
+
+[[nodiscard]] inline std::int64_t NumericAsInteger(const SqlValue& value) {
+  return CoerceIntegerForBitwise(value);
+}
+
+[[nodiscard]] inline SqlTruthValue TruthValue(const SqlValue& value) noexcept {
+  return EvaluateSqlTruth(value);
+}
+
+[[nodiscard]] inline std::string_view ConcatenationBytes(const SqlValue& value,
+                                                         std::optional<SqlValue>& converted) {
+  if (const auto text = value.text_value(); text.has_value()) {
+    return text->bytes();
+  }
+  if (const auto blob = value.blob_value(); blob.has_value()) {
+    return AsStringView(*blob);
+  }
+  converted.emplace(CastValue(value.Clone(), CastTarget::kText));
+  return converted->text_value().value_or(Utf8View{}).bytes();
+}
+
+[[nodiscard]] inline std::int64_t BitwiseAnd(std::int64_t left, std::int64_t right) noexcept {
+  const std::uint64_t result =
+      std::bit_cast<std::uint64_t>(left) & std::bit_cast<std::uint64_t>(right);
+  return std::bit_cast<std::int64_t>(result);
+}
+
+[[nodiscard]] inline std::int64_t BitwiseOr(std::int64_t left, std::int64_t right) noexcept {
+  const std::uint64_t result =
+      std::bit_cast<std::uint64_t>(left) | std::bit_cast<std::uint64_t>(right);
+  return std::bit_cast<std::int64_t>(result);
+}
+
+[[nodiscard]] inline std::int64_t BitwiseNot(std::int64_t value) noexcept {
+  return std::bit_cast<std::int64_t>(~std::bit_cast<std::uint64_t>(value));
+}
+
+struct ShiftArguments {
+  std::int64_t value;
+  std::int64_t count;
+};
+
+[[nodiscard]] inline std::int64_t ShiftInteger(ShiftArguments arguments, bool shift_left) noexcept {
+  const std::int64_t value = arguments.value;
+  const std::int64_t count = arguments.count;
+  std::uint64_t amount = 0;
+  if (count < 0) {
+    shift_left = !shift_left;
+    amount = count <= -64 ? 64U : static_cast<std::uint64_t>(-count);
+  } else {
+    amount = static_cast<std::uint64_t>(count);
+    if (amount > 64U) {
+      amount = 64U;
+    }
+  }
+
+  if (amount == 0U) {
+    return value;
+  }
+  if (shift_left) {
+    if (amount >= 64U) {
+      return 0;
+    }
+    const std::uint64_t shifted = std::bit_cast<std::uint64_t>(value) << amount;
+    return std::bit_cast<std::int64_t>(shifted);
+  }
+  if (amount >= 64U) {
+    return value < 0 ? -1 : 0;
+  }
+  if (value >= 0) {
+    const std::uint64_t shifted = std::bit_cast<std::uint64_t>(value) >> amount;
+    return std::bit_cast<std::int64_t>(shifted);
+  }
+  std::uint64_t shifted = std::bit_cast<std::uint64_t>(value) >> amount;
+  shifted |= std::numeric_limits<std::uint64_t>::max() << (64U - amount);
+  return std::bit_cast<std::int64_t>(shifted);
+}
+
+[[nodiscard]] inline SqlTruthValue LogicalBinary(SqlTruthValue left, SqlTruthValue right,
+                                                 bool is_and) noexcept {
+  if (is_and) {
+    if (left == SqlTruthValue::kFalse || right == SqlTruthValue::kFalse) {
+      return SqlTruthValue::kFalse;
+    }
+    if (left == SqlTruthValue::kNull || right == SqlTruthValue::kNull) {
+      return SqlTruthValue::kNull;
+    }
+    return SqlTruthValue::kTrue;
+  }
+
+  if (left == SqlTruthValue::kTrue || right == SqlTruthValue::kTrue) {
+    return SqlTruthValue::kTrue;
+  }
+  if (left == SqlTruthValue::kNull || right == SqlTruthValue::kNull) {
+    return SqlTruthValue::kNull;
+  }
+  return SqlTruthValue::kFalse;
+}
+
+[[nodiscard]] inline std::optional<std::int64_t> LosslessRowId(const SqlValue& value) {
+  if (value.type() == SqlValueType::kInteger) {
+    return value.integer_value();
+  }
+  if (value.type() == SqlValueType::kNull || value.type() == SqlValueType::kBlob) {
+    return std::nullopt;
+  }
+
+  const SqlValue numeric = value.type() == SqlValueType::kText
+                               ? ApplyAffinity(value.Clone(), TypeAffinity::kNumeric)
+                               : value.Clone();
+  if (numeric.type() == SqlValueType::kInteger) {
+    return numeric.integer_value();
+  }
+  const auto real = numeric.real_value();
+  if (!real.has_value() || !std::isfinite(*real)) {
+    return std::nullopt;
+  }
+  const auto minimum = static_cast<double>(std::numeric_limits<std::int64_t>::min());
+  const double maximum_exclusive = -minimum;
+  if (*real < minimum || *real >= maximum_exclusive) {
+    return std::nullopt;
+  }
+  const auto converted = static_cast<std::int64_t>(*real);
+  if (static_cast<double>(converted) != *real) {
+    return std::nullopt;
+  }
+  return converted;
+}
+
+enum class RowIdSeekDisposition : std::uint8_t {
+  kSeek,
+  kFirst,
+  kLast,
+  kMissing,
+};
+
+struct RowIdSeekTarget {
+  RowIdSeekDisposition disposition = RowIdSeekDisposition::kMissing;
+  std::int64_t rowid = 0;
+  BtreeSeekMode mode = BtreeSeekMode::kEqual;
+};
+
+[[nodiscard]] inline RowIdSeekTarget NonNumericRowIdSeek(RowIdSeekMode mode) noexcept {
+  switch (mode) {
+    case RowIdSeekMode::kEqual:
+    case RowIdSeekMode::kGreaterOrEqual:
+    case RowIdSeekMode::kGreater:
+      return {};
+    case RowIdSeekMode::kLessOrEqual:
+    case RowIdSeekMode::kLess:
+      return RowIdSeekTarget{.disposition = RowIdSeekDisposition::kLast};
+  }
+  return {};
+}
+
+[[nodiscard]] inline BtreeSeekMode BtreeMode(RowIdSeekMode mode) noexcept {
+  switch (mode) {
+    case RowIdSeekMode::kEqual:
+      return BtreeSeekMode::kEqual;
+    case RowIdSeekMode::kGreaterOrEqual:
+      return BtreeSeekMode::kGreaterOrEqual;
+    case RowIdSeekMode::kGreater:
+      return BtreeSeekMode::kGreater;
+    case RowIdSeekMode::kLessOrEqual:
+      return BtreeSeekMode::kLessOrEqual;
+    case RowIdSeekMode::kLess:
+      return BtreeSeekMode::kLess;
+  }
+  return BtreeSeekMode::kEqual;
+}
+
+[[nodiscard]] inline RowIdSeekTarget ConvertRowIdSeek(const SqlValue& value, RowIdSeekMode mode) {
+  if (mode == RowIdSeekMode::kEqual) {
+    const std::optional<std::int64_t> rowid = LosslessRowId(value);
+    return rowid.has_value()
+               ? RowIdSeekTarget{
+                     .disposition = RowIdSeekDisposition::kSeek,
+                     .rowid = *rowid,
+                     .mode = BtreeSeekMode::kEqual,
+                 }
+               : RowIdSeekTarget{};
+  }
+  if (value.type() == SqlValueType::kNull) {
+    return {};
+  }
+
+  const SqlValue numeric = value.type() == SqlValueType::kText
+                               ? ApplyAffinity(value.Clone(), TypeAffinity::kNumeric)
+                               : value.Clone();
+  if (numeric.type() == SqlValueType::kInteger) {
+    const auto integer = numeric.integer_value();
+    if (!integer.has_value()) {
+      std::terminate();
+    }
+    return RowIdSeekTarget{
+        .disposition = RowIdSeekDisposition::kSeek,
+        .rowid = *integer,
+        .mode = BtreeMode(mode),
+    };
+  }
+  if (numeric.type() != SqlValueType::kReal) {
+    return NonNumericRowIdSeek(mode);
+  }
+  const auto real_value = numeric.real_value();
+  if (!real_value.has_value()) {
+    std::terminate();
+  }
+  const double real = *real_value;
+  if (std::isnan(real)) {
+    return {};
+  }
+  const std::int64_t rowid = CoerceIntegerForBitwise(numeric);
+  const std::strong_ordering comparison = CompareSqlIntegerAndReal(rowid, real);
+  RowIdSeekMode adjusted = mode;
+  if (comparison == std::strong_ordering::greater) {
+    if (adjusted == RowIdSeekMode::kGreater) {
+      adjusted = RowIdSeekMode::kGreaterOrEqual;
+    } else if (adjusted == RowIdSeekMode::kLessOrEqual) {
+      adjusted = RowIdSeekMode::kLess;
+    }
+  } else if (comparison == std::strong_ordering::less) {
+    if (adjusted == RowIdSeekMode::kGreaterOrEqual) {
+      adjusted = RowIdSeekMode::kGreater;
+    } else if (adjusted == RowIdSeekMode::kLess) {
+      adjusted = RowIdSeekMode::kLessOrEqual;
+    }
+  }
+  return RowIdSeekTarget{
+      .disposition = RowIdSeekDisposition::kSeek,
+      .rowid = rowid,
+      .mode = BtreeMode(adjusted),
+  };
+}
+
+[[nodiscard]] inline Result<SqlValue> ApplyTableRecordAffinity(SqlValue value,
+                                                               TypeAffinity affinity,
+                                                               RecordCodecOptions options) {
+  if (affinity == TypeAffinity::kReal) {
+    if (value.type() == SqlValueType::kReal && !std::isfinite(value.real_value().value_or(0.0))) {
+      return value;
+    }
+    value = ApplyAffinity(std::move(value), TypeAffinity::kNumeric);
+    if (value.type() == SqlValueType::kInteger) {
+      auto serial_type = SelectRecordSerialType(value, options);
+      if (!serial_type.has_value()) {
+        return std::unexpected(std::move(serial_type.error()));
+      }
+      if (serial_type->code() == 6U) {
+        return SqlValue::Real(static_cast<double>(value.integer_value().value_or(std::int64_t{0})));
+      }
+    }
+    return value;
+  }
+  return ApplyAffinity(std::move(value), affinity);
+}
+
+[[nodiscard]] inline SqlValue ApplyRealStorageAffinity(SqlValue value) {
+  if (value.type() == SqlValueType::kReal && !std::isfinite(value.real_value().value_or(0.0))) {
+    return value;
+  }
+  value = ApplyAffinity(std::move(value), TypeAffinity::kNumeric);
+  if (value.type() == SqlValueType::kInteger) {
+    return SqlValue::Real(static_cast<double>(value.integer_value().value_or(std::int64_t{0})));
+  }
+  return value;
+}
+
+struct ResolvedCall {
+  std::uint32_t address = 0;
+  const ScalarFunction* function = nullptr;
+  const Collation* collation = nullptr;
+};
+
+struct ColumnFunctionConsumer {
+  const ScalarFunction& function;
+  RegisterId output;
+  bool real_affinity;
+  bool completed = false;
+};
+
+struct RuntimeAggregate {
+  const AggregateFunction* function = nullptr;
+  const Collation* collation = nullptr;
+  std::optional<AggregateState> state{};
+};
+
+struct RuntimeColumnCache {
+  std::shared_ptr<const ByteBuffer> bytes;
+  FileOffset payload_offset{};
+  std::uint32_t column = 0;
+  std::uint32_t row_cache_counter = 0;
+  std::uint32_t table_write_counter = 0;
+};
+
+struct RuntimeCursor {
+  enum class RowState : std::uint8_t { Ordinary, VirtualNull, DeletedNull };
+  using Storage = std::variant<std::monostate, TableBtreeCursor, IndexBtreeCursor,
+                               TableBtreeMutationCursor, RelationId>;
+
+  void ClearRecordCache() noexcept {
+    row_state = RowState::Ordinary;
+    columns.Invalidate();
+    row_bytes = {};
+    column_cache_status = 0;
+  }
+
+  Storage storage;
+  RecordColumnLayout columns;
+  RuntimeColumnCache column_cache;
+  ByteView row_bytes;
+  std::uint32_t column_cache_status = 0;
+  RowState row_state = RowState::Ordinary;
+};
+
+struct RuntimeIndexRefill {
+  IndexBtreeAppendCursor cursor;
+  ByteBuffer previous_record{};
+  std::size_t previous_size = 0;
+};
+
+struct RuntimeWriteCursor {
+  std::optional<TableBtreeWriter> table;
+  std::optional<IndexBtreeWriter> index;
+  std::optional<RuntimeIndexRefill> index_refill;
+};
+
+struct Stat1PreviousField {
+  ByteBuffer storage{};
+  RecordFieldView value{};
+};
+
+struct Stat1Accumulator {
+  explicit Stat1Accumulator(std::size_t physical_columns) : distinct_less(physical_columns, 0U) {}
+
+  [[nodiscard]] Status Push(std::size_t first_changed) {
+    if (first_changed >= distinct_less.size()) {
+      return std::unexpected(VmError(ErrorCode::kMisuse, "ANALYZE change boundary is invalid"));
+    }
+    if (rows == std::numeric_limits<std::uint64_t>::max()) {
+      return std::unexpected(VmError(ErrorCode::kTooLarge, "ANALYZE row count is exhausted"));
+    }
+    if (rows != 0U) {
+      for (std::size_t field = first_changed; field < distinct_less.size(); ++field) {
+        if (distinct_less[field] == std::numeric_limits<std::uint64_t>::max()) {
+          return std::unexpected(
+              VmError(ErrorCode::kTooLarge, "ANALYZE distinct count is exhausted"));
+        }
+        ++distinct_less[field];
+      }
+    }
+    ++rows;
+    return {};
+  }
+
+  [[nodiscard]] Result<SqlValue> ResultText(std::size_t key_count, bool emit_empty,
+                                            std::size_t maximum_bytes) const {
+    if (rows == 0U && !emit_empty) {
+      return SqlValue{};
+    }
+    constexpr std::size_t kMaximumStat1NumberBytes = 22;
+    if (rows == 0U) {
+      if (key_count > (maximum_bytes > 0U ? (maximum_bytes - 1U) / 2U : 0U) ||
+          maximum_bytes == 0U) {
+        return std::unexpected(
+            VmError(ErrorCode::kTooLarge, "ANALYZE stat text exceeds the VM limit"));
+      }
+    } else if (maximum_bytes < kMaximumStat1NumberBytes ||
+               key_count + 1U > maximum_bytes / kMaximumStat1NumberBytes) {
+      return std::unexpected(
+          VmError(ErrorCode::kTooLarge, "ANALYZE stat text exceeds the VM limit"));
+    }
+    std::string stat = std::to_string(rows);
+    for (std::size_t field = 0; field < key_count; ++field) {
+      const std::uint64_t distinct = distinct_less[field] + 1U;
+      std::uint64_t estimate = rows / distinct + static_cast<std::uint64_t>(rows % distinct != 0U);
+      if (estimate == 2U &&
+          rows <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) &&
+          distinct <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        constexpr std::int64_t kNearUniqueRowScale = 10;
+        constexpr std::int64_t kNearUniqueDistinctScale = 11;
+        auto left = CheckedMultiply(static_cast<std::int64_t>(rows), kNearUniqueRowScale);
+        auto right = CheckedMultiply(static_cast<std::int64_t>(distinct), kNearUniqueDistinctScale);
+        if (!left.has_value() || !right.has_value()) {
+          return std::unexpected(VmError(ErrorCode::kTooLarge, "ANALYZE normalization overflow"));
+        }
+        if (*left <= *right) {
+          estimate = 1U;
+        }
+      }
+      stat.push_back(' ');
+      stat.append(std::to_string(estimate));
+    }
+    return SqlValue::Text(std::move(stat));
+  }
+
+  std::uint64_t rows = 0;
+  std::vector<std::uint64_t> distinct_less;
+};
+
+[[nodiscard]] inline Result<std::size_t> RetainStat1ChangedSuffix(
+    const RecordPrefixView& record, std::span<Stat1PreviousField> previous,
+    std::span<const IndexColumnOrder> columns, bool first_row) {
+  if (record.field_count() < previous.size() || columns.size() < previous.size()) {
+    return std::unexpected(VmError(ErrorCode::kCorruption, "ANALYZE index row has too few fields"));
+  }
+  std::size_t first_changed = first_row ? 0U : previous.size();
+  RecordCursor current = record.cursor();
+  for (std::size_t field = 0; field < previous.size(); ++field) {
+    const auto value = current.Next();
+    if (!value.has_value()) {
+      return std::unexpected(VmError(ErrorCode::kCorruption, "ANALYZE index field is missing"));
+    }
+    if (first_changed == previous.size() &&
+        CompareRecordFields(previous[field].value, *value, columns[field].collation()) ==
+            std::weak_ordering::equivalent) {
+      continue;
+    }
+    first_changed = std::min(first_changed, field);
+    auto retained = value->CopyTo(previous[field].storage);
+    if (!retained.has_value()) {
+      return std::unexpected(std::move(retained.error()));
+    }
+    previous[field].value = *retained;
+  }
+  return first_changed;
+}
+
+}  // namespace vm_detail
+
+struct Vm::Impl {
+  enum class CoroutinePhase : std::uint8_t {
+    Uninitialized,
+    Running,
+    Suspended,
+    Ended,
+    Cancelled,
+  };
+
+  struct CoroutineContinuation {
+    InstructionAddress resume_address{0};
+    InstructionAddress return_address{0};
+    InstructionAddress exhausted_target{0};
+    CoroutinePhase phase = CoroutinePhase::Uninitialized;
+  };
+
+  struct SubroutineContinuation {
+    SubroutineId subroutine;
+    InstructionAddress return_address;
+  };
+
+  Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimits limits);
+
+  ~Impl();
+
+  [[nodiscard]] Status Initialize();
+
+  [[nodiscard]] Status AttachExecutionContext(VmExecutionContext context);
+
+  [[nodiscard]] Status DetachExecutionContext();
+
+  [[nodiscard]] Status Bind(ParameterId parameter, const SqlValue& value);
+
+  [[nodiscard]] Status TransferBindingsFrom(Impl& source);
+
+  [[nodiscard]] Status ClearBindings();
+
+  [[nodiscard]] Result<VmStep> Step();
+
+  [[nodiscard]] Status Reset();
+
+  [[nodiscard]] std::span<const SqlValue> row() const noexcept;
+
+  [[nodiscard]] std::span<const SqlValue> bindings() const noexcept;
+
+  [[nodiscard]] Result<VmStep> Fail(Error error) noexcept;
+
+  void FailForException() noexcept;
+
+  [[nodiscard]] Status ValidateSchema(const Pager& pager,
+                                      std::optional<std::uint64_t> catalog_generation);
+
+  [[nodiscard]] Result<const Collation*> RegisteredCollation(std::string_view name) const;
+
+  [[nodiscard]] Result<const Collation*> ResolveCollation(SymbolId symbol);
+
+  [[nodiscard]] const Collation& CollationFor(SymbolId symbol) const noexcept;
+
+  [[nodiscard]] Result<IndexComparisonInfo> RuntimeIndexInfo(
+      std::span<const IndexColumnMetadata> metadata, std::size_t key_field_count,
+      bool creating = false) const;
+
+  [[nodiscard]] IndexColumnOrder RuntimeOrderingColumn(const OrderingColumnMetadata& column,
+                                                       bool legacy_index = false) const noexcept;
+
+  [[nodiscard]] std::vector<IndexColumnOrder> RuntimeOrderingColumns(
+      std::span<const OrderingColumnMetadata> metadata, bool legacy_index = false) const;
+
+  [[nodiscard]] RecordSorterDescriptor RuntimeOrderingDescriptor(
+      const OrderingRecordDescriptor& descriptor) const;
+
+  [[nodiscard]] EphemeralRelationDescriptor RuntimeRelationDescriptor(
+      const OrderingRecordDescriptor& descriptor) const;
+
+  [[nodiscard]] vm_detail::DispatchResult Dispatch(std::uint32_t address,
+                                                   const Instruction& instruction);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const LoadConstantInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const LoadParameterInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const CopyInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const EncodeRecordInstruction& operation);
+
+  void MoveRegisters(RegisterId first_input, RegisterId first_output, std::uint32_t count) noexcept;
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const MoveInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const UnaryInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult ExecuteArithmetic(const BinaryInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult ExecuteConcatenate(const BinaryInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult ExecuteBitwise(const BinaryInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult ExecuteLogical(const BinaryInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const BinaryInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ApplyAffinityInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const MustBeIntegerInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const RealAffinityInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const RealStorageAffinityInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const CastInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CompareInstruction& operation);
+
+  [[nodiscard]] Result<const vm_detail::ResolvedCall*> ResolvedScalarCall(
+      std::uint32_t address) const;
+
+  [[nodiscard]] vm_detail::DispatchResult InvokeScalar(const vm_detail::ResolvedCall& call,
+                                                       std::span<const SqlValue> arguments,
+                                                       RegisterId output);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t address,
+                                                  const CallScalarInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t address,
+                                                  const CallColumnScalarInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const OpenAggregateInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const StepAggregateInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const FinalizeAggregateInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ResetAggregateInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CloseAggregateInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const JumpInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const OnceInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CallSubroutineInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ReturnSubroutineInstruction&);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const InitCoroutineInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ResumeCoroutineInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t address,
+                                                  const YieldCoroutineInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t address,
+                                                  const EndCoroutineInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CancelCoroutineInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const JumpIfInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const OpenReadCursorInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const OpenMutationCursorInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CloseCursorInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const NullRowInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const OpenWriteCursorInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CloseWriteCursorInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ResolveInsertRowIdInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const BuildTableRecordInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CheckInsertRowIdInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CheckUpdateRowIdInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CheckUniqueIndexInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const InsertIndexInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const InsertSorterIndexInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const DeleteIndexInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const InsertTableInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const DeleteTableInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const DeleteCurrentTableInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const UpdateCurrentTableInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const UpdateTableInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const EnsureDatabaseInitializedInstruction&);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CreateTableRootInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CreateIndexRootInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ClearStat1Instruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ComputeIndexStat1Instruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ComputeTableStat1Instruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(
+      std::uint32_t, const IncrementSchemaCookieInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const RewindInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const NextInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const LastInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const PreviousInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const ClearRowIdListInstruction&);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const AppendRowIdListInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const RewindRowIdListInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const NextRowIdListInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const SeekRowIdInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const SeekTableRowIdInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const SeekIndexInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CheckIndexRangeInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(
+      std::uint32_t, const ReadFieldInstruction& operation,
+      vm_detail::ColumnFunctionConsumer* consumer = nullptr);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ReadRowIdInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ResultRowInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const OpenSorterInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const InsertSorterInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const InsertEncodedSorterInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const RewindSorterInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ReadSorterFieldInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const NextSorterInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ResetSorterInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CloseSorterInstruction& operation);
+
+  [[nodiscard]] Result<std::size_t> ReadTopNBound(RegisterId input) const;
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const OpenTopNInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CheckTopNInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const InsertTopNInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const InsertEncodedTopNInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const RewindTopNInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ReadTopNFieldInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const NextTopNInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ResetTopNInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CloseTopNInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const OpenRelationInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const InsertRelationInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ContainsRelationInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const DeleteRelationInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const RewindRelationInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ReadRelationFieldInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const NextRelationInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const PopRelationInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const ResetRelationInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CloseRelationInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CheckRelationLookupInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(
+      std::uint32_t address, const CheckRelationMembershipInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(
+      std::uint32_t, const ProbeRelationMembershipInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const SealRelationInstruction& operation);
+
+  template <typename Operation>
+    requires(std::is_same_v<Operation, SeekRelationPrefixInstruction> ||
+             std::is_same_v<Operation, NextRelationPrefixInstruction>)
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const Operation& operation) {
+    vm_detail::RuntimeCursor& runtime = Cursor(operation.cursor);
+    if constexpr (std::is_same_v<Operation, NextRelationPrefixInstruction>) {
+      if (runtime.row_state != vm_detail::RuntimeCursor::RowState::Ordinary) {
+        runtime.ClearRecordCache();
+        return std::nullopt;
+      }
+    }
+    runtime.ClearRecordCache();
+    const auto* id = std::get_if<RelationId>(&runtime.storage);
+    if (id == nullptr) {
+      return std::unexpected(vm_detail::VmError(ErrorCode::kInternal,
+                                                "lookup requires an open ephemeral-index cursor"));
+    }
+    auto relation = Relation(*id);
+    if (!relation.has_value()) {
+      return std::unexpected(std::move(relation.error()));
+    }
+    const auto key = std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(),
+                                                                   operation.key_count);
+    auto positioned = [&]() -> Result<bool> {
+      if constexpr (std::is_same_v<Operation, SeekRelationPrefixInstruction>) {
+        return (*relation)->SeekPrefix(key);
+      } else {
+        return (*relation)->NextPrefix(key);
+      }
+    }();
+    if (!positioned.has_value()) {
+      return std::unexpected(std::move(positioned.error()));
+    }
+    if constexpr (std::is_same_v<Operation, SeekRelationPrefixInstruction>) {
+      if (!*positioned) {
+        program_counter_ = operation.missing_target.value();
+      }
+    } else if (*positioned) {
+      program_counter_ = operation.next_target.value();
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CompareRecordsInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const HaltInstruction&);
+
+  [[nodiscard]] vm_detail::DispatchResult CopyRegister(RegisterId destination,
+                                                       const SqlValue& source);
+
+  [[nodiscard]] vm_detail::DispatchResult SetNullRegister(RegisterId destination);
+
+  [[nodiscard]] vm_detail::DispatchResult SetRegister(RegisterId destination, std::int64_t value);
+
+  [[nodiscard]] vm_detail::DispatchResult SetRegister(RegisterId destination, double value);
+
+  [[nodiscard]] vm_detail::DispatchResult SetRegister(RegisterId destination, SqlTruthValue value);
+
+  [[nodiscard]] vm_detail::DispatchResult SetRegister(RegisterId destination, SqlValue value);
+
+  [[nodiscard]] vm_detail::DispatchResult SetRecordField(RegisterId destination,
+                                                         const RecordFieldView& field);
+
+  [[nodiscard]] const SqlValue& Register(RegisterId register_id) const noexcept;
+
+  [[nodiscard]] vm_detail::RuntimeCursor& Cursor(CursorId cursor_id) noexcept;
+
+  [[nodiscard]] Result<EphemeralRelation*> Relation(RelationId id);
+
+  void InvalidateRelationBorrower(RelationId id) noexcept;
+
+  [[nodiscard]] vm_detail::RuntimeWriteCursor& WriteCursor(WriteCursorId cursor_id) noexcept;
+
+  [[nodiscard]] static bool HasPhysicalNeighbor(const vm_detail::RuntimeCursor& runtime) noexcept;
+
+  [[nodiscard]] Status RestoreMovedCursor(vm_detail::RuntimeCursor& runtime);
+
+  [[nodiscard]] Result<bool> PrepareCursorStep(vm_detail::RuntimeCursor& runtime);
+
+  [[nodiscard]] Result<std::pair<ByteView, ByteCount>> BorrowRecordPayload(
+      vm_detail::RuntimeCursor& runtime);
+
+  [[nodiscard]] Status ReadRecordPayload(vm_detail::RuntimeCursor& runtime, ByteOffset offset,
+                                         MutableByteView destination);
+
+  [[nodiscard]] Result<std::optional<RecordColumnField>> ReadRecordFieldLayout(
+      vm_detail::RuntimeCursor& runtime, std::uint32_t field_index);
+
+  [[nodiscard]] Result<bool> ReadSharedRecordField(vm_detail::RuntimeCursor& runtime,
+                                                   std::uint32_t field_index,
+                                                   const RecordColumnField& field,
+                                                   RegisterId output);
+
+  [[nodiscard]] Result<bool> ReadRecordField(vm_detail::RuntimeCursor& runtime,
+                                             std::uint32_t field_index, RegisterId output,
+                                             vm_detail::ColumnFunctionConsumer* consumer = nullptr);
+
+  void ClearRow() noexcept;
+
+  [[nodiscard]] Result<StatementTemporaryStorage*> EnsureStatementTemporaryStorage();
+
+  void CloseCapabilities(std::optional<CoroutineId> scope) noexcept;
+
+  void ClearExecution() noexcept;
+
+  const BytecodeProgram* program_;
+  BtreeDatabase* database_ = nullptr;
+  Pager* pager_ = nullptr;
+  std::optional<std::uint64_t> catalog_generation_;
+  TransactionWriter* writer_ = nullptr;
+  const TemporaryStorageFactory* temporary_storage_ = nullptr;
+  const FunctionRegistry* functions_;
+  std::span<const Collation* const> available_collations_;
+  VmLimits limits_;
+  std::vector<SqlValue> registers_;
+  std::vector<SqlValue> parameters_;
+  std::vector<vm_detail::RuntimeCursor> cursors_;
+  std::vector<vm_detail::RuntimeWriteCursor> write_cursors_;
+  std::optional<StatementTemporaryStorage> statement_temporary_storage_;
+  std::vector<std::optional<RecordSorter>> sorters_;
+  std::vector<std::optional<BoundedTopN>> top_ns_;
+  std::vector<std::optional<EphemeralRelation>> relations_;
+  std::vector<vm_detail::RuntimeAggregate> aggregates_;
+  std::vector<std::vector<RecordValueComparisonKey>> record_comparison_columns_;
+  std::vector<CoroutineContinuation> coroutines_;
+  std::vector<std::uint32_t> once_epochs_;
+  std::vector<const Collation*> resolved_collations_;
+  std::vector<vm_detail::ResolvedCall> resolved_calls_;
+  RecordCodecOptions record_options_;
+  VmState state_ = VmState::kReady;
+  bool schema_expired_ = false;
+  std::uint32_t program_counter_ = 0;
+  std::uint32_t invocation_epoch_ = 0;
+  std::uint32_t row_first_ = 0;
+  std::uint32_t row_count_ = 0;
+  std::uint64_t executed_instruction_count_ = 0;
+  std::uint64_t change_count_ = 0;
+  std::optional<std::int64_t> last_insert_rowid_event_;
+  std::optional<std::uint64_t> execution_data_version_;
+  std::uint32_t column_cache_counter_ = 1U;
+  std::uint32_t column_write_counter_ = 0;
+  std::vector<std::int64_t> rowid_list_;
+  std::vector<SubroutineContinuation> subroutine_continuations_;
+  std::size_t rowid_list_index_ = 0;
+  bool rowid_list_positioned_ = false;
+};
+
+}  // namespace modern_sqlite
+
+#endif  // MODERN_SQLITE_SRC_VM_VM_INTERNAL_HPP_

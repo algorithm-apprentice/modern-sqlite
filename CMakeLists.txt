@@ -190,6 +190,7 @@ set(
     src/syntax/ast.cpp
     src/syntax/lexer.cpp
     src/syntax/parser.cpp
+    src/syntax/parser_statements.cpp
     src/temporary_storage/bounded_top_n.cpp
     src/temporary_storage/ephemeral_relation.cpp
     src/temporary_storage/record_sorter.cpp
@@ -197,6 +198,8 @@ set(
     src/text/text.cpp
     src/transaction/transaction_coordinator.cpp
     src/vm/vm.cpp
+    src/vm/vm_capabilities.cpp
+    src/vm/vm_cursor_mutation.cpp
 )
 
 add_library(
@@ -986,6 +989,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/syntax/lexer.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/literal_expression.hpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/parser.cpp"
+  "${PROJECT_SOURCE_DIR}/src/syntax/parser_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/syntax/parser_statements.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/bounded_top_n.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/ephemeral_relation.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/record_sorter.cpp"
@@ -996,6 +1001,9 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/transaction/transaction_coordinator.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/invocation_epoch.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_capabilities.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_cursor_mutation.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_internal.hpp"
   "${PROJECT_SOURCE_DIR}/benchmarks/read_performance.cpp"
   "${PROJECT_SOURCE_DIR}/benchmarks/native_parser_adapter.c"
   "${PROJECT_SOURCE_DIR}/benchmarks/native_parser_adapter.h"

@@ -1,0 +1,1037 @@
+#include "vm_internal.hpp"
+
+namespace modern_sqlite {
+namespace {
+using vm_detail::ColumnFunctionConsumer;
+using vm_detail::DispatchResult;
+using vm_detail::kSharedColumnThresholdBytes;
+using vm_detail::RuntimeColumnCache;
+using vm_detail::RuntimeCursor;
+using vm_detail::RuntimeIndexRefill;
+using vm_detail::RuntimeWriteCursor;
+using vm_detail::ValueByteSize;
+using vm_detail::VmError;
+}  // namespace
+
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ResultRowInstruction& operation) {
+  column_cache_counter_ = (column_cache_counter_ + 2U) | 1U;
+  row_first_ = operation.first.value();
+  row_count_ = operation.count;
+  state_ = VmState::kRow;
+  return VmStep::kRow;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenSorterInstruction& operation) {
+  std::optional<RecordSorter>& runtime = sorters_[operation.sorter.value()];
+  if (runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "sorter is already open"));
+  }
+
+  auto storage = EnsureStatementTemporaryStorage();
+  if (!storage.has_value()) {
+    return std::unexpected(std::move(storage.error()));
+  }
+  auto created =
+      (*storage)->CreateRecordSorter(RuntimeOrderingDescriptor(program_->sorter(operation.sorter)));
+  if (!created.has_value()) {
+    return std::unexpected(std::move(created.error()));
+  }
+  runtime.emplace(std::move(*created));
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterInstruction& operation) {
+  std::optional<RecordSorter>& runtime = sorters_[operation.sorter.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "sorter is not open"));
+  }
+  const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
+                                                                    operation.value_count);
+  auto inserted = runtime->Insert(values);
+  if (!inserted.has_value()) {
+    return std::unexpected(std::move(inserted.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertEncodedSorterInstruction& operation) {
+  auto& runtime = sorters_[operation.sorter.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "sorter is not open"));
+  }
+  const SqlValue& record = Register(operation.record);
+  if (record.type() != SqlValueType::kBlob) {
+    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "sorter record is not a BLOB"));
+  }
+  auto inserted = runtime->InsertEncoded(SqlValueAccess::Blob(record));
+  if (!inserted.has_value()) {
+    return std::unexpected(std::move(inserted.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindSorterInstruction& operation) {
+  std::optional<RecordSorter>& runtime = sorters_[operation.sorter.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "sorter is not open"));
+  }
+  const auto target = program_->sorter(operation.sorter).index_refill_cursor;
+  if (target.has_value()) {
+    RuntimeWriteCursor& index = WriteCursor(*target);
+    if (!index.index.has_value() || index.index_refill.has_value()) {
+      return std::unexpected(
+          VmError(ErrorCode::kMisuse, "index refill requires an unused index writer"));
+    }
+    auto cursor = index.index->OpenAppendCursor();
+    if (!cursor.has_value()) {
+      return std::unexpected(std::move(cursor.error()));
+    }
+    index.index_refill.emplace(RuntimeIndexRefill{.cursor = std::move(*cursor)});
+  }
+  auto rewound = runtime->Rewind();
+  if (!rewound.has_value()) {
+    return std::unexpected(std::move(rewound.error()));
+  }
+  if (runtime->state() == RecordSorterState::kExhausted) {
+    program_counter_ = operation.empty_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadSorterFieldInstruction& operation) {
+  std::optional<RecordSorter>& runtime = sorters_[operation.sorter.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "sorter is not open"));
+  }
+  auto record = runtime->current_record();
+  if (!record.has_value()) {
+    return std::unexpected(std::move(record.error()));
+  }
+  auto field = record->field(operation.field);
+  if (!field.has_value()) {
+    return std::unexpected(std::move(field.error()));
+  }
+  return SetRecordField(operation.output, *field);
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const NextSorterInstruction& operation) {
+  std::optional<RecordSorter>& runtime = sorters_[operation.sorter.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "sorter is not open"));
+  }
+  auto advanced = runtime->Next();
+  if (!advanced.has_value()) {
+    return std::unexpected(std::move(advanced.error()));
+  }
+  if (*advanced) {
+    program_counter_ = operation.next_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ResetSorterInstruction& operation) {
+  std::optional<RecordSorter>& runtime = sorters_[operation.sorter.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "sorter is not open"));
+  }
+  auto reset = runtime->Reset();
+  if (!reset.has_value()) {
+    return std::unexpected(std::move(reset.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseSorterInstruction& operation) {
+  std::optional<RecordSorter>& runtime = sorters_[operation.sorter.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "sorter is not open"));
+  }
+  runtime->Close();
+  runtime.reset();
+  return std::nullopt;
+}
+Result<std::size_t> Vm::Impl::ReadTopNBound(RegisterId input) const {
+  const auto bound = Register(input).integer_value();
+  if (!bound.has_value() || *bound < 0) {
+    return std::unexpected(
+        VmError(ErrorCode::kTypeMismatch, "top-N bound must be a nonnegative integer"));
+  }
+  const auto unsigned_bound = static_cast<std::uint64_t>(*bound);
+  if (unsigned_bound > std::numeric_limits<std::size_t>::max()) {
+    return std::unexpected(VmError(ErrorCode::kTooLarge, "top-N bound is too large"));
+  }
+  return static_cast<std::size_t>(unsigned_bound);
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenTopNInstruction& operation) {
+  if (temporary_storage_ == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::kMisuse, "top-N bytecode requires temporary storage"));
+  }
+  std::optional<BoundedTopN>& runtime = top_ns_[operation.top_n.value()];
+  if (runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "top-N relation is already open"));
+  }
+  auto bound = ReadTopNBound(operation.bound);
+  if (!bound.has_value()) {
+    return std::unexpected(std::move(bound.error()));
+  }
+  auto storage = EnsureStatementTemporaryStorage();
+  if (!storage.has_value()) {
+    return std::unexpected(std::move(storage.error()));
+  }
+  auto created =
+      (*storage)->CreateTopN(RuntimeOrderingDescriptor(program_->top_n(operation.top_n)), *bound);
+  if (!created.has_value()) {
+    return std::unexpected(std::move(created.error()));
+  }
+  runtime.emplace(std::move(*created));
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckTopNInstruction& operation) {
+  std::optional<BoundedTopN>& runtime = top_ns_[operation.top_n.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "top-N relation is not open"));
+  }
+  const auto key = std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(),
+                                                                 operation.key_count);
+  auto encoded = EncodeRecord(key, record_options_);
+  if (!encoded.has_value()) {
+    return std::unexpected(std::move(encoded.error()));
+  }
+  auto checked = runtime->CheckCandidate(std::move(*encoded));
+  if (!checked.has_value()) {
+    return std::unexpected(std::move(checked.error()));
+  }
+  if (*checked == TopNCheckResult::kRejected) {
+    program_counter_ = operation.rejected_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTopNInstruction& operation) {
+  std::optional<BoundedTopN>& runtime = top_ns_[operation.top_n.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "top-N relation is not open"));
+  }
+  const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
+                                                                    operation.value_count);
+  auto encoded = EncodeRecord(values, record_options_);
+  if (!encoded.has_value()) {
+    return std::unexpected(std::move(encoded.error()));
+  }
+  auto inserted = runtime->Insert(std::move(*encoded));
+  if (!inserted.has_value()) {
+    return std::unexpected(std::move(inserted.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertEncodedTopNInstruction& operation) {
+  auto& runtime = top_ns_[operation.top_n.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "top-N relation is not open"));
+  }
+  const SqlValue& record = Register(operation.record);
+  if (record.type() != SqlValueType::kBlob) {
+    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "top-N record is not a BLOB"));
+  }
+  auto inserted = runtime->InsertEncoded(SqlValueAccess::Blob(record));
+  if (!inserted.has_value()) {
+    return std::unexpected(std::move(inserted.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindTopNInstruction& operation) {
+  std::optional<BoundedTopN>& runtime = top_ns_[operation.top_n.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "top-N relation is not open"));
+  }
+  auto rewound = runtime->Rewind();
+  if (!rewound.has_value()) {
+    return std::unexpected(std::move(rewound.error()));
+  }
+  if (runtime->state() == BoundedTopNState::kExhausted) {
+    program_counter_ = operation.empty_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadTopNFieldInstruction& operation) {
+  std::optional<BoundedTopN>& runtime = top_ns_[operation.top_n.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "top-N relation is not open"));
+  }
+  auto record = runtime->current_record();
+  if (!record.has_value()) {
+    return std::unexpected(std::move(record.error()));
+  }
+  auto field = record->field(operation.field);
+  if (!field.has_value()) {
+    return std::unexpected(std::move(field.error()));
+  }
+  return SetRecordField(operation.output, *field);
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const NextTopNInstruction& operation) {
+  std::optional<BoundedTopN>& runtime = top_ns_[operation.top_n.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "top-N relation is not open"));
+  }
+  auto advanced = runtime->Next();
+  if (!advanced.has_value()) {
+    return std::unexpected(std::move(advanced.error()));
+  }
+  if (*advanced) {
+    program_counter_ = operation.next_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ResetTopNInstruction& operation) {
+  std::optional<BoundedTopN>& runtime = top_ns_[operation.top_n.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "top-N relation is not open"));
+  }
+  std::optional<std::size_t> residual_bound;
+  if (operation.residual_bound.has_value()) {
+    auto decoded = ReadTopNBound(*operation.residual_bound);
+    if (!decoded.has_value()) {
+      return std::unexpected(std::move(decoded.error()));
+    }
+    residual_bound = *decoded;
+  }
+  auto reset = residual_bound.has_value() ? runtime->ResetBlock(*residual_bound) : runtime->Reset();
+  if (!reset.has_value()) {
+    return std::unexpected(std::move(reset.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseTopNInstruction& operation) {
+  std::optional<BoundedTopN>& runtime = top_ns_[operation.top_n.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "top-N relation is not open"));
+  }
+  runtime->Close();
+  runtime.reset();
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenRelationInstruction& operation) {
+  std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
+  if (runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is already open"));
+  }
+  auto storage = EnsureStatementTemporaryStorage();
+  if (!storage.has_value()) {
+    return std::unexpected(std::move(storage.error()));
+  }
+  auto created = (*storage)->CreateEphemeralRelation(
+      RuntimeRelationDescriptor(program_->relation(operation.relation)));
+  if (!created.has_value()) {
+    return std::unexpected(std::move(created.error()));
+  }
+  runtime.emplace(std::move(*created));
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertRelationInstruction& operation) {
+  std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is not open"));
+  }
+  const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
+                                                                    operation.value_count);
+  InvalidateRelationBorrower(operation.relation);
+  const auto purpose = program_->relation(operation.relation).relation_purpose;
+  if (purpose == RelationPurpose::kMaterialized) {
+    auto appended = runtime->AppendRow(values);
+    if (!appended.has_value()) {
+      return std::unexpected(std::move(appended.error()));
+    }
+    return std::nullopt;
+  }
+  if (purpose == RelationPurpose::kQueue) {
+    auto enqueued = runtime->EnqueueRow(values);
+    if (!enqueued.has_value()) {
+      return std::unexpected(std::move(enqueued.error()));
+    }
+    return std::nullopt;
+  }
+  auto encoded = EncodeRecord(values, record_options_);
+  if (!encoded.has_value()) {
+    return std::unexpected(std::move(encoded.error()));
+  }
+  auto inserted =
+      runtime->Insert(std::move(*encoded), operation.mode == RelationInsertMode::kReplaceExisting
+                                               ? EphemeralInsertMode::kReplaceExisting
+                                               : EphemeralInsertMode::kKeepExisting);
+  if (!inserted.has_value()) {
+    return std::unexpected(std::move(inserted.error()));
+  }
+  if (*inserted != EphemeralInsertResult::kInserted) {
+    program_counter_ = operation.duplicate_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ContainsRelationInstruction& operation) {
+  std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is not open"));
+  }
+  const auto key = std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(),
+                                                                 operation.key_count);
+  auto encoded = EncodeRecord(key, record_options_);
+  if (!encoded.has_value()) {
+    return std::unexpected(std::move(encoded.error()));
+  }
+  auto contained = runtime->Contains(encoded->view());
+  if (!contained.has_value()) {
+    return std::unexpected(std::move(contained.error()));
+  }
+  if (*contained) {
+    program_counter_ = operation.found_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteRelationInstruction& operation) {
+  std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is not open"));
+  }
+  const auto key = std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(),
+                                                                 operation.key_count);
+  auto encoded = EncodeRecord(key, record_options_);
+  if (!encoded.has_value()) {
+    return std::unexpected(std::move(encoded.error()));
+  }
+  auto erased = runtime->Erase(encoded->view());
+  if (!erased.has_value()) {
+    return std::unexpected(std::move(erased.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindRelationInstruction& operation) {
+  std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is not open"));
+  }
+  auto rewound = runtime->Rewind();
+  if (!rewound.has_value()) {
+    return std::unexpected(std::move(rewound.error()));
+  }
+  if (runtime->state() == EphemeralRelationState::kExhausted) {
+    program_counter_ = operation.empty_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadRelationFieldInstruction& operation) {
+  std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is not open"));
+  }
+  auto record = runtime->current_record();
+  if (!record.has_value()) {
+    return std::unexpected(std::move(record.error()));
+  }
+  auto field = record->field(operation.field);
+  if (!field.has_value()) {
+    return std::unexpected(std::move(field.error()));
+  }
+  return SetRecordField(operation.output, *field);
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const NextRelationInstruction& operation) {
+  std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is not open"));
+  }
+  auto advanced = runtime->Next();
+  if (!advanced.has_value()) {
+    return std::unexpected(std::move(advanced.error()));
+  }
+  if (*advanced) {
+    program_counter_ = operation.next_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const PopRelationInstruction& operation) {
+  std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is not open"));
+  }
+  const auto output = std::span<SqlValue>{registers_}.subspan(operation.first_output.value(),
+                                                              operation.output_count);
+  auto popped = runtime->PopFirst(output);
+  if (!popped.has_value()) {
+    return std::unexpected(std::move(popped.error()));
+  }
+  if (!*popped) {
+    program_counter_ = operation.empty_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ResetRelationInstruction& operation) {
+  std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is not open"));
+  }
+  InvalidateRelationBorrower(operation.relation);
+  auto reset = runtime->Reset();
+  if (!reset.has_value()) {
+    return std::unexpected(std::move(reset.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseRelationInstruction& operation) {
+  std::optional<EphemeralRelation>& runtime = relations_[operation.relation.value()];
+  if (!runtime.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is not open"));
+  }
+  InvalidateRelationBorrower(operation.relation);
+  runtime->Close();
+  runtime.reset();
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckRelationLookupInstruction& operation) {
+  auto relation = Relation(operation.relation);
+  if (!relation.has_value()) {
+    return std::unexpected(std::move(relation.error()));
+  }
+  const EphemeralRelationState state = (*relation)->state();
+  if (state == EphemeralRelationState::kWriting) {
+    return std::nullopt;
+  }
+  if (state != EphemeralRelationState::kLookupReady &&
+      state != EphemeralRelationState::kLookupPositioned) {
+    return std::unexpected(
+        VmError(ErrorCode::kInternal, "lookup readiness requires a writing or sealed relation"));
+  }
+  program_counter_ = (*relation)->record_count() == 0U ? operation.empty_target.value()
+                                                       : operation.ready_target.value();
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t address,
+                                 const CheckRelationMembershipInstruction& operation) {
+  const auto& runtime = relations_[operation.relation.value()];
+  if (!runtime.has_value()) {
+    return Execute(address, OpenRelationInstruction{.relation = operation.relation});
+  }
+  if (runtime->state() != EphemeralRelationState::kLookupReady) {
+    return std::unexpected(
+        VmError(ErrorCode::kInternal, "membership readiness requires a sealed relation"));
+  }
+  program_counter_ = operation.ready_target.value();
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t,
+                                 const ProbeRelationMembershipInstruction& operation) {
+  auto relation = Relation(operation.relation);
+  if (!relation.has_value()) {
+    return std::unexpected(std::move(relation.error()));
+  }
+  if ((*relation)->state() != EphemeralRelationState::kLookupReady) {
+    return std::unexpected(
+        VmError(ErrorCode::kInternal, "membership probing requires a sealed relation"));
+  }
+  const SqlValue& key = registers_[operation.key.value()];
+  if (key.type() == SqlValueType::kNull) {
+    program_counter_ = (*relation)->record_count() == 0U ? operation.missing_target.value()
+                                                         : operation.null_target.value();
+    return std::nullopt;
+  }
+  auto contained = (*relation)->Contains(std::span<const SqlValue>{&key, 1});
+  if (!contained.has_value()) {
+    return std::unexpected(std::move(contained.error()));
+  }
+  if (*contained) {
+    program_counter_ = operation.found_target.value();
+    return std::nullopt;
+  }
+  if (operation.missing_target == operation.null_target) {
+    program_counter_ = operation.missing_target.value();
+    return std::nullopt;
+  }
+  auto has_null = (*relation)->HasNullKey();
+  if (!has_null.has_value()) {
+    return std::unexpected(std::move(has_null.error()));
+  }
+  program_counter_ = *has_null ? operation.null_target.value() : operation.missing_target.value();
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const SealRelationInstruction& operation) {
+  auto relation = Relation(operation.relation);
+  if (!relation.has_value()) {
+    return std::unexpected(std::move(relation.error()));
+  }
+  InvalidateRelationBorrower(operation.relation);
+  auto sealed = (*relation)->SealForLookup();
+  if (!sealed.has_value()) {
+    return std::unexpected(std::move(sealed.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CompareRecordsInstruction& operation) {
+  const RecordComparisonDescriptor& descriptor = program_->record_comparison(operation.comparison);
+  const auto left = std::span<const SqlValue>{registers_}.subspan(operation.left_first.value(),
+                                                                  descriptor.field_count);
+  const auto right = std::span<const SqlValue>{registers_}.subspan(operation.right_first.value(),
+                                                                   descriptor.field_count);
+  const auto& columns = record_comparison_columns_[operation.comparison.value()];
+  auto comparison = CompareRecordValues(left, right, columns);
+  if (!comparison.has_value()) {
+    return std::unexpected(std::move(comparison.error()));
+  }
+  const std::int64_t result = *comparison == std::weak_ordering::less
+                                  ? -1
+                                  : (*comparison == std::weak_ordering::greater ? 1 : 0);
+  return SetRegister(operation.output, result);
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const HaltInstruction&) {
+  ClearExecution();
+  state_ = VmState::kDone;
+  return VmStep::kDone;
+}
+DispatchResult Vm::Impl::CopyRegister(RegisterId destination, const SqlValue& source) {
+  if (ValueByteSize(source) > limits_.maximum_value_bytes) {
+    return std::unexpected(VmError(ErrorCode::kTooLarge, "value exceeds the VM value limit"));
+  }
+  auto copied = SqlValueAccess::Copy(registers_[destination.value()], source);
+  if (!copied.has_value()) {
+    return std::unexpected(std::move(copied.error()));
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::SetNullRegister(RegisterId destination) {
+  SqlValueAccess::SetNull(registers_[destination.value()]);
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::SetRegister(RegisterId destination, std::int64_t value) {
+  SqlValueAccess::SetInteger(registers_[destination.value()], value);
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::SetRegister(RegisterId destination, double value) {
+  SqlValueAccess::SetReal(registers_[destination.value()], value);
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::SetRegister(RegisterId destination, SqlTruthValue value) {
+  switch (value) {
+    case SqlTruthValue::kNull:
+      return SetNullRegister(destination);
+    case SqlTruthValue::kFalse:
+      return SetRegister(destination, std::int64_t{0});
+    case SqlTruthValue::kTrue:
+      return SetRegister(destination, std::int64_t{1});
+  }
+  return std::unexpected(VmError(ErrorCode::kInternal, "unknown SQL truth value"));
+}
+DispatchResult Vm::Impl::SetRegister(RegisterId destination, SqlValue value) {
+  switch (value.type()) {
+    case SqlValueType::kNull:
+      return SetNullRegister(destination);
+    case SqlValueType::kInteger:
+      return SetRegister(destination, SqlValueAccess::Integer(value));
+    case SqlValueType::kReal:
+      return SetRegister(destination, SqlValueAccess::Real(value));
+    case SqlValueType::kText:
+    case SqlValueType::kBlob:
+      if (ValueByteSize(value) > limits_.maximum_value_bytes) {
+        return std::unexpected(VmError(ErrorCode::kTooLarge, "value exceeds the VM value limit"));
+      }
+      registers_[destination.value()] = std::move(value);
+      return std::nullopt;
+  }
+  return std::unexpected(VmError(ErrorCode::kInternal, "unknown SQL value type"));
+}
+DispatchResult Vm::Impl::SetRecordField(RegisterId destination, const RecordFieldView& field) {
+  SqlValue& target = registers_[destination.value()];
+  Status copied;
+  switch (field.type()) {
+    case SqlValueType::kNull:
+      SqlValueAccess::SetNull(target);
+      break;
+    case SqlValueType::kInteger: {
+      const auto integer = field.integer_value();
+      if (!integer.has_value()) {
+        std::terminate();
+      }
+      SqlValueAccess::SetInteger(target, *integer);
+      break;
+    }
+    case SqlValueType::kReal: {
+      const auto real = field.real_value();
+      if (!real.has_value()) {
+        std::terminate();
+      }
+      SqlValueAccess::SetReal(target, *real);
+      break;
+    }
+    case SqlValueType::kText: {
+      const auto text = field.text_value();
+      if (!text.has_value()) {
+        std::terminate();
+      }
+      if (text->size_bytes() > limits_.maximum_value_bytes) {
+        return std::unexpected(
+            VmError(ErrorCode::kTooLarge, "record text field exceeds the VM value limit"));
+      }
+      copied = SqlValueAccess::CopyText(target, *text);
+      break;
+    }
+    case SqlValueType::kBlob: {
+      const auto blob = field.blob_value();
+      if (!blob.has_value()) {
+        std::terminate();
+      }
+      if (blob->size() > limits_.maximum_value_bytes) {
+        return std::unexpected(
+            VmError(ErrorCode::kTooLarge, "record blob field exceeds the VM value limit"));
+      }
+      copied = SqlValueAccess::CopyBlob(target, *blob);
+      break;
+    }
+  }
+  if (!copied.has_value()) {
+    return std::unexpected(std::move(copied.error()));
+  }
+  return std::nullopt;
+}
+const SqlValue& Vm::Impl::Register(RegisterId register_id) const noexcept {
+  return registers_[register_id.value()];
+}
+RuntimeCursor& Vm::Impl::Cursor(CursorId cursor_id) noexcept { return cursors_[cursor_id.value()]; }
+Result<EphemeralRelation*> Vm::Impl::Relation(RelationId id) {
+  std::optional<EphemeralRelation>& relation = relations_[id.value()];
+  if (!relation.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "ephemeral relation is not open"));
+  }
+  return &*relation;
+}
+void Vm::Impl::InvalidateRelationBorrower(RelationId id) noexcept {
+  if (const std::optional<CursorId> borrower = program_->relation_borrower(id);
+      borrower.has_value()) {
+    Cursor(*borrower).ClearRecordCache();
+  }
+}
+RuntimeWriteCursor& Vm::Impl::WriteCursor(WriteCursorId cursor_id) noexcept {
+  return write_cursors_[cursor_id.value()];
+}
+bool Vm::Impl::HasPhysicalNeighbor(const RuntimeCursor& runtime) noexcept {
+  if (const auto* cursor = std::get_if<TableBtreeCursor>(&runtime.storage); cursor != nullptr) {
+    return cursor->HasPosition();
+  }
+  if (const auto* cursor = std::get_if<TableBtreeMutationCursor>(&runtime.storage);
+      cursor != nullptr) {
+    return cursor->HasPosition();
+  }
+  if (const auto* cursor = std::get_if<IndexBtreeCursor>(&runtime.storage); cursor != nullptr) {
+    return cursor->HasPosition();
+  }
+  return false;
+}
+Status Vm::Impl::RestoreMovedCursor(RuntimeCursor& runtime) {
+  if (runtime.row_state == RuntimeCursor::RowState::VirtualNull) {
+    return {};
+  }
+  return std::visit(
+      [&runtime](auto& cursor) -> Status {
+        using T = std::remove_cvref_t<decltype(cursor)>;
+        if constexpr (std::is_same_v<T, TableBtreeCursor> ||
+                      std::is_same_v<T, TableBtreeMutationCursor> ||
+                      std::is_same_v<T, IndexBtreeCursor>) {
+          if (!cursor.HasMoved()) {
+            return {};
+          }
+          const bool deleted = runtime.row_state == RuntimeCursor::RowState::DeletedNull;
+          runtime.ClearRecordCache();
+          runtime.column_cache.bytes.reset();
+          auto restored = cursor.RestorePosition();
+          if (!restored.has_value()) {
+            return std::unexpected(std::move(restored.error()));
+          }
+          if (deleted || !*restored) {
+            runtime.row_state = RuntimeCursor::RowState::DeletedNull;
+          }
+        }
+        return {};
+      },
+      runtime.storage);
+}
+Result<bool> Vm::Impl::PrepareCursorStep(RuntimeCursor& runtime) {
+  if (runtime.row_state == RuntimeCursor::RowState::VirtualNull) {
+    return false;
+  }
+  if (runtime.row_state == RuntimeCursor::RowState::DeletedNull) {
+    auto restored = RestoreMovedCursor(runtime);
+    if (!restored.has_value()) {
+      return std::unexpected(std::move(restored.error()));
+    }
+    return HasPhysicalNeighbor(runtime);
+  }
+  return true;
+}
+Result<std::pair<ByteView, ByteCount>> Vm::Impl::BorrowRecordPayload(RuntimeCursor& runtime) {
+  return std::visit(
+      [this](auto& cursor) -> Result<std::pair<ByteView, ByteCount>> {
+        using T = std::remove_cvref_t<decltype(cursor)>;
+        if constexpr (std::is_same_v<T, std::monostate>) {
+          return std::unexpected(VmError(ErrorCode::kInternal, "record read used a closed cursor"));
+        } else if constexpr (std::is_same_v<T, RelationId>) {
+          auto relation = Relation(cursor);
+          if (!relation.has_value()) {
+            return std::unexpected(std::move(relation.error()));
+          }
+          auto record = (*relation)->current_record();
+          if (!record.has_value()) {
+            return std::unexpected(std::move(record.error()));
+          }
+          const ByteView encoded = record->encoded();
+          return std::pair{encoded, ByteCount{encoded.size()}};
+        } else {
+          auto payload = cursor.payload();
+          if (!payload.has_value()) {
+            return std::unexpected(std::move(payload.error()));
+          }
+          return std::pair{payload->local_bytes(), payload->size()};
+        }
+      },
+      runtime.storage);
+}
+Status Vm::Impl::ReadRecordPayload(RuntimeCursor& runtime, ByteOffset offset,
+                                   MutableByteView destination) {
+  return std::visit(
+      [offset, destination](auto& cursor) -> Status {
+        using T = std::remove_cvref_t<decltype(cursor)>;
+        if constexpr (std::is_same_v<T, TableBtreeCursor> || std::is_same_v<T, IndexBtreeCursor> ||
+                      std::is_same_v<T, TableBtreeMutationCursor>) {
+          return cursor.ReadPayload(offset, destination);
+        } else {
+          return std::unexpected(
+              VmError(ErrorCode::kInternal, "nonlocal record read requires a B-tree cursor"));
+        }
+      },
+      runtime.storage);
+}
+Result<std::optional<RecordColumnField>> Vm::Impl::ReadRecordFieldLayout(
+    RuntimeCursor& runtime, std::uint32_t field_index) {
+  if (runtime.column_cache_status != column_cache_counter_) {
+    auto payload = BorrowRecordPayload(runtime);
+    if (!payload.has_value()) {
+      return std::unexpected(std::move(payload.error()));
+    }
+    auto reset = runtime.columns.Reset(payload->first, payload->second, record_options_);
+    if (!reset.has_value()) {
+      return std::unexpected(std::move(reset.error()));
+    }
+    runtime.row_bytes = payload->first;
+    runtime.column_cache_status = column_cache_counter_;
+  }
+  ByteView header = runtime.row_bytes;
+  ByteBuffer scratch;
+  const std::size_t size = runtime.columns.header_size().value();
+  if (runtime.columns.needs_header(field_index) && header.size() < size) {
+    scratch = ByteBuffer{ByteCount{size + 1U}};
+    auto read = ReadRecordPayload(runtime, ByteOffset{}, scratch.mutable_view().first(size));
+    if (!read.has_value()) {
+      return std::unexpected(std::move(read.error()));
+    }
+    header = scratch.view().first(size);
+  }
+  return runtime.columns.field(field_index, header);
+}
+Result<bool> Vm::Impl::ReadSharedRecordField(RuntimeCursor& runtime, std::uint32_t field_index,
+                                             const RecordColumnField& field, RegisterId output) {
+  auto offset = std::visit(
+      [](auto& cursor) -> Result<FileOffset> {
+        using T = std::remove_cvref_t<decltype(cursor)>;
+        if constexpr (std::is_same_v<T, TableBtreeCursor> ||
+                      std::is_same_v<T, TableBtreeMutationCursor>) {
+          return cursor.payload_offset();
+        } else {
+          return std::unexpected(
+              VmError(ErrorCode::kInternal, "shared column requires a table cursor"));
+        }
+      },
+      runtime.storage);
+  if (!offset.has_value()) {
+    return std::unexpected(std::move(offset.error()));
+  }
+  RuntimeColumnCache& cache = runtime.column_cache;
+  if (cache.bytes == nullptr || cache.column != field_index ||
+      cache.row_cache_counter != column_cache_counter_ ||
+      cache.table_write_counter != column_write_counter_ || cache.payload_offset != *offset) {
+    cache.bytes.reset();
+    const std::size_t size = field.size.value();
+    const std::size_t trailing = SqlValueAccess::kSharedColumnTerminatorBytes.value();
+    if (size > std::numeric_limits<std::size_t>::max() - trailing) {
+      return std::unexpected(
+          VmError(ErrorCode::kTooLarge, "shared column length exceeds the size limit"));
+    }
+    auto bytes = std::make_shared<ByteBuffer>(ByteCount{size + trailing});
+    auto read = ReadRecordPayload(runtime, field.offset, bytes->mutable_view().first(size));
+    if (!read.has_value()) {
+      return std::unexpected(std::move(read.error()));
+    }
+    std::ranges::fill(bytes->mutable_view().subspan(size, trailing), std::byte{});
+    cache.column = field_index;
+    cache.row_cache_counter = column_cache_counter_;
+    cache.table_write_counter = column_write_counter_;
+    cache.payload_offset = *offset;
+    cache.bytes = std::move(bytes);
+  }
+  SqlValueAccess::ShareColumnBytes(
+      registers_[output.value()], cache.bytes, field.size,
+      (field.serial_type & 1U) != 0U ? SqlValueType::kText : SqlValueType::kBlob);
+  return true;
+}
+Result<bool> Vm::Impl::ReadRecordField(RuntimeCursor& runtime, std::uint32_t field_index,
+                                       RegisterId output, ColumnFunctionConsumer* consumer) {
+  auto layout = ReadRecordFieldLayout(runtime, field_index);
+  if (!layout.has_value()) {
+    return std::unexpected(std::move(layout.error()));
+  }
+  if (!layout->has_value()) {
+    return false;
+  }
+  const RecordColumnField& field = **layout;
+  const std::size_t size = field.size.value();
+  const bool local = field.offset.value() <= runtime.row_bytes.size() &&
+                     size <= runtime.row_bytes.size() - field.offset.value();
+  if (!local && consumer != nullptr) {
+    SqlValueType type = field.type();
+    if (consumer->real_affinity && type == SqlValueType::kInteger) {
+      type = SqlValueType::kReal;
+    }
+    auto value = consumer->function.InvokeColumnMetadata(type, field.size);
+    if (!value.has_value()) {
+      return std::unexpected(std::move(value.error()));
+    }
+    if (value->has_value()) {
+      SqlValueAccess::SetNull(registers_[output.value()]);
+      auto stored = SetRegister(consumer->output, std::move(**value));
+      if (!stored.has_value()) {
+        return std::unexpected(std::move(stored.error()));
+      }
+      consumer->completed = true;
+      return true;
+    }
+  }
+  if (size > limits_.maximum_value_bytes) {
+    return std::unexpected(
+        VmError(ErrorCode::kTooLarge, "record field exceeds the VM value limit"));
+  }
+  ByteView encoded;
+  std::array<std::byte, sizeof(std::uint64_t)> scalar{};
+  if (size == 0U) {
+    encoded = {};
+  } else if (local) {
+    encoded = runtime.row_bytes.subspan(field.offset.value(), size);
+  } else if (field.serial_type < kVariableSerialTypeBase) {
+    if (size > scalar.size()) {
+      std::terminate();
+    }
+    auto read = ReadRecordPayload(runtime, field.offset, MutableByteView{scalar}.first(size));
+    if (!read.has_value()) {
+      return std::unexpected(std::move(read.error()));
+    }
+    encoded = ByteView{scalar}.first(size);
+  } else {
+    if (size > kSharedColumnThresholdBytes &&
+        (std::holds_alternative<TableBtreeCursor>(runtime.storage) ||
+         std::holds_alternative<TableBtreeMutationCursor>(runtime.storage))) {
+      return ReadSharedRecordField(runtime, field_index, field, output);
+    }
+    SqlValue& target = registers_[output.value()];
+    auto destination = SqlValueAccess::PrepareBytes(target, field.size);
+    if (!destination.has_value()) {
+      return std::unexpected(std::move(destination.error()));
+    }
+    auto read = ReadRecordPayload(runtime, field.offset, *destination);
+    if (!read.has_value()) {
+      return std::unexpected(std::move(read.error()));
+    }
+    SqlValueAccess::CommitBytes(
+        target, field.size,
+        (field.serial_type & 1U) != 0U ? SqlValueType::kText : SqlValueType::kBlob);
+    return true;
+  }
+  auto decoded = RecordFieldView::ParseColumn(field.serial_type, encoded);
+  if (!decoded.has_value()) {
+    return std::unexpected(std::move(decoded.error()));
+  }
+  auto stored = SetRecordField(output, *decoded);
+  if (!stored.has_value()) {
+    return std::unexpected(std::move(stored.error()));
+  }
+  return true;
+}
+void Vm::Impl::ClearRow() noexcept {
+  row_first_ = 0;
+  row_count_ = 0;
+}
+Result<StatementTemporaryStorage*> Vm::Impl::EnsureStatementTemporaryStorage() {
+  if (temporary_storage_ == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::kMisuse, "temporary bytecode requires temporary storage"));
+  }
+  if (!statement_temporary_storage_.has_value()) {
+    auto created = temporary_storage_->CreateStatementStorage();
+    if (!created.has_value()) {
+      return std::unexpected(std::move(created.error()));
+    }
+    statement_temporary_storage_.emplace(std::move(*created));
+  }
+  return &*statement_temporary_storage_;
+}
+void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
+  const auto selected = [&](auto id) {
+    if (!scope.has_value()) {
+      return true;
+    }
+    const auto owner = program_->coroutine_owner(id);
+    return owner.has_value() && program_->coroutine_contains(*scope, *owner);
+  };
+  for (std::size_t index = 0; index < cursors_.size(); ++index) {
+    if (!selected(CursorId{static_cast<std::uint32_t>(index)})) {
+      continue;
+    }
+    RuntimeCursor& cursor = cursors_[index];
+    cursor.ClearRecordCache();
+    cursor.column_cache.bytes.reset();
+    cursor.storage = std::monostate{};
+  }
+  if (!scope.has_value()) {
+    for (RuntimeWriteCursor& cursor : write_cursors_) {
+      cursor.index_refill.reset();
+      cursor.table.reset();
+      cursor.index.reset();
+    }
+  }
+  for (std::size_t index = 0; index < sorters_.size(); ++index) {
+    if (selected(SorterId{static_cast<std::uint32_t>(index)})) {
+      sorters_[index].reset();
+    }
+  }
+  for (std::size_t index = 0; index < top_ns_.size(); ++index) {
+    if (selected(TopNId{static_cast<std::uint32_t>(index)})) {
+      top_ns_[index].reset();
+    }
+  }
+  for (std::size_t index = 0; index < relations_.size(); ++index) {
+    const RelationId id{static_cast<std::uint32_t>(index)};
+    if (selected(id)) {
+      auto& runtime = relations_[index];
+      if (scope.has_value() &&
+          program_->relation(id).relation_purpose == RelationPurpose::ReusableMembership &&
+          runtime.has_value() && runtime->state() == EphemeralRelationState::kLookupReady) {
+        continue;
+      }
+      runtime.reset();
+    }
+  }
+  for (std::size_t index = 0; index < aggregates_.size(); ++index) {
+    if (selected(AggregateId{static_cast<std::uint32_t>(index)})) {
+      aggregates_[index].state.reset();
+    }
+  }
+}
+void Vm::Impl::ClearExecution() noexcept {
+  subroutine_continuations_.clear();
+  std::ranges::fill(coroutines_, CoroutineContinuation{});
+  CloseCapabilities(std::nullopt);
+  statement_temporary_storage_.reset();
+  for (SqlValue& value : registers_) {
+    SqlValueAccess::Release(value);
+  }
+  ClearRow();
+  execution_data_version_.reset();
+  column_cache_counter_ = 1U;
+  column_write_counter_ = 0;
+  rowid_list_index_ = 0;
+  rowid_list_positioned_ = false;
+}
+
+}  // namespace modern_sqlite
