@@ -1662,7 +1662,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
           leaf != nullptr && owns_input_source(leaf->identity.source)) {
         const auto col_id = find_passthrough_col(leaf->identity, std::nullopt);
         if (col_id.has_value()) {
-          const BoundSourceLeafIdentity new_id{.source = window_source_id, .column = *col_id};
+          const BoundSourceLeafIdentity new_id{.source = window_source_id, .column = col_id};
           std::optional<BoundExpressionId> new_val;
           if (leaf->value.has_value()) {
             auto r = rewrite_expr(rewrite_expr, *leaf->value);
@@ -1687,7 +1687,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
             if (!r.has_value()) {
               return std::unexpected(std::move(r.error()));
             }
-            const BoundSourceLeafIdentity new_id{.source = window_source_id, .column = *col_id};
+            const BoundSourceLeafIdentity new_id{.source = window_source_id, .column = col_id};
             if (FindSourceCapture(std::span{updated_captures}, new_id) == nullptr) {
               updated_captures.emplace_back(BoundSourceCapture{.identity = new_id, .value = *r});
             }
