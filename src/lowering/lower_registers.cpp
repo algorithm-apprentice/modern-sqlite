@@ -484,7 +484,7 @@ LoweringResult<void> PlanLowerer::BuildAggregateModifierRegisterLayout() {
             .argument_reuses_single_order_key =
                 has_effective_order && invocation.argument_reuses_single_order_key,
             .representative_controller = controller,
-        };
+    };
     if (controller && invocation.filter.has_value()) {
       has_filtered_controller = true;
     } else if (controller) {
