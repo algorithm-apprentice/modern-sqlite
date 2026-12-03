@@ -1,0 +1,1786 @@
+#include "plan_lowerer_internal.hpp"
+
+namespace modern_sqlite::lowering_detail {
+
+LoweringResult<RegisterId> PlanLowerer::AllocateRegisters(std::size_t count) {
+  if (count >
+      static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) - next_register_) {
+    return std::unexpected(
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::kRegisterLimitExceeded},
+                       "lowering register count exceeds the bytecode identity range"));
+  }
+  const RegisterId first{static_cast<std::uint32_t>(next_register_)};
+  next_register_ += count;
+  return first;
+}
+
+LoweringResult<void> PlanLowerer::BeginExpressionRegisterLayout() {
+  if (statement_.expression_layout_initialized) {
+    return {};
+  }
+  const std::size_t expression_count = expressions_.size();
+  if (expression_count > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::kRegisterLimitExceeded},
+                       "bound expression count exceeds the bytecode identity range"));
+  }
+  next_register_ = expression_count;
+  expression_register_blocks_.resize(expression_count);
+  literal_constants_.resize(expression_count);
+
+  for (std::size_t index = 0; index < expression_count; ++index) {
+    if (std::holds_alternative<BoundScalarCallExpression>(expressions_[index].payload)) {
+      continue;
+    }
+    const auto count = ExpressionArgumentCount(expressions_[index]);
+    if (!count.has_value()) {
+      continue;
+    }
+    auto block = AllocateRegisters(*count);
+    if (!block.has_value()) {
+      return std::unexpected(std::move(block.error()));
+    }
+    expression_register_blocks_[index] = *block;
+  }
+  statement_.expression_layout_initialized = true;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::FinishRegisterLayout() {
+  if (next_register_ > limits_.maximum_registers) {
+    return std::unexpected(
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::kRegisterLimitExceeded},
+                       "lowering register count exceeds the configured limit"));
+  }
+  if (parameters_.size() > std::numeric_limits<std::uint32_t>::max() ||
+      parameters_.size() > limits_.maximum_parameters) {
+    return std::unexpected(
+        ProgramFailure(ProgramError{.code = ProgramErrorCode::kParameterLimitExceeded},
+                       "lowering parameter count exceeds the configured limit"));
+  }
+
+  register_count_ = static_cast<std::uint32_t>(next_register_);
+  parameter_count_ = static_cast<std::uint32_t>(parameters_.size());
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateAggregateInvocationRegisters() {
+  if (aggregate_program_ == nullptr) {
+    return std::unexpected(InternalFailure("aggregate program is unavailable"));
+  }
+  aggregate_argument_blocks_.resize(aggregate_invocations_.size());
+  aggregate_result_registers_.resize(aggregate_invocations_.size());
+  aggregate_descriptors_.resize(aggregate_invocations_.size());
+  for (const BoundAggregateInvocationId invocation_id : aggregate_program_->invocations) {
+    const BoundAggregateInvocation& invocation = aggregate_invocations_[invocation_id.value()];
+    auto arguments = AllocateRegisters(invocation.arguments.size());
+    auto result = AllocateRegisters(1);
+    if (!arguments.has_value()) {
+      return std::unexpected(std::move(arguments.error()));
+    }
+    if (!result.has_value()) {
+      return std::unexpected(std::move(result.error()));
+    }
+    aggregate_argument_blocks_[invocation_id.value()] = *arguments;
+    aggregate_result_registers_[invocation_id.value()] = *result;
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateQueryAggregateInvocationRegisters() {
+  aggregate_argument_blocks_.resize(aggregate_invocations_.size());
+  aggregate_result_registers_.resize(aggregate_invocations_.size());
+  aggregate_descriptors_.resize(aggregate_invocations_.size());
+  for (const BoundQueryCore& query_core : bound_select_->query_cores()) {
+    const auto* core = std::get_if<BoundSelectCore>(&query_core);
+    if (core == nullptr || !core->aggregate.has_value()) {
+      continue;
+    }
+    for (const BoundAggregateInvocationId id : core->aggregate->invocations) {
+      const BoundAggregateInvocation& invocation = aggregate_invocations_[id.value()];
+      auto arguments = AllocateRegisters(invocation.arguments.size());
+      auto result = AllocateRegisters(1);
+      if (!arguments.has_value()) {
+        return std::unexpected(std::move(arguments.error()));
+      }
+      if (!result.has_value()) {
+        return std::unexpected(std::move(result.error()));
+      }
+      aggregate_argument_blocks_[id.value()] = *arguments;
+      aggregate_result_registers_[id.value()] = *result;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateAggregateResultRegisters() {
+  auto result_block = AllocateRegisters(bound_select_->result_columns().size());
+  if (!result_block.has_value()) {
+    return std::unexpected(std::move(result_block.error()));
+  }
+  read_registers_->result_block_first = *result_block;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateGlobalRepresentativeRegisters() {
+  if (!global_representative_query_) {
+    return {};
+  }
+  auto representative = AllocateRegisters(global_representative_leaves_.size());
+  if (!representative.has_value()) {
+    return std::unexpected(std::move(representative.error()));
+  }
+  read_registers_->global_representative_registers.reserve(global_representative_leaves_.size());
+  for (std::size_t index = 0; index < global_representative_leaves_.size(); ++index) {
+    read_registers_->global_representative_registers.emplace_back(
+        representative->value() + static_cast<std::uint32_t>(index));
+  }
+  if (auto mapped = MapAggregateLeafRegisters(global_representative_leaves_,
+                                              read_registers_->global_representative_registers,
+                                              read_registers_->global_representative_register_map);
+      !mapped.has_value()) {
+    return mapped;
+  }
+  if (HasAggregateRepresentativeController()) {
+    auto comparison = AllocateRegisters(1);
+    auto effect = AllocateRegisters(1);
+    auto replacement = AllocateRegisters(1);
+    if (!comparison.has_value()) {
+      return std::unexpected(std::move(comparison.error()));
+    }
+    if (!effect.has_value()) {
+      return std::unexpected(std::move(effect.error()));
+    }
+    if (!replacement.has_value()) {
+      return std::unexpected(std::move(replacement.error()));
+    }
+    read_registers_->global_representative_comparison_register = *comparison;
+    read_registers_->global_representative_effect_register = *effect;
+    read_registers_->global_representative_replace_register = *replacement;
+    return {};
+  }
+  auto has_row = AllocateRegisters(1);
+  if (!has_row.has_value()) {
+    return std::unexpected(std::move(has_row.error()));
+  }
+  read_registers_->global_has_representative_row_register = *has_row;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateGlobalLimitRegisters() {
+  if (limit_ == nullptr) {
+    return {};
+  }
+  auto limit_register = AllocateRegisters(1);
+  if (!limit_register.has_value()) {
+    return std::unexpected(std::move(limit_register.error()));
+  }
+  read_registers_->limit_register = *limit_register;
+  if (!limit_->offset.has_value()) {
+    return {};
+  }
+  auto offset_register = AllocateRegisters(1);
+  auto zero_register = AllocateRegisters(1);
+  auto one_register = AllocateRegisters(1);
+  auto comparison_register = AllocateRegisters(1);
+  if (!offset_register.has_value()) {
+    return std::unexpected(std::move(offset_register.error()));
+  }
+  if (!zero_register.has_value()) {
+    return std::unexpected(std::move(zero_register.error()));
+  }
+  if (!one_register.has_value()) {
+    return std::unexpected(std::move(one_register.error()));
+  }
+  if (!comparison_register.has_value()) {
+    return std::unexpected(std::move(comparison_register.error()));
+  }
+  read_registers_->offset_register = *offset_register;
+  read_registers_->zero_register = *zero_register;
+  read_registers_->one_register = *one_register;
+  read_registers_->comparison_register = *comparison_register;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateIndexAccessRegisters(std::size_t key_count,
+                                                               bool table_lookup,
+                                                               bool two_pass_null_order) {
+  if (key_count != 0U) {
+    auto key = AllocateRegisters(key_count);
+    if (!key.has_value()) {
+      return std::unexpected(std::move(key.error()));
+    }
+    read_registers_->index_key_first = *key;
+    read_registers_->index_key_capacity = static_cast<std::uint32_t>(key_count);
+  }
+  if (two_pass_null_order) {
+    auto pass = AllocateRegisters(1);
+    if (!pass.has_value()) {
+      return std::unexpected(std::move(pass.error()));
+    }
+    read_registers_->index_null_pass = *pass;
+  }
+  if (table_lookup && !read_registers_->index_rowid_register.has_value()) {
+    auto rowid = AllocateRegisters(1);
+    if (!rowid.has_value()) {
+      return std::unexpected(std::move(rowid.error()));
+    }
+    read_registers_->index_rowid_register = *rowid;
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateAccessRegisters(bool nullable_indexed_min_max) {
+  if (index_scan_ == nullptr) {
+    return {};
+  }
+  std::size_t key_count =
+      index_scan_->equalities.size() +
+      static_cast<std::size_t>(index_scan_->range.has_value() || index_scan_->two_pass_null_order);
+  if (nullable_indexed_min_max) {
+    key_count = std::max(key_count, index_scan_->equalities.size() + 1U);
+  }
+  return AllocateIndexAccessRegisters(key_count, !index_scan_->covering,
+                                      index_scan_->two_pass_null_order);
+}
+
+LoweringResult<void> PlanLowerer::AllocateStreamingAccessRegisters(
+    std::span<const StreamingCorePlan> cores) {
+  std::size_t maximum_keys = 0;
+  bool table_lookup = false;
+  bool two_pass_null_order = false;
+  for (const StreamingCorePlan& core : cores) {
+    if (core.index_scan == nullptr) {
+      continue;
+    }
+    std::size_t key_count = core.index_scan->equalities.size() +
+                            static_cast<std::size_t>(core.index_scan->range.has_value() ||
+                                                     core.index_scan->two_pass_null_order);
+    if (core.aggregate != nullptr &&
+        core.aggregate->strategy == PhysicalAggregateStrategy::kIndexedMinMax &&
+        core.aggregate->min_max.has_value() &&
+        AssumeValue(core.aggregate->min_max).null_strategy ==
+            PhysicalMinMaxNullStrategy::kNonNullFirstWithSingleNullFallback) {
+      key_count = std::max(key_count, core.index_scan->equalities.size() + 1U);
+    }
+    maximum_keys = std::max(maximum_keys, key_count);
+    table_lookup = table_lookup || !core.index_scan->covering;
+    two_pass_null_order = two_pass_null_order || core.index_scan->two_pass_null_order;
+  }
+  return AllocateIndexAccessRegisters(maximum_keys, table_lookup, two_pass_null_order);
+}
+
+bool PlanLowerer::RowIdRangeHasEnd(const PhysicalRowIdRangeNode& range) noexcept {
+  return range.direction == PhysicalScanDirection::kForward ? range.upper.has_value()
+                                                            : range.lower.has_value();
+}
+
+bool PlanLowerer::HasRowIdRangeEndAccess(std::span<const StreamingCorePlan> cores) const noexcept {
+  return (rowid_range_ != nullptr && RowIdRangeHasEnd(*rowid_range_)) ||
+         std::ranges::any_of(cores, [](const StreamingCorePlan& core) {
+           return (core.rowid_range != nullptr && RowIdRangeHasEnd(*core.rowid_range)) ||
+                  std::ranges::any_of(core.joined_sources, [](const JoinedSourcePlan& source) {
+                    const auto* range =
+                        source.access != nullptr
+                            ? std::get_if<PhysicalRowIdRangeNode>(&source.access->payload)
+                            : nullptr;
+                    return range != nullptr && RowIdRangeHasEnd(*range);
+                  });
+         });
+}
+
+LoweringResult<void> PlanLowerer::AllocateRowIdRangeRegisters(
+    std::span<const StreamingCorePlan> cores) {
+  if (!HasRowIdRangeEndAccess(cores)) {
+    return {};
+  }
+  auto rowid = AllocateRegisters(1);
+  auto comparison = AllocateRegisters(1);
+  if (!rowid.has_value()) {
+    return std::unexpected(std::move(rowid.error()));
+  }
+  if (!comparison.has_value()) {
+    return std::unexpected(std::move(comparison.error()));
+  }
+  read_registers_->rowid_range_rowid_register = *rowid;
+  read_registers_->rowid_range_comparison_register = *comparison;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::BuildGlobalAggregateRegisterLayout() {
+  if (aggregate_program_ == nullptr) {
+    return std::unexpected(InternalFailure("global aggregate metadata is unavailable"));
+  }
+  if (auto expressions = BeginExpressionRegisterLayout(); !expressions.has_value()) {
+    return expressions;
+  }
+  if (auto invocations = AllocateAggregateInvocationRegisters(); !invocations.has_value()) {
+    return invocations;
+  }
+  if (auto representative = AllocateGlobalRepresentativeRegisters(); !representative.has_value()) {
+    return representative;
+  }
+  if (auto modifiers = BuildAggregateModifierRegisterLayout(); !modifiers.has_value()) {
+    return modifiers;
+  }
+  if (auto result = AllocateAggregateResultRegisters(); !result.has_value()) {
+    return result;
+  }
+  if (auto limit = AllocateGlobalLimitRegisters(); !limit.has_value()) {
+    return limit;
+  }
+  const bool nullable_indexed_min_max =
+      aggregate_ != nullptr && aggregate_->strategy == PhysicalAggregateStrategy::kIndexedMinMax &&
+      aggregate_->min_max.has_value() &&
+      aggregate_->min_max->null_strategy ==
+          PhysicalMinMaxNullStrategy::kNonNullFirstWithSingleNullFallback;
+  if (auto access = AllocateAccessRegisters(nullable_indexed_min_max); !access.has_value()) {
+    return access;
+  }
+  if (auto range = AllocateRowIdRangeRegisters(streaming_cores_); !range.has_value()) {
+    return range;
+  }
+  return FinishRegisterLayout();
+}
+
+std::optional<BoundSourceLeafIdentity> PlanLowerer::AggregateIdentity(
+    BoundExpressionId id) const noexcept {
+  return BoundSourceLeafIdentityOf(expressions_[id.value()], bound_select_->source_columns());
+}
+
+LoweringResult<void> PlanLowerer::BuildGroupedRetainedLeaves() {
+  if (aggregate_program_ == nullptr) {
+    return std::unexpected(InternalFailure("grouped aggregate program is unavailable"));
+  }
+  grouped_retained_leaves_ = aggregate_program_->source_leaves;
+  std::vector<BoundSourceLeafIdentity> identities;
+  identities.reserve(grouped_retained_leaves_.size() +
+                     aggregate_program_->representative_leaves.size());
+  for (const BoundExpressionId leaf : grouped_retained_leaves_) {
+    const std::optional<BoundSourceLeafIdentity> identity = AggregateIdentity(leaf);
+    if (!identity.has_value()) {
+      return std::unexpected(InternalFailure("grouped source leaf is not a source identity"));
+    }
+    identities.push_back(*identity);
+  }
+  for (const BoundExpressionId leaf : aggregate_program_->representative_leaves) {
+    const std::optional<BoundSourceLeafIdentity> identity = AggregateIdentity(leaf);
+    if (!identity.has_value()) {
+      return std::unexpected(
+          InternalFailure("grouped representative leaf is not a source identity"));
+    }
+    if (!std::ranges::contains(identities, *identity)) {
+      identities.push_back(*identity);
+      grouped_retained_leaves_.push_back(leaf);
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::MapAggregateLeafRegisters(
+    std::span<const BoundExpressionId> leaves, std::span<const RegisterId> registers,
+    std::vector<AggregateLeafRegister>& mapping) {
+  if (leaves.size() != registers.size()) {
+    return std::unexpected(InternalFailure("grouped leaf register map is invalid"));
+  }
+  mapping.clear();
+  mapping.reserve(leaves.size());
+  for (std::size_t index = 0; index < leaves.size(); ++index) {
+    const std::optional<BoundSourceLeafIdentity> identity = AggregateIdentity(leaves[index]);
+    if (!identity.has_value()) {
+      return std::unexpected(InternalFailure("grouped retained leaf identity is invalid"));
+    }
+    if (std::ranges::find(mapping, *identity, &AggregateLeafRegister::leaf) != mapping.end()) {
+      return std::unexpected(InternalFailure("grouped retained leaf has duplicate bindings"));
+    }
+    mapping.push_back(AggregateLeafRegister{.leaf = *identity, .reg = registers[index]});
+  }
+  return {};
+}
+
+bool PlanLowerer::HasAggregateRepresentativeController() const {
+  if (aggregate_program_ == nullptr) {
+    return false;
+  }
+  return std::ranges::any_of(
+      aggregate_program_->invocations, [this](BoundAggregateInvocationId invocation_id) {
+        const BoundAggregateInvocation& invocation = aggregate_invocations_[invocation_id.value()];
+        return aggregate_functions_[invocation.function.value()].extremum !=
+               BoundAggregateExtremumKind::kNone;
+      });
+}
+
+LoweringResult<void> PlanLowerer::BuildAggregateModifierRegisterLayout() {
+  if (aggregate_program_ == nullptr) {
+    return std::unexpected(InternalFailure("aggregate modifier program is unavailable"));
+  }
+  aggregate_modifier_runtimes_.resize(aggregate_invocations_.size());
+  bool has_filtered_controller = false;
+  bool has_unfiltered_controller = false;
+  const bool uses_representatives =
+      global_representative_query_ ||
+      (grouped_aggregate_query_ && !aggregate_program_->representative_leaves.empty());
+
+  for (const BoundAggregateInvocationId invocation_id : aggregate_program_->invocations) {
+    const BoundAggregateInvocation& invocation = aggregate_invocations_[invocation_id.value()];
+    if (invocation.function.value() >= aggregate_functions_.size()) {
+      return std::unexpected(InternalFailure("aggregate modifier function is unavailable"));
+    }
+    const BoundAggregateFunction& function = aggregate_functions_[invocation.function.value()];
+    const bool controller =
+        uses_representatives && function.extremum != BoundAggregateExtremumKind::kNone;
+    const bool has_effective_order =
+        function.extremum == BoundAggregateExtremumKind::kNone && !invocation.order_by.empty();
+    if (invocation.argument_reuses_single_order_key &&
+        (invocation.arguments.size() != 1U || invocation.order_by.size() != 1U)) {
+      return std::unexpected(InternalFailure("aggregate argument/order reuse metadata is invalid"));
+    }
+
+    lowering_internal::AggregateModifierStrategy strategy =
+        lowering_internal::AggregateModifierStrategy::Direct;
+    if (invocation.distinct && has_effective_order && invocation.argument_reuses_single_order_key) {
+      strategy = lowering_internal::AggregateModifierStrategy::UniqueOrdered;
+    } else if (invocation.distinct && has_effective_order) {
+      strategy = lowering_internal::AggregateModifierStrategy::DistinctOrdered;
+    } else if (has_effective_order) {
+      strategy = lowering_internal::AggregateModifierStrategy::Ordered;
+    } else if (invocation.distinct) {
+      strategy = lowering_internal::AggregateModifierStrategy::Distinct;
+    }
+
+    std::optional<RegisterId> record_first;
+    std::uint32_t order_key_count = 0;
+    std::uint32_t record_field_count = 0;
+    if (strategy == lowering_internal::AggregateModifierStrategy::Ordered ||
+        strategy == lowering_internal::AggregateModifierStrategy::DistinctOrdered ||
+        strategy == lowering_internal::AggregateModifierStrategy::UniqueOrdered) {
+      const std::size_t field_count =
+          invocation.argument_reuses_single_order_key
+              ? 1U
+              : invocation.order_by.size() + invocation.arguments.size();
+      if (invocation.order_by.size() > std::numeric_limits<std::uint32_t>::max() ||
+          field_count > std::numeric_limits<std::uint32_t>::max()) {
+        return std::unexpected(
+            ProgramFailure(ProgramError{.code = ProgramErrorCode::kOwnedBytesLimitExceeded},
+                           "aggregate modifier record exceeds bytecode field identities"));
+      }
+      auto record = AllocateRegisters(field_count);
+      if (!record.has_value()) {
+        return std::unexpected(std::move(record.error()));
+      }
+      record_first = *record;
+      order_key_count = static_cast<std::uint32_t>(invocation.order_by.size());
+      record_field_count = static_cast<std::uint32_t>(field_count);
+    }
+
+    aggregate_modifier_runtimes_[invocation_id.value()] =
+        lowering_internal::AggregateModifierRuntime{
+            .strategy = strategy,
+            .relation = std::nullopt,
+            .sorter = std::nullopt,
+            .record_first = record_first,
+            .order_key_count = order_key_count,
+            .record_field_count = record_field_count,
+            .argument_reuses_single_order_key =
+                has_effective_order && invocation.argument_reuses_single_order_key,
+            .representative_controller = controller,
+    };
+    if (controller && invocation.filter.has_value()) {
+      has_filtered_controller = true;
+    } else if (controller) {
+      has_unfiltered_controller = true;
+    }
+  }
+
+  read_registers_->global_filtered_controller_defaults =
+      global_aggregate_query_ && has_filtered_controller && !has_unfiltered_controller;
+  if (read_registers_->global_filtered_controller_defaults &&
+      !read_registers_->global_modifier_seen_row_register.has_value()) {
+    auto seen = AllocateRegisters(1);
+    if (!seen.has_value()) {
+      return std::unexpected(std::move(seen.error()));
+    }
+    read_registers_->global_modifier_seen_row_register = *seen;
+  }
+  return {};
+}
+
+bool PlanLowerer::HasOrdering() const noexcept {
+  if (read_registers_->active_aggregate_output.has_value()) {
+    return false;
+  }
+  if (active_core_order_ != nullptr) {
+    return !active_core_order_->terms.empty() &&
+           active_core_order_->ordered_prefix != active_core_order_->terms.size();
+  }
+  if (wrapper_order_layout_ != nullptr && read_registers_ == &pooled_read_registers_ &&
+      (!read_registers_->row_destination.has_value() ||
+       read_registers_->row_destination->mode != SelectOutputMode::Ordered)) {
+    return true;
+  }
+  return sort_ != nullptr && !sort_->input_order_satisfied();
+}
+
+bool PlanLowerer::HasLimit() const noexcept {
+  return read_registers_->limit_register.has_value() &&
+         (!read_registers_->row_destination.has_value() ||
+          read_registers_->row_destination->mode != SelectOutputMode::Ordered);
+}
+
+std::span<const BoundOrderingTerm> PlanLowerer::RequestedOrderTerms() const noexcept {
+  if (active_core_order_ != nullptr) {
+    return active_core_order_->terms;
+  }
+  if (sort_ != nullptr) {
+    return sort_->terms;
+  }
+  return advanced_order_ != nullptr ? std::span<const BoundOrderingTerm>{advanced_order_->terms}
+                                    : std::span<const BoundOrderingTerm>{};
+}
+
+std::uint32_t PlanLowerer::OrderedPrefix() const noexcept {
+  if (active_core_order_ != nullptr) {
+    return active_core_order_->ordered_prefix;
+  }
+  return sort_ != nullptr ? sort_->ordered_prefix
+                          : (advanced_order_ != nullptr ? advanced_order_->ordered_prefix : 0U);
+}
+
+bool PlanLowerer::HasBlockOrdering() const noexcept {
+  return OrderedPrefix() != 0U && OrderedPrefix() < RequestedOrderTerms().size();
+}
+
+std::span<const SortOutputField> PlanLowerer::BlockOutputFields() const noexcept {
+  if (active_core_order_ != nullptr) {
+    return active_core_order_->layout.output_fields;
+  }
+  if (wrapper_order_layout_ != nullptr && read_registers_ == &pooled_read_registers_) {
+    return wrapper_order_layout_->output_fields;
+  }
+  if (sort_ != nullptr) {
+    return sort_->output_fields;
+  }
+  return read_plan_->core_order_plan(0).layout.output_fields;
+}
+
+RegisterId PlanLowerer::BlockRecordFirst() const noexcept {
+  return AssumeValue(read_registers_->sorter_record_first);
+}
+
+SorterId PlanLowerer::BlockSorter() const noexcept { return AssumeValue(read_registers_->sorter); }
+
+TopNId PlanLowerer::BlockTopN() const noexcept { return AssumeValue(read_registers_->top_n); }
+
+LoweringResult<void> PlanLowerer::AllocateOrderBlockRegisters() {
+  if (!HasBlockOrdering()) {
+    return {};
+  }
+  auto previous = AllocateRegisters(OrderedPrefix());
+  auto present = AllocateRegisters(1);
+  auto comparison = AllocateRegisters(1);
+  auto record = AllocateRegisters(1);
+  if (!previous.has_value()) {
+    return std::unexpected(std::move(previous.error()));
+  }
+  if (!present.has_value()) {
+    return std::unexpected(std::move(present.error()));
+  }
+  if (!comparison.has_value()) {
+    return std::unexpected(std::move(comparison.error()));
+  }
+  if (!record.has_value()) {
+    return std::unexpected(std::move(record.error()));
+  }
+  read_registers_->order_prefix_previous_first = *previous;
+  read_registers_->order_prefix_present = *present;
+  read_registers_->order_prefix_comparison_register = *comparison;
+  read_registers_->encoded_order_record = *record;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateGroupedOutputRegisters() {
+  if (auto result = AllocateAggregateResultRegisters(); !result.has_value()) {
+    return result;
+  }
+  if (!HasOrdering()) {
+    return {};
+  }
+  const std::size_t field_count = sort_->terms.size() + sort_->payload_expressions.size();
+  auto sorter_record = AllocateRegisters(field_count);
+  if (!sorter_record.has_value()) {
+    return std::unexpected(std::move(sorter_record.error()));
+  }
+  read_registers_->sorter_record_first = *sorter_record;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateGroupedLimitRegisters() {
+  if (limit_ == nullptr) {
+    return {};
+  }
+  auto limit_register = AllocateRegisters(1);
+  auto zero_register = AllocateRegisters(1);
+  auto one_register = AllocateRegisters(1);
+  auto negative_register = AllocateRegisters(1);
+  if (!limit_register.has_value()) {
+    return std::unexpected(std::move(limit_register.error()));
+  }
+  if (!zero_register.has_value()) {
+    return std::unexpected(std::move(zero_register.error()));
+  }
+  if (!one_register.has_value()) {
+    return std::unexpected(std::move(one_register.error()));
+  }
+  if (!negative_register.has_value()) {
+    return std::unexpected(std::move(negative_register.error()));
+  }
+  read_registers_->limit_register = *limit_register;
+  read_registers_->zero_register = *zero_register;
+  read_registers_->one_register = *one_register;
+  read_registers_->negative_limit_register = *negative_register;
+
+  if (limit_->offset.has_value()) {
+    auto offset_register = AllocateRegisters(1);
+    auto comparison_register = AllocateRegisters(1);
+    if (!offset_register.has_value()) {
+      return std::unexpected(std::move(offset_register.error()));
+    }
+    if (!comparison_register.has_value()) {
+      return std::unexpected(std::move(comparison_register.error()));
+    }
+    read_registers_->offset_register = *offset_register;
+    read_registers_->comparison_register = *comparison_register;
+  }
+
+  if (!HasOrdering() || sort_->strategy != PhysicalSortStrategy::kRuntimeLimit) {
+    return {};
+  }
+  auto top_n_bound = AllocateRegisters(1);
+  if (!top_n_bound.has_value()) {
+    return std::unexpected(std::move(top_n_bound.error()));
+  }
+  read_registers_->top_n_bound_register = *top_n_bound;
+  if (!limit_->offset.has_value()) {
+    return {};
+  }
+  auto maximum_integer = AllocateRegisters(1);
+  auto bound_room = AllocateRegisters(1);
+  if (!maximum_integer.has_value()) {
+    return std::unexpected(std::move(maximum_integer.error()));
+  }
+  if (!bound_room.has_value()) {
+    return std::unexpected(std::move(bound_room.error()));
+  }
+  read_registers_->maximum_integer_register = *maximum_integer;
+  read_registers_->bound_room_register = *bound_room;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateGroupedStateRegisters() {
+  auto current_group = AllocateRegisters(aggregate_program_->group_by.size());
+  auto previous_group = AllocateRegisters(aggregate_program_->group_by.size());
+  auto has_group = AllocateRegisters(1);
+  auto group_comparison = AllocateRegisters(1);
+  if (!current_group.has_value()) {
+    return std::unexpected(std::move(current_group.error()));
+  }
+  if (!previous_group.has_value()) {
+    return std::unexpected(std::move(previous_group.error()));
+  }
+  if (!has_group.has_value()) {
+    return std::unexpected(std::move(has_group.error()));
+  }
+  if (!group_comparison.has_value()) {
+    return std::unexpected(std::move(group_comparison.error()));
+  }
+  read_registers_->grouped_current_group_first = *current_group;
+  read_registers_->grouped_previous_group_first = *previous_group;
+  read_registers_->grouped_has_group_register = *has_group;
+  read_registers_->grouped_comparison_register = *group_comparison;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateGroupedRepresentativeRegisters() {
+  if (aggregate_program_->representative_leaves.empty()) {
+    return {};
+  }
+  auto representative = AllocateRegisters(aggregate_program_->representative_leaves.size());
+  if (!representative.has_value()) {
+    return std::unexpected(std::move(representative.error()));
+  }
+  read_registers_->grouped_representative_registers.reserve(
+      aggregate_program_->representative_leaves.size());
+  for (std::size_t index = 0; index < aggregate_program_->representative_leaves.size(); ++index) {
+    read_registers_->grouped_representative_registers.emplace_back(
+        representative->value() + static_cast<std::uint32_t>(index));
+  }
+  if (auto mapped = MapAggregateLeafRegisters(aggregate_program_->representative_leaves,
+                                              read_registers_->grouped_representative_registers,
+                                              read_registers_->grouped_representative_register_map);
+      !mapped.has_value()) {
+    return mapped;
+  }
+  if (!HasAggregateRepresentativeController()) {
+    return {};
+  }
+  auto effect = AllocateRegisters(1);
+  auto replacement = AllocateRegisters(1);
+  if (!effect.has_value()) {
+    return std::unexpected(std::move(effect.error()));
+  }
+  if (!replacement.has_value()) {
+    return std::unexpected(std::move(replacement.error()));
+  }
+  read_registers_->grouped_representative_effect_register = *effect;
+  read_registers_->grouped_representative_replace_register = *replacement;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateGroupedSortedRegisters() {
+  if (aggregate_->strategy != PhysicalAggregateStrategy::kSortedGroup) {
+    return {};
+  }
+  if (auto retained = BuildGroupedRetainedLeaves(); !retained.has_value()) {
+    return retained;
+  }
+  auto retained_registers = AllocateRegisters(grouped_retained_leaves_.size());
+  auto sorter_record =
+      AllocateRegisters(aggregate_program_->group_by.size() + grouped_retained_leaves_.size());
+  if (!retained_registers.has_value()) {
+    return std::unexpected(std::move(retained_registers.error()));
+  }
+  if (!sorter_record.has_value()) {
+    return std::unexpected(std::move(sorter_record.error()));
+  }
+  read_registers_->grouped_retained_leaf_registers.reserve(grouped_retained_leaves_.size());
+  for (std::size_t index = 0; index < grouped_retained_leaves_.size(); ++index) {
+    read_registers_->grouped_retained_leaf_registers.emplace_back(
+        retained_registers->value() + static_cast<std::uint32_t>(index));
+  }
+  read_registers_->grouped_sorter_record_first = *sorter_record;
+  return MapAggregateLeafRegisters(grouped_retained_leaves_,
+                                   read_registers_->grouped_retained_leaf_registers,
+                                   read_registers_->grouped_sorted_register_map);
+}
+
+void PlanLowerer::BuildGroupedKeyRegisterMap() {
+  grouped_key_expression_registers_.assign(expressions_.size(), std::nullopt);
+  for (std::size_t term_index = 0; term_index < aggregate_program_->group_by.size(); ++term_index) {
+    const BoundGroupingTerm& term = aggregate_program_->group_by[term_index];
+    if (!term.result_column.has_value() ||
+        *term.result_column >= aggregate_core_->result_columns.size()) {
+      continue;
+    }
+    const BoundExpressionId result =
+        aggregate_core_->result_columns[*term.result_column].expression;
+    if (grouped_key_expression_registers_[result.value()].has_value() ||
+        ExpressionIsDirectGroupedRepresentative(result)) {
+      continue;
+    }
+    grouped_key_expression_registers_[result.value()] =
+        RegisterId{AssumeValue(read_registers_->grouped_previous_group_first).value() +
+                   static_cast<std::uint32_t>(term_index)};
+  }
+}
+
+LoweringResult<void> PlanLowerer::BuildGroupedAggregateRegisterLayout() {
+  if (aggregate_program_ == nullptr || aggregate_ == nullptr) {
+    return std::unexpected(InternalFailure("grouped aggregate metadata is unavailable"));
+  }
+  if (auto expressions = BeginExpressionRegisterLayout(); !expressions.has_value()) {
+    return expressions;
+  }
+
+  if (auto invocations = AllocateAggregateInvocationRegisters(); !invocations.has_value()) {
+    return invocations;
+  }
+  if (auto output = AllocateGroupedOutputRegisters(); !output.has_value()) {
+    return output;
+  }
+  if (auto limit = AllocateGroupedLimitRegisters(); !limit.has_value()) {
+    return limit;
+  }
+  if (auto state = AllocateGroupedStateRegisters(); !state.has_value()) {
+    return state;
+  }
+  if (auto representative = AllocateGroupedRepresentativeRegisters(); !representative.has_value()) {
+    return representative;
+  }
+  if (auto modifiers = BuildAggregateModifierRegisterLayout(); !modifiers.has_value()) {
+    return modifiers;
+  }
+  if (auto sorted = AllocateGroupedSortedRegisters(); !sorted.has_value()) {
+    return sorted;
+  }
+  BuildGroupedKeyRegisterMap();
+  if (auto access = AllocateAccessRegisters(false); !access.has_value()) {
+    return access;
+  }
+  if (auto range = AllocateRowIdRangeRegisters(streaming_cores_); !range.has_value()) {
+    return range;
+  }
+  return FinishRegisterLayout();
+}
+
+LoweringResult<void> PlanLowerer::BuildReadRegisterLayout() {
+  if (auto expressions = BeginExpressionRegisterLayout(); !expressions.has_value()) {
+    return expressions;
+  }
+
+  auto result_block = AllocateRegisters(bound_select_->result_columns().size());
+  if (!result_block.has_value()) {
+    return std::unexpected(std::move(result_block.error()));
+  }
+  read_registers_->result_block_first = *result_block;
+
+  if (HasOrdering()) {
+    const std::size_t field_count = sort_->terms.size() + sort_->payload_expressions.size();
+    auto sorter_record = AllocateRegisters(field_count);
+    if (!sorter_record.has_value()) {
+      return std::unexpected(std::move(sorter_record.error()));
+    }
+    read_registers_->sorter_record_first = *sorter_record;
+  }
+  if (auto block = AllocateOrderBlockRegisters(); !block.has_value()) {
+    return block;
+  }
+
+  if (limit_ != nullptr) {
+    auto limit_register = AllocateRegisters(1);
+    if (!limit_register.has_value()) {
+      return std::unexpected(std::move(limit_register.error()));
+    }
+    read_registers_->limit_register = *limit_register;
+
+    if (limit_->offset.has_value()) {
+      auto offset_register = AllocateRegisters(1);
+      auto zero_register = AllocateRegisters(1);
+      auto one_register = AllocateRegisters(1);
+      auto comparison_register = AllocateRegisters(1);
+      if (!offset_register.has_value()) {
+        return std::unexpected(std::move(offset_register.error()));
+      }
+      if (!zero_register.has_value()) {
+        return std::unexpected(std::move(zero_register.error()));
+      }
+      if (!one_register.has_value()) {
+        return std::unexpected(std::move(one_register.error()));
+      }
+      if (!comparison_register.has_value()) {
+        return std::unexpected(std::move(comparison_register.error()));
+      }
+      read_registers_->offset_register = *offset_register;
+      read_registers_->zero_register = *zero_register;
+      read_registers_->one_register = *one_register;
+      read_registers_->comparison_register = *comparison_register;
+    }
+
+    if (IsRowLoopAccess() || sort_ != nullptr) {
+      if (!read_registers_->zero_register.has_value()) {
+        auto zero_register = AllocateRegisters(1);
+        if (!zero_register.has_value()) {
+          return std::unexpected(std::move(zero_register.error()));
+        }
+        read_registers_->zero_register = *zero_register;
+      }
+      if (!read_registers_->one_register.has_value()) {
+        auto one_register = AllocateRegisters(1);
+        if (!one_register.has_value()) {
+          return std::unexpected(std::move(one_register.error()));
+        }
+        read_registers_->one_register = *one_register;
+      }
+      auto negative_register = AllocateRegisters(1);
+      if (!negative_register.has_value()) {
+        return std::unexpected(std::move(negative_register.error()));
+      }
+      read_registers_->negative_limit_register = *negative_register;
+    }
+
+    if (HasOrdering() && sort_->strategy == PhysicalSortStrategy::kRuntimeLimit) {
+      auto top_n_bound = AllocateRegisters(1);
+      if (!top_n_bound.has_value()) {
+        return std::unexpected(std::move(top_n_bound.error()));
+      }
+      read_registers_->top_n_bound_register = *top_n_bound;
+      if (limit_->offset.has_value()) {
+        auto maximum_integer = AllocateRegisters(1);
+        auto bound_room = AllocateRegisters(1);
+        if (!maximum_integer.has_value()) {
+          return std::unexpected(std::move(maximum_integer.error()));
+        }
+        if (!bound_room.has_value()) {
+          return std::unexpected(std::move(bound_room.error()));
+        }
+        read_registers_->maximum_integer_register = *maximum_integer;
+        read_registers_->bound_room_register = *bound_room;
+      }
+    }
+  }
+
+  if (auto access = AllocateAccessRegisters(false); !access.has_value()) {
+    return access;
+  }
+  if (auto range = AllocateRowIdRangeRegisters(streaming_cores_); !range.has_value()) {
+    return range;
+  }
+
+  return FinishRegisterLayout();
+}
+
+LoweringResult<void> PlanLowerer::BuildDistinctRegisterLayout() {
+  if (distinct_ == nullptr || projection_ == nullptr) {
+    return std::unexpected(InternalFailure("DISTINCT register layout has no plan metadata"));
+  }
+  if (auto expressions = BeginExpressionRegisterLayout(); !expressions.has_value()) {
+    return expressions;
+  }
+
+  auto result_block = AllocateRegisters(bound_select_->result_columns().size());
+  if (!result_block.has_value()) {
+    return std::unexpected(std::move(result_block.error()));
+  }
+  read_registers_->result_block_first = *result_block;
+
+  if (advanced_order_ != nullptr) {
+    const LogicalCoreOrderLayout& layout = read_plan_->core_order_plans()[0].layout;
+    const std::size_t field_count = layout.key_values.size() + layout.payload_values.size();
+    auto sorter_record = AllocateRegisters(field_count);
+    if (!sorter_record.has_value()) {
+      return std::unexpected(std::move(sorter_record.error()));
+    }
+    read_registers_->sorter_record_first = *sorter_record;
+  }
+
+  if (limit_ != nullptr) {
+    auto limit_register = AllocateRegisters(1);
+    if (!limit_register.has_value()) {
+      return std::unexpected(std::move(limit_register.error()));
+    }
+    read_registers_->limit_register = *limit_register;
+
+    if (limit_->offset.has_value()) {
+      auto offset_register = AllocateRegisters(1);
+      auto zero_register = AllocateRegisters(1);
+      auto one_register = AllocateRegisters(1);
+      auto comparison_register = AllocateRegisters(1);
+      if (!offset_register.has_value()) {
+        return std::unexpected(std::move(offset_register.error()));
+      }
+      if (!zero_register.has_value()) {
+        return std::unexpected(std::move(zero_register.error()));
+      }
+      if (!one_register.has_value()) {
+        return std::unexpected(std::move(one_register.error()));
+      }
+      if (!comparison_register.has_value()) {
+        return std::unexpected(std::move(comparison_register.error()));
+      }
+      read_registers_->offset_register = *offset_register;
+      read_registers_->zero_register = *zero_register;
+      read_registers_->one_register = *one_register;
+      read_registers_->comparison_register = *comparison_register;
+    }
+
+    if (IsCursorAccess() || advanced_order_ != nullptr) {
+      if (!read_registers_->zero_register.has_value()) {
+        auto zero_register = AllocateRegisters(1);
+        if (!zero_register.has_value()) {
+          return std::unexpected(std::move(zero_register.error()));
+        }
+        read_registers_->zero_register = *zero_register;
+      }
+      if (!read_registers_->one_register.has_value()) {
+        auto one_register = AllocateRegisters(1);
+        if (!one_register.has_value()) {
+          return std::unexpected(std::move(one_register.error()));
+        }
+        read_registers_->one_register = *one_register;
+      }
+      auto negative_register = AllocateRegisters(1);
+      if (!negative_register.has_value()) {
+        return std::unexpected(std::move(negative_register.error()));
+      }
+      read_registers_->negative_limit_register = *negative_register;
+    }
+  }
+
+  if (auto access = AllocateAccessRegisters(false); !access.has_value()) {
+    return access;
+  }
+  if (auto range = AllocateRowIdRangeRegisters(streaming_cores_); !range.has_value()) {
+    return range;
+  }
+  return FinishRegisterLayout();
+}
+
+LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
+    std::span<StreamingCorePlan> cores) {
+  for (StreamingCorePlan& core : cores) {
+    for (JoinedSourcePlan& source : core.joined_sources) {
+      if (source.access == nullptr || source.declaration == nullptr) {
+        return std::unexpected(InternalFailure("joined source has no register-layout access"));
+      }
+      if (const auto* scan = std::get_if<PhysicalIndexScanNode>(&source.access->payload);
+          scan != nullptr) {
+        const std::size_t capacity =
+            scan->equalities.size() +
+            static_cast<std::size_t>(scan->range.has_value() || scan->two_pass_null_order);
+        if (capacity != 0U) {
+          auto keys = AllocateRegisters(capacity);
+          if (!keys.has_value()) {
+            return std::unexpected(std::move(keys.error()));
+          }
+          source.access_key_first = *keys;
+          source.access_key_capacity = static_cast<std::uint32_t>(capacity);
+        }
+        if (scan->two_pass_null_order) {
+          auto pass = AllocateRegisters(1);
+          if (!pass.has_value()) {
+            return std::unexpected(std::move(pass.error()));
+          }
+          source.index_null_pass = *pass;
+        }
+        if (!scan->covering && !read_registers_->index_rowid_register.has_value()) {
+          auto rowid = AllocateRegisters(1);
+          if (!rowid.has_value()) {
+            return std::unexpected(std::move(rowid.error()));
+          }
+          read_registers_->index_rowid_register = *rowid;
+        }
+      } else if (const auto* range = std::get_if<PhysicalRowIdRangeNode>(&source.access->payload);
+                 range != nullptr && RowIdRangeHasEnd(*range)) {
+        auto key = AllocateRegisters(1);
+        if (!key.has_value()) {
+          return std::unexpected(std::move(key.error()));
+        }
+        source.access_key_first = *key;
+        source.access_key_capacity = 1U;
+      } else if (const auto* automatic =
+                     std::get_if<PhysicalAutomaticIndexNode>(&source.access->payload);
+                 automatic != nullptr) {
+        if (automatic->equalities.empty() ||
+            automatic->direction != PhysicalScanDirection::kForward) {
+          return std::unexpected(InternalFailure("automatic index prefix metadata is invalid"));
+        }
+        auto keys = AllocateRegisters(automatic->equalities.size());
+        auto record = AllocateRegisters(automatic->equalities.size() +
+                                        automatic->covering_columns.size() + 1U);
+        if (!keys.has_value()) {
+          return std::unexpected(std::move(keys.error()));
+        }
+        if (!record.has_value()) {
+          return std::unexpected(std::move(record.error()));
+        }
+        source.access_key_first = *keys;
+        source.access_key_capacity = static_cast<std::uint32_t>(automatic->equalities.size());
+        source.construction_record_first = *record;
+      }
+      if (source.join != nullptr && SourceJoinPreservesLeft(source.join->join)) {
+        auto matched = AllocateRegisters(1);
+        if (!matched.has_value()) {
+          return std::unexpected(std::move(matched.error()));
+        }
+        source.matched = *matched;
+      }
+      if (source.join != nullptr && SourceJoinPreservesRight(source.join->join)) {
+        const BoundTableSource& bound_source = *source.declaration;
+        std::size_t key_count = 1;
+        if (bound_source.table.has_value()) {
+          const CatalogSnapshot& catalog = *bound_select_->catalog();
+          if (catalog.table(*bound_source.table).without_rowid) {
+            const auto primary = catalog.primary_key_index(*bound_source.table);
+            if (!primary.has_value()) {
+              return std::unexpected(InternalFailure("RIGHT source has no primary key"));
+            }
+            key_count = catalog.index(*primary).key_term_count;
+          }
+        }
+        if (key_count == 0U || key_count > std::numeric_limits<std::uint32_t>::max()) {
+          return std::unexpected(InternalFailure("RIGHT source identity width is invalid"));
+        }
+        auto mode = AllocateRegisters(1);
+        auto keys = AllocateRegisters(key_count);
+        if (!mode.has_value()) {
+          return std::unexpected(std::move(mode.error()));
+        }
+        if (!keys.has_value()) {
+          return std::unexpected(std::move(keys.error()));
+        }
+        source.replay_mode = *mode;
+        source.right_key_first = *keys;
+        source.right_key_count = static_cast<std::uint32_t>(key_count);
+      }
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateStreamingLimitRegisters(bool offset) {
+  auto limit = AllocateRegisters(1);
+  auto zero = AllocateRegisters(1);
+  auto one = AllocateRegisters(1);
+  auto negative = AllocateRegisters(1);
+  if (!limit.has_value()) {
+    return std::unexpected(std::move(limit.error()));
+  }
+  if (!zero.has_value()) {
+    return std::unexpected(std::move(zero.error()));
+  }
+  if (!one.has_value()) {
+    return std::unexpected(std::move(one.error()));
+  }
+  if (!negative.has_value()) {
+    return std::unexpected(std::move(negative.error()));
+  }
+  read_registers_->limit_register = *limit;
+  read_registers_->zero_register = *zero;
+  read_registers_->one_register = *one;
+  read_registers_->negative_limit_register = *negative;
+  if (offset) {
+    auto count = AllocateRegisters(1);
+    auto comparison = AllocateRegisters(1);
+    if (!count.has_value()) {
+      return std::unexpected(std::move(count.error()));
+    }
+    if (!comparison.has_value()) {
+      return std::unexpected(std::move(comparison.error()));
+    }
+    read_registers_->offset_register = *count;
+    read_registers_->comparison_register = *comparison;
+  }
+  return {};
+}
+
+PlanLowerer::ReadRegisterLayout& PlanLowerer::NativeRegisters(std::size_t producer) noexcept {
+  auto& registers = native_producers_[producer].registers;
+  return registers.has_value() ? *registers : pooled_read_registers_;
+}
+
+LoweringResult<std::size_t> PlanLowerer::NativeBoundaryCore(PhysicalNodeId node, bool last) const {
+  while (const auto* compound =
+             std::get_if<PhysicalCompoundNode>(&read_plan_->node(node).payload)) {
+    node = last ? compound->right : compound->left;
+  }
+  const auto& payload = read_plan_->node(node).payload;
+  if (const auto* projection = std::get_if<PhysicalProjectionNode>(&payload)) {
+    return projection->core_index;
+  }
+  if (const auto* distinct = std::get_if<PhysicalDistinctNode>(&payload)) {
+    return distinct->core_index;
+  }
+  if (const auto* values = std::get_if<PhysicalValuesNode>(&payload)) {
+    return values->core_index;
+  }
+  return std::unexpected(InternalFailure("native compound leaf has no query-core identity"));
+}
+
+LoweringResult<void> PlanLowerer::PrepareNativeProducerScopes() {
+  if (!native_compound_root_.has_value() || !native_producers_.empty()) {
+    return std::unexpected(InternalFailure("native producer scopes have invalid preparation"));
+  }
+  native_producers_.reserve(streaming_cores_.size() * 2U - 1U);
+  native_producers_.push_back(NativeProducer{.root = *native_compound_root_});
+  const bool wrapper = advanced_order_ != nullptr && advanced_order_->set_then_order;
+  const bool one = !wrapper && BoundQueryHasSingleRowDemand(bound_select_->query(), expressions_);
+  for (std::size_t index = 0; index < native_producers_.size(); ++index) {
+    const PhysicalNodeId root = native_producers_[index].root;
+    auto last = NativeBoundaryCore(root, true);
+    if (!last.has_value()) {
+      return std::unexpected(std::move(last.error()));
+    }
+    PhysicalNodeId node = root;
+    const PhysicalCompoundNode* merge = nullptr;
+    while (const auto* compound =
+               std::get_if<PhysicalCompoundNode>(&read_plan_->node(node).payload)) {
+      if (compound->strategy == PhysicalCompoundStrategy::kOrderedMerge) {
+        merge = compound;
+        break;
+      }
+      if (compound->strategy != PhysicalCompoundStrategy::kConcatenate &&
+          compound->strategy != PhysicalCompoundStrategy::kUnionLimitOne) {
+        return std::unexpected(InternalFailure("native producer contains an eager compound"));
+      }
+      if (std::holds_alternative<PhysicalCompoundNode>(read_plan_->node(compound->right).payload)) {
+        return std::unexpected(InternalFailure("native concatenation has a compound right arm"));
+      }
+      node = compound->left;
+    }
+    auto first = NativeBoundaryCore(root, false);
+    if (!first.has_value()) {
+      return std::unexpected(std::move(first.error()));
+    }
+    if (merge != nullptr) {
+      auto merge_last = NativeBoundaryCore(node, true);
+      if (!merge_last.has_value()) {
+        return std::unexpected(std::move(merge_last.error()));
+      }
+      native_producers_[index].merge = node;
+      first = *merge_last + 1U;
+      const bool bounded =
+          index == 0U ? !wrapper && limit_ != nullptr : native_producers_[index].has_input_limit;
+      const bool share =
+          bounded && (merge->operation == CompoundOperator::kUnionAll ||
+                      (merge->operation == CompoundOperator::kUnion && index == 0U && one));
+      const std::size_t left = native_producers_.size();
+      NativeProducer left_producer{.root = merge->left, .parent = index, .has_input_limit = share};
+      NativeProducer right_producer{
+          .root = merge->right, .parent = index, .has_input_limit = share};
+      left_producer.registers.emplace();
+      right_producer.registers.emplace();
+      native_producers_.push_back(std::move(left_producer));
+      native_producers_.push_back(std::move(right_producer));
+      native_producers_[index].left = left;
+      native_producers_[index].right = left + 1U;
+    }
+    native_producers_[index].source_begin = *first;
+    native_producers_[index].source_count = *first <= *last ? *last - *first + 1U : 0U;
+  }
+  for (std::size_t remaining = native_producers_.size(); remaining != 0U; --remaining) {
+    NativeProducer& producer = native_producers_[remaining - 1U];
+    bool rows = false;
+    for (std::size_t core = producer.source_begin;
+         core < producer.source_begin + producer.source_count; ++core) {
+      rows = rows || streaming_cores_[core].empty == nullptr ||
+             streaming_cores_[core].aggregate != nullptr;
+    }
+    if (producer.merge.has_value()) {
+      const auto operation =
+          std::get<PhysicalCompoundNode>(read_plan_->node(*producer.merge).payload).operation;
+      const bool left = native_producers_[*producer.left].emits_rows;
+      const bool right = native_producers_[*producer.right].emits_rows;
+      rows = rows || (operation == CompoundOperator::kIntersect ? left && right
+                      : operation == CompoundOperator::kExcept  ? left
+                                                                : left || right);
+    }
+    producer.emits_rows = rows;
+  }
+  for (const auto& producer : native_producers_) {
+    if (producer.merge.has_value()) {
+      const auto operation =
+          std::get<PhysicalCompoundNode>(read_plan_->node(*producer.merge).payload).operation;
+      native_producers_[*producer.left].required = producer.required;
+      native_producers_[*producer.right].required =
+          producer.required &&
+          (native_producers_[*producer.left].emits_rows ||
+           operation == CompoundOperator::kUnionAll || operation == CompoundOperator::kUnion);
+    }
+  }
+  for (std::size_t index = 0; index < native_producers_.size(); ++index) {
+    const auto& producer = native_producers_[index];
+    if (!producer.required) {
+      continue;
+    }
+    for (std::size_t core = producer.source_begin;
+         core < producer.source_begin + producer.source_count; ++core) {
+      if (streaming_cores_[core].native_scope.has_value()) {
+        return std::unexpected(InternalFailure("native source core has more than one workspace"));
+      }
+      streaming_cores_[core].native_scope = index;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::BuildNativeRegisterLayout() {
+  if (auto expressions = BeginExpressionRegisterLayout(); !expressions.has_value()) {
+    return expressions;
+  }
+  if (auto scopes = PrepareNativeProducerScopes(); !scopes.has_value()) {
+    return scopes;
+  }
+  if (streaming_aggregate_query_) {
+    if (auto invocations = AllocateQueryAggregateInvocationRegisters(); !invocations.has_value()) {
+      return invocations;
+    }
+  }
+  if (advanced_order_ != nullptr && advanced_order_->set_then_order) {
+    for (const auto& node : logical_plan_->nodes()) {
+      if (const auto* order = std::get_if<LogicalAdvancedOrderNode>(&node.payload)) {
+        if (order->core_layouts.empty()) {
+          return std::unexpected(InternalFailure("native outer ordering has no row layout"));
+        }
+        wrapper_order_layout_ = &order->core_layouts.front();
+        break;
+      }
+    }
+    if (wrapper_order_layout_ == nullptr) {
+      return std::unexpected(InternalFailure("native outer ordering lost its logical layout"));
+    }
+  }
+  ReadRegisterLayout* previous = read_registers_;
+  const PhysicalCoreOrderPlan* previous_order = active_core_order_;
+  for (std::size_t index = 0; index < native_producers_.size(); ++index) {
+    if (!native_producers_[index].required) {
+      continue;
+    }
+    read_registers_ = &NativeRegisters(index);
+    active_core_order_ = nullptr;
+    ClearStreamingAggregateContext();
+    const auto allocate = [&]() -> LoweringResult<void> {
+      const auto assign = [&](std::optional<RegisterId>& slot,
+                              std::size_t count = 1U) -> LoweringResult<void> {
+        auto registers = AllocateRegisters(count);
+        if (!registers.has_value()) {
+          return std::unexpected(std::move(registers.error()));
+        }
+        slot = *registers;
+        return {};
+      };
+      auto result = AllocateRegisters(bound_select_->result_columns().size());
+      if (!result.has_value()) {
+        return std::unexpected(std::move(result.error()));
+      }
+      read_registers_->result_block_first = *result;
+      const auto& producer = native_producers_[index];
+      const auto cores =
+          std::span{streaming_cores_}.subspan(producer.source_begin, producer.source_count);
+      if (auto sources = AllocateStreamingCoreRegisters(cores); !sources.has_value()) {
+        return sources;
+      }
+      const bool bounded = index == 0U ? limit_ != nullptr : producer.has_input_limit;
+      if (bounded) {
+        if (auto counters =
+                AllocateStreamingLimitRegisters(index == 0U && limit_->offset.has_value());
+            !counters.has_value()) {
+          return counters;
+        }
+        if (index != 0U) {
+          const auto& parent = NativeRegisters(*producer.parent);
+          if (!parent.top_n_bound_register.has_value()) {
+            return std::unexpected(InternalFailure("native child has no parent row bound"));
+          }
+          read_registers_->limit_input = parent.top_n_bound_register;
+        }
+      }
+      if (auto access = AllocateStreamingAccessRegisters(cores); !access.has_value()) {
+        return access;
+      }
+      if (auto range = AllocateRowIdRangeRegisters(cores); !range.has_value()) {
+        return range;
+      }
+      if (auto aggregates = AllocateStreamingAggregateWorkspace(cores); !aggregates.has_value()) {
+        return aggregates;
+      }
+      if (producer.merge.has_value()) {
+        const auto& merge =
+            std::get<PhysicalCompoundNode>(read_plan_->node(*producer.merge).payload);
+        for (auto* row :
+             {&read_registers_->ordered_left_first, &read_registers_->ordered_right_first}) {
+          if (auto assigned = assign(*row, bound_select_->result_columns().size());
+              !assigned.has_value()) {
+            return assigned;
+          }
+        }
+        for (auto* control : {&read_registers_->ordered_comparison_register,
+                              &read_registers_->ordered_predicate_register}) {
+          if (auto assigned = assign(*control); !assigned.has_value()) {
+            return assigned;
+          }
+        }
+        if (auto constants = AllocateReadConstantRegisters(); !constants.has_value()) {
+          return constants;
+        }
+        if (merge.operation != CompoundOperator::kUnionAll) {
+          if (auto row = assign(read_registers_->compound_previous_first,
+                                bound_select_->result_columns().size());
+              !row.has_value()) {
+            return row;
+          }
+          if (auto flag = assign(read_registers_->compound_has_previous); !flag.has_value()) {
+            return flag;
+          }
+        }
+      } else if (producer.source_count == 1U) {
+        active_core_order_ = &read_plan_->core_order_plan(producer.source_begin);
+      }
+      const bool ordered = active_core_order_ != nullptr && HasOrdering();
+      const bool outer_order = index == 0U && wrapper_order_layout_ != nullptr;
+      if (ordered || outer_order) {
+        const auto& layout = ordered ? active_core_order_->layout : *wrapper_order_layout_;
+        if (auto record = assign(read_registers_->sorter_record_first,
+                                 layout.key_values.size() + layout.payload_values.size());
+            !record.has_value()) {
+          return record;
+        }
+        if (auto block = AllocateOrderBlockRegisters(); !block.has_value()) {
+          return block;
+        }
+      }
+      const bool sort_bound =
+          (ordered && active_core_order_->strategy == PhysicalSortStrategy::kRuntimeLimit) ||
+          (outer_order && advanced_order_->final_strategy == PhysicalSortStrategy::kRuntimeLimit);
+      const bool shared_bound =
+          producer.left.has_value() && native_producers_[*producer.left].has_input_limit;
+      if (sort_bound || shared_bound) {
+        if (auto bound = assign(read_registers_->top_n_bound_register); !bound.has_value()) {
+          return bound;
+        }
+        if (read_registers_->offset_register.has_value()) {
+          for (auto* scratch : {&read_registers_->maximum_integer_register,
+                                &read_registers_->bound_room_register}) {
+            if (auto reg = assign(*scratch); !reg.has_value()) {
+              return reg;
+            }
+          }
+        }
+      }
+      return {};
+    }();
+    read_registers_ = previous;
+    active_core_order_ = previous_order;
+    ClearStreamingAggregateContext();
+    if (!allocate.has_value()) {
+      return allocate;
+    }
+  }
+  return FinishRegisterLayout();
+}
+
+LoweringResult<void> PlanLowerer::BuildStreamingRegisterLayout() {
+  if (!streaming_query_ || streaming_cores_.empty()) {
+    return std::unexpected(InternalFailure("streaming register layout has no cores"));
+  }
+  if (auto expressions = BeginExpressionRegisterLayout(); !expressions.has_value()) {
+    return expressions;
+  }
+  auto result_block = AllocateRegisters(bound_select_->result_columns().size());
+  if (!result_block.has_value()) {
+    return std::unexpected(std::move(result_block.error()));
+  }
+  read_registers_->result_block_first = *result_block;
+  if (auto sources = AllocateStreamingCoreRegisters(streaming_cores_); !sources.has_value()) {
+    return sources;
+  }
+
+  if (limit_ != nullptr) {
+    if (auto counters = AllocateStreamingLimitRegisters(limit_->offset.has_value());
+        !counters.has_value()) {
+      return counters;
+    }
+  }
+  if (auto access = AllocateStreamingAccessRegisters(streaming_cores_); !access.has_value()) {
+    return access;
+  }
+  if (auto range = AllocateRowIdRangeRegisters(streaming_cores_); !range.has_value()) {
+    return range;
+  }
+  return FinishRegisterLayout();
+}
+
+LoweringResult<void> PlanLowerer::AllocateReadConstantRegisters() {
+  for (auto* slot : {&read_registers_->zero_register, &read_registers_->one_register}) {
+    if (slot->has_value()) {
+      continue;
+    }
+    auto allocated = AllocateRegisters(1);
+    if (!allocated.has_value()) {
+      return std::unexpected(std::move(allocated.error()));
+    }
+    *slot = *allocated;
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateRegisterPool(std::size_t count,
+                                                       std::vector<RegisterId>* output) {
+  output->clear();
+  if (count == 0U) {
+    return {};
+  }
+  auto first = AllocateRegisters(count);
+  if (!first.has_value()) {
+    return std::unexpected(std::move(first.error()));
+  }
+  output->reserve(count);
+  for (std::size_t index = 0; index < count; ++index) {
+    output->emplace_back(first->value() + static_cast<std::uint32_t>(index));
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::PrepareStreamingAggregateCoreMetadata(StreamingCorePlan* core) {
+  if (core == nullptr || core->aggregate == nullptr) {
+    return std::unexpected(InternalFailure("streaming aggregate core metadata is unavailable"));
+  }
+  const auto* select = std::get_if<BoundSelectCore>(core->bound);
+  if (select == nullptr || !select->aggregate.has_value()) {
+    return std::unexpected(InternalFailure("streaming bound aggregate core is unavailable"));
+  }
+  SetStreamingAggregateCoreBasics(*core);
+  if (select->aggregate->group_by.empty()) {
+    core->global_representative_leaves = select->aggregate->representative_leaves;
+    global_representative_query_ = !core->global_representative_leaves.empty();
+  } else {
+    if (auto retained = BuildGroupedRetainedLeaves(); !retained.has_value()) {
+      return retained;
+    }
+    core->grouped_retained_leaves = grouped_retained_leaves_;
+  }
+  if (auto modifiers = BuildAggregateModifierRegisterLayout(); !modifiers.has_value()) {
+    return modifiers;
+  }
+  core->global_filtered_controller_defaults = read_registers_->global_filtered_controller_defaults;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateStreamingAggregateWorkspace(
+    std::span<StreamingCorePlan> cores) {
+  if (!streaming_aggregate_query_) {
+    return {};
+  }
+  std::size_t maximum_global_representatives = 0;
+  std::size_t maximum_group_terms = 0;
+  std::size_t maximum_grouped_representatives = 0;
+  std::size_t maximum_grouped_retained = 0;
+  std::size_t maximum_grouped_sorter_fields = 0;
+  bool has_global_representatives = false;
+  bool has_global_controller = false;
+  bool has_grouped_controller = false;
+
+  for (StreamingCorePlan& core : cores) {
+    if (core.aggregate == nullptr) {
+      continue;
+    }
+    if (auto prepared = PrepareStreamingAggregateCoreMetadata(&core); !prepared.has_value()) {
+      return prepared;
+    }
+    const auto& select = std::get<BoundSelectCore>(*core.bound);
+    const BoundAggregateProgram& program = AssumeValue(select.aggregate);
+    if (program.group_by.empty()) {
+      maximum_global_representatives =
+          std::max(maximum_global_representatives, core.global_representative_leaves.size());
+      has_global_representatives =
+          has_global_representatives || !core.global_representative_leaves.empty();
+      has_global_controller =
+          has_global_controller ||
+          (!core.global_representative_leaves.empty() && HasAggregateRepresentativeController());
+    } else {
+      maximum_group_terms = std::max(maximum_group_terms, program.group_by.size());
+      maximum_grouped_representatives =
+          std::max(maximum_grouped_representatives, program.representative_leaves.size());
+      maximum_grouped_retained =
+          std::max(maximum_grouped_retained, core.grouped_retained_leaves.size());
+      if (core.aggregate->strategy == PhysicalAggregateStrategy::kSortedGroup) {
+        maximum_grouped_sorter_fields =
+            std::max(maximum_grouped_sorter_fields,
+                     program.group_by.size() + core.grouped_retained_leaves.size());
+      }
+      has_grouped_controller = has_grouped_controller || (!program.representative_leaves.empty() &&
+                                                          HasAggregateRepresentativeController());
+    }
+  }
+
+  if (auto allocated =
+          AllocateRegisterPool(maximum_global_representatives,
+                               &read_registers_->streaming_global_representative_registers);
+      !allocated.has_value()) {
+    return allocated;
+  }
+  if (has_global_representatives) {
+    auto has_row = AllocateRegisters(1);
+    if (!has_row.has_value()) {
+      return std::unexpected(std::move(has_row.error()));
+    }
+    read_registers_->global_has_representative_row_register = *has_row;
+  }
+  if (has_global_controller) {
+    auto comparison = AllocateRegisters(1);
+    auto effect = AllocateRegisters(1);
+    auto replacement = AllocateRegisters(1);
+    if (!comparison.has_value()) {
+      return std::unexpected(std::move(comparison.error()));
+    }
+    if (!effect.has_value()) {
+      return std::unexpected(std::move(effect.error()));
+    }
+    if (!replacement.has_value()) {
+      return std::unexpected(std::move(replacement.error()));
+    }
+    read_registers_->global_representative_comparison_register = *comparison;
+    read_registers_->global_representative_effect_register = *effect;
+    read_registers_->global_representative_replace_register = *replacement;
+  }
+
+  if (maximum_group_terms != 0U) {
+    auto current = AllocateRegisters(maximum_group_terms);
+    auto previous = AllocateRegisters(maximum_group_terms);
+    auto has_group = AllocateRegisters(1);
+    auto comparison = AllocateRegisters(1);
+    if (!current.has_value()) {
+      return std::unexpected(std::move(current.error()));
+    }
+    if (!previous.has_value()) {
+      return std::unexpected(std::move(previous.error()));
+    }
+    if (!has_group.has_value()) {
+      return std::unexpected(std::move(has_group.error()));
+    }
+    if (!comparison.has_value()) {
+      return std::unexpected(std::move(comparison.error()));
+    }
+    read_registers_->grouped_current_group_first = *current;
+    read_registers_->grouped_previous_group_first = *previous;
+    read_registers_->grouped_has_group_register = *has_group;
+    read_registers_->grouped_comparison_register = *comparison;
+  }
+  if (auto allocated =
+          AllocateRegisterPool(maximum_grouped_representatives,
+                               &read_registers_->streaming_grouped_representative_registers);
+      !allocated.has_value()) {
+    return allocated;
+  }
+  if (has_grouped_controller) {
+    auto effect = AllocateRegisters(1);
+    auto replacement = AllocateRegisters(1);
+    if (!effect.has_value()) {
+      return std::unexpected(std::move(effect.error()));
+    }
+    if (!replacement.has_value()) {
+      return std::unexpected(std::move(replacement.error()));
+    }
+    read_registers_->grouped_representative_effect_register = *effect;
+    read_registers_->grouped_representative_replace_register = *replacement;
+  }
+  if (auto allocated = AllocateRegisterPool(maximum_grouped_retained,
+                                            &read_registers_->streaming_grouped_retained_registers);
+      !allocated.has_value()) {
+    return allocated;
+  }
+  if (maximum_grouped_sorter_fields != 0U) {
+    auto record = AllocateRegisters(maximum_grouped_sorter_fields);
+    if (!record.has_value()) {
+      return std::unexpected(std::move(record.error()));
+    }
+    read_registers_->grouped_sorter_record_first = *record;
+  }
+  ClearStreamingAggregateContext();
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::BuildStreamingAggregateRegisterLayout() {
+  LoweringResult<void> base = BuildStreamingRegisterLayout();
+  if (!base.has_value()) {
+    return base;
+  }
+  if (auto invocations = AllocateQueryAggregateInvocationRegisters(); !invocations.has_value()) {
+    return invocations;
+  }
+  if (auto aggregate = AllocateStreamingAggregateWorkspace(streaming_cores_);
+      !aggregate.has_value()) {
+    return aggregate;
+  }
+  return FinishRegisterLayout();
+}
+
+LoweringResult<void> PlanLowerer::BuildInsertRegisterLayout() {
+  if (auto expressions = BeginExpressionRegisterLayout(); !expressions.has_value()) {
+    return expressions;
+  }
+  const BoundMutationTarget& target = bound_insert_->target();
+  auto values = AllocateRegisters(target.columns.size());
+  if (!values.has_value()) {
+    return std::unexpected(std::move(values.error()));
+  }
+  insert_values_first_ = *values;
+  auto rowid = AllocateRegisters(1);
+  if (!rowid.has_value()) {
+    return std::unexpected(std::move(rowid.error()));
+  }
+  insert_rowid_register_ = *rowid;
+  auto record = AllocateRegisters(1);
+  if (!record.has_value()) {
+    return std::unexpected(std::move(record.error()));
+  }
+  insert_record_register_ = *record;
+  if (auto index_key = AllocateMutationIndexKeyRegisters(target); !index_key.has_value()) {
+    return index_key;
+  }
+  return FinishRegisterLayout();
+}
+
+LoweringResult<void> PlanLowerer::AllocateMutationIndexKeyRegisters(
+    const BoundMutationTarget& target) {
+  std::size_t maximum_index_terms = 0;
+  for (const BoundIndexMaintenance& index : target.indexes) {
+    maximum_index_terms = std::max(maximum_index_terms, index.terms.size());
+  }
+  if (maximum_index_terms > 0U) {
+    auto index_key = AllocateRegisters(maximum_index_terms);
+    if (!index_key.has_value()) {
+      return std::unexpected(std::move(index_key.error()));
+    }
+    mutation_index_key_first_ = *index_key;
+    mutation_index_key_capacity_ = static_cast<std::uint32_t>(maximum_index_terms);
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::AllocateSourceSnapshotRegisters() {
+  auto source = AllocateRegisters(source_columns_.size());
+  if (!source.has_value()) {
+    return std::unexpected(std::move(source.error()));
+  }
+  source_snapshot_registers_.reserve(source_columns_.size());
+  for (std::size_t index = 0; index < source_columns_.size(); ++index) {
+    source_snapshot_registers_.emplace_back(source->value() + static_cast<std::uint32_t>(index));
+  }
+  auto rowid = AllocateRegisters(1);
+  if (!rowid.has_value()) {
+    return std::unexpected(std::move(rowid.error()));
+  }
+  source_rowid_register_ = *rowid;
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::BuildDeleteRegisterLayout(
+    const PhysicalDeleteMutation& delete_plan) {
+  if (auto expressions = BeginExpressionRegisterLayout(); !expressions.has_value()) {
+    return expressions;
+  }
+  if (delete_plan.access.kind == MutationAccessKind::kEmpty) {
+    return FinishRegisterLayout();
+  }
+  if (auto snapshot = AllocateSourceSnapshotRegisters(); !snapshot.has_value()) {
+    return snapshot;
+  }
+  if (auto index_key = AllocateMutationIndexKeyRegisters(bound_delete_->target());
+      !index_key.has_value()) {
+    return index_key;
+  }
+  return FinishRegisterLayout();
+}
+
+LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdateMutation& update) {
+  if (auto expressions = BeginExpressionRegisterLayout(); !expressions.has_value()) {
+    return expressions;
+  }
+  if (update.access.kind == MutationAccessKind::kEmpty) {
+    return FinishRegisterLayout();
+  }
+  if (auto snapshot = AllocateSourceSnapshotRegisters(); !snapshot.has_value()) {
+    return snapshot;
+  }
+  auto values = AllocateRegisters(bound_update_->target().columns.size());
+  if (!values.has_value()) {
+    return std::unexpected(std::move(values.error()));
+  }
+  update_values_first_ = *values;
+  auto new_rowid = AllocateRegisters(1);
+  if (!new_rowid.has_value()) {
+    return std::unexpected(std::move(new_rowid.error()));
+  }
+  update_new_rowid_register_ = *new_rowid;
+  auto record = AllocateRegisters(1);
+  if (!record.has_value()) {
+    return std::unexpected(std::move(record.error()));
+  }
+  update_record_register_ = *record;
+  if (auto index_key = AllocateMutationIndexKeyRegisters(bound_update_->target());
+      !index_key.has_value()) {
+    return index_key;
+  }
+  return FinishRegisterLayout();
+}
+
+}  // namespace modern_sqlite::lowering_detail

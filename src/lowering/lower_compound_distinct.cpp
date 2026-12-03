@@ -1,0 +1,1970 @@
+#include "plan_lowerer_internal.hpp"
+
+namespace modern_sqlite::lowering_detail {
+
+LoweringResult<void> PlanLowerer::EmitNativeOutputRow(RegisterId row, Label skipped,
+                                                      Label completion) {
+  if (read_registers_->ordered_full_comparison.has_value()) {
+    if (!read_registers_->compound_previous_first.has_value() ||
+        !read_registers_->compound_has_previous.has_value() ||
+        !read_registers_->ordered_comparison_register.has_value()) {
+      return std::unexpected(InternalFailure("native duplicate output state is incomplete"));
+    }
+    auto unique = CreateLabel();
+    if (!unique.has_value()) {
+      return std::unexpected(std::move(unique.error()));
+    }
+    if (auto first =
+            EmitJumpIf(*read_registers_->compound_has_previous, JumpCondition::kIfFalse, *unique);
+        !first.has_value()) {
+      return first;
+    }
+    if (auto compared = Append(CompareRecordsInstruction{
+            .comparison = *read_registers_->ordered_full_comparison,
+            .left_first = *read_registers_->compound_previous_first,
+            .right_first = row,
+            .output = *read_registers_->ordered_comparison_register,
+        });
+        !compared.has_value()) {
+      return compared;
+    }
+    if (auto duplicate = EmitJumpIf(*read_registers_->ordered_comparison_register,
+                                    JumpCondition::kIfFalse, skipped);
+        !duplicate.has_value()) {
+      return duplicate;
+    }
+    if (auto bound = BindLabel(*unique); !bound.has_value()) {
+      return bound;
+    }
+    for (std::size_t field = 0; field < bound_select_->result_columns().size(); ++field) {
+      if (auto copied = Append(CopyInstruction{
+              .input = RegisterId{row.value() + static_cast<std::uint32_t>(field)},
+              .output = RegisterId{read_registers_->compound_previous_first->value() +
+                                   static_cast<std::uint32_t>(field)},
+          });
+          !copied.has_value()) {
+        return copied;
+      }
+    }
+    auto one = EnsureOneConstant();
+    if (!one.has_value()) {
+      return std::unexpected(std::move(one.error()));
+    }
+    if (auto remembered = Append(LoadConstantInstruction{
+            .constant = *one, .output = *read_registers_->compound_has_previous});
+        !remembered.has_value()) {
+      return remembered;
+    }
+  }
+  if (auto offset = EmitOffset(skipped); !offset.has_value()) {
+    return offset;
+  }
+  if (auto output = Append(ResultRowInstruction{
+          .first = row,
+          .count = static_cast<std::uint32_t>(bound_select_->result_columns().size()),
+      });
+      !output.has_value()) {
+    return output;
+  }
+  return EmitDistinctLimitAfterRow(
+      DistinctLimitTargets{.advance = skipped, .completion = completion});
+}
+
+LoweringResult<void> PlanLowerer::EmitNativeComparisonBranch(SqlComparison condition,
+                                                             Label target) {
+  if (!read_registers_->ordered_comparison_register.has_value() ||
+      !read_registers_->ordered_predicate_register.has_value() ||
+      !read_registers_->zero_register.has_value()) {
+    return std::unexpected(InternalFailure("native comparison branch has no control registers"));
+  }
+  auto binary = EnsureBinarySymbol();
+  if (!binary.has_value()) {
+    return std::unexpected(std::move(binary.error()));
+  }
+  if (auto compared = Append(CompareInstruction{
+          .comparison = condition,
+          .affinity = TypeAffinity::kNumeric,
+          .collation = *binary,
+          .left = *read_registers_->ordered_comparison_register,
+          .right = *read_registers_->zero_register,
+          .output = *read_registers_->ordered_predicate_register,
+      });
+      !compared.has_value()) {
+    return compared;
+  }
+  return EmitJumpIf(*read_registers_->ordered_predicate_register, JumpCondition::kIfTrue, target);
+}
+
+LoweringResult<void> PlanLowerer::EmitNativeDrain(Label loop, CoroutineId coroutine, RegisterId row,
+                                                  Label completion) {
+  auto advance = CreateLabel();
+  if (!advance.has_value()) {
+    return std::unexpected(std::move(advance.error()));
+  }
+  if (auto bound = BindLabel(loop); !bound.has_value()) {
+    return bound;
+  }
+  if (auto output = EmitNativeOutputRow(row, *advance, completion); !output.has_value()) {
+    return output;
+  }
+  if (auto bound = BindLabel(*advance); !bound.has_value()) {
+    return bound;
+  }
+  auto resumed =
+      ConvertProgramResult(AssumeValue(builder_).EmitResumeCoroutine(coroutine, completion, row),
+                           "unable to emit native drain resume");
+  if (!resumed.has_value()) {
+    return std::unexpected(std::move(resumed.error()));
+  }
+  return EmitJump(loop);
+}
+
+LoweringResult<void> PlanLowerer::EmitNativeEndOnlyMerge(std::size_t index, CoroutineId a,
+                                                         std::optional<CoroutineId> b) {
+  const auto& producer = native_producers_[index];
+  if (!producer.merge.has_value() || !producer.left.has_value() || !producer.right.has_value() ||
+      !read_registers_->ordered_left_first.has_value() ||
+      !read_registers_->ordered_right_first.has_value()) {
+    return std::unexpected(InternalFailure("native end-only merge metadata is incomplete"));
+  }
+  const auto operation =
+      std::get<PhysicalCompoundNode>(read_plan_->node(*producer.merge).payload).operation;
+  const bool a_rows = native_producers_[*producer.left].emits_rows;
+  const bool b_rows = native_producers_[*producer.right].emits_rows;
+  const bool outputs_b =
+      operation == CompoundOperator::kUnionAll || operation == CompoundOperator::kUnion;
+  const RegisterId row_a = *read_registers_->ordered_left_first;
+  const RegisterId row_b = *read_registers_->ordered_right_first;
+  auto a_eof = CreateLabel();
+  auto done = CreateLabel();
+  if (!a_eof.has_value()) {
+    return std::unexpected(std::move(a_eof.error()));
+  }
+  if (!done.has_value()) {
+    return std::unexpected(std::move(done.error()));
+  }
+  std::optional<Label> drain_a;
+  std::optional<Label> drain_b;
+  if (a_rows && operation != CompoundOperator::kIntersect) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    drain_a = *label;
+  }
+  if (b_rows && outputs_b) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    drain_b = *label;
+  }
+  const auto resume = [&](CoroutineId coroutine, Label exhausted,
+                          RegisterId row) -> LoweringResult<void> {
+    auto resumed =
+        ConvertProgramResult(AssumeValue(builder_).EmitResumeCoroutine(coroutine, exhausted, row),
+                             "unable to emit native end-only producer resume");
+    if (!resumed.has_value()) {
+      return std::unexpected(std::move(resumed.error()));
+    }
+    return {};
+  };
+  if (auto initialized = Append(InitCoroutineInstruction{.coroutine = a});
+      !initialized.has_value()) {
+    return initialized;
+  }
+  if (auto first = resume(a, *a_eof, row_a); !first.has_value()) {
+    return first;
+  }
+  if (a_rows) {
+    if (!b.has_value()) {
+      return std::unexpected(InternalFailure("entered native right producer was not declared"));
+    }
+    auto b_eof = CreateLabel();
+    if (!b_eof.has_value()) {
+      return std::unexpected(std::move(b_eof.error()));
+    }
+    if (auto initialized = Append(InitCoroutineInstruction{.coroutine = *b});
+        !initialized.has_value()) {
+      return initialized;
+    }
+    if (auto second = resume(*b, *b_eof, row_b); !second.has_value()) {
+      return second;
+    }
+    if (auto bound = BindLabel(*b_eof); !bound.has_value()) {
+      return bound;
+    }
+    if (auto next = EmitJump(drain_a.value_or(*done)); !next.has_value()) {
+      return next;
+    }
+  }
+  if (auto bound = BindLabel(*a_eof); !bound.has_value()) {
+    return bound;
+  }
+  if (outputs_b) {
+    if (!b.has_value()) {
+      return std::unexpected(InternalFailure("native right drain was not declared"));
+    }
+    if (auto initialized = Append(InitCoroutineInstruction{.coroutine = *b});
+        !initialized.has_value()) {
+      return initialized;
+    }
+    if (auto second = resume(*b, *done, row_b); !second.has_value()) {
+      return second;
+    }
+    if (drain_b.has_value()) {
+      if (auto next = EmitJump(*drain_b); !next.has_value()) {
+        return next;
+      }
+    }
+  } else if (auto next = EmitJump(*done); !next.has_value()) {
+    return next;
+  }
+  if (drain_a.has_value()) {
+    if (auto drained = EmitNativeDrain(*drain_a, a, row_a, *done); !drained.has_value()) {
+      return drained;
+    }
+  }
+  if (drain_b.has_value()) {
+    if (!b.has_value()) {
+      return std::unexpected(InternalFailure("native right drain was not declared"));
+    }
+    if (auto drained = EmitNativeDrain(*drain_b, *b, row_b, *done); !drained.has_value()) {
+      return drained;
+    }
+  }
+  if (auto bound = BindLabel(*done); !bound.has_value()) {
+    return bound;
+  }
+  if (auto cancelled = Append(CancelCoroutineInstruction{.coroutine = a}); !cancelled.has_value()) {
+    return cancelled;
+  }
+  return b.has_value() ? Append(CancelCoroutineInstruction{.coroutine = *b})
+                       : LoweringResult<void>{};
+}
+
+LoweringResult<void> PlanLowerer::EmitNativeMergeInitialization(std::size_t index) {
+  const NativeProducer& producer = native_producers_[index];
+  if (!producer.left.has_value()) {
+    return std::unexpected(InternalFailure("native merge initialization has no left producer"));
+  }
+  if (!HasLimit()) {
+    if (auto controls = EmitReadConstantInitialization(); !controls.has_value()) {
+      return controls;
+    }
+  }
+  if (read_registers_->compound_has_previous.has_value()) {
+    if (!read_registers_->compound_previous_first.has_value()) {
+      return std::unexpected(InternalFailure("native duplicate comparison has no previous row"));
+    }
+    auto zero = EnsureZeroConstant();
+    auto null = EnsureNullConstant();
+    if (!zero.has_value()) {
+      return std::unexpected(std::move(zero.error()));
+    }
+    if (!null.has_value()) {
+      return std::unexpected(std::move(null.error()));
+    }
+    for (std::size_t field = 0; field < bound_select_->result_columns().size(); ++field) {
+      if (auto initialized = Append(LoadConstantInstruction{
+              .constant = *null,
+              .output = RegisterId{read_registers_->compound_previous_first->value() +
+                                   static_cast<std::uint32_t>(field)}});
+          !initialized.has_value()) {
+        return initialized;
+      }
+    }
+    if (auto initialized = Append(LoadConstantInstruction{
+            .constant = *zero, .output = *read_registers_->compound_has_previous});
+        !initialized.has_value()) {
+      return initialized;
+    }
+  }
+  if (native_producers_[*producer.left].has_input_limit) {
+    if (auto bound = EmitNativeInputBound(); !bound.has_value()) {
+      return bound;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitNativeMerge(std::size_t index) {
+  const NativeProducer& producer = native_producers_[index];
+  if (!producer.merge.has_value() || !producer.left.has_value() || !producer.right.has_value() ||
+      !read_registers_->ordered_left_first.has_value() ||
+      !read_registers_->ordered_right_first.has_value() ||
+      !read_registers_->ordered_comparison.has_value() ||
+      !read_registers_->ordered_comparison_register.has_value()) {
+    return std::unexpected(InternalFailure("native merge has incomplete producer state"));
+  }
+  const auto& node = std::get<PhysicalCompoundNode>(read_plan_->node(*producer.merge).payload);
+  const auto& left = NativeRegisters(*producer.left);
+  const auto& right = NativeRegisters(*producer.right);
+  if (!left.row_destination.has_value() || !left.row_destination->coroutine.has_value()) {
+    return std::unexpected(InternalFailure("native merge has no declared left coroutine"));
+  }
+  const CoroutineId a = *left.row_destination->coroutine;
+  const auto right_coroutine =
+      right.row_destination.has_value() ? right.row_destination->coroutine : std::nullopt;
+  if (auto initialized = EmitNativeMergeInitialization(index); !initialized.has_value()) {
+    return initialized;
+  }
+  if (!native_producers_[*producer.left].emits_rows ||
+      !native_producers_[*producer.right].emits_rows) {
+    return EmitNativeEndOnlyMerge(index, a, right_coroutine);
+  }
+  if (!right_coroutine.has_value()) {
+    return std::unexpected(InternalFailure("native merge has no declared right coroutine"));
+  }
+  const CoroutineId b = *right_coroutine;
+  const RegisterId row_a = *read_registers_->ordered_left_first;
+  const RegisterId row_b = *read_registers_->ordered_right_first;
+  const bool outputs_b =
+      node.operation == CompoundOperator::kUnionAll || node.operation == CompoundOperator::kUnion;
+  const bool drains_a = node.operation != CompoundOperator::kIntersect;
+  auto compare = CreateLabel();
+  auto output_a = CreateLabel();
+  auto next_a = CreateLabel();
+  auto next_b = CreateLabel();
+  auto eof_a_no_b = CreateLabel();
+  auto eof_a = CreateLabel();
+  auto eof_b = CreateLabel();
+  auto done = CreateLabel();
+  if (!compare.has_value()) {
+    return std::unexpected(std::move(compare.error()));
+  }
+  if (!output_a.has_value()) {
+    return std::unexpected(std::move(output_a.error()));
+  }
+  if (!next_a.has_value()) {
+    return std::unexpected(std::move(next_a.error()));
+  }
+  if (!next_b.has_value()) {
+    return std::unexpected(std::move(next_b.error()));
+  }
+  if (!eof_a_no_b.has_value()) {
+    return std::unexpected(std::move(eof_a_no_b.error()));
+  }
+  if (!eof_a.has_value()) {
+    return std::unexpected(std::move(eof_a.error()));
+  }
+  if (!eof_b.has_value()) {
+    return std::unexpected(std::move(eof_b.error()));
+  }
+  if (!done.has_value()) {
+    return std::unexpected(std::move(done.error()));
+  }
+  std::optional<Label> output_b;
+  std::optional<Label> drain_a;
+  std::optional<Label> drain_b;
+  if (outputs_b) {
+    auto output = CreateLabel();
+    auto drain = CreateLabel();
+    if (!output.has_value()) {
+      return std::unexpected(std::move(output.error()));
+    }
+    if (!drain.has_value()) {
+      return std::unexpected(std::move(drain.error()));
+    }
+    output_b = *output;
+    drain_b = *drain;
+  }
+  if (drains_a) {
+    auto drain = CreateLabel();
+    if (!drain.has_value()) {
+      return std::unexpected(std::move(drain.error()));
+    }
+    drain_a = *drain;
+  }
+  const auto resume = [&](CoroutineId coroutine, Label exhausted,
+                          RegisterId destination) -> LoweringResult<void> {
+    auto emitted = ConvertProgramResult(
+        AssumeValue(builder_).EmitResumeCoroutine(coroutine, exhausted, destination),
+        "unable to emit native producer resume");
+    if (!emitted.has_value()) {
+      return std::unexpected(std::move(emitted.error()));
+    }
+    return {};
+  };
+  if (auto initialized = Append(InitCoroutineInstruction{.coroutine = a});
+      !initialized.has_value()) {
+    return initialized;
+  }
+  if (auto row = resume(a, *eof_a_no_b, row_a); !row.has_value()) {
+    return row;
+  }
+  if (auto initialized = Append(InitCoroutineInstruction{.coroutine = b});
+      !initialized.has_value()) {
+    return initialized;
+  }
+  if (auto row = resume(b, *eof_b, row_b); !row.has_value()) {
+    return row;
+  }
+  if (auto bound = BindLabel(*compare); !bound.has_value()) {
+    return bound;
+  }
+  if (auto compared = Append(CompareRecordsInstruction{
+          .comparison = *read_registers_->ordered_comparison,
+          .left_first = row_a,
+          .right_first = row_b,
+          .output = *read_registers_->ordered_comparison_register,
+      });
+      !compared.has_value()) {
+    return compared;
+  }
+  const Label equal =
+      node.operation == CompoundOperator::kUnion || node.operation == CompoundOperator::kExcept
+          ? *next_a
+          : *output_a;
+  if (auto jumped =
+          EmitJumpIf(*read_registers_->ordered_comparison_register, JumpCondition::kIfFalse, equal);
+      !jumped.has_value()) {
+    return jumped;
+  }
+  if (auto less = EmitNativeComparisonBranch(
+          SqlComparison::kLess,
+          node.operation == CompoundOperator::kIntersect ? *next_a : *output_a);
+      !less.has_value()) {
+    return less;
+  }
+  if (auto greater = EmitJump(output_b.value_or(*next_b)); !greater.has_value()) {
+    return greater;
+  }
+  if (auto bound = BindLabel(*output_a); !bound.has_value()) {
+    return bound;
+  }
+  if (auto output = EmitNativeOutputRow(row_a, *next_a, *done); !output.has_value()) {
+    return output;
+  }
+  if (auto advanced = EmitJump(*next_a); !advanced.has_value()) {
+    return advanced;
+  }
+  if (output_b.has_value()) {
+    if (auto bound = BindLabel(*output_b); !bound.has_value()) {
+      return bound;
+    }
+    if (auto output = EmitNativeOutputRow(row_b, *next_b, *done); !output.has_value()) {
+      return output;
+    }
+    if (auto advanced = EmitJump(*next_b); !advanced.has_value()) {
+      return advanced;
+    }
+  }
+  if (auto bound = BindLabel(*next_a); !bound.has_value()) {
+    return bound;
+  }
+  if (auto row = resume(a, *eof_a, row_a); !row.has_value()) {
+    return row;
+  }
+  if (auto jumped = EmitJump(*compare); !jumped.has_value()) {
+    return jumped;
+  }
+  if (auto bound = BindLabel(*next_b); !bound.has_value()) {
+    return bound;
+  }
+  if (auto row = resume(b, *eof_b, row_b); !row.has_value()) {
+    return row;
+  }
+  if (auto jumped = EmitJump(*compare); !jumped.has_value()) {
+    return jumped;
+  }
+  if (auto bound = BindLabel(*eof_a_no_b); !bound.has_value()) {
+    return bound;
+  }
+  if (outputs_b) {
+    if (auto initialized = Append(InitCoroutineInstruction{.coroutine = b});
+        !initialized.has_value()) {
+      return initialized;
+    }
+    if (auto row = resume(b, *done, row_b); !row.has_value()) {
+      return row;
+    }
+    if (auto jumped = EmitJump(*drain_b); !jumped.has_value()) {
+      return jumped;
+    }
+  } else if (auto jumped = EmitJump(*done); !jumped.has_value()) {
+    return jumped;
+  }
+  if (auto bound = BindLabel(*eof_a); !bound.has_value()) {
+    return bound;
+  }
+  if (auto jumped = EmitJump(drain_b.value_or(*done)); !jumped.has_value()) {
+    return jumped;
+  }
+  if (auto bound = BindLabel(*eof_b); !bound.has_value()) {
+    return bound;
+  }
+  if (auto jumped = EmitJump(drain_a.value_or(*done)); !jumped.has_value()) {
+    return jumped;
+  }
+  if (drain_a.has_value()) {
+    if (auto emitted = EmitNativeDrain(*drain_a, a, row_a, *done); !emitted.has_value()) {
+      return emitted;
+    }
+  }
+  if (drain_b.has_value()) {
+    if (auto emitted = EmitNativeDrain(*drain_b, b, row_b, *done); !emitted.has_value()) {
+      return emitted;
+    }
+  }
+  if (auto bound = BindLabel(*done); !bound.has_value()) {
+    return bound;
+  }
+  if (auto cancelled = Append(CancelCoroutineInstruction{.coroutine = a}); !cancelled.has_value()) {
+    return cancelled;
+  }
+  return Append(CancelCoroutineInstruction{.coroutine = b});
+}
+
+LoweringResult<void> PlanLowerer::EmitNativeProducerBody(std::size_t index) {
+  ReadRegisterLayout* previous = read_registers_;
+  const PhysicalCoreOrderPlan* previous_order = active_core_order_;
+  read_registers_ = &NativeRegisters(index);
+  active_core_order_ = nullptr;
+  ClearStreamingAggregateContext();
+  std::vector<ReadEmissionBinding> restore;
+  const auto emitted = [&]() -> LoweringResult<void> {
+    const ReadEmissionBinding* binding = lexical_parent_.has_value() ? &*lexical_parent_ : nullptr;
+    while (binding != nullptr) {
+      PlanLowerer& frame = *binding->frame;
+      restore.push_back(frame.CurrentReadEmissionBinding());
+      if (auto applied = frame.ApplyReadEmissionBinding(*binding); !applied.has_value()) {
+        return applied;
+      }
+      binding = frame.lexical_parent_.has_value() ? &*frame.lexical_parent_ : nullptr;
+    }
+    const NativeProducer& producer = native_producers_[index];
+    if (!producer.merge.has_value() && producer.source_count == 1U) {
+      active_core_order_ = &read_plan_->core_order_plan(producer.source_begin);
+      SetStreamingCoreContext(streaming_cores_[producer.source_begin]);
+      if (!read_registers_->row_destination.has_value() ||
+          !read_registers_->row_destination->final_completion.has_value()) {
+        return std::unexpected(InternalFailure("native source has no closed completion target"));
+      }
+      if (!HasOrdering() || active_core_order_->strategy != PhysicalSortStrategy::kRuntimeLimit) {
+        if (auto limit =
+                EmitLimitInitialization(read_registers_->row_destination->final_completion);
+            !limit.has_value()) {
+          return limit;
+        }
+      }
+      return EmitPlan();
+    }
+    auto completed = CreateLabel();
+    if (!completed.has_value()) {
+      return std::unexpected(std::move(completed.error()));
+    }
+    if (auto initialized = EmitLimitInitialization(*completed); !initialized.has_value()) {
+      return initialized;
+    }
+    if (producer.merge.has_value()) {
+      if (auto merged = EmitNativeMerge(index); !merged.has_value()) {
+        return merged;
+      }
+      if (producer.source_count != 0U && HasLimit()) {
+        auto remaining = CreateLabel();
+        if (!remaining.has_value()) {
+          return std::unexpected(std::move(remaining.error()));
+        }
+        if (auto unlimited = EmitJumpIf(*read_registers_->negative_limit_register,
+                                        JumpCondition::kIfTrue, *remaining);
+            !unlimited.has_value()) {
+          return unlimited;
+        }
+        if (auto exhausted =
+                EmitJumpIf(*read_registers_->limit_register, JumpCondition::kIfFalse, *completed);
+            !exhausted.has_value()) {
+          return exhausted;
+        }
+        if (auto bound = BindLabel(*remaining); !bound.has_value()) {
+          return bound;
+        }
+      }
+    }
+    for (std::size_t source = producer.source_begin;
+         source < producer.source_begin + producer.source_count; ++source) {
+      if (!read_plan_->core_order_plan(source).terms.empty()) {
+        return std::unexpected(
+            InternalFailure("native concatenated source unexpectedly requires ordering"));
+      }
+      SetStreamingCoreContext(streaming_cores_[source]);
+      if (auto rows = EmitStreamingCore(streaming_cores_[source], *completed); !rows.has_value()) {
+        return rows;
+      }
+    }
+    if (auto bound = BindLabel(*completed); !bound.has_value()) {
+      return bound;
+    }
+    return Append(HaltInstruction{});
+  }();
+  read_registers_ = previous;
+  active_core_order_ = previous_order;
+  ClearStreamingAggregateContext();
+  for (const auto& binding : restore | std::views::reverse) {
+    if (auto restored = binding.frame->ApplyReadEmissionBinding(binding); !restored.has_value()) {
+      return restored;
+    }
+  }
+  return emitted;
+}
+
+LoweringResult<void> PlanLowerer::EmitNativeCoroutineBodies() {
+  for (std::size_t index = 1; index < native_producers_.size(); ++index) {
+    const NativeProducer& producer = native_producers_[index];
+    if (!producer.entry.has_value()) {
+      continue;
+    }
+    const auto& destination = NativeRegisters(index).row_destination;
+    if (!destination.has_value() || !destination->coroutine.has_value() ||
+        !destination->final_completion.has_value()) {
+      return std::unexpected(InternalFailure("native coroutine body lost its destination"));
+    }
+    const RestoreConstantFactoring restore_factoring{
+        .mode = statement_.constant_factoring,
+        .previous = std::exchange(statement_.constant_factoring, producer.factoring),
+    };
+    if (auto entered = BeginPrivateExpressionScope(*destination->coroutine); !entered.has_value()) {
+      return entered;
+    }
+    const RestoreExpressionRegisterOwner restore{statement_};
+    if (auto entry = BindLabel(*producer.entry); !entry.has_value()) {
+      return entry;
+    }
+    if (auto body = EmitNativeProducerBody(index); !body.has_value()) {
+      return body;
+    }
+    if (auto last = BindLabel(*destination->final_completion); !last.has_value()) {
+      return last;
+    }
+    if (auto ended = Append(EndCoroutineInstruction{.coroutine = *destination->coroutine});
+        !ended.has_value()) {
+      return ended;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitNativeWrapperInput() {
+  if (wrapper_order_layout_ == nullptr || read_registers_->row_destination.has_value() ||
+      !read_registers_->sorter_record_first.has_value()) {
+    return std::unexpected(InternalFailure("native outer ordering has invalid row destination"));
+  }
+  auto completed = CreateLabel();
+  if (!completed.has_value()) {
+    return std::unexpected(std::move(completed.error()));
+  }
+  read_registers_->row_destination = SelectOutputContext{
+      .mode = SelectOutputMode::Ordered,
+      .final_completion = *completed,
+      .ordered_layout = wrapper_order_layout_,
+      .ordered_sorter = read_registers_->ordering_runtime == OrderingRuntime::kSorter
+                            ? read_registers_->sorter
+                            : std::nullopt,
+      .ordered_top_n = read_registers_->ordering_runtime == OrderingRuntime::kTopN
+                           ? read_registers_->top_n
+                           : std::nullopt,
+      .ordered_record_first = read_registers_->sorter_record_first,
+  };
+  auto input = EmitNativeProducerBody(0);
+  read_registers_->row_destination.reset();
+  if (!input.has_value()) {
+    return input;
+  }
+  if (auto bound = BindLabel(*completed); !bound.has_value()) {
+    return bound;
+  }
+  return EmitOrdinaryReadCompletion();
+}
+
+LoweringResult<void> PlanLowerer::EmitNativeCompoundPlan() {
+  if (!native_compound_root_.has_value() || native_producers_.empty()) {
+    return std::unexpected(InternalFailure("native compound plan has no producer scopes"));
+  }
+  if (wrapper_order_layout_ != nullptr) {
+    return EmitPlan();
+  }
+  const NativeProducer& root = native_producers_[0];
+  const bool single_root_source = !root.merge.has_value() && root.source_count == 1U;
+  std::optional<Label> completion;
+  if (single_root_source) {
+    auto last = CreateLabel();
+    if (!last.has_value()) {
+      return std::unexpected(std::move(last.error()));
+    }
+    completion = *last;
+    read_registers_->row_destination = SelectOutputContext{.final_completion = completion};
+  }
+  auto body = EmitNativeProducerBody(0);
+  if (single_root_source) {
+    read_registers_->row_destination.reset();
+  }
+  if (!body.has_value()) {
+    return body;
+  }
+  if (completion.has_value()) {
+    if (auto bound = BindLabel(*completion); !bound.has_value()) {
+      return bound;
+    }
+    return Append(HaltInstruction{});
+  }
+  return {};
+}
+
+bool PlanLowerer::OrderedLayoutUsesInputFields(
+    const LogicalCoreOrderLayout& layout) const noexcept {
+  const auto uses_input = [](const LogicalOrderValue& value) {
+    return value.kind == LogicalOrderValueKind::kInputField;
+  };
+  return std::ranges::any_of(layout.key_values, uses_input) ||
+         std::ranges::any_of(layout.payload_values, uses_input);
+}
+
+LoweringResult<void> PlanLowerer::EmitOrderedLayoutValue(const LogicalOrderValue& value,
+                                                         RegisterId destination) {
+  if (value.kind == LogicalOrderValueKind::kInputField) {
+    if (value.expression.has_value() ||
+        value.field_index >= bound_select_->result_columns().size()) {
+      return std::unexpected(InternalFailure("ordered compound input field is invalid"));
+    }
+    return Append(CopyInstruction{
+        .input = RegisterId{read_registers_->result_block_first.value() + value.field_index},
+        .output = destination,
+    });
+  }
+  if (!value.expression.has_value() || value.field_index != 0U) {
+    return std::unexpected(InternalFailure("ordered compound expression value is invalid"));
+  }
+  const BoundExpressionId expression = *value.expression;
+  auto home = EmitExpressionAtHome(expression);
+  if (!home.has_value()) {
+    return std::unexpected(std::move(home.error()));
+  }
+  return Append(CopyInstruction{
+      .input = *home,
+      .output = destination,
+  });
+}
+
+LoweringResult<void> PlanLowerer::EmitOrderedCandidate(const LogicalCoreOrderLayout& layout,
+                                                       std::optional<SorterId> sorter,
+                                                       std::optional<TopNId> top_n,
+                                                       RegisterId record_first, Label rejected) {
+  if (sorter.has_value() == top_n.has_value()) {
+    return std::unexpected(InternalFailure("ordered compound candidate capability is invalid"));
+  }
+  const auto key_count = static_cast<std::uint32_t>(layout.key_values.size());
+  const auto emit_payload = [&]() -> LoweringResult<void> {
+    for (std::size_t index = 0; index < layout.payload_values.size(); ++index) {
+      if (auto emitted = EmitOrderedLayoutValue(
+              layout.payload_values[index],
+              RegisterId{record_first.value() + key_count + static_cast<std::uint32_t>(index)});
+          !emitted.has_value()) {
+        return emitted;
+      }
+    }
+    return {};
+  };
+  const auto emit_keys = [&]() -> LoweringResult<void> {
+    for (std::size_t index = 0; index < layout.key_values.size(); ++index) {
+      if (auto emitted = EmitOrderedLayoutValue(
+              layout.key_values[index],
+              RegisterId{record_first.value() + static_cast<std::uint32_t>(index)});
+          !emitted.has_value()) {
+        return emitted;
+      }
+    }
+    return {};
+  };
+  if (HasBlockOrdering()) {
+    if (layout.schedule == OrderEvaluationSchedule::kPayloadThenKeys) {
+      if (auto payload = emit_payload(); !payload.has_value()) {
+        return payload;
+      }
+      if (auto keys = emit_keys(); !keys.has_value()) {
+        return keys;
+      }
+    } else {
+      if (auto keys = emit_keys(); !keys.has_value()) {
+        return keys;
+      }
+      if (auto payload = emit_payload(); !payload.has_value()) {
+        return payload;
+      }
+    }
+    return EmitOrderBlockCandidate(
+        record_first,
+        static_cast<std::uint32_t>(layout.key_values.size() + layout.payload_values.size()),
+        rejected);
+  }
+  if (layout.schedule == OrderEvaluationSchedule::kPayloadThenKeys) {
+    if (auto payload = emit_payload(); !payload.has_value()) {
+      return payload;
+    }
+    if (auto keys = emit_keys(); !keys.has_value()) {
+      return keys;
+    }
+    if (top_n.has_value()) {
+      auto checked = ConvertProgramResult(
+          AssumeValue(builder_).EmitCheckTopN(*top_n, record_first, key_count, rejected),
+          "unable to emit ordered compound top-N admission");
+      if (!checked.has_value()) {
+        return std::unexpected(std::move(checked.error()));
+      }
+    }
+  } else {
+    if (auto keys = emit_keys(); !keys.has_value()) {
+      return keys;
+    }
+    if (top_n.has_value()) {
+      auto checked = ConvertProgramResult(
+          AssumeValue(builder_).EmitCheckTopN(*top_n, record_first, key_count, rejected),
+          "unable to emit ordered compound top-N admission");
+      if (!checked.has_value()) {
+        return std::unexpected(std::move(checked.error()));
+      }
+    }
+    if (auto payload = emit_payload(); !payload.has_value()) {
+      return payload;
+    }
+  }
+  const auto value_count =
+      static_cast<std::uint32_t>(layout.key_values.size() + layout.payload_values.size());
+  if (sorter.has_value()) {
+    return Append(InsertSorterInstruction{
+        .sorter = *sorter,
+        .first_value = record_first,
+        .value_count = value_count,
+    });
+  }
+  return Append(InsertTopNInstruction{
+      .top_n = *top_n,
+      .first_value = record_first,
+      .value_count = value_count,
+  });
+}
+
+LoweringResult<void> PlanLowerer::EmitOrderedSelectCore(const StreamingCorePlan& core,
+                                                        const BoundSelectCore& select,
+                                                        const LogicalCoreOrderLayout& layout,
+                                                        std::optional<SorterId> sorter,
+                                                        std::optional<TopNId> top_n,
+                                                        RegisterId record_first) {
+  if (core.join != nullptr) {
+    return EmitJoinedCore(core, select,
+                          SelectOutputContext{
+                              .mode = SelectOutputMode::Ordered,
+                              .core = &core,
+                              .ordered_layout = &layout,
+                              .ordered_sorter = sorter,
+                              .ordered_top_n = top_n,
+                              .ordered_record_first = record_first,
+                          });
+  }
+  SetStreamingCoreContext(core);
+  auto skipped = CreateLabel();
+  if (!skipped.has_value()) {
+    return std::unexpected(std::move(skipped.error()));
+  }
+  if (auto guards = EmitStreamingGuards(core, *skipped); !guards.has_value()) {
+    return guards;
+  }
+  if (core.empty != nullptr) {
+    return BindLabel(*skipped);
+  }
+  if (core.relation.has_value()) {
+    if (auto opened = Append(OpenRelationInstruction{.relation = *core.relation});
+        !opened.has_value()) {
+      return opened;
+    }
+  }
+  const bool complete_row = OrderedLayoutUsesInputFields(layout);
+  if (IsCursorAccess()) {
+    if (!core.cursor.has_value()) {
+      return std::unexpected(InternalFailure("ordered compound cursor core has no cursor"));
+    }
+    auto done = CreateLabel();
+    auto closed = CreateLabel();
+    std::optional<Label> positioned_done;
+    if (!done.has_value()) {
+      return std::unexpected(std::move(done.error()));
+    }
+    if (!closed.has_value()) {
+      return std::unexpected(std::move(closed.error()));
+    }
+    if (core.rowid_lookup != nullptr ||
+        (core.rowid_range != nullptr && RowIdRangeHasEnd(*core.rowid_range))) {
+      auto label = CreateLabel();
+      if (!label.has_value()) {
+        return std::unexpected(std::move(label.error()));
+      }
+      positioned_done = *label;
+    }
+    const auto consume = [&](Label advance) -> LoweringResult<void> {
+      if (auto filters = EmitStreamingFilters(core, advance); !filters.has_value()) {
+        return filters;
+      }
+      if (complete_row) {
+        if (auto projected = EmitStreamingProjection(select, SelectOutputMode::Ordered);
+            !projected.has_value()) {
+          return projected;
+        }
+        if (auto membership = EmitStreamingMembership(core, advance); !membership.has_value()) {
+          return membership;
+        }
+      }
+      return EmitOrderedCandidate(layout, sorter, top_n, record_first, advance);
+    };
+    if (auto rows = EmitStreamingCursorRows(core, *done, positioned_done, std::nullopt, consume);
+        !rows.has_value()) {
+      return rows;
+    }
+    if (auto bound = BindLabel(*done); !bound.has_value()) {
+      return bound;
+    }
+    if (auto close = EmitStreamingCursorClose(core); !close.has_value()) {
+      return close;
+    }
+    if (auto jumped = EmitJump(*closed); !jumped.has_value()) {
+      return jumped;
+    }
+    if (positioned_done.has_value()) {
+      if (auto bound = BindLabel(*positioned_done); !bound.has_value()) {
+        return bound;
+      }
+      if (auto close = EmitStreamingCursorClose(core); !close.has_value()) {
+        return close;
+      }
+      if (auto jumped = EmitJump(*closed); !jumped.has_value()) {
+        return jumped;
+      }
+    }
+    if (auto bound = BindLabel(*closed); !bound.has_value()) {
+      return bound;
+    }
+  } else {
+    if (auto filters = EmitStreamingFilters(core, *skipped); !filters.has_value()) {
+      return filters;
+    }
+    if (complete_row) {
+      if (auto projected = EmitStreamingProjection(select, SelectOutputMode::Ordered);
+          !projected.has_value()) {
+        return projected;
+      }
+      if (auto membership = EmitStreamingMembership(core, *skipped); !membership.has_value()) {
+        return membership;
+      }
+    }
+    if (auto candidate = EmitOrderedCandidate(layout, sorter, top_n, record_first, *skipped);
+        !candidate.has_value()) {
+      return candidate;
+    }
+  }
+  if (core.relation.has_value()) {
+    if (auto closed = Append(CloseRelationInstruction{.relation = *core.relation});
+        !closed.has_value()) {
+      return closed;
+    }
+  }
+  return BindLabel(*skipped);
+}
+
+LoweringResult<void> PlanLowerer::EmitOrderedValuesCore(const BoundValuesCore& values,
+                                                        const LogicalCoreOrderLayout& layout,
+                                                        std::optional<SorterId> sorter,
+                                                        std::optional<TopNId> top_n,
+                                                        RegisterId record_first) {
+  return VisitValuesRows(
+      values,
+      [&](const std::vector<BoundExpressionId>& row,
+          BoundValuesEvaluationSchedule schedule) -> LoweringResult<void> {
+        auto rejected = CreateLabel();
+        if (!rejected.has_value()) {
+          return std::unexpected(std::move(rejected.error()));
+        }
+        for (std::size_t index = 0; index < row.size(); ++index) {
+          if (auto emitted =
+                  EmitValuesExpression(row[index],
+                                       RegisterId{read_registers_->result_block_first.value() +
+                                                  static_cast<std::uint32_t>(index)},
+                                       schedule, SelectOutputMode::Ordered);
+              !emitted.has_value()) {
+            return emitted;
+          }
+        }
+        if (auto candidate = EmitOrderedCandidate(layout, sorter, top_n, record_first, *rejected);
+            !candidate.has_value()) {
+          return candidate;
+        }
+        return BindLabel(*rejected);
+      });
+}
+
+LoweringResult<void> PlanLowerer::EmitOrderedCoreRows(const StreamingCorePlan& core,
+                                                      std::optional<SorterId> sorter,
+                                                      std::optional<TopNId> top_n) {
+  const auto record_first = read_registers_->sorter_record_first;
+  if (active_core_order_ == nullptr || !record_first.has_value() ||
+      core.core_index >= read_plan_->core_order_plans().size()) {
+    return std::unexpected(InternalFailure("ordered compound core resources are incomplete"));
+  }
+  const LogicalCoreOrderLayout& layout = read_plan_->core_order_plans()[core.core_index].layout;
+  if (core.aggregate != nullptr) {
+    return EmitAggregateCore(core, SelectOutputContext{
+                                       .mode = SelectOutputMode::Ordered,
+                                       .core = &core,
+                                       .ordered_layout = &layout,
+                                       .ordered_sorter = sorter,
+                                       .ordered_top_n = top_n,
+                                       .ordered_record_first = record_first,
+                                   });
+  }
+  if (const auto* values = std::get_if<BoundValuesCore>(core.bound); values != nullptr) {
+    if (auto emitted = EmitOrderedValuesCore(*values, layout, sorter, top_n, *record_first);
+        !emitted.has_value()) {
+      return emitted;
+    }
+  } else {
+    const auto& select = std::get<BoundSelectCore>(*core.bound);
+    if (auto emitted = EmitOrderedSelectCore(core, select, layout, sorter, top_n, *record_first);
+        !emitted.has_value()) {
+      return emitted;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitDistinctProjection() {
+  if (projection_ == nullptr) {
+    return std::unexpected(InternalFailure("DISTINCT projection is unavailable"));
+  }
+  const LogicalNode& logical_projection = logical_plan_->node(projection_->logical_projection);
+  const auto* projection = std::get_if<LogicalProjectionNode>(&logical_projection.payload);
+  if (projection == nullptr || projection->core_index != 0U ||
+      projection->expressions.size() != bound_select_->result_columns().size()) {
+    return std::unexpected(InternalFailure("DISTINCT projection shape is invalid"));
+  }
+  for (std::size_t index = 0; index < projection->expressions.size(); ++index) {
+    if (auto emitted = EmitExpression(projection->expressions[index],
+                                      RegisterId{read_registers_->result_block_first.value() +
+                                                 static_cast<std::uint32_t>(index)});
+        !emitted.has_value()) {
+      return emitted;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitDistinctMembership(Label duplicate) {
+  if (!read_registers_->distinct_relation.has_value()) {
+    return std::unexpected(InternalFailure("DISTINCT relation descriptor is unavailable"));
+  }
+  auto inserted = ConvertProgramResult(
+      AssumeValue(builder_).EmitInsertRelation(
+          *read_registers_->distinct_relation, read_registers_->result_block_first,
+          static_cast<std::uint32_t>(bound_select_->result_columns().size()),
+          RelationInsertMode::kKeepExisting, duplicate),
+      "unable to emit DISTINCT membership insertion");
+  if (!inserted.has_value()) {
+    return std::unexpected(std::move(inserted.error()));
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitDistinctOrderValue(const LogicalOrderValue& value,
+                                                         RegisterId destination) {
+  if (value.kind == LogicalOrderValueKind::kInputField) {
+    if (value.expression.has_value() ||
+        value.field_index >= bound_select_->result_columns().size()) {
+      return std::unexpected(InternalFailure("DISTINCT order input field is invalid"));
+    }
+    return Append(CopyInstruction{
+        .input = RegisterId{read_registers_->result_block_first.value() + value.field_index},
+        .output = destination,
+    });
+  }
+  if (!value.expression.has_value() || value.field_index != 0U) {
+    return std::unexpected(InternalFailure("DISTINCT order expression is invalid"));
+  }
+  const BoundExpressionId expression = *value.expression;
+  auto home = EmitExpressionAtHome(expression);
+  if (!home.has_value()) {
+    return std::unexpected(std::move(home.error()));
+  }
+  return Append(CopyInstruction{
+      .input = *home,
+      .output = destination,
+  });
+}
+
+LoweringResult<void> PlanLowerer::EmitDistinctOrderedCandidate() {
+  if (advanced_order_ == nullptr || !read_registers_->sorter.has_value() ||
+      !read_registers_->sorter_record_first.has_value() ||
+      read_plan_->core_order_plans().size() != 1U) {
+    return std::unexpected(InternalFailure("DISTINCT ordered candidate is incomplete"));
+  }
+  const LogicalCoreOrderLayout& layout = read_plan_->core_order_plans()[0].layout;
+  if (layout.schedule != OrderEvaluationSchedule::kPayloadThenKeys ||
+      layout.key_values.size() != advanced_order_->terms.size()) {
+    return std::unexpected(InternalFailure("DISTINCT order schedule is invalid"));
+  }
+  const RegisterId first = AssumeValue(read_registers_->sorter_record_first);
+  const SorterId sorter = AssumeValue(read_registers_->sorter);
+  const auto key_count = static_cast<std::uint32_t>(layout.key_values.size());
+  for (std::size_t index = 0; index < layout.payload_values.size(); ++index) {
+    if (auto emitted = EmitDistinctOrderValue(
+            layout.payload_values[index],
+            RegisterId{first.value() + key_count + static_cast<std::uint32_t>(index)});
+        !emitted.has_value()) {
+      return emitted;
+    }
+  }
+  for (std::size_t index = 0; index < layout.key_values.size(); ++index) {
+    if (auto emitted =
+            EmitDistinctOrderValue(layout.key_values[index],
+                                   RegisterId{first.value() + static_cast<std::uint32_t>(index)});
+        !emitted.has_value()) {
+      return emitted;
+    }
+  }
+  return Append(InsertSorterInstruction{
+      .sorter = sorter,
+      .first_value = first,
+      .value_count =
+          static_cast<std::uint32_t>(layout.key_values.size() + layout.payload_values.size()),
+  });
+}
+
+LoweringResult<void> PlanLowerer::EmitDistinctLimitAfterRow(DistinctLimitTargets targets) {
+  if (!HasLimit()) {
+    return {};
+  }
+  if (!read_registers_->negative_limit_register.has_value() ||
+      !read_registers_->limit_register.has_value() || !read_registers_->one_register.has_value()) {
+    return std::unexpected(InternalFailure("DISTINCT LIMIT has no row-loop counters"));
+  }
+  const RegisterId negative = AssumeValue(read_registers_->negative_limit_register);
+  const RegisterId limit = AssumeValue(read_registers_->limit_register);
+  const RegisterId one = AssumeValue(read_registers_->one_register);
+  if (auto jumped = EmitJumpIf(negative, JumpCondition::kIfTrue, targets.advance);
+      !jumped.has_value()) {
+    return jumped;
+  }
+  if (auto decremented = Append(BinaryInstruction{
+          .operation = BinaryOperation::kSubtract,
+          .left = limit,
+          .right = one,
+          .output = limit,
+      });
+      !decremented.has_value()) {
+    return decremented;
+  }
+  return EmitJumpIf(limit, JumpCondition::kIfFalse, targets.completion);
+}
+
+LoweringResult<void> PlanLowerer::EmitDistinctSorterDrain() {
+  if (advanced_order_ == nullptr || !read_registers_->sorter.has_value() ||
+      read_plan_->core_order_plans().size() != 1U) {
+    return std::unexpected(InternalFailure("DISTINCT sorter drain is incomplete"));
+  }
+  const LogicalCoreOrderLayout& layout = read_plan_->core_order_plans()[0].layout;
+  if (layout.output_fields.size() != bound_select_->result_columns().size()) {
+    return std::unexpected(InternalFailure("DISTINCT sorter output shape is invalid"));
+  }
+  const SorterId sorter = AssumeValue(read_registers_->sorter);
+
+  auto empty = CreateLabel();
+  auto row = CreateLabel();
+  auto advance = CreateLabel();
+  std::optional<Label> positioned_completion;
+  if (!empty.has_value()) {
+    return std::unexpected(std::move(empty.error()));
+  }
+  if (!row.has_value()) {
+    return std::unexpected(std::move(row.error()));
+  }
+  if (!advance.has_value()) {
+    return std::unexpected(std::move(advance.error()));
+  }
+  if (HasLimit()) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    positioned_completion = *label;
+  }
+  auto rewound = ConvertProgramResult(AssumeValue(builder_).EmitRewindSorter(sorter, *empty),
+                                      "unable to emit DISTINCT sorter rewind");
+  if (!rewound.has_value()) {
+    return std::unexpected(std::move(rewound.error()));
+  }
+  if (auto bound = BindLabel(*row); !bound.has_value()) {
+    return bound;
+  }
+  if (HasLimit()) {
+    if (auto offset = EmitOffset(*advance, true); !offset.has_value()) {
+      return offset;
+    }
+  }
+  for (std::size_t index = 0; index < layout.output_fields.size(); ++index) {
+    const SortOutputField& output = layout.output_fields[index];
+    const std::uint32_t field =
+        output.kind == SortOutputFieldKind::kKey
+            ? output.field_index
+            : static_cast<std::uint32_t>(layout.key_values.size()) + output.field_index;
+    if (auto read = Append(ReadSorterFieldInstruction{
+            .sorter = sorter,
+            .field = field,
+            .output = RegisterId{read_registers_->result_block_first.value() +
+                                 static_cast<std::uint32_t>(index)},
+        });
+        !read.has_value()) {
+      return read;
+    }
+  }
+  if (auto result = Append(ResultRowInstruction{
+          .first = read_registers_->result_block_first,
+          .count = static_cast<std::uint32_t>(layout.output_fields.size()),
+      });
+      !result.has_value()) {
+    return result;
+  }
+  if (HasLimit()) {
+    if (!read_registers_->negative_limit_register.has_value() ||
+        !read_registers_->limit_register.has_value() ||
+        !read_registers_->one_register.has_value() || !positioned_completion.has_value()) {
+      return std::unexpected(InternalFailure("DISTINCT ordered LIMIT has no counters"));
+    }
+    const RegisterId negative = AssumeValue(read_registers_->negative_limit_register);
+    const RegisterId limit = AssumeValue(read_registers_->limit_register);
+    const RegisterId one = AssumeValue(read_registers_->one_register);
+    const Label completion = AssumeValue(positioned_completion);
+    if (auto jumped = EmitJumpIf(negative, JumpCondition::kIfTrue, *advance); !jumped.has_value()) {
+      return jumped;
+    }
+    if (auto decremented = Append(BinaryInstruction{
+            .operation = BinaryOperation::kSubtract,
+            .left = limit,
+            .right = one,
+            .output = limit,
+        });
+        !decremented.has_value()) {
+      return decremented;
+    }
+    if (auto jumped = EmitJumpIf(limit, JumpCondition::kIfFalse, completion); !jumped.has_value()) {
+      return jumped;
+    }
+  }
+  if (auto bound = BindLabel(*advance); !bound.has_value()) {
+    return bound;
+  }
+  auto next = ConvertProgramResult(AssumeValue(builder_).EmitNextSorter(sorter, *row),
+                                   "unable to emit DISTINCT sorter advance");
+  if (!next.has_value()) {
+    return std::unexpected(std::move(next.error()));
+  }
+  if (auto bound = BindLabel(*empty); !bound.has_value()) {
+    return bound;
+  }
+  if (auto closed = Append(CloseSorterInstruction{.sorter = sorter}); !closed.has_value()) {
+    return closed;
+  }
+  if (auto halted = Append(HaltInstruction{}); !halted.has_value()) {
+    return halted;
+  }
+  if (positioned_completion.has_value()) {
+    if (auto bound = BindLabel(*positioned_completion); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = Append(CloseSorterInstruction{.sorter = sorter}); !closed.has_value()) {
+      return closed;
+    }
+    return Append(HaltInstruction{});
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitDistinctOpenedCompletion(const StreamingCorePlan* access) {
+  if (access != nullptr) {
+    if (auto closed = EmitStreamingCursorClose(*access); !closed.has_value()) {
+      return closed;
+    }
+  }
+  if (!read_registers_->distinct_relation.has_value()) {
+    return std::unexpected(InternalFailure("DISTINCT completion has no relation"));
+  }
+  if (auto closed = Append(
+          CloseRelationInstruction{.relation = AssumeValue(read_registers_->distinct_relation)});
+      !closed.has_value()) {
+    return closed;
+  }
+  return advanced_order_ == nullptr ? Append(HaltInstruction{}) : EmitDistinctSorterDrain();
+}
+
+LoweringResult<void> PlanLowerer::EmitDistinctEmpty() {
+  auto completion = CreateLabel();
+  if (!completion.has_value()) {
+    return std::unexpected(std::move(completion.error()));
+  }
+  if (auto limit = EmitLimitInitialization(*completion); !limit.has_value()) {
+    return limit;
+  }
+  if (auto guards = EmitDistinctGuards(*completion); !guards.has_value()) {
+    return guards;
+  }
+  if (auto bound = BindLabel(*completion); !bound.has_value()) {
+    return bound;
+  }
+  return Append(HaltInstruction{});
+}
+
+LoweringResult<void> PlanLowerer::EmitDistinctTableScan() {
+  if (!IsCursorAccess() || !read_registers_->cursor.has_value() ||
+      !read_registers_->distinct_relation.has_value()) {
+    return std::unexpected(InternalFailure("DISTINCT cursor resources are incomplete"));
+  }
+  const RelationId relation = AssumeValue(read_registers_->distinct_relation);
+  std::optional<Label> closed_completion;
+  if (HasLimit() || (filter_ != nullptr && !filter_->guards.empty())) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    closed_completion = *label;
+  }
+  if (auto limit = EmitLimitInitialization(closed_completion); !limit.has_value()) {
+    return limit;
+  }
+  if (auto guards = EmitDistinctGuards(closed_completion); !guards.has_value()) {
+    return guards;
+  }
+  if (auto opened = Append(OpenRelationInstruction{.relation = relation}); !opened.has_value()) {
+    return opened;
+  }
+  if (advanced_order_ != nullptr) {
+    if (!read_registers_->sorter.has_value()) {
+      return std::unexpected(InternalFailure("DISTINCT order has no sorter"));
+    }
+    if (auto opened = Append(OpenSorterInstruction{.sorter = AssumeValue(read_registers_->sorter)});
+        !opened.has_value()) {
+      return opened;
+    }
+  }
+  auto unpositioned_completion = CreateLabel();
+  std::optional<Label> positioned_completion;
+  if (!unpositioned_completion.has_value()) {
+    return std::unexpected(std::move(unpositioned_completion.error()));
+  }
+  if ((HasLimit() && advanced_order_ == nullptr) || rowid_lookup_ != nullptr ||
+      (rowid_range_ != nullptr && RowIdRangeHasEnd(*rowid_range_))) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    positioned_completion = *label;
+  }
+  StreamingCorePlan access;
+  access.table_scan = table_scan_;
+  access.rowid_lookup = rowid_lookup_;
+  access.rowid_range = rowid_range_;
+  access.index_scan = index_scan_;
+  access.cursor = read_registers_->cursor;
+  access.index_cursor = read_registers_->index_cursor;
+  access.filter = filter_;
+  const auto consume = [&](Label advance) -> LoweringResult<void> {
+    if (auto filters = EmitFilters(advance); !filters.has_value()) {
+      return filters;
+    }
+    if (auto projected = EmitDistinctProjection(); !projected.has_value()) {
+      return projected;
+    }
+    if (auto inserted = EmitDistinctMembership(advance); !inserted.has_value()) {
+      return inserted;
+    }
+    if (advanced_order_ != nullptr) {
+      return EmitDistinctOrderedCandidate();
+    }
+    if (auto offset = EmitOffset(advance); !offset.has_value()) {
+      return offset;
+    }
+    if (auto result = Append(ResultRowInstruction{
+            .first = read_registers_->result_block_first,
+            .count = static_cast<std::uint32_t>(bound_select_->result_columns().size()),
+        });
+        !result.has_value()) {
+      return result;
+    }
+    if (!HasLimit()) {
+      return {};
+    }
+    if (!positioned_completion.has_value()) {
+      return std::unexpected(InternalFailure("DISTINCT LIMIT completion is unavailable"));
+    }
+    return EmitDistinctLimitAfterRow(DistinctLimitTargets{
+        .advance = advance,
+        .completion = AssumeValue(positioned_completion),
+    });
+  };
+  if (auto rows = EmitStreamingCursorRows(access, *unpositioned_completion, positioned_completion,
+                                          std::nullopt, consume);
+      !rows.has_value()) {
+    return rows;
+  }
+  if (auto bound = BindLabel(*unpositioned_completion); !bound.has_value()) {
+    return bound;
+  }
+  if (auto completed = EmitDistinctOpenedCompletion(&access); !completed.has_value()) {
+    return completed;
+  }
+  if (positioned_completion.has_value()) {
+    if (auto bound = BindLabel(*positioned_completion); !bound.has_value()) {
+      return bound;
+    }
+    if (auto completed = EmitDistinctOpenedCompletion(&access); !completed.has_value()) {
+      return completed;
+    }
+  }
+  if (closed_completion.has_value()) {
+    if (auto bound = BindLabel(*closed_completion); !bound.has_value()) {
+      return bound;
+    }
+    if (auto halted = Append(HaltInstruction{}); !halted.has_value()) {
+      return halted;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitDistinctSingleRow() {
+  if (!read_registers_->distinct_relation.has_value()) {
+    return std::unexpected(InternalFailure("DISTINCT single row has no relation"));
+  }
+  const RelationId relation = AssumeValue(read_registers_->distinct_relation);
+  std::optional<Label> closed_completion;
+  if (HasLimit() || (filter_ != nullptr && !filter_->guards.empty())) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    closed_completion = *label;
+  }
+  if (auto limit = EmitLimitInitialization(closed_completion); !limit.has_value()) {
+    return limit;
+  }
+  if (auto guards = EmitDistinctGuards(closed_completion); !guards.has_value()) {
+    return guards;
+  }
+  if (auto opened = Append(OpenRelationInstruction{.relation = relation}); !opened.has_value()) {
+    return opened;
+  }
+  if (advanced_order_ != nullptr) {
+    if (!read_registers_->sorter.has_value()) {
+      return std::unexpected(InternalFailure("DISTINCT order has no sorter"));
+    }
+    if (auto opened = Append(OpenSorterInstruction{.sorter = AssumeValue(read_registers_->sorter)});
+        !opened.has_value()) {
+      return opened;
+    }
+  }
+  auto completion = CreateLabel();
+  if (!completion.has_value()) {
+    return std::unexpected(std::move(completion.error()));
+  }
+  if (auto filters = EmitFilters(*completion); !filters.has_value()) {
+    return filters;
+  }
+  if (auto projected = EmitDistinctProjection(); !projected.has_value()) {
+    return projected;
+  }
+  if (auto inserted = EmitDistinctMembership(*completion); !inserted.has_value()) {
+    return inserted;
+  }
+  if (advanced_order_ != nullptr) {
+    if (auto ordered = EmitDistinctOrderedCandidate(); !ordered.has_value()) {
+      return ordered;
+    }
+  } else {
+    if (auto offset = EmitOffset(*completion); !offset.has_value()) {
+      return offset;
+    }
+    if (auto result = Append(ResultRowInstruction{
+            .first = read_registers_->result_block_first,
+            .count = static_cast<std::uint32_t>(bound_select_->result_columns().size()),
+        });
+        !result.has_value()) {
+      return result;
+    }
+  }
+  if (auto bound = BindLabel(*completion); !bound.has_value()) {
+    return bound;
+  }
+  if (auto completed = EmitDistinctOpenedCompletion(nullptr); !completed.has_value()) {
+    return completed;
+  }
+  if (closed_completion.has_value()) {
+    if (auto bound = BindLabel(*closed_completion); !bound.has_value()) {
+      return bound;
+    }
+    return Append(HaltInstruction{});
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitDistinctPlan() {
+  if (std::holds_alternative<PhysicalEmptyNode>(leaf_->payload)) {
+    return EmitDistinctEmpty();
+  }
+  if (IsCursorAccess()) {
+    return EmitDistinctTableScan();
+  }
+  if (std::holds_alternative<PhysicalSingleRowNode>(leaf_->payload)) {
+    return EmitDistinctSingleRow();
+  }
+  return std::unexpected(UnsupportedFailure("DISTINCT access plan is not implemented"));
+}
+
+LoweringResult<void> PlanLowerer::EmitAccessPlan() {
+  if (auto initialized = InitializeOrderBlock(); !initialized.has_value()) {
+    return initialized;
+  }
+  if (native_compound_root_.has_value() && wrapper_order_layout_ != nullptr &&
+      read_registers_ == &pooled_read_registers_ && active_core_order_ == nullptr &&
+      !read_registers_->row_destination.has_value()) {
+    return EmitNativeWrapperInput();
+  }
+  if (active_core_order_ != nullptr && !read_registers_->active_aggregate_output.has_value()) {
+    const std::size_t core_index = active_core_order_->layout.core_index;
+    if (core_index >= streaming_cores_.size()) {
+      return std::unexpected(InternalFailure("active ordered producer has no source core"));
+    }
+    if (!read_registers_->row_destination.has_value() ||
+        !read_registers_->row_destination->final_completion.has_value()) {
+      return std::unexpected(InternalFailure("active source has no coroutine completion"));
+    }
+    const Label completion = *read_registers_->row_destination->final_completion;
+    const StreamingCorePlan& core = streaming_cores_[core_index];
+    if (HasOrdering()) {
+      const auto sorter = read_registers_->ordering_runtime == OrderingRuntime::kSorter
+                              ? read_registers_->sorter
+                              : std::nullopt;
+      const auto top_n = read_registers_->ordering_runtime == OrderingRuntime::kTopN
+                             ? read_registers_->top_n
+                             : std::nullopt;
+      if (auto rows = EmitOrderedCoreRows(core, sorter, top_n); !rows.has_value()) {
+        return rows;
+      }
+      return EmitOrdinaryReadCompletion();
+    } else if (auto rows = EmitStreamingCore(core, completion); !rows.has_value()) {
+      return rows;
+    }
+    return Append(HaltInstruction{});
+  }
+  if (grouped_aggregate_query_) {
+    auto input = MakeGroupedAggregateInput();
+    if (!input.has_value()) {
+      return std::unexpected(std::move(input.error()));
+    }
+    if (auto initialized = lowering_internal::EmitGroupedAggregateInitialization(*input, *this);
+        !initialized.has_value()) {
+      return initialized;
+    }
+  }
+  if (std::holds_alternative<PhysicalEmptyNode>(leaf_->payload)) {
+    return EmitEmpty();
+  }
+  if (std::holds_alternative<PhysicalSingleRowNode>(leaf_->payload)) {
+    return EmitSingleRow();
+  }
+  if (std::holds_alternative<PhysicalTableScanNode>(leaf_->payload)) {
+    return EmitTableScan();
+  }
+  if (const auto* lookup = std::get_if<PhysicalRowIdLookupNode>(&leaf_->payload);
+      lookup != nullptr) {
+    return EmitRowIdLookup(*lookup);
+  }
+  if (const auto* range = std::get_if<PhysicalRowIdRangeNode>(&leaf_->payload); range != nullptr) {
+    return EmitRowIdRange(*range);
+  }
+  if (const auto* index = std::get_if<PhysicalIndexScanNode>(&leaf_->payload); index != nullptr) {
+    return index->covering ? EmitCoveringIndexScan(*index) : EmitNoncoveringIndexScan(*index);
+  }
+  return std::unexpected(InternalFailure("physical access node is unsupported"));
+}
+
+LoweringResult<void> PlanLowerer::EmitFiniteLimitBound(Label unbounded) {
+  if (!HasLimit() || !read_registers_->negative_limit_register.has_value() ||
+      !read_registers_->top_n_bound_register.has_value()) {
+    return std::unexpected(InternalFailure("finite row bound has incomplete counters"));
+  }
+  if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
+                               JumpCondition::kIfTrue, unbounded);
+      !jumped.has_value()) {
+    return jumped;
+  }
+
+  if (read_registers_->offset_register.has_value()) {
+    if (!read_registers_->offset_register.has_value() ||
+        !read_registers_->maximum_integer_register.has_value() ||
+        !read_registers_->bound_room_register.has_value() ||
+        !read_registers_->comparison_register.has_value()) {
+      return std::unexpected(InternalFailure("runtime LIMIT bound has incomplete registers"));
+    }
+    auto maximum = EnsureMaximumIntegerConstant();
+    if (!maximum.has_value()) {
+      return std::unexpected(std::move(maximum.error()));
+    }
+    if (auto loaded = Append(LoadConstantInstruction{
+            .constant = *maximum,
+            .output = AssumeValue(read_registers_->maximum_integer_register),
+        });
+        !loaded.has_value()) {
+      return loaded;
+    }
+    if (auto room = Append(BinaryInstruction{
+            .operation = BinaryOperation::kSubtract,
+            .left = AssumeValue(read_registers_->maximum_integer_register),
+            .right = AssumeValue(read_registers_->offset_register),
+            .output = AssumeValue(read_registers_->bound_room_register),
+        });
+        !room.has_value()) {
+      return room;
+    }
+    auto binary = EnsureBinarySymbol();
+    if (!binary.has_value()) {
+      return std::unexpected(std::move(binary.error()));
+    }
+    if (auto overflow = Append(CompareInstruction{
+            .comparison = SqlComparison::kLess,
+            .affinity = TypeAffinity::kNumeric,
+            .collation = *binary,
+            .left = AssumeValue(read_registers_->bound_room_register),
+            .right = AssumeValue(read_registers_->limit_register),
+            .output = AssumeValue(read_registers_->comparison_register),
+        });
+        !overflow.has_value()) {
+      return overflow;
+    }
+    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->comparison_register),
+                                 JumpCondition::kIfTrue, unbounded);
+        !jumped.has_value()) {
+      return jumped;
+    }
+    if (auto bound = Append(BinaryInstruction{
+            .operation = BinaryOperation::kAdd,
+            .left = AssumeValue(read_registers_->limit_register),
+            .right = AssumeValue(read_registers_->offset_register),
+            .output = AssumeValue(read_registers_->top_n_bound_register),
+        });
+        !bound.has_value()) {
+      return bound;
+    }
+  } else if (auto copied = Append(CopyInstruction{
+                 .input = AssumeValue(read_registers_->limit_register),
+                 .output = AssumeValue(read_registers_->top_n_bound_register),
+             });
+             !copied.has_value()) {
+    return copied;
+  }
+
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitNativeInputBound() {
+  if (!read_registers_->zero_register.has_value() || !read_registers_->one_register.has_value() ||
+      !read_registers_->top_n_bound_register.has_value()) {
+    return std::unexpected(InternalFailure("native input bound has no control constants"));
+  }
+  auto unbounded = CreateLabel();
+  auto ready = CreateLabel();
+  if (!unbounded.has_value()) {
+    return std::unexpected(std::move(unbounded.error()));
+  }
+  if (!ready.has_value()) {
+    return std::unexpected(std::move(ready.error()));
+  }
+  if (auto finite = EmitFiniteLimitBound(*unbounded); !finite.has_value()) {
+    return finite;
+  }
+  if (auto jumped = EmitJump(*ready); !jumped.has_value()) {
+    return jumped;
+  }
+  if (auto bound = BindLabel(*unbounded); !bound.has_value()) {
+    return bound;
+  }
+  if (auto unlimited = Append(BinaryInstruction{
+          .operation = BinaryOperation::kSubtract,
+          .left = *read_registers_->zero_register,
+          .right = *read_registers_->one_register,
+          .output = *read_registers_->top_n_bound_register,
+      });
+      !unlimited.has_value()) {
+    return unlimited;
+  }
+  return BindLabel(*ready);
+}
+
+LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
+  const auto sorter = read_registers_->sorter;
+  const auto top_n = read_registers_->top_n;
+  const bool runtime_limit =
+      active_core_order_ != nullptr
+          ? active_core_order_->strategy == PhysicalSortStrategy::kRuntimeLimit
+      : wrapper_order_layout_ != nullptr
+          ? advanced_order_->final_strategy == PhysicalSortStrategy::kRuntimeLimit
+          : sort_ != nullptr && sort_->strategy == PhysicalSortStrategy::kRuntimeLimit;
+  if (!runtime_limit || !HasLimit() || !sorter.has_value() || !top_n.has_value() ||
+      !read_registers_->top_n_bound_register.has_value() ||
+      !read_registers_->limit_register.has_value() ||
+      !read_registers_->negative_limit_register.has_value()) {
+    return std::unexpected(InternalFailure("runtime LIMIT ORDER BY resources are incomplete"));
+  }
+
+  auto external = CreateLabel();
+  auto completion = CreateLabel();
+  if (!external.has_value()) {
+    return std::unexpected(std::move(external.error()));
+  }
+  if (!completion.has_value()) {
+    return std::unexpected(std::move(completion.error()));
+  }
+  if (auto initialized = EmitLimitInitialization(*completion); !initialized.has_value()) {
+    return initialized;
+  }
+  if (auto bound = EmitFiniteLimitBound(*external); !bound.has_value()) {
+    return bound;
+  }
+
+  read_registers_->ordering_runtime = OrderingRuntime::kTopN;
+  if (auto opened = Append(OpenTopNInstruction{
+          .top_n = *top_n,
+          .bound = AssumeValue(read_registers_->top_n_bound_register),
+      });
+      !opened.has_value()) {
+    return opened;
+  }
+  if (auto emitted = EmitAccessPlan(); !emitted.has_value()) {
+    return emitted;
+  }
+
+  if (auto bound = BindLabel(*external); !bound.has_value()) {
+    return bound;
+  }
+  read_registers_->ordering_runtime = OrderingRuntime::kSorter;
+  if (auto opened = Append(OpenSorterInstruction{.sorter = *sorter}); !opened.has_value()) {
+    return opened;
+  }
+  if (auto emitted = EmitAccessPlan(); !emitted.has_value()) {
+    return emitted;
+  }
+
+  if (auto bound = BindLabel(*completion); !bound.has_value()) {
+    return bound;
+  }
+  return Append(HaltInstruction{});
+}
+
+LoweringResult<void> PlanLowerer::EmitGlobalAggregatePlan() {
+  return lowering_internal::EmitGlobalAggregateAccess(
+      lowering_internal::GlobalAggregateAccessInput{
+          .builder = builder_.has_value() ? &*builder_ : nullptr,
+          .bound_select = bound_select_,
+          .expressions = expressions_,
+          .aggregate_functions = aggregate_functions_,
+          .aggregate_invocations = aggregate_invocations_,
+          .aggregate_descriptors =
+              std::span<const std::optional<AggregateId>>{aggregate_descriptors_},
+          .aggregate_argument_blocks =
+              std::span<const std::optional<RegisterId>>{aggregate_argument_blocks_},
+          .leaf = leaf_,
+          .table_scan = table_scan_,
+          .rowid_lookup = rowid_lookup_,
+          .rowid_range = rowid_range_,
+          .index_scan = index_scan_,
+          .filter = filter_,
+          .limit = read_registers_->active_aggregate_output.has_value() ? nullptr : limit_,
+          .aggregate = aggregate_,
+          .cursor = read_registers_->cursor,
+          .index_cursor = read_registers_->index_cursor,
+          .index_key_first = read_registers_->index_key_first,
+          .index_key_capacity = read_registers_->index_key_capacity,
+          .index_rowid_register = read_registers_->index_rowid_register,
+          .rowid_range_rowid_register = read_registers_->rowid_range_rowid_register,
+          .rowid_range_comparison_register = read_registers_->rowid_range_comparison_register,
+          .indexed_min_max_null_constant = indexed_min_max_null_constant_,
+      },
+      *this);
+}
+
+LoweringResult<lowering_internal::AggregateModifierInput>
+PlanLowerer::MakeAggregateModifierInput() {
+  if (!builder_.has_value() || aggregate_program_ == nullptr ||
+      aggregate_modifier_runtimes_.size() != aggregate_invocations_.size()) {
+    return std::unexpected(InternalFailure("aggregate modifier runtime input is incomplete"));
+  }
+  const std::optional<RegisterId> representative_effect =
+      grouped_aggregate_query_ ? read_registers_->grouped_representative_effect_register
+                               : read_registers_->global_representative_effect_register;
+  const std::optional<ConstantId> representative_replace =
+      grouped_aggregate_query_ ? grouped_representative_replace_constant_
+                               : global_representative_replace_constant_;
+  return lowering_internal::AggregateModifierInput{
+      .builder = &*builder_,
+      .program = aggregate_program_,
+      .invocations = aggregate_invocations_,
+      .aggregates = std::span<const std::optional<AggregateId>>{aggregate_descriptors_},
+      .argument_blocks = std::span<const std::optional<RegisterId>>{aggregate_argument_blocks_},
+      .result_registers = std::span<const std::optional<RegisterId>>{aggregate_result_registers_},
+      .runtimes =
+          std::span<const std::optional<lowering_internal::AggregateModifierRuntime>>{
+              aggregate_modifier_runtimes_},
+      .representative_effect_register = representative_effect,
+      .representative_replace_constant = representative_replace,
+      .representative_keep_constant = one_constant_,
+      .global_seen_row_register = read_registers_->global_modifier_seen_row_register,
+      .zero_constant = zero_constant_,
+      .global_filtered_controller_defaults = read_registers_->global_filtered_controller_defaults,
+  };
+}
+
+LoweringResult<void> PlanLowerer::PrepareGroupedAggregateConstants() {
+  auto zero = EnsureZeroConstant();
+  auto one = EnsureOneConstant();
+  auto binary = EnsureBinarySymbol();
+  if (!zero.has_value()) {
+    return std::unexpected(std::move(zero.error()));
+  }
+  if (!one.has_value()) {
+    return std::unexpected(std::move(one.error()));
+  }
+  if (!binary.has_value()) {
+    return std::unexpected(std::move(binary.error()));
+  }
+  if (read_registers_->grouped_representative_replace_register.has_value() &&
+      !grouped_representative_replace_constant_.has_value()) {
+    auto replacement = AddConstant(SqlValue::Integer(
+        static_cast<std::int64_t>(BytecodeAggregateStepEffect::kReplaceRepresentative)));
+    if (!replacement.has_value()) {
+      return std::unexpected(std::move(replacement.error()));
+    }
+    grouped_representative_replace_constant_ = *replacement;
+  }
+  return {};
+}
+
+LoweringResult<lowering_internal::GroupedAggregateInput> PlanLowerer::MakeGroupedAggregateInput() {
+  if (!builder_.has_value() || aggregate_program_ == nullptr || aggregate_ == nullptr ||
+      !read_registers_->grouped_current_group_first.has_value() ||
+      !read_registers_->grouped_previous_group_first.has_value() ||
+      !read_registers_->grouped_has_group_register.has_value() ||
+      !read_registers_->grouped_comparison_register.has_value() || !zero_constant_.has_value() ||
+      !one_constant_.has_value() || !binary_symbol_.has_value()) {
+    return std::unexpected(InternalFailure("grouped aggregate runtime input is incomplete"));
+  }
+  lowering_internal::GroupedAggregateInput input{
+      .builder = &*builder_,
+      .program = aggregate_program_,
+      .aggregate = aggregate_,
+      .collation_symbols = collation_symbols_,
+      .retained_leaves = grouped_retained_leaves_,
+      .retained_leaf_registers = read_registers_->grouped_retained_leaf_registers,
+      .representative_registers = read_registers_->grouped_representative_registers,
+      .group_sorter = read_registers_->grouped_sorter,
+      .group_sorter_record_first = read_registers_->grouped_sorter_record_first,
+      .current_group_first = AssumeValue(read_registers_->grouped_current_group_first),
+      .previous_group_first = AssumeValue(read_registers_->grouped_previous_group_first),
+      .has_group_register = AssumeValue(read_registers_->grouped_has_group_register),
+      .comparison_register = AssumeValue(read_registers_->grouped_comparison_register),
+      .representative_effect_register = read_registers_->grouped_representative_effect_register,
+      .representative_replace_register = read_registers_->grouped_representative_replace_register,
+      .representative_replace_constant = grouped_representative_replace_constant_,
+      .binary_collation = *binary_symbol_,
+      .zero_constant = *zero_constant_,
+      .one_constant = *one_constant_,
+      .has_representative_controller = !aggregate_program_->representative_leaves.empty() &&
+                                       HasAggregateRepresentativeController(),
+      .may_stop_early =
+          read_registers_->active_aggregate_output.has_value()
+              ? read_registers_->active_aggregate_output->mode == SelectOutputMode::Streaming &&
+                    HasLimit()
+              : HasLimit() && !HasOrdering(),
+      .stops_after_output = false,
+  };
+  return input;
+}
+
+LoweringResult<void> PlanLowerer::EmitGroupedAggregatePlan() {
+  if (auto constants = PrepareGroupedAggregateConstants(); !constants.has_value()) {
+    return constants;
+  }
+  if (read_registers_->active_aggregate_output.has_value()) {
+    return EmitAccessPlan();
+  }
+  if (HasOrdering()) {
+    if (sort_->strategy == PhysicalSortStrategy::kRuntimeLimit) {
+      return EmitRuntimeLimitOrderedPlan();
+    }
+    if (sort_->strategy != PhysicalSortStrategy::kExternal ||
+        !read_registers_->sorter.has_value()) {
+      return std::unexpected(InternalFailure("grouped external ordering resources are incomplete"));
+    }
+    read_registers_->ordering_runtime = OrderingRuntime::kSorter;
+    if (auto opened = Append(OpenSorterInstruction{.sorter = *read_registers_->sorter});
+        !opened.has_value()) {
+      return opened;
+    }
+    return EmitAccessPlan();
+  }
+
+  std::optional<Label> limit_zero;
+  if (HasLimit()) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    limit_zero = *label;
+  }
+  if (auto initialized = EmitLimitInitialization(limit_zero); !initialized.has_value()) {
+    return initialized;
+  }
+  if (auto emitted = EmitAccessPlan(); !emitted.has_value()) {
+    return emitted;
+  }
+  if (limit_zero.has_value()) {
+    if (auto bound = BindLabel(*limit_zero); !bound.has_value()) {
+      return bound;
+    }
+    return Append(HaltInstruction{});
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitPlan() {
+  if (!HasOrdering()) {
+    return EmitAccessPlan();
+  }
+  const auto strategy = active_core_order_ != nullptr ? active_core_order_->strategy
+                        : sort_ != nullptr            ? sort_->strategy
+                                                      : advanced_order_->final_strategy;
+  if (strategy == PhysicalSortStrategy::kRuntimeLimit) {
+    return EmitRuntimeLimitOrderedPlan();
+  }
+  if (!read_registers_->sorter.has_value()) {
+    return std::unexpected(InternalFailure("external ORDER BY has no sorter descriptor"));
+  }
+  read_registers_->ordering_runtime = OrderingRuntime::kSorter;
+  if (auto opened = Append(OpenSorterInstruction{.sorter = AssumeValue(read_registers_->sorter)});
+      !opened.has_value()) {
+    return opened;
+  }
+  return EmitAccessPlan();
+}
+
+bool PlanLowerer::IsRowLoopAccess() const noexcept {
+  return table_scan_ != nullptr || rowid_range_ != nullptr || index_scan_ != nullptr;
+}
+
+bool PlanLowerer::IsCursorAccess() const noexcept {
+  return table_scan_ != nullptr || rowid_lookup_ != nullptr || rowid_range_ != nullptr ||
+         index_scan_ != nullptr;
+}
+
+}  // namespace modern_sqlite::lowering_detail

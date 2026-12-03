@@ -21,7 +21,7 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
 
 ### Phase 1: Compiler Modularization (Pure Refactor)
 - [x] Split `src/binder/bound_select.cpp` (~12k lines) into focused translation units under `src/binder/`
-- [ ] Split `src/lowering/plan_lowering.cpp` (~16k lines) into focused translation units under `src/lowering/`
+- [x] Split `src/lowering/plan_lowering.cpp` (~16k lines) into focused translation units under `src/lowering/`
 
 ### Phase 2: Everyday Production SQL (`implement-core-expressions`, `implement-subqueries-cte-views`, `implement-dml-ddl-pragma-constraints`)
 - [x] **2.1 Core expressions & built-in functions** (`implement-core-expressions`)

@@ -23,12 +23,11 @@ class LoweringLayeringTest(unittest.TestCase):
 
     def test_source_does_not_reach_into_execution_or_session_layers(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[2]
-        source = (root / "src/lowering/plan_lowering.cpp").read_text(
-            encoding="utf-8"
+        lowering_dir = root / "src/lowering"
+        sources = sorted(
+            list(lowering_dir.glob("*.cpp")) + list(lowering_dir.glob("*.hpp"))
         )
-        includes = set(
-            re.findall(r'^#include "([^"]+)"', source, flags=re.MULTILINE)
-        )
+        self.assertTrue(sources)
         forbidden_prefixes = (
             "modern_sqlite/api/",
             "modern_sqlite/diagnostics/",
@@ -37,9 +36,24 @@ class LoweringLayeringTest(unittest.TestCase):
             "modern_sqlite/session/",
             "modern_sqlite/storage/",
             "modern_sqlite/vm/",
+            "../api/",
+            "../diagnostics/",
+            "../pager/",
+            "../platform/",
+            "../session/",
+            "../storage/",
+            "../vm/",
         )
-        for include in includes:
-            self.assertFalse(include.startswith(forbidden_prefixes), include)
+        for source_path in sources:
+            source = source_path.read_text(encoding="utf-8")
+            includes = set(
+                re.findall(r'^#include "([^"]+)"', source, flags=re.MULTILINE)
+            )
+            for include in includes:
+                self.assertFalse(
+                    include.startswith(forbidden_prefixes),
+                    f"{source_path.name}: {include}",
+                )
 
 
 if __name__ == "__main__":
