@@ -430,7 +430,7 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
   }
   if (wal_ != nullptr) {
     try {
-      return BeginWalRead();
+      return BeginWalRead(busy_attempts);
     } catch (const std::bad_alloc&) {
       return std::unexpected(Error::OutOfMemory());
     }
@@ -497,7 +497,7 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
         if (!attached.has_value()) {
           return FailBegin(std::move(attached.error()));
         }
-        auto wal_read = BeginWalRead();
+        auto wal_read = BeginWalRead(busy_attempts);
         if (!wal_read.has_value()) {
           Error err = std::move(wal_read.error());
           wal_->Detach();

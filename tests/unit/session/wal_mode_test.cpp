@@ -309,8 +309,9 @@ TEST(WalModeTest, SavepointsRollbackAndSmallCacheSpillInWalMode) {
     }
 
     NativeVfs vfs;
-    auto pager = Must(Pager::OpenWritable(
-        vfs, spill_db.path_string(), WritablePagerOptions{.pager = {.cache_capacity_pages = 3U}}));
+    WritablePagerOptions spill_options;
+    spill_options.pager.cache_capacity_pages = 3U;
+    auto pager = Must(Pager::OpenWritable(vfs, spill_db.path_string(), spill_options));
     ASSERT_TRUE(pager->BeginRead().has_value());
     EXPECT_EQ(JournalMode::kWal, pager->journal_mode());
     const std::uint32_t initial_pages = pager->page_count();

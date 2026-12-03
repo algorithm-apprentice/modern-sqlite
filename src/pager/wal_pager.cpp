@@ -40,8 +40,7 @@ constexpr std::size_t kDatabaseHeaderBytes = 100U;
   return Error::Create(ErrorCode::kInternal, message);
 }
 
-[[nodiscard]] Result<std::uint32_t> PhysicalPageCount(FileSize database_size,
-                                                      ByteCount page_size) noexcept {
+[[nodiscard]] Result<std::uint32_t> PhysicalPageCount(FileSize database_size, ByteCount page_size) {
   const std::uint64_t size = database_size.value();
   const std::uint64_t page_bytes = page_size.value();
   const std::uint64_t pages = (size / page_bytes) + ((size % page_bytes) != 0U ? 1U : 0U);
@@ -139,11 +138,26 @@ Result<Pager::Snapshot> Pager::ReadWalSnapshot() {
   };
 }
 
-Status Pager::BeginWalRead() try {
+Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
   assert(wal_ != nullptr);
   bool snapshot_changed = false;
-  auto begun = wal_->BeginReadTransaction(snapshot_changed, false, interrupt_flag_);
-  if (!begun.has_value()) {
+  while (true) {
+    auto begun = wal_->BeginReadTransaction(snapshot_changed, false, interrupt_flag_);
+    if (begun.has_value()) {
+      break;
+    }
+    if (begun.error().code() == ErrorCode::kBusy) {
+      auto retry = WaitBusy(busy_attempts);
+      if (!retry.has_value()) {
+        return std::unexpected(std::move(retry.error()));
+      }
+      if (*retry) {
+        if (busy_attempts < std::numeric_limits<std::uint32_t>::max()) {
+          ++busy_attempts;
+        }
+        continue;
+      }
+    }
     return begun;
   }
 

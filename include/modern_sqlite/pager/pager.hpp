@@ -312,7 +312,7 @@ class Pager final {
   [[nodiscard]] Result<Snapshot> ReadSnapshot();
   [[nodiscard]] Result<Snapshot> ReadWalSnapshot();
   [[nodiscard]] Status AttachWal(ByteCount page_size);
-  [[nodiscard]] Status BeginWalRead();
+  [[nodiscard]] Status BeginWalRead(std::uint32_t& busy_attempts);
   [[nodiscard]] Status CommitWal();
   [[nodiscard]] Status RollbackWal();
   [[nodiscard]] Status SpillWalPage(PageNumber page_number, PageCache::Pin& pin);
