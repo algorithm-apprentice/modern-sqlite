@@ -22,10 +22,11 @@ class BytecodeLayeringTest(unittest.TestCase):
 
     def test_source_does_not_reach_into_upper_or_storage_layers(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[2]
-        source = (root / "src/bytecode/program.cpp").read_text(encoding="utf-8")
-        includes = set(
-            re.findall(r'^#include "([^"]+)"', source, flags=re.MULTILINE)
+        bytecode_dir = root / "src/bytecode"
+        sources = sorted(
+            list(bytecode_dir.glob("*.cpp")) + list(bytecode_dir.glob("*.hpp"))
         )
+        self.assertTrue(sources)
         forbidden_prefixes = (
             "modern_sqlite/api/",
             "modern_sqlite/binder/",
@@ -39,9 +40,29 @@ class BytecodeLayeringTest(unittest.TestCase):
             "modern_sqlite/storage/",
             "modern_sqlite/syntax/",
             "modern_sqlite/vm/",
+            "../api/",
+            "../binder/",
+            "../catalog/",
+            "../diagnostics/",
+            "../format/",
+            "../pager/",
+            "../planner/",
+            "../platform/",
+            "../session/",
+            "../storage/",
+            "../syntax/",
+            "../vm/",
         )
-        for include in includes:
-            self.assertFalse(include.startswith(forbidden_prefixes), include)
+        for source_path in sources:
+            source = source_path.read_text(encoding="utf-8")
+            includes = set(
+                re.findall(r'^#include "([^"]+)"', source, flags=re.MULTILINE)
+            )
+            for include in includes:
+                self.assertFalse(
+                    include.startswith(forbidden_prefixes),
+                    f"{source_path.name}: {include}",
+                )
 
 
 if __name__ == "__main__":

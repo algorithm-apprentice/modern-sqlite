@@ -1,0 +1,1164 @@
+#include "program_internal.hpp"
+
+namespace modern_sqlite::bytecode_detail {
+namespace {
+
+struct SubroutineGraphFrame {
+  std::uint32_t scope;
+  std::size_t next_instruction;
+};
+
+enum class SubroutineVisitState : std::uint8_t {
+  kUnvisited,
+  kActive,
+  kComplete,
+};
+
+[[nodiscard]] std::optional<std::uint32_t> PrivateCallTarget(
+    const ProgramInput& input, const Instruction& instruction) noexcept {
+  if (const auto* call = std::get_if<CallSubroutineInstruction>(&instruction); call != nullptr) {
+    return call->subroutine.value();
+  }
+  if (const auto* resume = std::get_if<ResumeCoroutineInstruction>(&instruction);
+      resume != nullptr) {
+    return static_cast<std::uint32_t>(input.subroutines.size()) + resume->coroutine.value();
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] bool IsValueSubroutineInstruction(const Instruction& instruction) noexcept {
+  switch (InstructionKindOf(instruction)) {
+    case InstructionKind::kLoadConstant:
+    case InstructionKind::kLoadParameter:
+    case InstructionKind::kCopy:
+    case InstructionKind::EncodeRecord:
+    case InstructionKind::Move:
+    case InstructionKind::kUnary:
+    case InstructionKind::kBinary:
+    case InstructionKind::kApplyAffinity:
+    case InstructionKind::kMustBeInteger:
+    case InstructionKind::kRealAffinity:
+    case InstructionKind::kRealStorageAffinity:
+    case InstructionKind::kCast:
+    case InstructionKind::kCompare:
+    case InstructionKind::kCompareRecords:
+    case InstructionKind::kCallScalar:
+    case InstructionKind::kJump:
+    case InstructionKind::kJumpIf:
+    case InstructionKind::Once:
+    case InstructionKind::kCallSubroutine:
+    case InstructionKind::kReturnSubroutine:
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] bool IsReadSubroutineInstruction(const Instruction& instruction) noexcept {
+  if (IsValueSubroutineInstruction(instruction)) {
+    return true;
+  }
+  switch (InstructionKindOf(instruction)) {
+    case InstructionKind::kOpenRead:
+    case InstructionKind::kClose:
+    case InstructionKind::kRewind:
+    case InstructionKind::kNext:
+    case InstructionKind::kLast:
+    case InstructionKind::kPrevious:
+    case InstructionKind::kSeekRowId:
+    case InstructionKind::kSeekTableRowId:
+    case InstructionKind::kSeekIndex:
+    case InstructionKind::kCheckIndexRange:
+    case InstructionKind::kReadField:
+    case InstructionKind::CallColumnScalar:
+    case InstructionKind::kReadRowId:
+    case InstructionKind::kNullRow:
+    case InstructionKind::kOpenSorter:
+    case InstructionKind::kInsertSorter:
+    case InstructionKind::InsertEncodedSorter:
+    case InstructionKind::kRewindSorter:
+    case InstructionKind::kReadSorterField:
+    case InstructionKind::kNextSorter:
+    case InstructionKind::kResetSorter:
+    case InstructionKind::kCloseSorter:
+    case InstructionKind::kOpenTopN:
+    case InstructionKind::kCheckTopN:
+    case InstructionKind::kInsertTopN:
+    case InstructionKind::InsertEncodedTopN:
+    case InstructionKind::kRewindTopN:
+    case InstructionKind::kReadTopNField:
+    case InstructionKind::kNextTopN:
+    case InstructionKind::kResetTopN:
+    case InstructionKind::kCloseTopN:
+    case InstructionKind::kOpenRelation:
+    case InstructionKind::kInsertRelation:
+    case InstructionKind::kContainsRelation:
+    case InstructionKind::kDeleteRelation:
+    case InstructionKind::kRewindRelation:
+    case InstructionKind::kReadRelationField:
+    case InstructionKind::kNextRelation:
+    case InstructionKind::kPopRelation:
+    case InstructionKind::kResetRelation:
+    case InstructionKind::kCloseRelation:
+    case InstructionKind::kCheckRelationLookup:
+    case InstructionKind::CheckRelationMembership:
+    case InstructionKind::ProbeRelationMembership:
+    case InstructionKind::kSealRelation:
+    case InstructionKind::kSeekRelationPrefix:
+    case InstructionKind::kNextRelationPrefix:
+    case InstructionKind::kOpenAggregate:
+    case InstructionKind::kStepAggregate:
+    case InstructionKind::kFinalizeAggregate:
+    case InstructionKind::kResetAggregate:
+    case InstructionKind::kCloseAggregate:
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+bool CoroutineContains(const ProgramInput& input,
+                       std::span<const std::optional<std::uint32_t>> ownership, CoroutineId parent,
+                       CoroutineId child) noexcept {
+  if (ownership.empty()) {
+    return parent == child;
+  }
+  const auto intervals = ownership.last(input.coroutines.size() * kCoroutineIntervalFields);
+  const auto begins = intervals.first(input.coroutines.size());
+  const auto ends = intervals.last(input.coroutines.size());
+  const auto parent_begin = begins[parent.value()];
+  const auto child_begin = begins[child.value()];
+  const auto parent_end = ends[parent.value()];
+  assert(parent_begin.has_value() && child_begin.has_value() && parent_end.has_value());
+  return parent_begin.has_value() && child_begin.has_value() && parent_end.has_value() &&
+         *parent_begin <= *child_begin && *child_begin < *parent_end;
+}
+
+std::optional<CoroutineId> ReferencedCoroutine(const Instruction& instruction) noexcept {
+  if (const auto* operation = std::get_if<InitCoroutineInstruction>(&instruction)) {
+    return operation->coroutine;
+  }
+  if (const auto* operation = std::get_if<ResumeCoroutineInstruction>(&instruction)) {
+    return operation->coroutine;
+  }
+  if (const auto* operation = std::get_if<YieldCoroutineInstruction>(&instruction)) {
+    return operation->coroutine;
+  }
+  if (const auto* operation = std::get_if<EndCoroutineInstruction>(&instruction)) {
+    return operation->coroutine;
+  }
+  if (const auto* operation = std::get_if<CancelCoroutineInstruction>(&instruction)) {
+    return operation->coroutine;
+  }
+  return std::nullopt;
+}
+
+ProgramResult<SubroutineAnalysis> AnalyzeSubroutineGraph(const ProgramInput& input,
+                                                         const ProgramLimits& limits,
+                                                         std::size_t existing_analysis_words) {
+  SubroutineAnalysis result;
+  const std::size_t count = PrivateRegionCount(input);
+  if (count == 0U) {
+    return result;
+  }
+  const std::size_t register_words =
+      CeilingDivide(static_cast<std::size_t>(input.register_count), kBitsPerWord);
+  const bool has_read =
+      std::ranges::any_of(input.subroutines,
+                          [](const SubroutineDescriptor& region) {
+                            return region.kind == SubroutineKind::kRead;
+                          }) ||
+      std::ranges::any_of(input.coroutines, [](const CoroutineDescriptor& region) {
+        return region.kind == CoroutineKind::Read;
+      });
+  std::size_t resource_owner_count = 0;
+  const bool needs_resource_ownership = has_read || !input.coroutines.empty();
+  if (needs_resource_ownership) {
+    for (const std::size_t size :
+         {input.cursors.size(), input.write_cursors.size(), input.sorters.size(),
+          input.top_ns.size(), input.relations.size(), input.aggregates.size()}) {
+      if (!CheckedAdd(size, &resource_owner_count)) {
+        return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+      }
+    }
+  }
+  const auto main = static_cast<std::uint32_t>(count);
+  std::size_t summary_words = 0;
+  const std::size_t cursor_input_words =
+      input.coroutines.empty() ? 0U : CeilingDivide(input.cursors.size(), kBitsPerWord);
+  std::size_t cursor_summary_words = 0;
+  std::size_t effect_words = 0;
+  const std::size_t coroutine_words = CeilingDivide(input.coroutines.size(), kBitsPerWord);
+  std::size_t context_words = 0;
+  std::size_t coroutine_ownership_count = 0;
+  std::size_t bytes = 0;
+  if (!input.coroutines.empty() && !CheckedMultiply(count + 1U, register_words, &effect_words)) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+  }
+  if (!CheckedMultiply(count + 1U, coroutine_words, &context_words)) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+  }
+  if (!input.coroutines.empty() &&
+      (!CheckedMultiply(input.coroutines.size(), kCoroutineIntervalFields + 1U,
+                        &coroutine_ownership_count) ||
+       !CheckedAdd(resource_owner_count, &coroutine_ownership_count))) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+  }
+  if (!CheckedMultiply(count, register_words, &summary_words) ||
+      !CheckedMultiply(count, cursor_input_words, &cursor_summary_words) ||
+      !AddArrayBytes<std::uint32_t>(input.instructions.size(), &bytes) ||
+      !AddArrayBytes<std::uint32_t>(count + 1U, &bytes) ||
+      !AddArrayBytes<SubroutineVisitState>(count + 1U, &bytes) ||
+      !AddArrayBytes<std::size_t>(count + 1U, &bytes) ||
+      !AddArrayBytes<SubroutineGraphFrame>(count + 1U, &bytes) ||
+      !AddArrayBytes<std::uint64_t>(summary_words, &bytes) ||
+      !AddArrayBytes<std::uint64_t>(summary_words, &bytes) ||
+      !AddArrayBytes<std::uint64_t>(input.coroutines.empty() ? 0U : summary_words, &bytes) ||
+      !AddArrayBytes<std::uint64_t>(cursor_summary_words, &bytes) ||
+      !AddArrayBytes<std::uint64_t>(effect_words, &bytes) ||
+      !AddArrayBytes<std::uint64_t>(effect_words, &bytes) ||
+      !AddArrayBytes<std::optional<std::uint32_t>>(
+          input.coroutines.empty() ? 0U : input.register_count, &bytes) ||
+      !AddArrayBytes<std::optional<std::uint32_t>>(coroutine_ownership_count, &bytes) ||
+      !AddArrayBytes<std::uint64_t>(context_words, &bytes) ||
+      !AddArrayBytes<std::uint64_t>(CeilingDivide(input.coroutines.size(), kBitsPerWord), &bytes) ||
+      !AddArrayBytes<std::optional<std::uint32_t>>(
+          input.coroutines.empty() ? resource_owner_count : 0U, &bytes) ||
+      !AddArrayBytes<std::uint64_t>(CeilingDivide(count, kBitsPerWord), &bytes)) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+  }
+  result.analysis_words = CeilingDivide(bytes, sizeof(std::uint64_t));
+  if (result.analysis_words > limits.maximum_analysis_words - existing_analysis_words) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+  }
+  result.owners.resize(input.instructions.size(), main);
+  result.coroutine_ownership.resize(coroutine_ownership_count);
+  for (std::size_t index = 0; index < count; ++index) {
+    const InstructionAddress entry = PrivateRegionEntry(input, index);
+    const InstructionAddress end = PrivateRegionEnd(input, index);
+    const bool coroutine = IsCoroutineRegion(input, index);
+    if (!coroutine && !IsValid(input.subroutines[index].kind)) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, entry.value(), index));
+    }
+    const auto invalid_region = coroutine ? ProgramErrorCode::InvalidCoroutineDescriptor
+                                          : ProgramErrorCode::kInvalidSubroutineDescriptor;
+    if (entry.value() == 0U || entry >= end || end.value() > input.instructions.size()) {
+      return std::unexpected(ErrorAt(invalid_region, entry.value(), index));
+    }
+    if (coroutine) {
+      const auto& descriptor = input.coroutines[index - input.subroutines.size()];
+      if (descriptor.kind != CoroutineKind::Value && descriptor.kind != CoroutineKind::Read) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, entry.value(), index));
+      }
+      if (descriptor.first_output.value() > input.register_count ||
+          descriptor.output_count > input.register_count - descriptor.first_output.value()) {
+        return std::unexpected(ErrorAt(invalid_region, entry.value(), index));
+      }
+    }
+    for (std::size_t address = entry.value(); address < end.value(); ++address) {
+      if (result.owners[address] != main) {
+        return std::unexpected(ErrorAt(invalid_region, address, index));
+      }
+      result.owners[address] = static_cast<std::uint32_t>(index);
+    }
+  }
+  for (std::size_t address = 0; address < input.instructions.size(); ++address) {
+    const Instruction& instruction = input.instructions[address];
+    const auto* returned = std::get_if<ReturnSubroutineInstruction>(&instruction);
+    const auto* called = std::get_if<CallSubroutineInstruction>(&instruction);
+    const std::uint32_t owner = result.owners[address];
+    const auto coroutine = ReferencedCoroutine(instruction);
+    const bool owner_is_coroutine = IsCoroutineRegion(input, owner);
+    const bool owner_is_read =
+        owner != main &&
+        (owner_is_coroutine
+             ? input.coroutines[owner - input.subroutines.size()].kind == CoroutineKind::Read
+             : input.subroutines[owner].kind == SubroutineKind::kRead);
+    const bool producer_control = std::holds_alternative<YieldCoroutineInstruction>(instruction) ||
+                                  std::holds_alternative<EndCoroutineInstruction>(instruction);
+    if (coroutine.has_value()) {
+      const std::size_t producer = input.subroutines.size() + coroutine->value();
+      const bool caller_permitted = owner == main || owner_is_coroutine || owner_is_read;
+      const bool indirect_read_coroutine =
+          owner != main && !owner_is_read &&
+          input.coroutines[coroutine->value()].kind == CoroutineKind::Read;
+      if ((producer_control && owner != producer) ||
+          (!producer_control && (!caller_permitted || indirect_read_coroutine))) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::InvalidCoroutineControl, address, coroutine->value()));
+      }
+      if (!producer_control) {
+        auto& caller = result.coroutine_ownership[coroutine->value()];
+        if (caller.has_value() && *caller != owner) {
+          return std::unexpected(
+              ErrorAt(ProgramErrorCode::InvalidCoroutineControl, address, coroutine->value()));
+        }
+        caller = owner;
+      }
+    }
+    const bool permitted =
+        owner == main || (coroutine.has_value() && !producer_control) ||
+        (owner_is_coroutine
+             ? producer_control || ((owner_is_read ? IsReadSubroutineInstruction(instruction)
+                                                   : IsValueSubroutineInstruction(instruction)) &&
+                                    returned == nullptr)
+         : owner_is_read ? IsReadSubroutineInstruction(instruction)
+                         : IsValueSubroutineInstruction(instruction));
+    const bool indirect_read =
+        owner != main && !owner_is_read && called != nullptr &&
+        input.subroutines[called->subroutine.value()].kind == SubroutineKind::kRead;
+    if (!permitted || indirect_read ||
+        (returned != nullptr && returned->subroutine.value() != result.owners[address])) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidSubroutineControl, address));
+    }
+  }
+  if (needs_resource_ownership) {
+    std::vector<std::optional<std::uint32_t>> ordinary_resource_owners(
+        input.coroutines.empty() ? resource_owner_count : 0U);
+    const auto resource_owners =
+        input.coroutines.empty()
+            ? std::span<std::optional<std::uint32_t>>{ordinary_resource_owners}
+            : std::span<std::optional<std::uint32_t>>{result.coroutine_ownership}.subspan(
+                  input.coroutines.size(), resource_owner_count);
+    std::size_t offset = 0;
+    const auto take = [&](std::size_t size) {
+      const auto owners = resource_owners.subspan(offset, size);
+      offset += size;
+      return owners;
+    };
+    const InstructionOwnership ownership{
+        .regions = result.owners,
+        .cursors = take(input.cursors.size()),
+        .write_cursors = take(input.write_cursors.size()),
+        .sorters = take(input.sorters.size()),
+        .top_ns = take(input.top_ns.size()),
+        .relations = take(input.relations.size()),
+        .aggregates = take(input.aggregates.size()),
+    };
+    if (auto checked = CheckInstructions(input, ownership); !checked) {
+      return std::unexpected(checked.error());
+    }
+  }
+
+  std::vector<SubroutineVisitState> colors(count + 1U);
+  std::vector<std::size_t> depths(count + 1U);
+  std::vector<SubroutineGraphFrame> stack;
+  stack.reserve(count + 1U);
+  result.order.reserve(count + 1U);
+  stack.push_back(SubroutineGraphFrame{.scope = main, .next_instruction = 0});
+  colors[main] = SubroutineVisitState::kActive;
+  while (!stack.empty()) {
+    SubroutineGraphFrame& frame = stack.back();
+    const std::size_t end = frame.scope == main ? input.instructions.size()
+                                                : PrivateRegionEnd(input, frame.scope).value();
+    if (frame.next_instruction == end) {
+      const std::uint32_t completed = frame.scope;
+      result.order.push_back(completed);
+      colors[completed] = SubroutineVisitState::kComplete;
+      stack.pop_back();
+      if (!stack.empty()) {
+        depths[stack.back().scope] = std::max(depths[stack.back().scope], depths[completed] + 1U);
+      }
+      continue;
+    }
+    const std::size_t address = frame.next_instruction++;
+    if (result.processed_edge_words >= limits.maximum_analysis_edge_words) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, address));
+    }
+    ++result.processed_edge_words;
+    if (result.owners[address] != frame.scope) {
+      continue;
+    }
+    const auto called = PrivateCallTarget(input, input.instructions[address]);
+    if (!called.has_value()) {
+      continue;
+    }
+    const std::uint32_t target = *called;
+    if (colors[target] == SubroutineVisitState::kActive) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::kRecursiveSubroutine, address, target));
+    }
+    if (colors[target] == SubroutineVisitState::kUnvisited) {
+      colors[target] = SubroutineVisitState::kActive;
+      stack.push_back(SubroutineGraphFrame{
+          .scope = target,
+          .next_instruction = PrivateRegionEntry(input, target).value(),
+      });
+    } else {
+      depths[frame.scope] = std::max(depths[frame.scope], depths[target] + 1U);
+    }
+  }
+  for (std::size_t index = 0; index < count; ++index) {
+    if (colors[index] == SubroutineVisitState::kUnvisited) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::kUnreachableInstruction,
+                                     PrivateRegionEntry(input, index).value()));
+    }
+  }
+  result.maximum_depth = depths[main];
+  const auto intervals = std::span<std::optional<std::uint32_t>>{result.coroutine_ownership}.last(
+      input.coroutines.size() * kCoroutineIntervalFields);
+  const auto begins = intervals.first(input.coroutines.size());
+  const auto ends = intervals.last(input.coroutines.size());
+  std::uint32_t ordinal = 0;
+  for (std::size_t root = 0; root < input.coroutines.size(); ++root) {
+    if (result.processed_edge_words >= limits.maximum_analysis_edge_words) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded,
+                                     input.coroutines[root].entry.value()));
+    }
+    ++result.processed_edge_words;
+    const auto caller = result.coroutine_ownership[root];
+    if (begins[root].has_value() || (caller.has_value() && IsCoroutineRegion(input, *caller))) {
+      continue;
+    }
+    begins[root] = ordinal++;
+    stack.push_back(SubroutineGraphFrame{
+        .scope = static_cast<std::uint32_t>(input.subroutines.size() + root),
+        .next_instruction = input.coroutines[root].entry.value(),
+    });
+    while (!stack.empty()) {
+      SubroutineGraphFrame& frame = stack.back();
+      if (result.processed_edge_words >= limits.maximum_analysis_edge_words) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded,
+                                       PrivateRegionEntry(input, frame.scope).value()));
+      }
+      ++result.processed_edge_words;
+      const auto coroutine = frame.scope - input.subroutines.size();
+      if (frame.next_instruction == input.coroutines[coroutine].end.value()) {
+        ends[coroutine] = ordinal;
+        stack.pop_back();
+        continue;
+      }
+      const auto* resume =
+          std::get_if<ResumeCoroutineInstruction>(&input.instructions[frame.next_instruction++]);
+      if (resume == nullptr || begins[resume->coroutine.value()].has_value()) {
+        continue;
+      }
+      begins[resume->coroutine.value()] = ordinal++;
+      stack.push_back(SubroutineGraphFrame{
+          .scope = static_cast<std::uint32_t>(input.subroutines.size()) + resume->coroutine.value(),
+          .next_instruction = input.coroutines[resume->coroutine.value()].entry.value(),
+      });
+    }
+  }
+  if (ordinal != input.coroutines.size()) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::InvalidCoroutineControl));
+  }
+  result.inputs.resize(summary_words);
+  result.outputs.resize(summary_words);
+  result.invalidations.resize(input.coroutines.empty() ? 0U : summary_words);
+  result.positioned_cursor_inputs.resize(cursor_summary_words);
+  result.returned.resize(CeilingDivide(count, kBitsPerWord));
+  result.reads.resize(effect_words);
+  result.writes.resize(effect_words);
+  result.yielded.resize(CeilingDivide(input.coroutines.size(), kBitsPerWord));
+  result.coroutine_contexts.resize(context_words);
+  // Only ancestors common to every activation path may authorize private captures.
+  std::ranges::fill(
+      std::span<std::uint64_t>{result.coroutine_contexts}.first(count * coroutine_words),
+      std::numeric_limits<std::uint64_t>::max());
+  for (const std::uint32_t scope : result.order | std::views::reverse) {
+    const std::size_t begin = scope == main ? 0U : PrivateRegionEntry(input, scope).value();
+    const std::size_t end =
+        scope == main ? input.instructions.size() : PrivateRegionEnd(input, scope).value();
+    for (std::size_t address = begin; coroutine_words != 0U && address < end; ++address) {
+      if (result.owners[address] != scope) {
+        continue;
+      }
+      const auto called = PrivateCallTarget(input, input.instructions[address]);
+      if (!called.has_value()) {
+        continue;
+      }
+      for (std::size_t word = 0; word < coroutine_words; ++word) {
+        if (result.processed_edge_words >= limits.maximum_analysis_edge_words) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, address));
+        }
+        ++result.processed_edge_words;
+        auto inherited =
+            result.coroutine_contexts[static_cast<std::size_t>(scope) * coroutine_words + word];
+        if (IsCoroutineRegion(input, *called)) {
+          const std::size_t coroutine = *called - input.subroutines.size();
+          if (word == coroutine / kBitsPerWord) {
+            inherited |= std::uint64_t{1} << (coroutine % kBitsPerWord);
+          }
+        }
+        result.coroutine_contexts[static_cast<std::size_t>(*called) * coroutine_words + word] &=
+            inherited;
+      }
+    }
+  }
+  return result;
+}
+
+bool ProgramAnalyzer::ChargeAnalysisWork() noexcept {
+  if (processed_edge_words >= limits.maximum_analysis_edge_words) {
+    return false;
+  }
+  ++processed_edge_words;
+  return true;
+}
+
+bool ProgramAnalyzer::InvocationCandidate(std::size_t scope) const noexcept {
+  return scope < input.subroutines.size() && !invocation_candidates.empty() &&
+         BitIsSet(invocation_candidates, scope);
+}
+
+bool ProgramAnalyzer::IsEntryConstant(std::size_t instruction) const noexcept {
+  return instruction >= entry_constants_begin && instruction < entry_constants_end;
+}
+
+std::span<std::uint64_t> ProgramAnalyzer::StateAt(std::size_t instruction) noexcept {
+  if (state_words == 0) {
+    return {};
+  }
+  return std::span<std::uint64_t>{states}.subspan(instruction * state_words, state_words);
+}
+
+std::span<const std::uint64_t> ProgramAnalyzer::ConstStateAt(
+    std::size_t instruction) const noexcept {
+  if (state_words == 0) {
+    return {};
+  }
+  return std::span<const std::uint64_t>{states}.subspan(instruction * state_words, state_words);
+}
+
+ProgramResult<void> ProgramAnalyzer::Initialize() {
+  instruction_count = input.instructions.size();
+  register_words = CeilingDivide(static_cast<std::size_t>(input.register_count), kBitsPerWord);
+  has_rowid_list = std::ranges::any_of(input.instructions, [](const Instruction& instruction) {
+    return std::holds_alternative<ClearRowIdListInstruction>(instruction) ||
+           std::holds_alternative<AppendRowIdListInstruction>(instruction) ||
+           std::holds_alternative<RewindRowIdListInstruction>(instruction) ||
+           std::holds_alternative<NextRowIdListInstruction>(instruction);
+  });
+  storage_cursor_count = input.cursors.size() + input.write_cursors.size();
+  state_cursor_count = storage_cursor_count + (has_rowid_list ? 1U : 0U);
+  rowid_list_state_index = storage_cursor_count;
+  cursor_words = CeilingDivide(state_cursor_count, kCursorsPerWord);
+  capability_count =
+      input.sorters.size() + input.top_ns.size() + input.relations.size() + input.aggregates.size();
+  capability_offset = register_words + cursor_words;
+  top_n_offset = capability_offset + input.sorters.size();
+  relation_offset = top_n_offset + input.top_ns.size();
+  aggregate_offset = relation_offset + input.relations.size();
+  coroutine_offset = aggregate_offset + input.aggregates.size();
+  invalidation_offset = coroutine_offset + input.coroutines.size();
+  invalidation_words = input.coroutines.empty() ? 0U : register_words;
+  state_words = invalidation_offset;
+  if (!CheckedAdd(invalidation_words, &state_words)) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+  }
+
+  stored_state_words = 0;
+  if (!CheckedMultiply(instruction_count, state_words, &stored_state_words)) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+  }
+  bitset_words = CeilingDivide(instruction_count, kBitsPerWord);
+  const bool has_relation_borrowers = std::ranges::any_of(
+      input.cursors,
+      [](const ReadCursorDescriptor& cursor) { return IsEphemeralCursor(cursor.storage); });
+  std::size_t borrower_bytes = 0;
+  if (!AddArrayBytes<std::optional<CursorId>>(has_relation_borrowers ? input.relations.size() : 0U,
+                                              &borrower_bytes)) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+  }
+  analysis_words = stored_state_words;
+  if (!CheckedAdd(bitset_words, &analysis_words) || !CheckedAdd(bitset_words, &analysis_words) ||
+      !CheckedAdd(CeilingDivide(instruction_count, 2), &analysis_words) ||
+      !CheckedAdd(state_words, &analysis_words) ||
+      !CheckedAdd(CeilingDivide(borrower_bytes, sizeof(std::uint64_t)), &analysis_words) ||
+      analysis_words > limits.maximum_analysis_words) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+  }
+  relation_borrowers.resize(has_relation_borrowers ? input.relations.size() : 0U);
+  for (std::size_t index = 0; index < input.cursors.size(); ++index) {
+    const ReadCursorDescriptor& cursor = input.cursors[index];
+    if (!cursor.relation.has_value()) {
+      continue;
+    }
+    std::optional<CursorId>& borrower = relation_borrowers[cursor.relation->value()];
+    if (borrower.has_value()) {
+      return std::unexpected(
+          ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, ProgramError::kNoInstruction, index));
+    }
+    borrower = CursorId{static_cast<std::uint32_t>(index)};
+  }
+  auto analyzed_subroutines = AnalyzeSubroutineGraph(input, limits, analysis_words);
+  if (!analyzed_subroutines) {
+    return std::unexpected(analyzed_subroutines.error());
+  }
+  subroutines = std::move(*analyzed_subroutines);
+  analysis_words += subroutines.analysis_words;
+
+  main_scope = static_cast<std::uint32_t>(PrivateRegionCount(input));
+  processed_edge_words = subroutines.processed_edge_words;
+  return {};
+}
+
+ProgramResult<void> ProgramAnalyzer::DiscoverInvocationCandidates() {
+  const std::size_t once_words = CeilingDivide(input.once_site_count, kBitsPerWord);
+  if (!input.coroutines.empty() && input.once_site_count != 0U) {
+    for (std::size_t scope = 0; scope < input.subroutines.size(); ++scope) {
+      if (!ChargeAnalysisWork()) {
+        return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+      }
+      const auto& region = input.subroutines[scope];
+      const auto* once = std::get_if<OnceInstruction>(&input.instructions[region.entry.value()]);
+      const auto* returned =
+          std::get_if<ReturnSubroutineInstruction>(&input.instructions[region.end.value() - 1U]);
+      if (once == nullptr || returned == nullptr || returned->subroutine.value() != scope ||
+          once->already_seen_target.value() != region.end.value() - 1U) {
+        continue;
+      }
+      bool eligible = true;
+      for (std::size_t address = region.entry.value() + 1U; address + 1U < region.end.value();
+           ++address) {
+        if (!ChargeAnalysisWork()) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, address));
+        }
+        const auto& instruction = input.instructions[address];
+        if (std::holds_alternative<CallSubroutineInstruction>(instruction) ||
+            std::holds_alternative<MoveInstruction>(instruction) ||
+            ReferencedCoroutine(instruction).has_value()) {
+          eligible = false;
+          break;
+        }
+      }
+      if (!eligible) {
+        continue;
+      }
+      if (invocation_candidates.empty()) {
+        const std::size_t candidate_words = CeilingDivide(input.subroutines.size(), kBitsPerWord);
+        std::size_t discovery_words = candidate_words;
+        if (!CheckedAdd(once_words, &discovery_words) ||
+            !CheckedAdd(once_words, &discovery_words) ||
+            !CheckedAdd(discovery_words, &analysis_words) ||
+            analysis_words > limits.maximum_analysis_words) {
+          return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+        }
+        invocation_candidates.resize(candidate_words);
+      }
+      SetBit(invocation_candidates, scope, true);
+    }
+  }
+  if (!invocation_candidates.empty()) {
+    std::vector<std::uint64_t> seen(once_words);
+    std::vector<std::uint64_t> repeated(once_words);
+    for (std::size_t address = 0; address < instruction_count; ++address) {
+      if (!ChargeAnalysisWork()) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, address));
+      }
+      const auto* once = std::get_if<OnceInstruction>(&input.instructions[address]);
+      if (once == nullptr) {
+        continue;
+      }
+      if (BitIsSet(seen, once->site.value())) {
+        SetBit(repeated, once->site.value(), true);
+      }
+      SetBit(seen, once->site.value(), true);
+    }
+    for (std::size_t scope = 0; scope < input.subroutines.size(); ++scope) {
+      if (!ChargeAnalysisWork()) {
+        return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+      }
+      if (BitIsSet(invocation_candidates, scope)) {
+        const auto& once =
+            std::get<OnceInstruction>(input.instructions[input.subroutines[scope].entry.value()]);
+        if (BitIsSet(repeated, once.site.value())) {
+          SetBit(invocation_candidates, scope, false);
+        }
+      }
+    }
+  }
+  return {};
+}
+
+ProgramResult<void> ProgramAnalyzer::DiscoverEntryConstants() {
+  if (!input.coroutines.empty() && instruction_count != 0U) {
+    const auto* entry_jump = std::get_if<JumpInstruction>(&input.instructions.front());
+    bool inspect_constants = true;
+    if (entry_jump != nullptr) {
+      if (!ChargeAnalysisWork()) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, 0));
+      }
+      const std::size_t target = entry_jump->target.value();
+      inspect_constants = target > 1U && target < instruction_count &&
+                          subroutines.owners[0] == main_scope &&
+                          subroutines.owners[1] == main_scope;
+      if (inspect_constants) {
+        entry_constants_begin = target;
+      }
+    }
+    if (inspect_constants) {
+      entry_constants_end = entry_constants_begin;
+      while (entry_constants_end < instruction_count) {
+        if (entry_jump != nullptr && !ChargeAnalysisWork()) {
+          return std::unexpected(
+              ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, entry_constants_end));
+        }
+        if (subroutines.owners[entry_constants_end] != main_scope ||
+            !std::holds_alternative<LoadConstantInstruction>(
+                input.instructions[entry_constants_end])) {
+          break;
+        }
+        ++entry_constants_end;
+      }
+      if (entry_jump != nullptr) {
+        const auto* continuation =
+            entry_constants_end < instruction_count
+                ? std::get_if<JumpInstruction>(&input.instructions[entry_constants_end])
+                : nullptr;
+        if (entry_constants_end == entry_constants_begin || continuation == nullptr ||
+            continuation->target.value() != 1U ||
+            subroutines.owners[entry_constants_end] != main_scope) {
+          entry_constants_begin = 0;
+          entry_constants_end = 0;
+        }
+      }
+    }
+  }
+  const std::size_t construction_words =
+      entry_constants_begin == entry_constants_end ? 0U : register_words;
+  if (!CheckedAdd(construction_words, &analysis_words) ||
+      analysis_words > limits.maximum_analysis_words) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisLimitExceeded));
+  }
+  entry_initializers.resize(construction_words);
+  states.resize(stored_state_words);
+  reachable.resize(bitset_words);
+  queued.resize(bitset_words);
+  worklist.reserve(instruction_count);
+  scratch.resize(state_words);
+  state = std::span<std::uint64_t>{scratch};
+  for (std::size_t index = entry_constants_begin; index < entry_constants_end; ++index) {
+    if (!ChargeAnalysisWork()) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, index));
+    }
+    const auto& constant = std::get<LoadConstantInstruction>(input.instructions[index]);
+    SetBit(entry_initializers, constant.output.value(), true);
+  }
+  cursor_input_words =
+      input.coroutines.empty() ? 0U : CeilingDivide(input.cursors.size(), kBitsPerWord);
+  active_scope = main_scope;
+  has_private_regions = PrivateRegionCount(input) != 0U;
+  scope_count = has_private_regions ? subroutines.order.size() : 1U;
+  next_scope = 0;
+  return {};
+}
+
+ProgramResult<void> ProgramAnalyzer::MergeState(std::size_t target,
+                                                std::span<const std::uint64_t> incoming,
+                                                bool from_fallthrough, bool from_entry_jump) {
+  if (!subroutines.owners.empty() && subroutines.owners[target] != active_scope) {
+    return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidSubroutineControl, target));
+  }
+  const bool out_of_line = entry_constants_begin != 0U;
+  const bool initial_entry = from_entry_jump && out_of_line && target == entry_constants_begin;
+  const bool reenters_constants =
+      IsEntryConstant(target) &&
+      (!from_fallthrough || (out_of_line && target == entry_constants_begin));
+  if (active_scope == main_scope && !initial_entry &&
+      (reenters_constants || (out_of_line && target == 0U))) {
+    entry_reentry = target;
+  }
+  const std::size_t edge_words = std::max<std::size_t>(state_words, 1);
+  if (edge_words > limits.maximum_analysis_edge_words - processed_edge_words) {
+    return std::unexpected(ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, target));
+  }
+  processed_edge_words += edge_words;
+
+  bool changed = false;
+  if (!BitIsSet(reachable, target)) {
+    SetBit(reachable, target, true);
+    ++reachable_count;
+    std::ranges::copy(incoming, StateAt(target).begin());
+    changed = true;
+  } else {
+    const auto current = StateAt(target);
+    for (std::size_t word = 0; word < cursor_words; ++word) {
+      const std::size_t index = register_words + word;
+      if (current[index] != incoming[index]) {
+        std::size_t cursor_index = word * kCursorsPerWord;
+        for (; cursor_index < state_cursor_count; ++cursor_index) {
+          if (GetCursorState(current, register_words, cursor_index) !=
+              GetCursorState(incoming, register_words, cursor_index)) {
+            break;
+          }
+        }
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::kCursorStateConflict, target, cursor_index));
+      }
+    }
+    for (std::size_t capability = 0; capability < capability_count; ++capability) {
+      const std::size_t index = capability_offset + capability;
+      if (current[index] != incoming[index]) {
+        if (index >= relation_offset && index < aggregate_offset &&
+            input.relations[index - relation_offset].relation_purpose == RelationPurpose::kLookup &&
+            IsLookupReadinessState(static_cast<CapabilityState>(current[index])) &&
+            IsLookupReadinessState(static_cast<CapabilityState>(incoming[index]))) {
+          if (current[index] != static_cast<std::uint64_t>(CapabilityState::kLookupMaybeReady)) {
+            current[index] = static_cast<std::uint64_t>(CapabilityState::kLookupMaybeReady);
+            changed = true;
+          }
+          continue;
+        }
+        if (index >= relation_offset && index < aggregate_offset &&
+            input.relations[index - relation_offset].relation_purpose ==
+                RelationPurpose::ReusableMembership &&
+            IsMembershipReadinessState(static_cast<CapabilityState>(current[index])) &&
+            IsMembershipReadinessState(static_cast<CapabilityState>(incoming[index]))) {
+          if (current[index] != static_cast<std::uint64_t>(CapabilityState::MembershipMaybeReady)) {
+            current[index] = static_cast<std::uint64_t>(CapabilityState::MembershipMaybeReady);
+            changed = true;
+          }
+          continue;
+        }
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::kCapabilityStateConflict, target, capability));
+      }
+    }
+    for (std::size_t coroutine = 0; coroutine < input.coroutines.size(); ++coroutine) {
+      const std::size_t index = coroutine_offset + coroutine;
+      const auto merged = current[index] | incoming[index];
+      if (merged != current[index]) {
+        current[index] = merged;
+        changed = true;
+      }
+    }
+    for (std::size_t word = 0; word < register_words; ++word) {
+      const std::uint64_t merged = current[word] & incoming[word];
+      if (merged != current[word]) {
+        current[word] = merged;
+        changed = true;
+      }
+    }
+    for (std::size_t word = 0; word < invalidation_words; ++word) {
+      const std::size_t index = invalidation_offset + word;
+      const std::uint64_t merged = current[index] | incoming[index];
+      if (merged != current[index]) {
+        current[index] = merged;
+        changed = true;
+      }
+    }
+  }
+
+  if (changed && !BitIsSet(queued, target)) {
+    SetBit(queued, target, true);
+    worklist.push_back(static_cast<std::uint32_t>(target));
+  }
+  return {};
+}
+
+ProgramResult<void> ProgramAnalyzer::EnterScope() {
+  active_scope = has_private_regions ? subroutines.order[next_scope] : main_scope;
+  ++next_scope;
+  const std::size_t entry =
+      active_scope == main_scope ? 0U : PrivateRegionEntry(input, active_scope).value();
+  if (active_scope != main_scope) {
+    for (std::size_t relation = 0; relation < input.relations.size(); ++relation) {
+      if (input.relations[relation].relation_purpose == RelationPurpose::ReusableMembership) {
+        StateAt(entry)[relation_offset + relation] =
+            static_cast<std::uint64_t>(CapabilityState::MembershipMaybeReady);
+      }
+    }
+  }
+  for (std::size_t coroutine = 0; coroutine < input.coroutines.size(); ++coroutine) {
+    StateAt(entry)[coroutine_offset + coroutine] = kCoroutineNotInitialized;
+  }
+  ++reachable_count;
+  SetBit(reachable, entry, true);
+  SetBit(queued, entry, true);
+  worklist.push_back(static_cast<std::uint32_t>(entry));
+  return {};
+}
+
+ProgramResult<void> ProgramAnalyzer::VerifyCoroutineRegisterOwnership() {
+  std::vector<std::optional<std::uint32_t>> coroutine_register_owners(
+      input.coroutines.empty() ? 0U : input.register_count);
+  if (!invocation_candidates.empty()) {
+    for (std::size_t scope = 0; scope < input.subroutines.size(); ++scope) {
+      if (!ChargeAnalysisWork()) {
+        return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+      }
+      if (!InvocationCandidate(scope)) {
+        continue;
+      }
+      for (std::size_t word = 0; word < register_words; ++word) {
+        if (!ChargeAnalysisWork()) {
+          return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+        }
+        auto written = subroutines.writes[scope * register_words + word];
+        while (written != 0U) {
+          if (!ChargeAnalysisWork()) {
+            return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+          }
+          const auto bit = static_cast<std::size_t>(std::countr_zero(written));
+          const auto id = word * kBitsPerWord + bit;
+          auto& owner = coroutine_register_owners[id];
+          if (owner.has_value() && *owner != scope) {
+            SetBit(invocation_candidates, scope, false);
+            if (*owner != main_scope) {
+              SetBit(invocation_candidates, *owner, false);
+            }
+            owner = main_scope;
+          } else {
+            owner = static_cast<std::uint32_t>(scope);
+          }
+          if (entry_reentry.has_value() && !entry_initializers.empty() &&
+              BitIsSet(entry_initializers, id)) {
+            SetBit(invocation_candidates, scope, false);
+          }
+          written &= written - 1U;
+        }
+      }
+    }
+    for (std::size_t scope = 0; scope <= PrivateRegionCount(input); ++scope) {
+      if (!ChargeAnalysisWork()) {
+        return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+      }
+      for (std::size_t word = 0; word < register_words; ++word) {
+        if (!ChargeAnalysisWork()) {
+          return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+        }
+        auto written = subroutines.writes[scope * register_words + word];
+        while (written != 0U) {
+          if (!ChargeAnalysisWork()) {
+            return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+          }
+          const auto bit = static_cast<std::size_t>(std::countr_zero(written));
+          const auto owner = coroutine_register_owners[word * kBitsPerWord + bit];
+          if (owner.has_value() && *owner != main_scope && *owner != scope) {
+            SetBit(invocation_candidates, *owner, false);
+          }
+          written &= written - 1U;
+        }
+      }
+    }
+    for (const auto& coroutine : input.coroutines) {
+      if (!ChargeAnalysisWork()) {
+        return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+      }
+      for (std::uint32_t offset = 0; offset < coroutine.output_count; ++offset) {
+        if (!ChargeAnalysisWork()) {
+          return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+        }
+        const auto owner = coroutine_register_owners[coroutine.first_output.value() + offset];
+        if (owner.has_value() && *owner != main_scope) {
+          SetBit(invocation_candidates, *owner, false);
+        }
+      }
+    }
+    for (auto& owner : coroutine_register_owners) {
+      if (!ChargeAnalysisWork()) {
+        return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+      }
+      owner.reset();
+    }
+    // Rebuild ordinary effects after failed candidates lose their provisional exemption.
+    for (const auto scope : subroutines.order) {
+      const std::size_t begin = scope == main_scope ? 0U : PrivateRegionEntry(input, scope).value();
+      const std::size_t end =
+          scope == main_scope ? instruction_count : PrivateRegionEnd(input, scope).value();
+      for (std::size_t address = begin; address < end; ++address) {
+        if (!ChargeAnalysisWork()) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, address));
+        }
+        if (subroutines.owners[address] != scope) {
+          continue;
+        }
+        const auto* call = std::get_if<CallSubroutineInstruction>(&input.instructions[address]);
+        if (call == nullptr || InvocationCandidate(call->subroutine.value())) {
+          continue;
+        }
+        for (std::size_t word = 0; word < register_words; ++word) {
+          if (!ChargeAnalysisWork()) {
+            return std::unexpected(ErrorAt(ProgramErrorCode::kAnalysisWorkLimitExceeded, address));
+          }
+          subroutines.writes[static_cast<std::size_t>(scope) * register_words + word] |=
+              subroutines
+                  .writes[static_cast<std::size_t>(call->subroutine.value()) * register_words +
+                          word];
+        }
+      }
+    }
+    for (std::size_t scope = 0; scope < input.subroutines.size(); ++scope) {
+      if (!ChargeAnalysisWork()) {
+        return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+      }
+      if (!InvocationCandidate(scope)) {
+        continue;
+      }
+      for (std::size_t word = 0; word < register_words; ++word) {
+        if (!ChargeAnalysisWork()) {
+          return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+        }
+        auto written = subroutines.writes[scope * register_words + word];
+        while (written != 0U) {
+          if (!ChargeAnalysisWork()) {
+            return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+          }
+          const auto bit = static_cast<std::size_t>(std::countr_zero(written));
+          coroutine_register_owners[word * kBitsPerWord + bit] = static_cast<std::uint32_t>(scope);
+          written &= written - 1U;
+        }
+      }
+    }
+  }
+  std::optional<std::uint32_t> constructed_private_register;
+  const auto low_bits = [](std::size_t count) noexcept {
+    return count == kBitsPerWord ? std::numeric_limits<std::uint64_t>::max()
+                                 : (std::uint64_t{1} << count) - 1U;
+  };
+  for (std::size_t coroutine = 0; coroutine < input.coroutines.size(); ++coroutine) {
+    const auto& descriptor = input.coroutines[coroutine];
+    const std::size_t producer = input.subroutines.size() + coroutine;
+    const std::size_t output_begin = descriptor.first_output.value();
+    const std::size_t output_end = output_begin + descriptor.output_count;
+    for (std::size_t word = 0; word < register_words; ++word) {
+      if (!ChargeAnalysisWork()) {
+        return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+      }
+      const std::size_t word_begin = word * kBitsPerWord;
+      const std::size_t begin =
+          output_begin <= word_begin ? 0U : std::min(output_begin - word_begin, kBitsPerWord);
+      const std::size_t end =
+          output_end <= word_begin ? 0U : std::min(output_end - word_begin, kBitsPerWord);
+      auto owned =
+          subroutines.writes[producer * register_words + word] | (low_bits(end) & ~low_bits(begin));
+      while (owned != 0U) {
+        if (!ChargeAnalysisWork()) {
+          return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+        }
+        const auto bit = static_cast<std::size_t>(std::countr_zero(owned));
+        const auto id = word_begin + bit;
+        if (!entry_initializers.empty() && BitIsSet(entry_initializers, id)) {
+          if (id >= output_begin && id < output_end) {
+            return std::unexpected(
+                ErrorAt(ProgramErrorCode::CoroutineRegisterConflict, descriptor.entry.value(), id));
+          }
+          constructed_private_register = static_cast<std::uint32_t>(id);
+        }
+        auto& owner = coroutine_register_owners[id];
+        if (owner.has_value() && *owner != producer) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::CoroutineRegisterConflict,
+                                         descriptor.entry.value(), word_begin + bit));
+        }
+        owner = static_cast<std::uint32_t>(producer);
+        owned &= owned - 1U;
+      }
+    }
+    if (constructed_private_register.has_value() && entry_reentry.has_value()) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::CoroutineRegisterConflict, *entry_reentry,
+                                     *constructed_private_register));
+    }
+  }
+  for (std::size_t scope = 0; !input.coroutines.empty() && scope <= PrivateRegionCount(input);
+       ++scope) {
+    for (std::size_t word = 0; word < register_words; ++word) {
+      if (!ChargeAnalysisWork()) {
+        return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+      }
+      auto accessed = subroutines.reads[scope * register_words + word] |
+                      subroutines.writes[scope * register_words + word];
+      while (accessed != 0U) {
+        if (!ChargeAnalysisWork()) {
+          return std::unexpected(MakeProgramError(ProgramErrorCode::kAnalysisWorkLimitExceeded));
+        }
+        const auto bit = static_cast<std::size_t>(std::countr_zero(accessed));
+        const auto id = word * kBitsPerWord + bit;
+        const auto owner = coroutine_register_owners[id];
+        if (owner.has_value() && *owner < input.subroutines.size()) {
+          const bool written =
+              (subroutines.writes[scope * register_words + word] & (std::uint64_t{1} << bit)) != 0U;
+          if (*owner != scope && written) {
+            return std::unexpected(ErrorAt(ProgramErrorCode::CoroutineRegisterConflict,
+                                           PrivateRegionEntry(input, *owner).value(), id));
+          }
+          accessed &= accessed - 1U;
+          continue;
+        }
+        const std::size_t coroutine_words = CeilingDivide(input.coroutines.size(), kBitsPerWord);
+        const bool inherited_context =
+            owner.has_value() &&
+            BitIsSet(std::span<const std::uint64_t>{subroutines.coroutine_contexts}.subspan(
+                         scope * coroutine_words, coroutine_words),
+                     *owner - input.subroutines.size());
+        const bool private_callee = !IsCoroutineRegion(input, scope) && inherited_context;
+        if (owner.has_value() && *owner != scope && !private_callee) {
+          const auto& descriptor = input.coroutines[*owner - input.subroutines.size()];
+          const bool written =
+              (subroutines.writes[scope * register_words + word] & (std::uint64_t{1} << bit)) != 0U;
+          if (written || (!inherited_context &&
+                          (id < descriptor.first_output.value() ||
+                           id - descriptor.first_output.value() >= descriptor.output_count))) {
+            return std::unexpected(
+                ErrorAt(ProgramErrorCode::CoroutineRegisterConflict, descriptor.entry.value(), id));
+          }
+        }
+        accessed &= accessed - 1U;
+      }
+    }
+  }
+  return {};
+}
+
+ProgramResult<ProgramAnalysis> ProgramAnalyzer::Run() {
+  if (auto init = Initialize(); !init) {
+    return std::unexpected(init.error());
+  }
+  if (auto candidates = DiscoverInvocationCandidates(); !candidates) {
+    return std::unexpected(candidates.error());
+  }
+  if (auto constants = DiscoverEntryConstants(); !constants) {
+    return std::unexpected(constants.error());
+  }
+  if (auto analyzed = RunWorklist(); !analyzed) {
+    return std::unexpected(analyzed.error());
+  }
+  for (std::size_t index = 0; index < instruction_count; ++index) {
+    if (!BitIsSet(reachable, index)) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::kUnreachableInstruction, index));
+    }
+  }
+  if (auto verified = VerifyCoroutineRegisterOwnership(); !verified) {
+    return std::unexpected(verified.error());
+  }
+  std::vector<std::optional<std::uint32_t>> retained_coroutine_ownership;
+  const bool needs_cancellation_ownership =
+      std::ranges::any_of(input.coroutines,
+                          [](const CoroutineDescriptor& descriptor) {
+                            return descriptor.kind == CoroutineKind::Read;
+                          }) ||
+      std::ranges::any_of(
+          std::span<const std::optional<std::uint32_t>>{subroutines.coroutine_ownership}.first(
+              input.coroutines.size()),
+          [&](const auto owner) { return owner.has_value() && IsCoroutineRegion(input, *owner); });
+  if (needs_cancellation_ownership) {
+    retained_coroutine_ownership = std::move(subroutines.coroutine_ownership);
+  }
+  if (!AddArrayBytes<std::optional<std::uint32_t>>(retained_coroutine_ownership.size(),
+                                                   &owned_bytes) ||
+      owned_bytes > limits.maximum_owned_bytes) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+  }
+  return ProgramAnalysis{
+      .metrics =
+          ProgramVerificationMetrics{
+              .owned_bytes = owned_bytes,
+              .analysis_words = analysis_words,
+              .processed_edge_words = processed_edge_words,
+              .reachable_instruction_count = reachable_count,
+              .maximum_subroutine_depth = subroutines.maximum_depth,
+          },
+      .relation_borrowers = std::move(relation_borrowers),
+      .coroutine_ownership = std::move(retained_coroutine_ownership),
+  };
+}
+
+ProgramResult<ProgramAnalysis> AnalyzeProgram(const ProgramInput& input,
+                                              const ProgramLimits& limits,
+                                              std::size_t owned_bytes) {
+  return ProgramAnalyzer(input, limits, owned_bytes).Run();
+}
+
+}  // namespace modern_sqlite::bytecode_detail
