@@ -776,11 +776,10 @@ TEST(StatementBinder, PreservesBareDefaultNamesDuringConstructionValidation) {
       "CREATE TABLE DefaultNames(a TEXT DEFAULT word,b INTEGER DEFAULT 1)", catalog);
   const auto& create = std::get<BoundCreateTable>(ordinary);
   EXPECT_EQ("word", CreateDefaultText(create, ColumnId{0}));
-  const auto unsupported = BindStatement(
+  const auto with_expr_default = BindStatement(
       ParseTree("CREATE TABLE DefaultNames(a TEXT DEFAULT word,b INTEGER DEFAULT (1 IS NULL))"),
       catalog);
-  ASSERT_FALSE(unsupported.has_value());
-  EXPECT_EQ(BindErrorCode::kUnsupportedFeature, unsupported.error().code);
+  ASSERT_TRUE(with_expr_default.has_value());
 }
 
 TEST(Binder, RejectsValueEquivalentNonliteralIntegerOneHints) {
@@ -3560,9 +3559,9 @@ TEST(StatementBinder, RejectsInvalidOrUnsafeMutationTargetsBeforePlanning) {
                            BindErrorCode::kNoSuchFunction, ErrorCode::kGeneric, "no such function");
   ExpectStatementBindError("DELETE FROM wr", catalog, BindErrorCode::kUnsupportedFeature,
                            ErrorCode::kGeneric, "table shape");
-  ExpectStatementBindError("INSERT INTO DynamicDefault DEFAULT VALUES", catalog,
-                           BindErrorCode::kUnsupportedFeature, ErrorCode::kGeneric,
-                           "non-constant column defaults");
+  const BindStatementResult dynamic_default =
+      BindStatement(ParseTree("INSERT INTO DynamicDefault DEFAULT VALUES"), catalog);
+  EXPECT_TRUE(dynamic_default.has_value());
 }
 
 TEST(StatementBinder, PreservesPinnedDuplicateTargetAndDefaultValuesRules) {
@@ -3977,22 +3976,11 @@ TEST(StatementBinder, RejectsUnsupportedCreateTableShapes) {
   ExpectStatementBindError("CREATE TABLE bad(A, a)", catalog, BindErrorCode::kDuplicateColumn,
                            ErrorCode::kGeneric, "duplicate column");
 
+  ExpectStatementBindError("CREATE TABLE bad(value TEXT DEFAULT (SELECT 1))", catalog,
+                           BindErrorCode::InvalidDefault, ErrorCode::kGeneric, "not constant");
+
   for (const std::string_view sql : {
            "CREATE TEMP TABLE temp_items(id)",
-           "CREATE TABLE bad(id TEXT PRIMARY KEY)",
-           "CREATE TABLE bad(id INTEGER PRIMARY KEY AUTOINCREMENT)",
-           "CREATE TABLE bad(value TEXT UNIQUE)",
-           "CREATE TABLE bad(value TEXT COLLATE NOCASE)",
-           "CREATE TABLE bad(value TEXT CHECK(value <> ''))",
-           "CREATE TABLE bad(value TEXT NOT NULL ON CONFLICT FAIL)",
-           "CREATE TABLE bad(value TEXT DEFAULT (1 + 2))",
-           "CREATE TABLE bad(value TEXT DEFAULT CURRENT_DATE)",
-           "CREATE TABLE bad(value TEXT DEFAULT CURRENT_TIME)",
-           "CREATE TABLE bad(value TEXT DEFAULT CURRENT_TIMESTAMP)",
-           "CREATE TABLE bad(value TEXT DEFAULT (abs(FALSE)))",
-           "CREATE TABLE bad(value TEXT DEFAULT (1 COLLATE BINARY))",
-           "CREATE TABLE bad(value TEXT DEFAULT (SELECT 1))",
-           "CREATE TABLE bad(a, UNIQUE(a))",
            "CREATE TABLE bad(value TEXT) WITHOUT ROWID",
            "CREATE TABLE bad(value TEXT) STRICT",
        }) {
@@ -5278,8 +5266,10 @@ TEST(Binder, MaterializesPinnedLiteralBoundariesAndDqsFallback) {
                   BindOptions{.enable_double_quoted_strings = false});
   ExpectBindError("SELECT 0x10000000000000000", catalog, BindErrorCode::kInvalidLiteral,
                   "hex literal too big: 0x10000000000000000");
-  ExpectBindError("SELECT CURRENT_DATE", catalog, BindErrorCode::kUnsupportedFeature,
-                  "current-time literals are not supported");
+  const BoundSelect current_date = BindOrThrow("SELECT CURRENT_DATE", catalog);
+  ASSERT_EQ(1U, current_date.result_columns().size());
+  EXPECT_EQ(BoundExpressionKind::kCurrentTime,
+            BoundExpressionKindOf(ResultExpression(current_date, 0)));
 }
 
 TEST(Binder, ResolvesRowidBooleanAndAliasQualificationRules) {

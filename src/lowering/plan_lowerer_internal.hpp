@@ -816,7 +816,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       const BoundMutationTarget& target, std::vector<std::optional<ConstantId>>* default_constants);
 
   [[nodiscard]] LoweringResult<void> AddMutationIndexWriteCursorDescriptors(
-      const BoundMutationTarget& target, const BoundUpdate* update = nullptr);
+      const BoundMutationTarget& target, const BoundUpdate* update = nullptr,
+      bool include_all_for_replace = false);
 
   [[nodiscard]] LoweringResult<WriteCursorId> AddSchemaWriteCursorDescriptor();
 
@@ -1202,6 +1203,13 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
           .parameter = ParameterId{payload.parameter.value()},
           .output = destination,
       });
+    } else if constexpr (std::is_same_v<Payload, BoundCurrentTimeExpression>) {
+      const CurrentTimeKind kind =
+          payload.kind == LiteralKind::kCurrentDate
+              ? CurrentTimeKind::kDate
+              : (payload.kind == LiteralKind::kCurrentTime ? CurrentTimeKind::kTime
+                                                           : CurrentTimeKind::kTimestamp);
+      return Append(CurrentTimeInstruction{.kind = kind, .output = destination});
     } else if constexpr (std::is_same_v<Payload, BoundColumnExpression>) {
       return EmitColumnValue(payload, destination);
     } else if constexpr (std::is_same_v<Payload, BoundRowIdExpression>) {
@@ -1407,16 +1415,64 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] std::optional<RegisterId> SourceColumnRegister(ColumnId column) const noexcept;
 
-  [[nodiscard]] LoweringResult<void> PrepareUpdateRecord();
+  [[nodiscard]] LoweringResult<void> PrepareUpdateRecord(std::optional<Label> skip_row = {});
 
-  [[nodiscard]] LoweringResult<void> EmitUpdatePoint();
+  [[nodiscard]] LoweringResult<void> EmitUpdatePoint(Label skip_row);
 
   enum class PointMutationKind : std::uint8_t {
     kDelete,
     kUpdate,
   };
 
-  [[nodiscard]] LoweringResult<void> EmitPointMutation(PointMutationKind kind);
+  [[nodiscard]] LoweringResult<void> EmitPointMutation(PointMutationKind kind, Label skip_row);
+
+  [[nodiscard]] static ConflictAction EffectiveConflictAction(
+      ConflictAction statement_conflict, ConflictAction constraint_conflict) noexcept;
+
+  [[nodiscard]] static bool HasAnyReplaceConflict(const BoundMutationTarget& target,
+                                                  ConflictAction statement_conflict,
+                                                  bool check_rowid) noexcept;
+
+  [[nodiscard]] static LoweringResult<bool> HasUpdateReplaceConflict(
+      const BoundMutationTarget& target, const BoundUpdate& update);
+
+  [[nodiscard]] bool NeedsExplicitNotNullChecks(const BoundMutationTarget& target,
+                                                ConflictAction statement_conflict,
+                                                bool is_update) const noexcept;
+
+  [[nodiscard]] bool IsUpdateColumnEffective(ColumnId column) const noexcept;
+
+  [[nodiscard]] LoweringResult<void> AddConflictDeleteDescriptor(const BoundMutationTarget& target);
+
+  [[nodiscard]] LoweringResult<void> AddAutoIncrementDescriptor(const BoundMutationTarget& target);
+
+  [[nodiscard]] LoweringResult<void> AddInsertSourceDescriptors();
+
+  [[nodiscard]] LoweringResult<Label> EnsureSkipRowLabel(std::optional<Label>& skip_row);
+
+  [[nodiscard]] LoweringResult<void> EmitConstraintFailure(ConflictAction action,
+                                                           std::string_view message,
+                                                           std::optional<Label>& skip_row);
+
+  [[nodiscard]] LoweringResult<void> EmitNotNullChecks(const BoundMutationTarget& target,
+                                                       ConflictAction statement_conflict,
+                                                       RegisterId values_first, bool is_update,
+                                                       std::optional<Label>& skip_row);
+
+  [[nodiscard]] LoweringResult<void> EmitCheckConstraints(const BoundMutationTarget& target,
+                                                          ConflictAction statement_conflict,
+                                                          RegisterId values_first,
+                                                          RegisterId rowid_register, bool is_update,
+                                                          std::optional<Label>& skip_row);
+
+  [[nodiscard]] LoweringResult<void> EmitUniquenessChecks(
+      const BoundMutationTarget& target, ConflictAction statement_conflict, RegisterId values_first,
+      RegisterId new_rowid_register, std::optional<RegisterId> ignored_rowid_register,
+      bool is_update, std::optional<Label>& skip_row);
+
+  [[nodiscard]] LoweringResult<void> EmitLoadInsertDefaults(const BoundMutationTarget& target);
+
+  [[nodiscard]] LoweringResult<void> EmitInsertRow(std::optional<Label>& skip_row);
 
   [[nodiscard]] LoweringResult<void> OpenMutationWriteCursors();
 
@@ -1436,10 +1492,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> EmitUpdate(const PhysicalUpdateMutation& update);
 
-  [[nodiscard]] LoweringResult<void> EmitSchemaRecord(std::string_view type_name,
-                                                      std::string_view object_name,
-                                                      std::string_view table_name,
-                                                      std::string_view canonical_sql);
+  [[nodiscard]] LoweringResult<void> EmitSchemaRecord(
+      std::string_view type_name, std::string_view object_name, std::string_view table_name,
+      std::optional<std::string_view> canonical_sql);
 
   [[nodiscard]] LoweringResult<void> EmitCreateTable();
 
@@ -1458,6 +1513,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   struct MutationIndexCursor {
     std::size_t target_index;
     WriteCursorId cursor;
+    bool updated_by_statement = true;
   };
 
   [[nodiscard]] LoweringResult<void> EmitMutationValueAffinity(const BoundMutationTarget& target,
@@ -2326,12 +2382,29 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::vector<bool> source_field_real_affinity_;
   std::vector<RegisterId> source_snapshot_registers_;
   std::optional<RegisterId> source_rowid_register_;
+  struct CheckRegisterBinding {
+    RegisterId values_first;
+    RegisterId rowid_register;
+    std::size_t source_column_begin = 0;
+    std::size_t column_count = 0;
+    std::optional<ColumnId> rowid_alias{};
+  };
+
+  std::optional<CheckRegisterBinding> check_register_binding_;
   std::optional<RegisterId> insert_values_first_;
   std::optional<RegisterId> insert_rowid_register_;
   std::optional<RegisterId> insert_record_register_;
   std::vector<std::optional<ConstantId>> insert_default_constants_;
   std::optional<RegisterId> mutation_index_key_first_;
   std::uint32_t mutation_index_key_capacity_ = 0;
+  std::optional<RegisterId> mutation_conflict_rowid_register_;
+  std::optional<ConflictDeleteId> conflict_delete_id_;
+  std::optional<WriteCursorId> sequence_write_cursor_;
+  std::optional<ConstantId> autoinc_table_name_constant_;
+  std::optional<RegisterId> autoinc_state_first_;
+  std::optional<RelationId> insert_source_relation_;
+  std::optional<CursorId> insert_source_cursor_;
+  std::vector<WriteCursorId> create_table_auto_index_cursors_;
   std::optional<RegisterId> update_values_first_;
   std::optional<RegisterId> update_new_rowid_register_;
   std::optional<RegisterId> update_record_register_;

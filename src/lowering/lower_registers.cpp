@@ -1696,6 +1696,21 @@ LoweringResult<void> PlanLowerer::BuildInsertRegisterLayout() {
   if (auto index_key = AllocateMutationIndexKeyRegisters(target); !index_key.has_value()) {
     return index_key;
   }
+  if (std::ranges::any_of(target.indexes,
+                          [](const BoundIndexMaintenance& index) { return index.unique; })) {
+    auto conflict_reg = AllocateRegisters(1);
+    if (!conflict_reg.has_value()) {
+      return std::unexpected(std::move(conflict_reg.error()));
+    }
+    mutation_conflict_rowid_register_ = *conflict_reg;
+  }
+  if (target.autoincrement) {
+    auto autoinc_regs = AllocateRegisters(3);
+    if (!autoinc_regs.has_value()) {
+      return std::unexpected(std::move(autoinc_regs.error()));
+    }
+    autoinc_state_first_ = *autoinc_regs;
+  }
   return FinishRegisterLayout();
 }
 
@@ -1779,6 +1794,14 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
   if (auto index_key = AllocateMutationIndexKeyRegisters(bound_update_->target());
       !index_key.has_value()) {
     return index_key;
+  }
+  if (std::ranges::any_of(bound_update_->target().indexes,
+                          [](const BoundIndexMaintenance& index) { return index.unique; })) {
+    auto conflict_reg = AllocateRegisters(1);
+    if (!conflict_reg.has_value()) {
+      return std::unexpected(std::move(conflict_reg.error()));
+    }
+    mutation_conflict_rowid_register_ = *conflict_reg;
   }
   return FinishRegisterLayout();
 }

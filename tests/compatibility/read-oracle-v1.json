@@ -32868,14 +32868,6 @@
       "id": "unsupported-transaction"
     },
     {
-      "boundary": {
-        "first_step": "row",
-        "prepare": "statement"
-      },
-      "expectation": "unsupported",
-      "id": "unsupported-current-time"
-    },
-    {
       "expectation": "compare",
       "id": "group-by-category-count",
       "outcome": {
@@ -143390,7 +143382,7 @@
     }
   ],
   "corpus_path": "tests/compatibility/read-corpus-v1.json",
-  "corpus_sha256": "cacca58bd5ee9be58105f62235820eed7dd42d9d26162f92f6610ef22838245f",
+  "corpus_sha256": "0e45c212eb20a8dd4151b0ac7339222117acebd79437d2af717a38c01f055d55",
   "databases": [
     {
       "id": "core",

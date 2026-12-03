@@ -131,6 +131,7 @@ set(
     src/binder/bind_construction.cpp
     src/binder/bind_cte.cpp
     src/binder/bind_ddl_dml.cpp
+    src/binder/bind_schema_constraints.cpp
     src/binder/bind_expressions.cpp
     src/binder/bind_names.cpp
     src/binder/bind_ordering_aggregates.cpp
@@ -142,6 +143,7 @@ set(
     src/bytecode/program.cpp
     src/bytecode/program_analysis.cpp
     src/bytecode/program_dataflow.cpp
+    src/bytecode/program_descriptors.cpp
     src/bytecode/program_validation.cpp
     src/catalog/catalog.cpp
     src/catalog/catalog_loader.cpp
@@ -155,6 +157,7 @@ set(
     src/lowering/lower_builder_values.cpp
     src/lowering/lower_compound_distinct.cpp
     src/lowering/lower_descriptors.cpp
+    src/lowering/lower_constraints.cpp
     src/lowering/lower_expressions.cpp
     src/lowering/lower_inspect.cpp
     src/lowering/lower_mutations.cpp
@@ -917,6 +920,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/binder/bind_construction.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_cte.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_ddl_dml.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_schema_constraints.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_expressions.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_names.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_ordering_aggregates.cpp"
@@ -931,6 +935,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/bytecode/program.cpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program_analysis.cpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program_dataflow.cpp"
+  "${PROJECT_SOURCE_DIR}/src/bytecode/program_descriptors.cpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program_validation.cpp"
   "${PROJECT_SOURCE_DIR}/src/catalog/catalog.cpp"
@@ -949,6 +954,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_aggregates_ordering.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_builder_values.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_compound_distinct.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_constraints.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_descriptors.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_expressions.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_inspect.cpp"
@@ -1085,6 +1091,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/session/concurrency_locking_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/read_session_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/wal_mode_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/constraints_and_insert_select_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/window_function_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/write_session_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/read_session_oom_test.cpp"

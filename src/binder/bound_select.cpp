@@ -331,6 +331,8 @@ std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept {
       return "between";
     case BoundExpressionKind::Case:
       return "case";
+    case BoundExpressionKind::kCurrentTime:
+      return "current_time";
   }
   return "unknown";
 }
@@ -686,9 +688,22 @@ const BoundSelect* BoundInsert::query_owner() const noexcept {
   return impl_ != nullptr ? &MutationQueryOwner(*impl_) : nullptr;
 }
 
+ConflictAction BoundInsert::conflict_action() const noexcept {
+  return impl_ != nullptr ? impl_->conflict : ConflictAction::kDefault;
+}
+
 std::span<const BoundInsertValue> BoundInsert::values() const noexcept {
   return impl_ != nullptr ? std::span<const BoundInsertValue>{impl_->values}
                           : std::span<const BoundInsertValue>{};
+}
+
+std::optional<BoundQueryId> BoundInsert::source_query() const noexcept {
+  return impl_ != nullptr ? impl_->source_query : std::nullopt;
+}
+
+std::span<const BoundInsertTargetField> BoundInsert::target_fields() const noexcept {
+  return impl_ != nullptr ? std::span<const BoundInsertTargetField>{impl_->target_fields}
+                          : std::span<const BoundInsertTargetField>{};
 }
 
 bool BoundInsert::default_values() const noexcept {
@@ -760,6 +775,10 @@ const BoundExpression& BoundUpdate::expression(BoundExpressionId id) const noexc
 
 const BoundSelect* BoundUpdate::query_owner() const noexcept {
   return impl_ != nullptr ? &MutationQueryOwner(*impl_) : nullptr;
+}
+
+ConflictAction BoundUpdate::conflict_action() const noexcept {
+  return impl_ != nullptr ? impl_->conflict : ConflictAction::kDefault;
 }
 
 std::span<const BoundUpdateAssignment> BoundUpdate::assignments() const noexcept {
@@ -886,6 +905,19 @@ std::span<const BoundCreateColumn> BoundCreateTable::columns() const noexcept {
 
 std::optional<ColumnId> BoundCreateTable::rowid_alias() const noexcept {
   return impl_ != nullptr ? impl_->rowid_alias : std::nullopt;
+}
+
+std::span<const BoundCreateAutoIndex> BoundCreateTable::auto_indexes() const noexcept {
+  return impl_ != nullptr ? std::span<const BoundCreateAutoIndex>{impl_->auto_indexes}
+                          : std::span<const BoundCreateAutoIndex>{};
+}
+
+bool BoundCreateTable::autoincrement() const noexcept {
+  return impl_ != nullptr && impl_->autoincrement;
+}
+
+bool BoundCreateTable::creates_sqlite_sequence() const noexcept {
+  return impl_ != nullptr && impl_->creates_sqlite_sequence;
 }
 
 BoundCreateIndex::BoundCreateIndex(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}

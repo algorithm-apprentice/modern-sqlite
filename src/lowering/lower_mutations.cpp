@@ -53,12 +53,24 @@ LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
   const ProgramRollbackMode rollback_mode = insert.atomicity == MutationAtomicity::kStatement
                                                 ? ProgramRollbackMode::kStatement
                                                 : ProgramRollbackMode::kTransaction;
+  const BoundMutationTarget& target = bound_insert_->target();
+  const ConflictAction conflict = bound_insert_->conflict_action();
+  const bool has_replace = HasAnyReplaceConflict(target, conflict, true);
+  const bool multi_write =
+      bound_insert_->source_query().has_value() || target.autoincrement || has_replace;
+  const bool may_abort =
+      multi_write || EffectiveConflictAction(conflict, target.rowid_primary_key_conflict) ==
+                         ConflictAction::kAbort;
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(ProgramStatementKind::kInsert,
                                                  ProgramTransactionAccess::kWrite, rollback_mode,
                                                  MutationResultMetadata{
                                                      .publishes_changes = true,
                                                      .publishes_last_insert_rowid = true,
+                                                 },
+                                                 ProgramWriteEffects{
+                                                     .multi_write = multi_write,
+                                                     .may_abort = may_abort,
                                                  }),
       "unable to set INSERT execution metadata");
   if (!metadata.has_value()) {
@@ -78,6 +90,17 @@ LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
   if (auto indexes = AddMutationIndexWriteCursorDescriptors(bound_insert_->target());
       !indexes.has_value()) {
     return std::unexpected(std::move(indexes.error()));
+  }
+  if (has_replace) {
+    if (auto cd = AddConflictDeleteDescriptor(target); !cd.has_value()) {
+      return std::unexpected(std::move(cd.error()));
+    }
+  }
+  if (auto autoinc = AddAutoIncrementDescriptor(target); !autoinc.has_value()) {
+    return std::unexpected(std::move(autoinc.error()));
+  }
+  if (auto insert_src = AddInsertSourceDescriptors(); !insert_src.has_value()) {
+    return std::unexpected(std::move(insert_src.error()));
   }
   auto initialization = BeginInvocationValueInitialization();
   if (!initialization.has_value()) {
@@ -207,6 +230,11 @@ LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
   const ProgramRollbackMode rollback_mode = update.atomicity == MutationAtomicity::kStatement
                                                 ? ProgramRollbackMode::kStatement
                                                 : ProgramRollbackMode::kTransaction;
+  auto update_replace = HasUpdateReplaceConflict(bound_update_->target(), *bound_update_);
+  if (!update_replace.has_value()) {
+    return std::unexpected(std::move(update_replace.error()));
+  }
+  const bool has_replace = update.access.kind != MutationAccessKind::kEmpty && *update_replace;
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(
           ProgramStatementKind::kUpdate, ProgramTransactionAccess::kWrite, rollback_mode,
@@ -215,9 +243,10 @@ LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
               .publishes_last_insert_rowid = false,
           },
           ProgramWriteEffects{
-              .multi_write = update.access.kind == MutationAccessKind::kTableScan,
+              .multi_write = update.access.kind == MutationAccessKind::kTableScan || has_replace,
               .may_abort = update.access.kind != MutationAccessKind::kEmpty &&
-                           bound_update_->changes_rowid(),
+                           (bound_update_->changes_rowid() || has_replace ||
+                            !bound_update_->target().check_constraints.empty()),
           }),
       "unable to set UPDATE execution metadata");
   if (!metadata.has_value()) {
@@ -239,10 +268,15 @@ LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
         !write_cursor.has_value()) {
       return std::unexpected(std::move(write_cursor.error()));
     }
-    if (auto indexes =
-            AddMutationIndexWriteCursorDescriptors(bound_update_->target(), bound_update_);
+    if (auto indexes = AddMutationIndexWriteCursorDescriptors(bound_update_->target(),
+                                                              bound_update_, has_replace);
         !indexes.has_value()) {
       return std::unexpected(std::move(indexes.error()));
+    }
+    if (has_replace) {
+      if (auto cd = AddConflictDeleteDescriptor(bound_update_->target()); !cd.has_value()) {
+        return std::unexpected(std::move(cd.error()));
+      }
     }
   }
   auto initialization = BeginInvocationValueInitialization();
@@ -327,6 +361,47 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
       return std::unexpected(std::move(schema_cursor.error()));
     }
     schema_write_cursor_ = *schema_cursor;
+    create_table_auto_index_cursors_.clear();
+    create_table_auto_index_cursors_.reserve(bound_create_->auto_indexes().size());
+    for (const BoundCreateAutoIndex& auto_index : bound_create_->auto_indexes()) {
+      WriteCursorDescriptor index_desc{
+          .root_page = RootPageNumber(0),
+          .columns = {},
+          .rowid_alias = std::nullopt,
+          .index_columns = {},
+          .key_term_count = static_cast<std::uint32_t>(auto_index.terms.size()),
+          .unique = true,
+          .unique_not_null = auto_index.unique_not_null,
+          .pending_root = true,
+          .storage = WriteCursorStorageKind::kIndex,
+      };
+      index_desc.index_columns.reserve(auto_index.terms.size() + 1U);
+      for (const BoundCreateIndexTerm& term : auto_index.terms) {
+        auto coll = AddNamedSymbol(term.collation_name);
+        if (!coll.has_value()) {
+          return std::unexpected(std::move(coll.error()));
+        }
+        index_desc.index_columns.push_back(IndexColumnMetadata{
+            .collation = *coll,
+            .order = term.order == SortOrder::kDescending ? BytecodeSortOrder::kDescending
+                                                          : BytecodeSortOrder::kAscending,
+        });
+      }
+      auto binary = EnsureBinarySymbol();
+      if (!binary.has_value()) {
+        return std::unexpected(std::move(binary.error()));
+      }
+      index_desc.index_columns.push_back(IndexColumnMetadata{
+          .collation = *binary,
+          .order = BytecodeSortOrder::kAscending,
+      });
+      auto added = ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(index_desc)),
+                                        "unable to add CREATE TABLE autoindex write cursor");
+      if (!added.has_value()) {
+        return std::unexpected(std::move(added.error()));
+      }
+      create_table_auto_index_cursors_.push_back(*added);
+    }
     if (auto emitted = EmitCreateTable(); !emitted.has_value()) {
       return std::unexpected(std::move(emitted.error()));
     }
@@ -582,12 +657,13 @@ std::optional<RegisterId> PlanLowerer::SourceColumnRegister(ColumnId column) con
   return std::nullopt;
 }
 
-LoweringResult<void> PlanLowerer::PrepareUpdateRecord() {
+LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_row) {
   if (!update_values_first_.has_value() || !update_new_rowid_register_.has_value() ||
       !update_record_register_.has_value() || !source_rowid_register_.has_value()) {
     return std::unexpected(InternalFailure("UPDATE replacement resources are incomplete"));
   }
   const BoundMutationTarget& target = bound_update_->target();
+  const ConflictAction conflict = bound_update_->conflict_action();
   const auto assignments = bound_update_->assignments();
   const auto rowid = EffectiveMutationExpression(
       assignments, BoundMutationField{.column = target.rowid_alias, .rowid = true});
@@ -634,13 +710,28 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord() {
       }
     }
   }
-  const TableRecordAffinityMode affinity_mode = index_write_cursors_.empty()
-                                                    ? TableRecordAffinityMode::kApplyColumnAffinity
-                                                    : TableRecordAffinityMode::kAffinityPreapplied;
-  if (!index_write_cursors_.empty()) {
+  if (skip_row.has_value()) {
+    if (auto nn =
+            EmitNotNullChecks(target, conflict, AssumeValue(update_values_first_), true, skip_row);
+        !nn.has_value()) {
+      return nn;
+    }
+  }
+  const bool preapply_affinity = !index_write_cursors_.empty() || !target.check_constraints.empty();
+  const TableRecordAffinityMode affinity_mode = preapply_affinity
+                                                    ? TableRecordAffinityMode::kAffinityPreapplied
+                                                    : TableRecordAffinityMode::kApplyColumnAffinity;
+  if (preapply_affinity) {
     if (auto applied = EmitMutationValueAffinity(target, AssumeValue(update_values_first_));
         !applied.has_value()) {
       return applied;
+    }
+  }
+  if (skip_row.has_value()) {
+    if (auto checks = EmitCheckConstraints(target, conflict, AssumeValue(update_values_first_),
+                                           AssumeValue(update_new_rowid_register_), true, skip_row);
+        !checks.has_value()) {
+      return checks;
     }
   }
   return Append(BuildTableRecordInstruction{
@@ -652,51 +743,27 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord() {
   });
 }
 
-LoweringResult<void> PlanLowerer::EmitUpdatePoint() {
+LoweringResult<void> PlanLowerer::EmitUpdatePoint(Label skip_row) {
   if (!write_cursor_.has_value() || !source_rowid_register_.has_value() ||
       !update_new_rowid_register_.has_value() || !update_record_register_.has_value()) {
     return std::unexpected(InternalFailure("UPDATE point mutation resources are incomplete"));
   }
-  if (auto prepared = PrepareUpdateRecord(); !prepared.has_value()) {
+  if (auto prepared = PrepareUpdateRecord(skip_row); !prepared.has_value()) {
     return prepared;
   }
   const BoundMutationTarget& target = bound_update_->target();
-  if (!target.indexes.empty()) {
-    if (auto checked = Append(CheckUpdateRowIdInstruction{
-            .cursor = AssumeValue(write_cursor_),
-            .old_rowid = AssumeValue(source_rowid_register_),
-            .new_rowid = AssumeValue(update_new_rowid_register_),
-        });
-        !checked.has_value()) {
-      return checked;
-    }
+  std::optional<Label> skip_slot = skip_row;
+  if (auto unique = EmitUniquenessChecks(target, bound_update_->conflict_action(),
+                                         AssumeValue(update_values_first_),
+                                         AssumeValue(update_new_rowid_register_),
+                                         AssumeValue(source_rowid_register_), true, skip_slot);
+      !unique.has_value()) {
+    return unique;
   }
   for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
-    if (index_cursor.target_index >= target.indexes.size()) {
-      return std::unexpected(InternalFailure("UPDATE index cursor metadata is incomplete"));
+    if (!index_cursor.updated_by_statement) {
+      continue;
     }
-    const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
-    auto key = EmitMutationIndexKey(target, maintenance,
-                                    MutationIndexValueRegisters{
-                                        .first_values = AssumeValue(update_values_first_),
-                                        .rowid = AssumeValue(update_new_rowid_register_),
-                                    });
-    if (!key.has_value()) {
-      return std::unexpected(std::move(key.error()));
-    }
-    if (maintenance.unique) {
-      if (auto checked = Append(CheckUniqueIndexInstruction{
-              .cursor = index_cursor.cursor,
-              .first_key = AssumeValue(mutation_index_key_first_),
-              .key_count = maintenance.key_term_count,
-              .ignored_rowid = AssumeValue(source_rowid_register_),
-          });
-          !checked.has_value()) {
-        return checked;
-      }
-    }
-  }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
     const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
     auto key = EmitMutationIndexKey(target, maintenance,
                                     MutationIndexValueRegisters{
@@ -716,6 +783,9 @@ LoweringResult<void> PlanLowerer::EmitUpdatePoint() {
     }
   }
   for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
+    if (!index_cursor.updated_by_statement) {
+      continue;
+    }
     const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
     auto key = EmitMutationIndexKey(target, maintenance,
                                     MutationIndexValueRegisters{
@@ -742,12 +812,12 @@ LoweringResult<void> PlanLowerer::EmitUpdatePoint() {
   });
 }
 
-LoweringResult<void> PlanLowerer::EmitPointMutation(PointMutationKind kind) {
+LoweringResult<void> PlanLowerer::EmitPointMutation(PointMutationKind kind, Label skip_row) {
   switch (kind) {
     case PointMutationKind::kDelete:
       return EmitDeletePoint();
     case PointMutationKind::kUpdate:
-      return EmitUpdatePoint();
+      return EmitUpdatePoint(skip_row);
   }
   return std::unexpected(InternalFailure("point mutation kind is invalid"));
 }
@@ -837,7 +907,7 @@ LoweringResult<void> PlanLowerer::EmitMutationExact(const PhysicalMutationAccess
       !residuals.has_value()) {
     return residuals;
   }
-  if (auto mutated = EmitPointMutation(kind); !mutated.has_value()) {
+  if (auto mutated = EmitPointMutation(kind, *rejected); !mutated.has_value()) {
     return mutated;
   }
   if (auto bound = BindLabel(*rejected); !bound.has_value()) {
@@ -1018,7 +1088,7 @@ LoweringResult<void> PlanLowerer::EmitUpdateScan(const PhysicalMutationAccess& a
   if (auto residuals = EmitMutationPredicates(access.residuals, *advance); !residuals.has_value()) {
     return residuals;
   }
-  if (auto prepared = PrepareUpdateRecord(); !prepared.has_value()) {
+  if (auto prepared = PrepareUpdateRecord(*advance); !prepared.has_value()) {
     return prepared;
   }
   if (auto updated = Append(UpdateCurrentTableInstruction{
@@ -1207,7 +1277,7 @@ LoweringResult<void> PlanLowerer::EmitCollectedMutationScan(const PhysicalMutati
   if (auto snapshot = SnapshotMutationRow(); !snapshot.has_value()) {
     return snapshot;
   }
-  if (auto mutated = EmitPointMutation(kind); !mutated.has_value()) {
+  if (auto mutated = EmitPointMutation(kind, *list_advance); !mutated.has_value()) {
     return mutated;
   }
   if (auto jumped = EmitJump(*list_advance); !jumped.has_value()) {
@@ -1270,9 +1340,9 @@ LoweringResult<void> PlanLowerer::EmitUpdate(const PhysicalUpdateMutation& updat
 LoweringResult<void> PlanLowerer::EmitSchemaRecord(std::string_view type_name,
                                                    std::string_view object_name,
                                                    std::string_view table_name,
-                                                   std::string_view canonical_sql) {
+                                                   std::optional<std::string_view> canonical_sql) {
   if (!schema_write_cursor_.has_value() || type_name.empty() || object_name.empty() ||
-      table_name.empty() || canonical_sql.empty()) {
+      table_name.empty() || (canonical_sql.has_value() && canonical_sql->empty())) {
     return std::unexpected(InternalFailure("schema record metadata is incomplete"));
   }
   auto type = AddConstant(SqlValue::Text(std::string{type_name}));
@@ -1287,7 +1357,8 @@ LoweringResult<void> PlanLowerer::EmitSchemaRecord(std::string_view type_name,
   if (!table.has_value()) {
     return std::unexpected(std::move(table.error()));
   }
-  auto sql = AddConstant(SqlValue::Text(std::string{canonical_sql}));
+  auto sql = canonical_sql.has_value() ? AddConstant(SqlValue::Text(std::string{*canonical_sql}))
+                                       : AddConstant(SqlValue{});
   if (!sql.has_value()) {
     return std::unexpected(std::move(sql.error()));
   }
@@ -1358,6 +1429,40 @@ LoweringResult<void> PlanLowerer::EmitCreateTable() {
                                      bound_create_->table_name(), bound_create_->canonical_sql());
       !schema.has_value()) {
     return schema;
+  }
+  const auto auto_indexes = bound_create_->auto_indexes();
+  if (create_table_auto_index_cursors_.size() != auto_indexes.size()) {
+    return std::unexpected(InternalFailure("CREATE TABLE autoindex cursor metadata is incomplete"));
+  }
+  for (std::size_t idx = 0; idx < auto_indexes.size(); ++idx) {
+    if (auto root = Append(CreateIndexRootInstruction{
+            .cursor = create_table_auto_index_cursors_[idx],
+            .output = RegisterId{3},
+        });
+        !root.has_value()) {
+      return root;
+    }
+    if (auto closed =
+            Append(CloseWriteCursorInstruction{.cursor = create_table_auto_index_cursors_[idx]});
+        !closed.has_value()) {
+      return closed;
+    }
+    if (auto schema = EmitSchemaRecord("index", auto_indexes[idx].name, bound_create_->table_name(),
+                                       std::nullopt);
+        !schema.has_value()) {
+      return schema;
+    }
+  }
+  if (bound_create_->creates_sqlite_sequence()) {
+    if (auto root = Append(CreateTableRootInstruction{.output = RegisterId{3}});
+        !root.has_value()) {
+      return root;
+    }
+    if (auto schema = EmitSchemaRecord("table", "sqlite_sequence", "sqlite_sequence",
+                                       "CREATE TABLE sqlite_sequence(name,seq)");
+        !schema.has_value()) {
+      return schema;
+    }
   }
   if (auto cookie = Append(IncrementSchemaCookieInstruction{.output = RegisterId{7}});
       !cookie.has_value()) {
@@ -1745,34 +1850,158 @@ LoweringResult<void> PlanLowerer::EmitInsert() {
     return std::unexpected(InternalFailure("INSERT lowering resources are incomplete"));
   }
   const BoundMutationTarget& target = bound_insert_->target();
-  if (insert_default_constants_.size() != target.columns.size()) {
-    return std::unexpected(InternalFailure("INSERT default register metadata is incomplete"));
+  if (insert_default_constants_.size() != target.columns.size() ||
+      index_write_cursors_.size() != target.indexes.size()) {
+    return std::unexpected(InternalFailure("INSERT descriptor metadata is incomplete"));
   }
 
-  auto null_constant = EnsureNullConstant();
-  if (!null_constant.has_value()) {
-    return std::unexpected(std::move(null_constant.error()));
-  }
-  for (std::size_t index = 0; index < target.columns.size(); ++index) {
-    const ConstantId initial =
-        insert_default_constants_[index].value_or(AssumeValue(null_constant));
-    if (auto loaded = Append(LoadConstantInstruction{
-            .constant = initial,
-            .output = RegisterId{AssumeValue(insert_values_first_).value() +
-                                 static_cast<std::uint32_t>(index)},
-        });
-        !loaded.has_value()) {
-      return loaded;
+  const auto open_all_write_cursors = [&]() -> LoweringResult<void> {
+    if (auto opened = OpenMutationWriteCursors(); !opened.has_value()) {
+      return opened;
     }
-  }
-  if (auto loaded = Append(LoadConstantInstruction{
-          .constant = AssumeValue(null_constant),
-          .output = AssumeValue(insert_rowid_register_),
-      });
-      !loaded.has_value()) {
-    return loaded;
+    if (sequence_write_cursor_.has_value()) {
+      if (auto opened = Append(OpenWriteCursorInstruction{.cursor = *sequence_write_cursor_});
+          !opened.has_value()) {
+        return opened;
+      }
+      if (auto loaded = Append(LoadAutoIncrementInstruction{
+              .sequence_cursor = *sequence_write_cursor_,
+              .table_name = AssumeValue(autoinc_table_name_constant_),
+              .first_output = AssumeValue(autoinc_state_first_),
+          });
+          !loaded.has_value()) {
+        return loaded;
+      }
+    }
+    return {};
+  };
+
+  const auto close_all_write_cursors = [&]() -> LoweringResult<void> {
+    if (sequence_write_cursor_.has_value()) {
+      if (auto stored = Append(StoreAutoIncrementInstruction{
+              .sequence_cursor = *sequence_write_cursor_,
+              .table_name = AssumeValue(autoinc_table_name_constant_),
+              .first_state = AssumeValue(autoinc_state_first_),
+          });
+          !stored.has_value()) {
+        return stored;
+      }
+      if (auto closed = Append(CloseWriteCursorInstruction{.cursor = *sequence_write_cursor_});
+          !closed.has_value()) {
+        return closed;
+      }
+    }
+    return CloseMutationWriteCursors();
+  };
+
+  if (const auto source_query = bound_insert_->source_query(); source_query.has_value()) {
+    if (!insert_source_relation_.has_value() || !insert_source_cursor_.has_value()) {
+      return std::unexpected(InternalFailure("INSERT SELECT relation descriptors are missing"));
+    }
+    const RelationId source_relation = *insert_source_relation_;
+    const CursorId source_cursor = *insert_source_cursor_;
+    const BoundQueryId source_id = *source_query;
+    if (source_id.value() == 0U || source_id.value() > statement_.query_frames.size()) {
+      return std::unexpected(InternalFailure("INSERT SELECT source query frame is out of range"));
+    }
+    if (auto opened = Append(OpenRelationInstruction{.relation = source_relation});
+        !opened.has_value()) {
+      return opened;
+    }
+    PlanLowerer& source_frame = *statement_.query_frames[source_id.value() - 1U];
+    if (auto populated = source_frame.EmitMaterializedQuery(*this, source_relation);
+        !populated.has_value()) {
+      return populated;
+    }
+    if (auto sealed = Append(SealRelationInstruction{.relation = source_relation});
+        !sealed.has_value()) {
+      return sealed;
+    }
+    if (auto opened = open_all_write_cursors(); !opened.has_value()) {
+      return opened;
+    }
+    if (auto opened = Append(OpenReadCursorInstruction{.cursor = source_cursor});
+        !opened.has_value()) {
+      return opened;
+    }
+    auto done = CreateLabel();
+    auto row_loop = CreateLabel();
+    auto skip_row = CreateLabel();
+    if (!done.has_value()) {
+      return std::unexpected(std::move(done.error()));
+    }
+    if (!row_loop.has_value()) {
+      return std::unexpected(std::move(row_loop.error()));
+    }
+    if (!skip_row.has_value()) {
+      return std::unexpected(std::move(skip_row.error()));
+    }
+    auto rewound = ConvertProgramResult(AssumeValue(builder_).EmitRewind(source_cursor, *done),
+                                        "unable to emit INSERT SELECT source rewind");
+    if (!rewound.has_value()) {
+      return std::unexpected(std::move(rewound.error()));
+    }
+    if (auto bound = BindLabel(*row_loop); !bound.has_value()) {
+      return bound;
+    }
+    if (auto defaults = EmitLoadInsertDefaults(target); !defaults.has_value()) {
+      return defaults;
+    }
+    const auto fields = bound_insert_->target_fields();
+    for (std::size_t idx = 0; idx < fields.size(); ++idx) {
+      if (!fields[idx].effective) {
+        continue;
+      }
+      RegisterId dest = AssumeValue(insert_rowid_register_);
+      if (!fields[idx].target.rowid) {
+        const std::optional<std::uint32_t> col_idx =
+            TargetColumnIndex(target, AssumeValue(fields[idx].target.column));
+        if (!col_idx.has_value()) {
+          return std::unexpected(InternalFailure("INSERT SELECT target column is out of range"));
+        }
+        dest = RegisterId{AssumeValue(insert_values_first_).value() + *col_idx};
+      }
+      if (auto read = Append(ReadFieldInstruction{
+              .cursor = source_cursor,
+              .field = CursorFieldId{static_cast<std::uint32_t>(idx)},
+              .output = dest,
+          });
+          !read.has_value()) {
+        return read;
+      }
+    }
+    std::optional<Label> skip_slot = *skip_row;
+    if (auto row_emitted = EmitInsertRow(skip_slot); !row_emitted.has_value()) {
+      return row_emitted;
+    }
+    if (auto bound = BindLabel(*skip_row); !bound.has_value()) {
+      return bound;
+    }
+    auto next = ConvertProgramResult(AssumeValue(builder_).EmitNext(source_cursor, *row_loop),
+                                     "unable to emit INSERT SELECT source advance");
+    if (!next.has_value()) {
+      return std::unexpected(std::move(next.error()));
+    }
+    if (auto bound = BindLabel(*done); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = Append(CloseCursorInstruction{.cursor = source_cursor});
+        !closed.has_value()) {
+      return closed;
+    }
+    if (auto closed = Append(CloseRelationInstruction{.relation = source_relation});
+        !closed.has_value()) {
+      return closed;
+    }
+    if (auto closed = close_all_write_cursors(); !closed.has_value()) {
+      return closed;
+    }
+    return Append(HaltInstruction{});
   }
 
+  if (auto defaults = EmitLoadInsertDefaults(target); !defaults.has_value()) {
+    return defaults;
+  }
   const auto values = bound_insert_->values();
   for (std::size_t index = 0; index < target.columns.size(); ++index) {
     const BoundMutationColumn& column = target.columns[index];
@@ -1797,114 +2026,19 @@ LoweringResult<void> PlanLowerer::EmitInsert() {
       return emitted;
     }
   }
-
-  if (auto opened = Append(OpenWriteCursorInstruction{.cursor = AssumeValue(write_cursor_)});
-      !opened.has_value()) {
+  if (auto opened = open_all_write_cursors(); !opened.has_value()) {
     return opened;
   }
-  if (auto resolved = Append(ResolveInsertRowIdInstruction{
-          .cursor = AssumeValue(write_cursor_),
-          .input = AssumeValue(insert_rowid_register_),
-          .output = AssumeValue(insert_rowid_register_),
-      });
-      !resolved.has_value()) {
-    return resolved;
+  std::optional<Label> skip_row;
+  if (auto row_emitted = EmitInsertRow(skip_row); !row_emitted.has_value()) {
+    return row_emitted;
   }
-  if (auto checked = Append(CheckInsertRowIdInstruction{
-          .cursor = AssumeValue(write_cursor_),
-          .rowid = AssumeValue(insert_rowid_register_),
-      });
-      !checked.has_value()) {
-    return checked;
-  }
-  const TableRecordAffinityMode affinity_mode = index_write_cursors_.empty()
-                                                    ? TableRecordAffinityMode::kApplyColumnAffinity
-                                                    : TableRecordAffinityMode::kAffinityPreapplied;
-  if (!index_write_cursors_.empty()) {
-    if (auto applied = EmitMutationValueAffinity(target, AssumeValue(insert_values_first_));
-        !applied.has_value()) {
-      return applied;
+  if (skip_row.has_value()) {
+    if (auto bound = BindLabel(*skip_row); !bound.has_value()) {
+      return bound;
     }
   }
-  if (auto built = Append(BuildTableRecordInstruction{
-          .cursor = AssumeValue(write_cursor_),
-          .first_value = AssumeValue(insert_values_first_),
-          .value_count = static_cast<std::uint32_t>(target.columns.size()),
-          .output = AssumeValue(insert_record_register_),
-          .affinity_mode = affinity_mode,
-      });
-      !built.has_value()) {
-    return built;
-  }
-  if (index_write_cursors_.size() != target.indexes.size()) {
-    return std::unexpected(InternalFailure("INSERT index cursor metadata is incomplete"));
-  }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
-    if (index_cursor.target_index >= target.indexes.size()) {
-      return std::unexpected(InternalFailure("INSERT index cursor metadata is incomplete"));
-    }
-    if (auto opened = Append(OpenWriteCursorInstruction{.cursor = index_cursor.cursor});
-        !opened.has_value()) {
-      return opened;
-    }
-  }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
-    const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
-    auto key = EmitMutationIndexKey(target, maintenance,
-                                    MutationIndexValueRegisters{
-                                        .first_values = AssumeValue(insert_values_first_),
-                                        .rowid = AssumeValue(insert_rowid_register_),
-                                    });
-    if (!key.has_value()) {
-      return std::unexpected(std::move(key.error()));
-    }
-    if (maintenance.unique) {
-      if (auto checked = Append(CheckUniqueIndexInstruction{
-              .cursor = index_cursor.cursor,
-              .first_key = AssumeValue(mutation_index_key_first_),
-              .key_count = maintenance.key_term_count,
-              .ignored_rowid = std::nullopt,
-          });
-          !checked.has_value()) {
-        return checked;
-      }
-    }
-  }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
-    const BoundIndexMaintenance& maintenance = target.indexes[index_cursor.target_index];
-    auto key = EmitMutationIndexKey(target, maintenance,
-                                    MutationIndexValueRegisters{
-                                        .first_values = AssumeValue(insert_values_first_),
-                                        .rowid = AssumeValue(insert_rowid_register_),
-                                    });
-    if (!key.has_value()) {
-      return std::unexpected(std::move(key.error()));
-    }
-    if (auto inserted = Append(InsertIndexInstruction{
-            .cursor = index_cursor.cursor,
-            .first_value = AssumeValue(mutation_index_key_first_),
-            .value_count = *key,
-        });
-        !inserted.has_value()) {
-      return inserted;
-    }
-  }
-  if (auto inserted = Append(InsertTableInstruction{
-          .cursor = AssumeValue(write_cursor_),
-          .rowid = AssumeValue(insert_rowid_register_),
-          .record = AssumeValue(insert_record_register_),
-      });
-      !inserted.has_value()) {
-    return inserted;
-  }
-  for (const MutationIndexCursor& index_cursor : index_write_cursors_) {
-    if (auto closed = Append(CloseWriteCursorInstruction{.cursor = index_cursor.cursor});
-        !closed.has_value()) {
-      return closed;
-    }
-  }
-  if (auto closed = Append(CloseWriteCursorInstruction{.cursor = AssumeValue(write_cursor_)});
-      !closed.has_value()) {
+  if (auto closed = close_all_write_cursors(); !closed.has_value()) {
     return closed;
   }
   return Append(HaltInstruction{});

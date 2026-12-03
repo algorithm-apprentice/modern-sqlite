@@ -337,11 +337,13 @@ class Parser final {
   [[nodiscard]] static SourceSpan QueryCoreSpan(const QueryCore& core);
   [[nodiscard]] std::expected<WithClause, ParseError> ParseWithClause();
   [[nodiscard]] SelectQueryResult ParseWithSelectQuery();
+  [[nodiscard]] SelectQueryResult FinishSelectQuery(ParsedQueryCore first);
   [[nodiscard]] SelectQueryResult ParseSelectQueryWithClause(WithClause with_clause);
   [[nodiscard]] SelectQueryResult ParseSelectQuery(bool allow_with = true);
   [[nodiscard]] StatementResult ParseSelect(std::optional<WithClause> with_clause = std::nullopt);
   [[nodiscard]] ExpressionResult ParseSubquery(SubqueryKind kind, std::size_t recursion_depth);
   [[nodiscard]] std::size_t RemainingParserDepth() const noexcept;
+  [[nodiscard]] std::expected<ConflictAction, ParseError> ParseOrConflict();
   [[nodiscard]] StatementResult ParseInsert(std::optional<WithClause> with_clause = std::nullopt);
   [[nodiscard]] StatementResult ParseUpdate(std::optional<WithClause> with_clause = std::nullopt);
   [[nodiscard]] StatementResult ParseDelete(std::optional<WithClause> with_clause = std::nullopt);

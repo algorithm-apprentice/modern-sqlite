@@ -632,21 +632,11 @@ SelectQueryResult Parser::ParseSelectQueryWithClause(WithClause with_clause) {
   query->with_clause = std::move(with_clause);
   return query;
 }
-SelectQueryResult Parser::ParseSelectQuery(bool allow_with) {
-  if (allow_with && Peek().kind == TokenKind::kWith) {
-    return ParseWithSelectQuery();
-  }
-  if (options_.maximum_compound_terms == 0U) {
-    return std::unexpected(ResourceLimit(Peek()));
-  }
-  QueryCoreResult first = ParseQueryCore();
-  if (!first.has_value()) {
-    return std::unexpected(first.error());
-  }
-  const ByteOffset begin = QueryCoreSpan(first->core).begin();
-  std::vector<OrderingTerm> order_by = std::move(first->order_by);
-  std::optional<LimitClause> limit = first->limit;
-  QueryCore first_core = std::move(first->core);
+SelectQueryResult Parser::FinishSelectQuery(ParsedQueryCore first) {
+  const ByteOffset begin = QueryCoreSpan(first.core).begin();
+  std::vector<OrderingTerm> order_by = std::move(first.order_by);
+  std::optional<LimitClause> limit = first.limit;
+  QueryCore first_core = std::move(first.core);
   std::vector<CompoundTerm> compounds;
 
   while (IsCompoundOperator(Peek().kind)) {
@@ -681,6 +671,19 @@ SelectQueryResult Parser::ParseSelectQuery(bool allow_with) {
       .order_by = std::move(order_by),
       .limit = limit,
   };
+}
+SelectQueryResult Parser::ParseSelectQuery(bool allow_with) {
+  if (allow_with && Peek().kind == TokenKind::kWith) {
+    return ParseWithSelectQuery();
+  }
+  if (options_.maximum_compound_terms == 0U) {
+    return std::unexpected(ResourceLimit(Peek()));
+  }
+  QueryCoreResult first = ParseQueryCore();
+  if (!first.has_value()) {
+    return std::unexpected(first.error());
+  }
+  return FinishSelectQuery(std::move(*first));
 }
 StatementResult Parser::ParseSelect(std::optional<WithClause> with_clause) {
   auto query = with_clause.has_value() ? ParseSelectQueryWithClause(std::move(*with_clause))
@@ -721,12 +724,47 @@ ExpressionResult Parser::ParseSubquery(SubqueryKind kind, std::size_t recursion_
 std::size_t Parser::RemainingParserDepth() const noexcept {
   return kMaximumParserRecursionDepth - query_recursion_depth_;
 }
+std::expected<ConflictAction, ParseError> Parser::ParseOrConflict() {
+  if (!ConsumeIf(TokenKind::kOr)) {
+    return ConflictAction::kDefault;
+  }
+  const Token action = Peek();
+  ConflictAction result = ConflictAction::kDefault;
+  switch (action.kind) {
+    case TokenKind::kRollback:
+      result = ConflictAction::kRollback;
+      break;
+    case TokenKind::kAbort:
+      result = ConflictAction::kAbort;
+      break;
+    case TokenKind::kFail:
+      result = ConflictAction::kFail;
+      break;
+    case TokenKind::kIgnore:
+      result = ConflictAction::kIgnore;
+      break;
+    case TokenKind::kReplace:
+      result = ConflictAction::kReplace;
+      break;
+    default:
+      return std::unexpected(Unexpected(action, ParseExpectation::kConstraint));
+  }
+  static_cast<void>(Consume());
+  return result;
+}
 StatementResult Parser::ParseInsert(std::optional<WithClause> with_clause) {
   const Token insert_keyword = Consume();
   const ByteOffset statement_begin =
       with_clause.has_value() ? with_clause->span.begin() : insert_keyword.span.begin();
-  if (Peek().kind == TokenKind::kOr) {
-    return std::unexpected(Unsupported(Peek()));
+  ConflictAction conflict = ConflictAction::kDefault;
+  if (insert_keyword.kind == TokenKind::kReplace) {
+    conflict = ConflictAction::kReplace;
+  } else {
+    auto parsed_conflict = ParseOrConflict();
+    if (!parsed_conflict.has_value()) {
+      return std::unexpected(parsed_conflict.error());
+    }
+    conflict = *parsed_conflict;
   }
   TokenResult into = Expect(TokenKind::kInto, ParseExpectation::kStatement);
   if (!into.has_value()) {
@@ -772,45 +810,74 @@ StatementResult Parser::ParseInsert(std::optional<WithClause> with_clause) {
     source = InsertDefaultValuesSource{
         .span = MakeSpan(default_keyword.span.begin(), values_keyword->span.end()),
     };
-  } else {
-    if (Peek().kind == TokenKind::kSelect) {
-      return std::unexpected(Unsupported(Peek()));
+  } else if (Peek().kind == TokenKind::kSelect || Peek().kind == TokenKind::kWith) {
+    if (1U >= RemainingParserDepth()) {
+      return std::unexpected(ParserDepth(Peek()));
     }
+    ++query_recursion_depth_;
+    auto query = ParseSelectQuery(true);
+    --query_recursion_depth_;
+    if (!query.has_value()) {
+      return std::unexpected(query.error());
+    }
+    const SourceSpan query_span = query->span;
+    const SelectQueryId id{select_queries_.size()};
+    select_queries_.push_back(std::move(*query));
+    source = InsertSelectSource{
+        .span = query_span,
+        .query = id,
+    };
+  } else {
     TokenResult values_keyword = Expect(TokenKind::kValues, ParseExpectation::kStatement);
     if (!values_keyword.has_value()) {
       return std::unexpected(values_keyword.error());
     }
-    TokenResult left = Expect(TokenKind::kLeftParenthesis, ParseExpectation::kExpression);
-    if (!left.has_value()) {
-      return std::unexpected(left.error());
+    auto first_row = ParseValuesRow();
+    if (!first_row.has_value()) {
+      return std::unexpected(first_row.error());
     }
-    std::vector<ExpressionId> values;
-    while (true) {
-      if (values.size() >= options_.maximum_columns) {
+    if (Peek().kind != TokenKind::kComma && !IsCompoundOperator(Peek().kind)) {
+      source = InsertValuesSource{
+          .span = MakeSpan(values_keyword->span.begin(), last_consumed_end_),
+          .values = std::move(*first_row),
+      };
+    } else {
+      if (options_.maximum_compound_terms == 0U) {
         return std::unexpected(ResourceLimit(Peek()));
       }
-      ExpressionResult value = ParseGeneralExpression();
-      if (!value.has_value()) {
-        return std::unexpected(value.error());
+      if (1U >= RemainingParserDepth()) {
+        return std::unexpected(ParserDepth(Peek()));
       }
-      values.push_back(*value);
-      if (!ConsumeIf(TokenKind::kComma)) {
-        break;
+      std::vector<std::vector<ExpressionId>> rows;
+      rows.push_back(std::move(*first_row));
+      while (ConsumeIf(TokenKind::kComma)) {
+        auto row = ParseValuesRow();
+        if (!row.has_value()) {
+          return std::unexpected(row.error());
+        }
+        rows.push_back(std::move(*row));
       }
+      ParsedQueryCore values_core{
+          .core =
+              ValuesCore{
+                  .span = MakeSpan(values_keyword->span.begin(), last_consumed_end_),
+                  .rows = std::move(rows),
+              },
+      };
+      ++query_recursion_depth_;
+      auto query = FinishSelectQuery(std::move(values_core));
+      --query_recursion_depth_;
+      if (!query.has_value()) {
+        return std::unexpected(query.error());
+      }
+      const SourceSpan query_span = query->span;
+      const SelectQueryId id{select_queries_.size()};
+      select_queries_.push_back(std::move(*query));
+      source = InsertSelectSource{
+          .span = query_span,
+          .query = id,
+      };
     }
-    TokenResult right =
-        Expect(TokenKind::kRightParenthesis, ParseExpectation::kCommaOrRightParenthesis);
-    if (!right.has_value()) {
-      return std::unexpected(right.error());
-    }
-    if (Peek().kind == TokenKind::kComma || Peek().kind == TokenKind::kUnion ||
-        Peek().kind == TokenKind::kIntersect || Peek().kind == TokenKind::kExcept) {
-      return std::unexpected(Unsupported(Peek()));
-    }
-    source = InsertValuesSource{
-        .span = MakeSpan(values_keyword->span.begin(), right->span.end()),
-        .values = std::move(values),
-    };
   }
 
   if (Peek().kind == TokenKind::kReturning || Peek().kind == TokenKind::kOn) {
@@ -818,6 +885,7 @@ StatementResult Parser::ParseInsert(std::optional<WithClause> with_clause) {
   }
   return Statement{InsertStatement{
       .span = MakeSpan(statement_begin, last_consumed_end_),
+      .conflict = conflict,
       .table = std::move(*table),
       .columns = std::move(columns),
       .source = std::move(source),
@@ -828,8 +896,9 @@ StatementResult Parser::ParseUpdate(std::optional<WithClause> with_clause) {
   const Token update_keyword = Consume();
   const ByteOffset statement_begin =
       with_clause.has_value() ? with_clause->span.begin() : update_keyword.span.begin();
-  if (Peek().kind == TokenKind::kOr) {
-    return std::unexpected(Unsupported(Peek()));
+  auto conflict = ParseOrConflict();
+  if (!conflict.has_value()) {
+    return std::unexpected(conflict.error());
   }
   NameResult table = ParseQualifiedName(2U, NameClass::kNm);
   if (!table.has_value()) {
@@ -888,6 +957,7 @@ StatementResult Parser::ParseUpdate(std::optional<WithClause> with_clause) {
   }
   return Statement{UpdateStatement{
       .span = MakeSpan(statement_begin, last_consumed_end_),
+      .conflict = *conflict,
       .table = std::move(*table),
       .assignments = std::move(assignments),
       .where = where,

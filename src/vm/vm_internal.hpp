@@ -610,6 +610,12 @@ struct Vm::Impl {
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
                                                   const LoadParameterInstruction& operation);
 
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CurrentTimeInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const HaltConstraintInstruction& operation);
+
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const CopyInstruction& operation);
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
@@ -734,6 +740,24 @@ struct Vm::Impl {
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
                                                   const CheckInsertRowIdInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const CheckRowIdExistsInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(
+      std::uint32_t, const FindUniqueIndexConflictInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const DeleteConflictingRowInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const LoadAutoIncrementInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(
+      std::uint32_t, const UpdateAutoIncrementMaxInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const StoreAutoIncrementInstruction& operation);
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
                                                   const CheckUpdateRowIdInstruction& operation);
@@ -1057,6 +1081,7 @@ struct Vm::Impl {
   std::vector<vm_detail::ResolvedCall> resolved_calls_;
   RecordCodecOptions record_options_;
   VmState state_ = VmState::kReady;
+  VmFailureAction failure_action_ = VmFailureAction::kAbort;
   bool schema_expired_ = false;
   std::uint32_t program_counter_ = 0;
   std::uint32_t invocation_epoch_ = 0;

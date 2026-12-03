@@ -26,7 +26,12 @@ struct BoundMutationColumn {
   std::optional<std::string_view> declared_type{};
   TypeAffinity affinity = TypeAffinity::kNone;
   bool not_null = false;
+  ConflictAction not_null_conflict = ConflictAction::kDefault;
+  bool has_default = false;
+  bool omitted_in_insert = false;
   std::shared_ptr<const SqlValue> default_value{};
+  std::optional<BoundExpressionId> default_expression{};
+  std::shared_ptr<const SqlValue> missing_record_value{};
   bool rowid_alias = false;
 };
 
@@ -42,17 +47,32 @@ struct BoundIndexMaintenance {
   RootPageId root_page{};
   bool unique = false;
   bool unique_not_null = false;
+  bool is_primary_key = false;
+  ConflictAction conflict_action = ConflictAction::kDefault;
   std::uint32_t key_term_count = 0;
   std::vector<BoundIndexTerm> terms{};
+};
+
+struct BoundCheckConstraint {
+  BoundExpressionId expression{0};
+  std::vector<bool> references_column{};
+  bool references_rowid = false;
 };
 
 struct BoundMutationTarget {
   TableId table{};
   RootPageId root_page{};
+  std::string_view table_name{};
   SourceSpan span{};
   std::vector<BoundMutationColumn> columns{};
   std::optional<ColumnId> rowid_alias{};
+  ConflictAction rowid_primary_key_conflict = ConflictAction::kDefault;
+  bool autoincrement = false;
+  std::optional<RootPageId> sequence_root_page{};
   std::vector<BoundIndexMaintenance> indexes{};
+  std::vector<BoundCheckConstraint> check_constraints{};
+  std::size_t check_source_column_begin = 0;
+  std::optional<BoundSourceId> check_source_id{};
 };
 
 struct BoundMutationField {
@@ -65,6 +85,11 @@ struct BoundMutationField {
 struct BoundInsertValue {
   BoundMutationField target{};
   BoundExpressionId expression;
+  bool effective = true;
+};
+
+struct BoundInsertTargetField {
+  BoundMutationField target{};
   bool effective = true;
 };
 
@@ -94,7 +119,10 @@ class BoundInsert final {
   [[nodiscard]] std::span<const BoundExpression> expressions() const noexcept;
   [[nodiscard]] const BoundExpression& expression(BoundExpressionId id) const noexcept;
   [[nodiscard]] const BoundSelect* query_owner() const noexcept;
+  [[nodiscard]] ConflictAction conflict_action() const noexcept;
   [[nodiscard]] std::span<const BoundInsertValue> values() const noexcept;
+  [[nodiscard]] std::optional<BoundQueryId> source_query() const noexcept;
+  [[nodiscard]] std::span<const BoundInsertTargetField> target_fields() const noexcept;
   [[nodiscard]] bool default_values() const noexcept;
   [[nodiscard]] bool explicit_columns() const noexcept;
 
@@ -129,6 +157,7 @@ class BoundUpdate final {
   [[nodiscard]] std::span<const BoundExpression> expressions() const noexcept;
   [[nodiscard]] const BoundExpression& expression(BoundExpressionId id) const noexcept;
   [[nodiscard]] const BoundSelect* query_owner() const noexcept;
+  [[nodiscard]] ConflictAction conflict_action() const noexcept;
   [[nodiscard]] std::span<const BoundUpdateAssignment> assignments() const noexcept;
   [[nodiscard]] std::optional<BoundExpressionId> where_expression() const noexcept;
   [[nodiscard]] bool changes_rowid() const noexcept;
@@ -187,6 +216,21 @@ struct BoundCreateColumn {
   bool rowid_alias = false;
 };
 
+struct BoundCreateIndexTerm {
+  ColumnId column{};
+  TypeAffinity affinity = TypeAffinity::kNone;
+  std::string collation_name{};
+  SortOrder order = SortOrder::kAscending;
+  bool rowid = false;
+};
+
+struct BoundCreateAutoIndex {
+  std::string name{};
+  bool is_primary_key = false;
+  bool unique_not_null = false;
+  std::vector<BoundCreateIndexTerm> terms{};
+};
+
 class BoundCreateTable final {
  public:
   BoundCreateTable(const BoundCreateTable&) = delete;
@@ -205,6 +249,9 @@ class BoundCreateTable final {
   [[nodiscard]] std::string_view canonical_sql() const noexcept;
   [[nodiscard]] std::span<const BoundCreateColumn> columns() const noexcept;
   [[nodiscard]] std::optional<ColumnId> rowid_alias() const noexcept;
+  [[nodiscard]] std::span<const BoundCreateAutoIndex> auto_indexes() const noexcept;
+  [[nodiscard]] bool autoincrement() const noexcept;
+  [[nodiscard]] bool creates_sqlite_sequence() const noexcept;
 
  private:
   friend class binder_detail::StatementBinder;
@@ -214,14 +261,6 @@ class BoundCreateTable final {
   explicit BoundCreateTable(std::unique_ptr<Impl> impl) noexcept;
 
   std::unique_ptr<Impl> impl_;
-};
-
-struct BoundCreateIndexTerm {
-  ColumnId column{};
-  TypeAffinity affinity = TypeAffinity::kNone;
-  std::string collation_name{};
-  SortOrder order = SortOrder::kAscending;
-  bool rowid = false;
 };
 
 class BoundCreateIndex final {

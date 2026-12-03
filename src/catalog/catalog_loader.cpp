@@ -1570,9 +1570,8 @@ class CatalogLoader final {
             alias = *column;
           }
         }
-        auto status = register_primary(
-            std::move(terms), primary->conflict, primary->autoincrement, alias,
-            primary->terms.size() == 1U && primary->terms.front().order == SortOrder::kDescending);
+        auto status = register_primary(std::move(terms), primary->conflict, primary->autoincrement,
+                                       alias, false);
         if (!status.has_value()) {
           return status;
         }

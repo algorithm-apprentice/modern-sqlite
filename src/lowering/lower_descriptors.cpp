@@ -1397,10 +1397,18 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
                                                 }));
     if (check_not_null && !column.rowid_alias &&
         (bound_insert_ != nullptr || bound_update_ != nullptr)) {
-      auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
-                                         "unable to mark NOT NULL failure");
-      if (!marked.has_value()) {
-        return std::unexpected(std::move(marked.error()));
+      const ConflictAction stmt_conflict = bound_insert_ != nullptr
+                                               ? bound_insert_->conflict_action()
+                                               : bound_update_->conflict_action();
+      const ConflictAction effective_nn =
+          EffectiveConflictAction(stmt_conflict, column.not_null_conflict);
+      if (effective_nn == ConflictAction::kAbort ||
+          (effective_nn == ConflictAction::kReplace && !column.has_default)) {
+        auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
+                                           "unable to mark NOT NULL failure");
+        if (!marked.has_value()) {
+          return std::unexpected(std::move(marked.error()));
+        }
       }
     }
     std::optional<ConstantId> default_value;
@@ -1447,7 +1455,7 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
 }
 
 LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
-    const BoundMutationTarget& target, const BoundUpdate* update) {
+    const BoundMutationTarget& target, const BoundUpdate* update, bool include_all_for_replace) {
   index_write_cursors_.clear();
   index_write_cursors_.reserve(target.indexes.size());
   const auto add_index = [&](std::size_t index_position) -> LoweringResult<void> {
@@ -1455,12 +1463,14 @@ LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
       return std::unexpected(InternalFailure("selected mutation index is invalid"));
     }
     const BoundIndexMaintenance& index = target.indexes[index_position];
+    bool updated_by_statement = true;
     if (update != nullptr) {
       auto affected = UpdateAffectsIndex(*update, index);
       if (!affected.has_value()) {
         return std::unexpected(std::move(affected.error()));
       }
-      if (!*affected) {
+      updated_by_statement = *affected;
+      if (!updated_by_statement && !include_all_for_replace) {
         return {};
       }
     }
@@ -1498,6 +1508,7 @@ LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
     index_write_cursors_.push_back(MutationIndexCursor{
         .target_index = index_position,
         .cursor = *cursor,
+        .updated_by_statement = updated_by_statement,
     });
     return {};
   };
@@ -1532,7 +1543,7 @@ LoweringResult<WriteCursorId> PlanLowerer::AddSchemaWriteCursorDescriptor() {
               },
               WriteColumnDescriptor{
                   .affinity = TypeAffinity::kText,
-                  .not_null = true,
+                  .not_null = false,
               },
           },
       .rowid_alias = std::nullopt,

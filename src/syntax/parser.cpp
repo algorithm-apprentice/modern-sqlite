@@ -1446,7 +1446,7 @@ StatementResult Parser::ParseStatement() {
     if (next.kind == TokenKind::kSelect || next.kind == TokenKind::kValues) {
       return ParseSelect(std::move(*with_clause));
     }
-    if (next.kind == TokenKind::kInsert) {
+    if (next.kind == TokenKind::kInsert || next.kind == TokenKind::kReplace) {
       return ParseInsert(std::move(*with_clause));
     }
     if (next.kind == TokenKind::kUpdate) {
@@ -1454,9 +1454,6 @@ StatementResult Parser::ParseStatement() {
     }
     if (next.kind == TokenKind::kDelete) {
       return ParseDelete(std::move(*with_clause));
-    }
-    if (next.kind == TokenKind::kReplace) {
-      return std::unexpected(Unsupported(next));
     }
     return std::unexpected(Unexpected(next, ParseExpectation::kStatement));
   }
@@ -1469,7 +1466,7 @@ StatementResult Parser::ParseStatement() {
   if (token.kind == TokenKind::kCreate) {
     return ParseCreate();
   }
-  if (token.kind == TokenKind::kInsert) {
+  if (token.kind == TokenKind::kInsert || token.kind == TokenKind::kReplace) {
     return ParseInsert();
   }
   if (token.kind == TokenKind::kUpdate) {

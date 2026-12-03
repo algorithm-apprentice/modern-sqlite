@@ -125,6 +125,7 @@ class NativeNonNullRowProof final {
         const bool pruned = excluded || std::holds_alternative<BoundLiteralExpression>(payload) ||
                             std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
                             std::holds_alternative<BoundParameterExpression>(payload) ||
+                            std::holds_alternative<BoundCurrentTimeExpression>(payload) ||
                             std::holds_alternative<BoundScalarCallExpression>(payload) ||
                             std::holds_alternative<BoundCoalesceExpression>(payload) ||
                             std::holds_alternative<BoundConditionalExpression>(payload) ||

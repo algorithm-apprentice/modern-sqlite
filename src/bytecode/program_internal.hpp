@@ -165,6 +165,271 @@ template <typename T>
   return 0;
 }
 
+[[nodiscard]] inline bool IsValid(TypeAffinity affinity) noexcept {
+  switch (affinity) {
+    case TypeAffinity::kNone:
+    case TypeAffinity::kBlob:
+    case TypeAffinity::kText:
+    case TypeAffinity::kNumeric:
+    case TypeAffinity::kInteger:
+    case TypeAffinity::kReal:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(TableRecordAffinityMode mode) noexcept {
+  switch (mode) {
+    case TableRecordAffinityMode::kApplyColumnAffinity:
+    case TableRecordAffinityMode::kAffinityPreapplied:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(CastTarget target) noexcept {
+  switch (target) {
+    case CastTarget::kInteger:
+    case CastTarget::kReal:
+    case CastTarget::kNumeric:
+    case CastTarget::kText:
+    case CastTarget::kBlob:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(SqlComparison comparison) noexcept {
+  switch (comparison) {
+    case SqlComparison::kEqual:
+    case SqlComparison::kNotEqual:
+    case SqlComparison::kLess:
+    case SqlComparison::kLessEqual:
+    case SqlComparison::kGreater:
+    case SqlComparison::kGreaterEqual:
+    case SqlComparison::kIs:
+    case SqlComparison::kIsNot:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(CursorStorageKind kind) noexcept {
+  switch (kind) {
+    case CursorStorageKind::kRowIdTable:
+    case CursorStorageKind::kIndex:
+    case CursorStorageKind::kEphemeralIndex:
+    case CursorStorageKind::kEphemeralTable:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(WriteCursorStorageKind kind) noexcept {
+  switch (kind) {
+    case WriteCursorStorageKind::kRowIdTable:
+    case WriteCursorStorageKind::kIndex:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(ProgramStatementKind kind) noexcept {
+  switch (kind) {
+    case ProgramStatementKind::kSelect:
+    case ProgramStatementKind::kInsert:
+    case ProgramStatementKind::kUpdate:
+    case ProgramStatementKind::kDelete:
+    case ProgramStatementKind::kCreateTable:
+    case ProgramStatementKind::kCreateIndex:
+    case ProgramStatementKind::kAnalyze:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(Stat1ClearScope scope) noexcept {
+  switch (scope) {
+    case Stat1ClearScope::kDatabase:
+    case Stat1ClearScope::kTable:
+    case Stat1ClearScope::kIndex:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(Stat1IndexPolicy policy) noexcept {
+  switch (policy) {
+    case Stat1IndexPolicy::Ordinary:
+    case Stat1IndexPolicy::UniqueNullable:
+    case Stat1IndexPolicy::UniqueNotNull:
+    case Stat1IndexPolicy::PrimaryWithoutRowid:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(ProgramTransactionAccess access) noexcept {
+  switch (access) {
+    case ProgramTransactionAccess::kRead:
+    case ProgramTransactionAccess::kWrite:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(ProgramRollbackMode mode) noexcept {
+  switch (mode) {
+    case ProgramRollbackMode::kTransaction:
+    case ProgramRollbackMode::kStatement:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(CursorFieldSourceKind kind) noexcept {
+  switch (kind) {
+    case CursorFieldSourceKind::kRecordField:
+    case CursorFieldSourceKind::kRowId:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(MissingFieldValueKind kind) noexcept {
+  switch (kind) {
+    case MissingFieldValueKind::kNull:
+    case MissingFieldValueKind::kConstant:
+    case MissingFieldValueKind::kUnsupported:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(BytecodeSortOrder order) noexcept {
+  switch (order) {
+    case BytecodeSortOrder::kAscending:
+    case BytecodeSortOrder::kDescending:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(BytecodeNullPlacement placement) noexcept {
+  switch (placement) {
+    case BytecodeNullPlacement::kFirst:
+    case BytecodeNullPlacement::kLast:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(RelationInsertMode mode) noexcept {
+  switch (mode) {
+    case RelationInsertMode::kKeepExisting:
+    case RelationInsertMode::kReplaceExisting:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(RowIdSeekMode mode) noexcept {
+  switch (mode) {
+    case RowIdSeekMode::kEqual:
+    case RowIdSeekMode::kGreaterOrEqual:
+    case RowIdSeekMode::kGreater:
+    case RowIdSeekMode::kLessOrEqual:
+    case RowIdSeekMode::kLess:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(IndexSeekMode mode) noexcept {
+  switch (mode) {
+    case IndexSeekMode::kEqual:
+    case IndexSeekMode::kGreaterOrEqual:
+    case IndexSeekMode::kGreater:
+    case IndexSeekMode::kLessOrEqual:
+    case IndexSeekMode::kLess:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(IndexRangeEndMode mode) noexcept {
+  switch (mode) {
+    case IndexRangeEndMode::kInclusive:
+    case IndexRangeEndMode::kExclusive:
+    case IndexRangeEndMode::kReverseInclusive:
+    case IndexRangeEndMode::kReverseExclusive:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(UnaryOperation operation) noexcept {
+  switch (operation) {
+    case UnaryOperation::kNegate:
+    case UnaryOperation::kBitwiseNot:
+    case UnaryOperation::kLogicalNot:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(BinaryOperation operation) noexcept {
+  switch (operation) {
+    case BinaryOperation::kAdd:
+    case BinaryOperation::kSubtract:
+    case BinaryOperation::kMultiply:
+    case BinaryOperation::kDivide:
+    case BinaryOperation::kRemainder:
+    case BinaryOperation::kConcatenate:
+    case BinaryOperation::kBitwiseAnd:
+    case BinaryOperation::kBitwiseOr:
+    case BinaryOperation::kShiftLeft:
+    case BinaryOperation::kShiftRight:
+    case BinaryOperation::kLogicalAnd:
+    case BinaryOperation::kLogicalOr:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(JumpCondition condition) noexcept {
+  switch (condition) {
+    case JumpCondition::kIfTrue:
+    case JumpCondition::kIfFalse:
+    case JumpCondition::kIfTrueOrNull:
+    case JumpCondition::kIfFalseOrNull:
+    case JumpCondition::kIfNull:
+    case JumpCondition::kIfNotNull:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(BytecodeConflictAction action) noexcept {
+  switch (action) {
+    case BytecodeConflictAction::kAbort:
+    case BytecodeConflictAction::kRollback:
+    case BytecodeConflictAction::kFail:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool IsValid(CurrentTimeKind kind) noexcept {
+  switch (kind) {
+    case CurrentTimeKind::kDate:
+    case CurrentTimeKind::kTime:
+    case CurrentTimeKind::kTimestamp:
+      return true;
+  }
+  return false;
+}
+
 struct InstructionOwnership {
   std::span<const std::uint32_t> regions;
   std::span<std::optional<std::uint32_t>> cursors;

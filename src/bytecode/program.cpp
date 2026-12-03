@@ -289,6 +289,22 @@ std::string_view InstructionKindName(InstructionKind kind) noexcept {
       return "close_aggregate";
     case InstructionKind::kEvaluateWindow:
       return "evaluate_window";
+    case InstructionKind::kCurrentTime:
+      return "current_time";
+    case InstructionKind::kHaltConstraint:
+      return "halt_constraint";
+    case InstructionKind::kCheckRowIdExists:
+      return "check_rowid_exists";
+    case InstructionKind::kFindUniqueIndexConflict:
+      return "find_unique_index_conflict";
+    case InstructionKind::kDeleteConflictingRow:
+      return "delete_conflicting_row";
+    case InstructionKind::kLoadAutoIncrement:
+      return "load_autoincrement";
+    case InstructionKind::kUpdateAutoIncrementMax:
+      return "update_autoincrement_max";
+    case InstructionKind::kStoreAutoIncrement:
+      return "store_autoincrement";
     case InstructionKind::kCheckRelationLookup:
       return "check_relation_lookup";
     case InstructionKind::CheckRelationMembership:
@@ -501,6 +517,11 @@ const AggregateDescriptor& BytecodeProgram::aggregate(AggregateId id) const noex
 
 const WindowDescriptor& BytecodeProgram::window(WindowId id) const noexcept {
   return input_.windows[id.value()];
+}
+
+const ConflictDeleteDescriptor& BytecodeProgram::conflict_delete(
+    ConflictDeleteId id) const noexcept {
+  return input_.conflict_deletes[id.value()];
 }
 
 const SubroutineDescriptor& BytecodeProgram::subroutine(SubroutineId id) const noexcept {
@@ -902,6 +923,39 @@ ProgramResult<WindowId> ProgramBuilder::AddWindow(WindowDescriptor window) {
   return WindowId(static_cast<std::uint32_t>(input_.windows.size() - 1U));
 }
 
+ProgramResult<ConflictDeleteId> ProgramBuilder::AddConflictDelete(
+    ConflictDeleteDescriptor descriptor) {
+  if (auto usable = CheckUsable(); !usable) {
+    return std::unexpected(usable.error());
+  }
+  if (input_.conflict_deletes.size() >= limits_.maximum_cursors ||
+      input_.conflict_deletes.size() >= std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kCursorLimitExceeded));
+  }
+  std::size_t bytes = sizeof(ConflictDeleteDescriptor);
+  if (!AddArrayBytes<std::optional<ConstantId>>(descriptor.missing_column_constants.size(),
+                                                &bytes) ||
+      !AddArrayBytes<ConflictDeleteIndexEntry>(descriptor.indexes.size(), &bytes)) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+  }
+  for (const ConflictDeleteIndexEntry& entry : descriptor.indexes) {
+    if (!AddArrayBytes<std::optional<std::uint32_t>>(entry.term_columns.size(), &bytes)) {
+      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    }
+  }
+  if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
+    return std::unexpected(reserved.error());
+  }
+  try {
+    ReserveBuilderAppend(input_.conflict_deletes);
+    input_.conflict_deletes.push_back(std::move(descriptor));
+  } catch (...) {
+    owned_bytes_ -= bytes;
+    throw;
+  }
+  return ConflictDeleteId(static_cast<std::uint32_t>(input_.conflict_deletes.size() - 1U));
+}
+
 ProgramResult<SubroutineId> ProgramBuilder::AddSubroutine(Label entry, Label last,
                                                           SubroutineKind kind) {
   if (auto checked = CheckLabel(entry); !checked) {
@@ -1131,6 +1185,8 @@ ProgramResult<InstructionAddress> ProgramBuilder::Append(Instruction instruction
     case InstructionKind::kSeekIndex:
     case InstructionKind::kCheckIndexRange:
     case InstructionKind::kDeleteCurrentTable:
+    case InstructionKind::kCheckRowIdExists:
+    case InstructionKind::kFindUniqueIndexConflict:
     case InstructionKind::ResumeCoroutine:
     case InstructionKind::kJump:
     case InstructionKind::kJumpIf:
@@ -1420,6 +1476,35 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitDeleteCurrentTable(CursorI
   return AppendPending(PendingDeleteCurrentTable{.cursor = cursor, .target = exhausted_target});
 }
 
+ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckRowIdExists(
+    WriteCursorId cursor, RegisterId rowid, std::optional<RegisterId> ignored_rowid,
+    Label not_found_target) {
+  if (auto checked = CheckLabel(not_found_target); !checked) {
+    return std::unexpected(checked.error());
+  }
+  return AppendPending(PendingCheckRowIdExists{
+      .cursor = cursor,
+      .rowid = rowid,
+      .ignored_rowid = ignored_rowid,
+      .target = not_found_target,
+  });
+}
+
+ProgramResult<InstructionAddress> ProgramBuilder::EmitFindUniqueIndexConflict(
+    WriteCursorId cursor, RegisterId first_key, std::optional<RegisterId> ignored_rowid,
+    RegisterId conflict_rowid_output, Label no_conflict_target) {
+  if (auto checked = CheckLabel(no_conflict_target); !checked) {
+    return std::unexpected(checked.error());
+  }
+  return AppendPending(PendingFindUniqueIndexConflict{
+      .cursor = cursor,
+      .first_key = first_key,
+      .ignored_rowid = ignored_rowid,
+      .conflict_rowid_output = conflict_rowid_output,
+      .target = no_conflict_target,
+  });
+}
+
 ProgramResult<InstructionAddress> ProgramBuilder::EmitJump(Label target) {
   if (auto checked = CheckLabel(target); !checked) {
     return std::unexpected(checked.error());
@@ -1654,6 +1739,21 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
             return DeleteCurrentTableInstruction{
                 .cursor = operation.cursor,
                 .exhausted_target = target(operation.target),
+            };
+          } else if constexpr (std::is_same_v<Operation, PendingCheckRowIdExists>) {
+            return CheckRowIdExistsInstruction{
+                .cursor = operation.cursor,
+                .rowid = operation.rowid,
+                .ignored_rowid = operation.ignored_rowid,
+                .not_found_target = target(operation.target),
+            };
+          } else if constexpr (std::is_same_v<Operation, PendingFindUniqueIndexConflict>) {
+            return FindUniqueIndexConflictInstruction{
+                .cursor = operation.cursor,
+                .first_key = operation.first_key,
+                .ignored_rowid = operation.ignored_rowid,
+                .conflict_rowid_output = operation.conflict_rowid_output,
+                .no_conflict_target = target(operation.target),
             };
           } else if constexpr (std::is_same_v<Operation, PendingJump>) {
             return JumpInstruction{.target = target(operation.target)};

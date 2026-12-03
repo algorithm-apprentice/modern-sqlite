@@ -671,7 +671,9 @@ class CoordinatorState final {
     return {};
   }
 
-  [[nodiscard]] Status StatementRollback(std::uint64_t token, std::optional<ErrorCode> cause) {
+  [[nodiscard]] Status StatementRollback(
+      std::uint64_t token, std::optional<ErrorCode> cause,
+      std::optional<StatementRollbackMode> mode_override = std::nullopt) {
     ActiveStatement* active = FindStatement(token);
     if (active == nullptr) {
       return std::unexpected(SchemaChanged("transaction statement is stale"));
@@ -691,9 +693,11 @@ class CoordinatorState final {
       return FinishReadStatement();
     }
 
+    const StatementRollbackMode effective_rollback =
+        mode_override.value_or(active->options.rollback);
     EndActiveWriterEpoch();
-    if (active->implicit || active->options.rollback == StatementRollbackMode::kTransaction ||
-        io_error || interrupted ||
+    if (active->implicit || effective_rollback == StatementRollbackMode::kTransaction || io_error ||
+        interrupted ||
         (!active->savepoint.has_value() &&
          (resource_error || !cause.has_value() || pager_->write_failure_code().has_value()))) {
       const auto trip_mode = StatementTripMode(active->options, active->implicit, cause);
@@ -1076,12 +1080,13 @@ Status TransactionStatement::Succeed() {
   }
 }
 
-Status TransactionStatement::Rollback(std::optional<ErrorCode> cause) {
+Status TransactionStatement::Rollback(std::optional<ErrorCode> cause,
+                                      std::optional<StatementRollbackMode> mode_override) {
   if (!valid()) {
     return std::unexpected(SchemaChanged("transaction statement is stale"));
   }
   try {
-    return impl_->state->StatementRollback(impl_->token, cause);
+    return impl_->state->StatementRollback(impl_->token, cause, mode_override);
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   } catch (const std::length_error&) {

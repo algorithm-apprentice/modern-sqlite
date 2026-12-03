@@ -41,6 +41,7 @@ struct RelationIdTag;
 struct RecordComparisonIdTag;
 struct AggregateIdTag;
 struct WindowIdTag;
+struct ConflictDeleteIdTag;
 struct ParameterIdTag;
 struct ConstantIdTag;
 struct SymbolIdTag;
@@ -60,6 +61,7 @@ using RelationId = BytecodeId<RelationIdTag>;
 using RecordComparisonId = BytecodeId<RecordComparisonIdTag>;
 using AggregateId = BytecodeId<AggregateIdTag>;
 using WindowId = BytecodeId<WindowIdTag>;
+using ConflictDeleteId = BytecodeId<ConflictDeleteIdTag>;
 using ParameterId = BytecodeId<ParameterIdTag>;
 using ConstantId = BytecodeId<ConstantIdTag>;
 using SymbolId = BytecodeId<SymbolIdTag>;
@@ -331,6 +333,30 @@ struct WindowDescriptor {
   std::uint32_t passthrough_count = 0;
   std::uint32_t bound_count = 0;
   std::vector<WindowInvocationDescriptor> invocations{};
+};
+
+enum class BytecodeConflictAction : std::uint8_t {
+  kAbort,
+  kRollback,
+  kFail,
+};
+
+enum class CurrentTimeKind : std::uint8_t {
+  kDate,
+  kTime,
+  kTimestamp,
+};
+
+struct ConflictDeleteIndexEntry {
+  WriteCursorId index_cursor;
+  // Nullopt means table rowid; otherwise 0-based table column index.
+  std::vector<std::optional<std::uint32_t>> term_columns{};
+};
+
+struct ConflictDeleteDescriptor {
+  WriteCursorId table_cursor;
+  std::vector<std::optional<ConstantId>> missing_column_constants{};
+  std::vector<ConflictDeleteIndexEntry> indexes{};
 };
 
 struct ReadCursorDescriptor {
@@ -617,6 +643,7 @@ struct ResolveInsertRowIdInstruction {
   WriteCursorId cursor;
   RegisterId input;
   RegisterId output;
+  std::optional<RegisterId> autoinc_max{};
 };
 
 struct CheckInsertRowIdInstruction {
@@ -628,6 +655,53 @@ struct CheckUpdateRowIdInstruction {
   WriteCursorId cursor;
   RegisterId old_rowid;
   RegisterId new_rowid;
+};
+
+struct CurrentTimeInstruction {
+  CurrentTimeKind kind = CurrentTimeKind::kTimestamp;
+  RegisterId output;
+};
+
+struct HaltConstraintInstruction {
+  BytecodeConflictAction action = BytecodeConflictAction::kAbort;
+  ConstantId message;
+};
+
+struct CheckRowIdExistsInstruction {
+  WriteCursorId cursor;
+  RegisterId rowid;
+  std::optional<RegisterId> ignored_rowid{};
+  InstructionAddress not_found_target;
+};
+
+struct FindUniqueIndexConflictInstruction {
+  WriteCursorId cursor;
+  RegisterId first_key;
+  std::optional<RegisterId> ignored_rowid{};
+  RegisterId conflict_rowid_output;
+  InstructionAddress no_conflict_target;
+};
+
+struct DeleteConflictingRowInstruction {
+  ConflictDeleteId descriptor;
+  RegisterId rowid;
+};
+
+struct LoadAutoIncrementInstruction {
+  WriteCursorId sequence_cursor;
+  ConstantId table_name;
+  RegisterId first_output;
+};
+
+struct UpdateAutoIncrementMaxInstruction {
+  RegisterId max_register;
+  RegisterId candidate_rowid;
+};
+
+struct StoreAutoIncrementInstruction {
+  WriteCursorId sequence_cursor;
+  ConstantId table_name;
+  RegisterId first_state;
 };
 
 enum class TableRecordAffinityMode : std::uint8_t {
@@ -1032,8 +1106,12 @@ using Instruction = std::variant<
     CancelCoroutineInstruction, EncodeRecordInstruction, MoveInstruction,
     InsertEncodedSorterInstruction, InsertEncodedTopNInstruction,
     CheckRelationMembershipInstruction, ProbeRelationMembershipInstruction, OnceInstruction,
-    PopRelationInstruction, EvaluateWindowInstruction>;
+    PopRelationInstruction, EvaluateWindowInstruction, CurrentTimeInstruction,
+    HaltConstraintInstruction, CheckRowIdExistsInstruction, FindUniqueIndexConflictInstruction,
+    DeleteConflictingRowInstruction, LoadAutoIncrementInstruction,
+    UpdateAutoIncrementMaxInstruction, StoreAutoIncrementInstruction>;
 
+static_assert(sizeof(FindUniqueIndexConflictInstruction) <= 24);
 static_assert(sizeof(Instruction) <= 32);
 
 enum class InstructionKind : std::uint8_t {
@@ -1144,6 +1222,14 @@ enum class InstructionKind : std::uint8_t {
   Once,
   kPopRelation,
   kEvaluateWindow,
+  kCurrentTime,
+  kHaltConstraint,
+  kCheckRowIdExists,
+  kFindUniqueIndexConflict,
+  kDeleteConflictingRow,
+  kLoadAutoIncrement,
+  kUpdateAutoIncrementMax,
+  kStoreAutoIncrement,
 };
 
 [[nodiscard]] InstructionKind InstructionKindOf(const Instruction& instruction) noexcept;
@@ -1172,6 +1258,7 @@ struct ProgramInput {
   std::vector<Instruction> instructions;
   std::vector<AggregateDescriptor> aggregates;
   std::vector<WindowDescriptor> windows;
+  std::vector<ConflictDeleteDescriptor> conflict_deletes;
   std::vector<SubroutineDescriptor> subroutines;
   std::vector<CoroutineDescriptor> coroutines;
 };
@@ -1370,6 +1457,9 @@ class BytecodeProgram final {
   [[nodiscard]] std::span<const WindowDescriptor> windows() const noexcept {
     return input_.windows;
   }
+  [[nodiscard]] std::span<const ConflictDeleteDescriptor> conflict_deletes() const noexcept {
+    return input_.conflict_deletes;
+  }
   [[nodiscard]] std::span<const SubroutineDescriptor> subroutines() const noexcept {
     return input_.subroutines;
   }
@@ -1395,6 +1485,7 @@ class BytecodeProgram final {
   [[nodiscard]] const Instruction& instruction(InstructionAddress address) const noexcept;
   [[nodiscard]] const AggregateDescriptor& aggregate(AggregateId id) const noexcept;
   [[nodiscard]] const WindowDescriptor& window(WindowId id) const noexcept;
+  [[nodiscard]] const ConflictDeleteDescriptor& conflict_delete(ConflictDeleteId id) const noexcept;
   [[nodiscard]] const SubroutineDescriptor& subroutine(SubroutineId id) const noexcept;
   [[nodiscard]] const CoroutineDescriptor& coroutine(CoroutineId id) const noexcept;
   [[nodiscard]] std::optional<CoroutineId> coroutine_parent(CoroutineId id) const noexcept;
@@ -1461,6 +1552,8 @@ class ProgramBuilder final {
       RecordComparisonDescriptor comparison);
   [[nodiscard]] ProgramResult<AggregateId> AddAggregate(AggregateDescriptor aggregate);
   [[nodiscard]] ProgramResult<WindowId> AddWindow(WindowDescriptor window);
+  [[nodiscard]] ProgramResult<ConflictDeleteId> AddConflictDelete(
+      ConflictDeleteDescriptor descriptor);
   [[nodiscard]] ProgramResult<SubroutineId> AddSubroutine(
       Label entry, Label last, SubroutineKind kind = SubroutineKind::kValue);
   [[nodiscard]] ProgramResult<CoroutineId> AddCoroutine(Label entry, Label last,
@@ -1547,6 +1640,12 @@ class ProgramBuilder final {
       IndexRangeEndMode mode = IndexRangeEndMode::kInclusive);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitDeleteCurrentTable(CursorId cursor,
                                                                          Label exhausted_target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitCheckRowIdExists(
+      WriteCursorId cursor, RegisterId rowid, std::optional<RegisterId> ignored_rowid,
+      Label not_found_target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitFindUniqueIndexConflict(
+      WriteCursorId cursor, RegisterId first_key, std::optional<RegisterId> ignored_rowid,
+      RegisterId conflict_rowid_output, Label no_conflict_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitJump(Label target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitJumpIf(RegisterId input,
                                                              JumpCondition condition, Label target);
@@ -1681,6 +1780,19 @@ class ProgramBuilder final {
     CursorId cursor;
     Label target;
   };
+  struct PendingCheckRowIdExists {
+    WriteCursorId cursor;
+    RegisterId rowid;
+    std::optional<RegisterId> ignored_rowid{};
+    Label target;
+  };
+  struct PendingFindUniqueIndexConflict {
+    WriteCursorId cursor;
+    RegisterId first_key;
+    std::optional<RegisterId> ignored_rowid{};
+    RegisterId conflict_rowid_output;
+    Label target;
+  };
   struct PendingJump {
     Label target;
   };
@@ -1713,16 +1825,15 @@ class ProgramBuilder final {
     CoroutineKind kind;
   };
 
-  using PendingInstruction =
-      std::variant<Instruction, PendingRewind, PendingNext, PendingLast, PendingPrevious,
-                   PendingRewindRowIdList, PendingNextRowIdList, PendingRewindSorter,
-                   PendingNextSorter, PendingCheckTopN, PendingRewindTopN, PendingNextTopN,
-                   PendingInsertRelation, PendingContainsRelation, PendingRewindRelation,
-                   PendingNextRelation, PendingPopRelation, PendingSeekRowId, PendingSeekIndex,
-                   PendingCheckIndexRange, PendingDeleteCurrentTable, PendingJump, PendingJumpIf,
-                   PendingCheckRelationLookup, PendingSeekRelationPrefix, PendingNextRelationPrefix,
-                   PendingResumeCoroutine, PendingCheckRelationMembership,
-                   PendingProbeRelationMembership, PendingOnce>;
+  using PendingInstruction = std::variant<
+      Instruction, PendingRewind, PendingNext, PendingLast, PendingPrevious, PendingRewindRowIdList,
+      PendingNextRowIdList, PendingRewindSorter, PendingNextSorter, PendingCheckTopN,
+      PendingRewindTopN, PendingNextTopN, PendingInsertRelation, PendingContainsRelation,
+      PendingRewindRelation, PendingNextRelation, PendingPopRelation, PendingSeekRowId,
+      PendingSeekIndex, PendingCheckIndexRange, PendingDeleteCurrentTable, PendingCheckRowIdExists,
+      PendingFindUniqueIndexConflict, PendingJump, PendingJumpIf, PendingCheckRelationLookup,
+      PendingSeekRelationPrefix, PendingNextRelationPrefix, PendingResumeCoroutine,
+      PendingCheckRelationMembership, PendingProbeRelationMembership, PendingOnce>;
 
   ProgramBuilder(std::uint64_t owner, SchemaVersionRequirement schema_version,
                  ProgramResourceCounts resources, ProgramLimits limits) noexcept;
