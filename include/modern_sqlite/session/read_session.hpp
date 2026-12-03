@@ -1,6 +1,7 @@
 #ifndef MODERN_SQLITE_SESSION_READ_SESSION_HPP_
 #define MODERN_SQLITE_SESSION_READ_SESSION_HPP_
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -82,6 +83,11 @@ class ReadSession final {
 
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] Result<ReadPrepareOutput> Prepare(Utf8View source);
+  void SetBusyHandler(BusyHandler handler);
+  void SetBusyTimeout(std::chrono::milliseconds timeout);
+  void Interrupt() noexcept;
+  [[nodiscard]] bool is_interrupted() const noexcept;
+  [[nodiscard]] DatabaseLock database_lock() const noexcept;
 
  private:
   friend class ReadStatement;

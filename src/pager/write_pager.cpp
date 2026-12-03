@@ -130,7 +130,9 @@ class Pager::RecoveryTarget final : public JournalRecoveryTarget {
     }
     const JournalPlaybackInfo info = *info_;
     if (info.kind != JournalPlaybackKind::kSavepointRollback) {
-      assert(image.main_journal_durability.has_value());
+      if (!image.main_journal_durability.has_value()) {
+        return std::unexpected(Internal("main-journal playback requires durability metadata"));
+      }
       if (!write_database_ || *image.main_journal_durability != RollbackImageDurability::Durable) {
         return {};
       }
@@ -226,6 +228,9 @@ Status Pager::BeginWrite() {
   if (state_ != PagerState::kReader) {
     return std::unexpected(Misuse("write transaction requires reader state"));
   }
+  if (IsInterrupted()) {
+    return std::unexpected(MakeError(ErrorCode::kInterrupted, "write transaction was interrupted"));
+  }
   if (current_header_.has_value() &&
       (current_header_->write_version() != 1U || current_header_->read_version() != 1U)) {
     return std::unexpected(Protocol("database format does not permit rollback-journal writes"));
@@ -233,6 +238,7 @@ Status Pager::BeginWrite() {
 
   if (storage_mode_ != StorageMode::kEphemeral) {
     auto locked = file_->Lock(DatabaseLock::kReserved);
+    SyncDatabaseLock();
     if (!locked.has_value()) {
       return std::unexpected(std::move(locked.error()));
     }
@@ -883,9 +889,9 @@ Status Pager::Commit() {
     return std::unexpected(Busy("commit requires all page pins to be released"));
   }
 
-  write_attempt_sealed_ = true;
-  AdvanceWriteTransactionGeneration();
   if (!transaction_modified_) {
+    write_attempt_sealed_ = true;
+    AdvanceWriteTransactionGeneration();
     if (journal_transaction_ != nullptr) {
       RecoveryTarget target{*this, false};
       auto discarded = journal_transaction_->Rollback(target);
@@ -906,13 +912,15 @@ Status Pager::Commit() {
   if (!journal.has_value()) {
     return journal;
   }
-  auto counter = UpdateChangeCounter();
-  if (!counter.has_value()) {
-    return counter;
-  }
   auto exclusive = EnsureExclusiveLock();
   if (!exclusive.has_value()) {
     return exclusive;
+  }
+  write_attempt_sealed_ = true;
+  AdvanceWriteTransactionGeneration();
+  auto counter = UpdateChangeCounter();
+  if (!counter.has_value()) {
+    return counter;
   }
   auto synced_journal = SyncJournalForWriteback();
   if (!synced_journal.has_value()) {
@@ -1017,8 +1025,10 @@ Status Pager::RecoverHotJournalIfNeeded() {
 
   auto exclusive = file_->Lock(DatabaseLock::kExclusive);
   if (!exclusive.has_value()) {
+    SyncDatabaseLock();
     Error lock_error = std::move(exclusive.error());
     auto unlocked = file_->Unlock(DatabaseLock::kNone);
+    SyncDatabaseLock();
     if (unlocked.has_value()) {
       database_lock_ = DatabaseLock::kNone;
       return std::unexpected(std::move(lock_error));
@@ -1027,11 +1037,60 @@ Status Pager::RecoverHotJournalIfNeeded() {
   }
   database_lock_ = DatabaseLock::kExclusive;
 
+  auto still_exists = vfs_->Access(journal_path_, FileAccessQuery::kExists);
+  if (!still_exists.has_value()) {
+    Error check_error = std::move(still_exists.error());
+    const auto unlocked = file_->Unlock(DatabaseLock::kNone);
+    SyncDatabaseLock();
+    if (unlocked.has_value()) {
+      database_lock_ = DatabaseLock::kNone;
+    }
+    return std::unexpected(std::move(check_error));
+  }
+  bool journal_active = *still_exists;
+  if (journal_active) {
+    auto journal = vfs_->Open(journal_path_, FileOpenOptions{
+                                                 .kind = FileKind::kMainJournal,
+                                                 .access = FileAccessMode::kReadOnly,
+                                             });
+    if (!journal.has_value()) {
+      Error open_error = std::move(journal.error());
+      const auto unlocked = file_->Unlock(DatabaseLock::kNone);
+      SyncDatabaseLock();
+      if (unlocked.has_value()) {
+        database_lock_ = DatabaseLock::kNone;
+      }
+      return std::unexpected(std::move(open_error));
+    }
+    std::array<std::byte, 1> first{};
+    auto read = journal->file->ReadAt(first, FileOffset{0});
+    if (!read.has_value()) {
+      Error read_error = std::move(read.error());
+      const auto unlocked = file_->Unlock(DatabaseLock::kNone);
+      SyncDatabaseLock();
+      if (unlocked.has_value()) {
+        database_lock_ = DatabaseLock::kNone;
+      }
+      return std::unexpected(std::move(read_error));
+    }
+    journal_active = first.front() != std::byte{0};
+  }
+  if (!journal_active) {
+    auto downgraded = file_->Unlock(DatabaseLock::kShared);
+    if (!downgraded.has_value()) {
+      SyncDatabaseLock();
+      return EnterError(std::move(downgraded.error()));
+    }
+    database_lock_ = DatabaseLock::kShared;
+    return {};
+  }
+
   RecoveryTarget target{*this, true};
   auto recovered = RecoverHotJournal(*rollback_journal_, target);
   if (!recovered.has_value()) {
     Error error = std::move(recovered.error());
     const auto unlocked = file_->Unlock(DatabaseLock::kNone);
+    SyncDatabaseLock();
     if (unlocked.has_value()) {
       database_lock_ = DatabaseLock::kNone;
     }
@@ -1039,6 +1098,7 @@ Status Pager::RecoverHotJournalIfNeeded() {
   }
   auto downgraded = file_->Unlock(DatabaseLock::kShared);
   if (!downgraded.has_value()) {
+    SyncDatabaseLock();
     return EnterError(std::move(downgraded.error()));
   }
   database_lock_ = DatabaseLock::kShared;
@@ -1221,16 +1281,24 @@ Status Pager::CaptureSector(PageNumber page_number, PageCache::Pin& target,
   return {};
 }
 
+Status Pager::AcquireExclusiveLock(std::uint32_t initial_busy_attempts) {
+  if (state_ == PagerState::kError) {
+    return StoredError();
+  }
+  if (!in_write_transaction() || state_ == PagerState::kWriterFinished) {
+    return std::unexpected(Misuse("exclusive lock requires an active write transaction"));
+  }
+  if (storage_mode_ == StorageMode::kEphemeral || database_lock_ == DatabaseLock::kExclusive) {
+    return {};
+  }
+  return AcquireLockWithBusy(DatabaseLock::kExclusive, initial_busy_attempts);
+}
+
 Status Pager::EnsureExclusiveLock() {
   if (database_lock_ == DatabaseLock::kExclusive) {
     return {};
   }
-  auto locked = file_->Lock(DatabaseLock::kExclusive);
-  if (!locked.has_value()) {
-    return std::unexpected(std::move(locked.error()));
-  }
-  database_lock_ = DatabaseLock::kExclusive;
-  return {};
+  return AcquireLockWithBusy(DatabaseLock::kExclusive);
 }
 
 Status Pager::ResizeDatabaseFile(std::uint32_t page_count) {
@@ -1472,6 +1540,7 @@ Status Pager::CompleteWriteCleanup(WriteCompletion completion) {
 
   auto downgraded = file_->Unlock(DatabaseLock::kShared);
   if (!downgraded.has_value()) {
+    SyncDatabaseLock();
     return std::unexpected(std::move(downgraded.error()));
   }
   database_lock_ = DatabaseLock::kShared;

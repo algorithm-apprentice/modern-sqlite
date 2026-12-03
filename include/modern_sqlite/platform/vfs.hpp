@@ -4,6 +4,7 @@
 #include <chrono>
 #include <compare>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -87,6 +88,10 @@ enum class DatabaseLock : std::uint8_t {
   kPending,
   kExclusive,
 };
+
+// Invoked on lock contention with the number of prior busy-handler calls for
+// the current operation. Returns true to retry or false to fail with kBusy.
+using BusyHandler = std::function<bool(std::uint32_t prior_invocations)>;
 
 enum class DeviceCapability : std::uint32_t {
   kAtomic = 1U << 0U,
@@ -183,6 +188,7 @@ class File {
   [[nodiscard]] Status Lock(DatabaseLock lock);
   [[nodiscard]] Status Unlock(DatabaseLock lock);
   [[nodiscard]] Result<bool> HasReservedLock();
+  [[nodiscard]] std::optional<DatabaseLock> current_lock() const noexcept;
   [[nodiscard]] Result<FileProperties> Properties() const;
 
   [[nodiscard]] Result<std::optional<MutableByteView>> MapSharedMemory(
@@ -204,6 +210,9 @@ class File {
   [[nodiscard]] virtual Status DoLock(DatabaseLock lock) = 0;
   [[nodiscard]] virtual Status DoUnlock(DatabaseLock lock) = 0;
   [[nodiscard]] virtual Result<bool> DoHasReservedLock() = 0;
+  [[nodiscard]] virtual std::optional<DatabaseLock> DoCurrentLock() const noexcept {
+    return std::nullopt;
+  }
   [[nodiscard]] virtual FileProperties DoProperties() const noexcept = 0;
 
   [[nodiscard]] virtual Result<std::optional<MutableByteView>> DoMapSharedMemory(

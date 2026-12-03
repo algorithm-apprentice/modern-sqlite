@@ -731,6 +731,7 @@ TEST(PosixVfs, CoordinatesDatabaseLocksWithinAndAcrossProcesses) {
   const auto pending = first->file->Lock(DatabaseLock::kExclusive);
   ASSERT_FALSE(pending.has_value());
   EXPECT_EQ(ErrorCode::kBusy, pending.error().code());
+  EXPECT_EQ(DatabaseLock::kPending, first->file->current_lock());
 
   const auto blocked_reader = third->file->Lock(DatabaseLock::kShared);
   ASSERT_FALSE(blocked_reader.has_value());
@@ -738,13 +739,56 @@ TEST(PosixVfs, CoordinatesDatabaseLocksWithinAndAcrossProcesses) {
 
   ASSERT_TRUE(second->file->Unlock(DatabaseLock::kNone).has_value());
   ASSERT_TRUE(first->file->Lock(DatabaseLock::kExclusive).has_value());
+  EXPECT_EQ(DatabaseLock::kExclusive, first->file->current_lock());
   EXPECT_EQ(kLockBusy, ProbeLockInChild(path, F_RDLCK, kSharedFirst, kSharedSize));
 
   ASSERT_TRUE(first->file->Unlock(DatabaseLock::kShared).has_value());
+  EXPECT_EQ(DatabaseLock::kShared, first->file->current_lock());
   ASSERT_TRUE(third->file->Lock(DatabaseLock::kShared).has_value());
   ASSERT_TRUE(first->file->Unlock(DatabaseLock::kNone).has_value());
+  EXPECT_EQ(DatabaseLock::kNone, first->file->current_lock());
   ASSERT_TRUE(third->file->Unlock(DatabaseLock::kNone).has_value());
   EXPECT_EQ(kLockAcquired, ProbeLockInChild(path, F_WRLCK, kSharedFirst, kSharedSize));
+}
+
+TEST(PosixVfs, DirectSharedToExclusiveAcquiresPendingFenceBeforeBlocking) {
+  const TemporaryDirectory directory;
+  const std::string path = directory.Path("direct-exclusive.sqlite");
+  PosixVfs vfs;
+
+  auto recoverer = vfs.Open(path, CreateMainDatabaseOptions());
+  auto reader = vfs.Open(path, OpenMainDatabaseOptions());
+  auto newcomer = vfs.Open(path, OpenMainDatabaseOptions());
+  ASSERT_TRUE(recoverer.has_value());
+  ASSERT_TRUE(reader.has_value());
+  ASSERT_TRUE(newcomer.has_value());
+
+  ASSERT_TRUE(recoverer->file->Lock(DatabaseLock::kShared).has_value());
+  ASSERT_TRUE(reader->file->Lock(DatabaseLock::kShared).has_value());
+  EXPECT_EQ(DatabaseLock::kShared, recoverer->file->current_lock());
+
+  // Direct SHARED -> EXCLUSIVE (hot-journal recovery path) must acquire PENDING first
+  // without acquiring RESERVED (so concurrent readers still detect hot journals).
+  const auto busy = recoverer->file->Lock(DatabaseLock::kExclusive);
+  ASSERT_FALSE(busy.has_value());
+  EXPECT_EQ(ErrorCode::kBusy, busy.error().code());
+  EXPECT_EQ(DatabaseLock::kPending, recoverer->file->current_lock());
+  const auto has_reserved = reader->file->HasReservedLock();
+  ASSERT_TRUE(has_reserved.has_value());
+  EXPECT_FALSE(*has_reserved);
+
+  // PENDING blocks new SHARED readers (both in-process and cross-process).
+  const auto blocked = newcomer->file->Lock(DatabaseLock::kShared);
+  ASSERT_FALSE(blocked.has_value());
+  EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+  EXPECT_EQ(kLockBusy, ProbeLockInChild(path, F_RDLCK, kPendingByte, 1));
+
+  // Releasing the other reader allows PENDING -> EXCLUSIVE to complete.
+  ASSERT_TRUE(reader->file->Unlock(DatabaseLock::kNone).has_value());
+  ASSERT_TRUE(recoverer->file->Lock(DatabaseLock::kExclusive).has_value());
+  EXPECT_EQ(DatabaseLock::kExclusive, recoverer->file->current_lock());
+  ASSERT_TRUE(recoverer->file->Unlock(DatabaseLock::kNone).has_value());
+  EXPECT_EQ(DatabaseLock::kNone, recoverer->file->current_lock());
 }
 
 TEST(PosixVfs, DefersSiblingDescriptorCloseWhileLocksRemain) {
@@ -767,7 +811,7 @@ TEST(PosixVfs, DefersSiblingDescriptorCloseWhileLocksRemain) {
   EXPECT_EQ(kLockAcquired, ProbeLockInChild(path, F_WRLCK, kSharedFirst, kSharedSize));
 }
 
-TEST(PosixVfs, DetectsCrossProcessReservedPendingAndExclusiveLocks) {
+TEST(PosixVfs, DetectsCrossProcessReservedLockWithoutFalsePendingPositive) {
   const TemporaryDirectory directory;
   const std::string path = directory.Path("database.sqlite");
   PosixVfs vfs;
@@ -775,8 +819,17 @@ TEST(PosixVfs, DetectsCrossProcessReservedPendingAndExclusiveLocks) {
   auto opened = vfs.Open(path, CreateMainDatabaseOptions());
   ASSERT_TRUE(opened.has_value());
 
-  for (const auto& [start, length] : std::array<std::pair<off_t, off_t>, 3>{{
-           {kReservedByte, 1},
+  {
+    std::optional<Result<bool>> observed;
+    const int child_status = WithChildLock(path, F_WRLCK, kReservedByte, 1,
+                                           [&] { observed = opened->file->HasReservedLock(); });
+    ASSERT_EQ(kLockAcquired, child_status);
+    ASSERT_TRUE(observed.has_value());
+    ASSERT_TRUE(observed->has_value());
+    EXPECT_TRUE(**observed);
+  }
+
+  for (const auto& [start, length] : std::array<std::pair<off_t, off_t>, 2>{{
            {kPendingByte, 1},
            {kSharedFirst, kSharedSize},
        }}) {
@@ -786,7 +839,7 @@ TEST(PosixVfs, DetectsCrossProcessReservedPendingAndExclusiveLocks) {
     ASSERT_EQ(kLockAcquired, child_status);
     ASSERT_TRUE(observed.has_value());
     ASSERT_TRUE(observed->has_value());
-    EXPECT_TRUE(**observed);
+    EXPECT_FALSE(**observed);
   }
 
   const auto unlocked = opened->file->HasReservedLock();

@@ -154,6 +154,14 @@ class CoordinatorState final {
 
   [[nodiscard]] PagerState pager_state() const noexcept { return pager_->state(); }
 
+  [[nodiscard]] DatabaseLock database_lock() const noexcept { return pager_->database_lock(); }
+
+  void SetBusyHandler(BusyHandler handler) { pager_->SetBusyHandler(std::move(handler)); }
+
+  void SetBusyTimeout(std::chrono::milliseconds timeout) { pager_->SetBusyTimeout(timeout); }
+
+  void SetInterruptFlag(const std::atomic<bool>* flag) noexcept { pager_->SetInterruptFlag(flag); }
+
   [[nodiscard]] BtreeDatabase& WriterDatabase(std::uint64_t token) noexcept {
     if (!active_.has_value() || active_->token != token ||
         active_->options.access != StatementAccess::kWrite) {
@@ -240,6 +248,56 @@ class CoordinatorState final {
     return error;
   }
 
+  [[nodiscard]] Status BeginFreshWriteTransaction(bool acquire_exclusive) {
+    std::uint32_t busy_attempts = 0;
+    while (true) {
+      auto begun_read = pager_->BeginRead(busy_attempts);
+      if (!begun_read.has_value()) {
+        return begun_read;
+      }
+      ++counters_.pager_read_begins;
+      auto begun_write = pager_->BeginWrite();
+      if (begun_write.has_value()) {
+        ++counters_.pager_write_begins;
+        if (!acquire_exclusive) {
+          return {};
+        }
+        auto exclusive = pager_->AcquireExclusiveLock(busy_attempts);
+        if (exclusive.has_value()) {
+          return {};
+        }
+        Error primary = std::move(exclusive.error());
+        auto rolled = pager_->Rollback();
+        if (!rolled.has_value()) {
+          return std::unexpected(CombineErrors(primary, rolled.error(), "exclusive lock cleanup"));
+        }
+        auto ended = pager_->EndRead();
+        if (!ended.has_value()) {
+          return std::unexpected(CombineErrors(primary, ended.error(), "read cleanup"));
+        }
+        return std::unexpected(std::move(primary));
+      }
+      Error primary = std::move(begun_write.error());
+      auto ended = pager_->EndRead();
+      if (!ended.has_value()) {
+        return std::unexpected(CombineErrors(primary, ended.error(), "read cleanup"));
+      }
+      if (primary.code() != ErrorCode::kBusy) {
+        return std::unexpected(std::move(primary));
+      }
+      auto retry = pager_->WaitBusy(busy_attempts);
+      if (!retry.has_value()) {
+        return std::unexpected(std::move(retry.error()));
+      }
+      if (!*retry) {
+        return std::unexpected(std::move(primary));
+      }
+      if (busy_attempts < std::numeric_limits<std::uint32_t>::max()) {
+        ++busy_attempts;
+      }
+    }
+  }
+
   [[nodiscard]] Status Begin(TransactionMode mode) {
     if (active_.has_value()) {
       return std::unexpected(Busy("cannot begin a transaction with an active statement"));
@@ -256,26 +314,16 @@ class CoordinatorState final {
         transaction_state_ = TransactionState::kExplicit;
         return {};
       case TransactionMode::kImmediate:
+      case TransactionMode::kExclusive:
         break;
       default:
         return std::unexpected(Misuse("transaction mode is invalid"));
     }
 
-    auto begun_read = pager_->BeginRead();
-    if (!begun_read.has_value()) {
-      return begun_read;
+    auto begun = BeginFreshWriteTransaction(mode == TransactionMode::kExclusive);
+    if (!begun.has_value()) {
+      return begun;
     }
-    ++counters_.pager_read_begins;
-    auto begun_write = pager_->BeginWrite();
-    if (!begun_write.has_value()) {
-      Error primary = std::move(begun_write.error());
-      auto ended = pager_->EndRead();
-      if (!ended.has_value()) {
-        return std::unexpected(CombineErrors(primary, ended.error(), "read cleanup"));
-      }
-      return std::unexpected(std::move(primary));
-    }
-    ++counters_.pager_write_begins;
     transaction_state_ = TransactionState::kExplicit;
     return {};
   }
@@ -296,7 +344,6 @@ class CoordinatorState final {
       return std::unexpected(Misuse("cannot commit without an active transaction"));
     }
 
-    writer_.reset();
     if (pager_->state() == PagerState::kOpen) {
       ResetLogicalState();
       return {};
@@ -432,15 +479,15 @@ class CoordinatorState final {
     }
     const bool implicit = transaction_state_ == TransactionState::kAutocommit;
     const bool began_read = pager_->state() == PagerState::kOpen;
-    if (began_read) {
-      auto read = pager_->BeginRead();
-      if (!read.has_value()) {
-        return read;
-      }
-      ++counters_.pager_read_begins;
-    }
 
     if (options.access == StatementAccess::kRead) {
+      if (began_read) {
+        auto read = pager_->BeginRead();
+        if (!read.has_value()) {
+          return read;
+        }
+        ++counters_.pager_read_begins;
+      }
       options.uses_statement_journal = false;
       active_ = ActiveStatement{
           .token = token,
@@ -452,18 +499,17 @@ class CoordinatorState final {
       return {};
     }
 
-    const bool began_write = !pager_->in_write_transaction();
-    if (began_write) {
+    if (began_read) {
+      auto begun = BeginFreshWriteTransaction(false);
+      if (!begun.has_value()) {
+        return begun;
+      }
+    } else if (!pager_->in_write_transaction()) {
+      // Explicit DEFERRED transaction already holding SHARED: do not drop
+      // SHARED or wait on busy handler to avoid an upgrade deadlock.
       auto write = pager_->BeginWrite();
       if (!write.has_value()) {
-        Error primary = std::move(write.error());
-        if (began_read) {
-          auto ended = pager_->EndRead();
-          if (!ended.has_value()) {
-            return std::unexpected(CombineErrors(primary, ended.error(), "read cleanup"));
-          }
-        }
-        return std::unexpected(std::move(primary));
+        return write;
       }
       ++counters_.pager_write_begins;
     }
@@ -830,15 +876,25 @@ class CoordinatorState final {
       case PagerState::kError:
         break;
     }
+    const std::uint64_t generation_before_commit = pager_->write_transaction_generation();
     auto committed = pager_->Commit();
     if (!committed.has_value()) {
       if (pager_->state() == PagerState::kWriterFinished) {
+        writer_.reset();
         terminal_phase_ = TerminalPhase::kCommitCleanup;
+      } else if (committed.error().code() == ErrorCode::kBusy && !autocommit() &&
+                 pager_->write_transaction_generation() == generation_before_commit) {
+        // Explicit COMMIT hit lock contention before sealing the write phase:
+        // keep writer_ and the transaction open so the caller can continue
+        // mutating, retry COMMIT, or execute ROLLBACK.
+        terminal_phase_ = TerminalPhase::kNone;
       } else {
+        writer_.reset();
         terminal_phase_ = TerminalPhase::kCommitAttempt;
       }
       return committed;
     }
+    writer_.reset();
     ++counters_.pager_commits;
     terminal_phase_ = TerminalPhase::kCommitCleanup;
     return FinishReadCleanup();
@@ -1076,12 +1132,34 @@ std::optional<PagerState> TransactionCoordinator::pager_state() const noexcept {
   return state_ == nullptr ? std::nullopt : std::optional<PagerState>{state_->pager_state()};
 }
 
+DatabaseLock TransactionCoordinator::database_lock() const noexcept {
+  return state_ == nullptr ? DatabaseLock::kNone : state_->database_lock();
+}
+
 TransactionWorkCounters TransactionCoordinator::work_counters() const noexcept {
   return state_ == nullptr ? TransactionWorkCounters{} : state_->work_counters();
 }
 
 bool TransactionCoordinator::TakeSchemaResetRequest() noexcept {
   return state_ != nullptr && state_->TakeSchemaResetRequest();
+}
+
+void TransactionCoordinator::SetBusyHandler(BusyHandler handler) {
+  if (state_ != nullptr) {
+    state_->SetBusyHandler(std::move(handler));
+  }
+}
+
+void TransactionCoordinator::SetBusyTimeout(std::chrono::milliseconds timeout) {
+  if (state_ != nullptr) {
+    state_->SetBusyTimeout(timeout);
+  }
+}
+
+void TransactionCoordinator::SetInterruptFlag(const std::atomic<bool>* flag) noexcept {
+  if (state_ != nullptr) {
+    state_->SetInterruptFlag(flag);
+  }
 }
 
 Status TransactionCoordinator::Begin(TransactionMode mode) {

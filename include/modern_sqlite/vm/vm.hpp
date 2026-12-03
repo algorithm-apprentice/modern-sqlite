@@ -1,6 +1,7 @@
 #ifndef MODERN_SQLITE_VM_VM_HPP_
 #define MODERN_SQLITE_VM_VM_HPP_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -57,15 +58,17 @@ class VmEnvironment final {
 class VmExecutionContext final {
  public:
   // Every referenced capability must outlive the attached VM execution context.
-  VmExecutionContext(BtreeDatabase& database,
-                     std::optional<std::uint64_t> catalog_generation) noexcept;
   VmExecutionContext(BtreeDatabase& database, std::optional<std::uint64_t> catalog_generation,
-                     const TemporaryStorageFactory& temporary_storage) noexcept;
+                     const std::atomic<bool>* interrupt_flag = nullptr) noexcept;
+  VmExecutionContext(BtreeDatabase& database, std::optional<std::uint64_t> catalog_generation,
+                     const TemporaryStorageFactory& temporary_storage,
+                     const std::atomic<bool>* interrupt_flag = nullptr) noexcept;
 
-  VmExecutionContext(TransactionWriter& writer,
-                     std::optional<std::uint64_t> catalog_generation) noexcept;
   VmExecutionContext(TransactionWriter& writer, std::optional<std::uint64_t> catalog_generation,
-                     const TemporaryStorageFactory& temporary_storage) noexcept;
+                     const std::atomic<bool>* interrupt_flag = nullptr) noexcept;
+  VmExecutionContext(TransactionWriter& writer, std::optional<std::uint64_t> catalog_generation,
+                     const TemporaryStorageFactory& temporary_storage,
+                     const std::atomic<bool>* interrupt_flag = nullptr) noexcept;
 
  private:
   friend class Vm;
@@ -75,6 +78,7 @@ class VmExecutionContext final {
   std::optional<std::uint64_t> catalog_generation_;
   TransactionWriter* writer_ = nullptr;
   const TemporaryStorageFactory* temporary_storage_ = nullptr;
+  const std::atomic<bool>* interrupt_flag_ = nullptr;
 };
 
 class Vm final {

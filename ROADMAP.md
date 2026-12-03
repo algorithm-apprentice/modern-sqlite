@@ -44,7 +44,7 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
   - [ ] Complete `NOT NULL`, `CHECK`, `UNIQUE`, non-rowid `PRIMARY KEY`, `ON CONFLICT` (`ABORT`/`FAIL`/`IGNORE`/`REPLACE`/`ROLLBACK`), `AUTOINCREMENT` (`sqlite_sequence`), non-literal defaults (`CURRENT_TIMESTAMP`, etc.)
 
 ### Phase 3: Storage & Concurrency Graduation
-- [ ] **3.1 Multi-connection rollback locking** (`implement-concurrency-locking`): 5-state locking, busy handler/timeout, cross-connection schema refresh, interrupt
+- [x] **3.1 Multi-connection rollback locking** (`implement-concurrency-locking`): 5-state locking, busy handler/timeout, cross-connection schema refresh, interrupt
 - [ ] **3.2 WAL mode** (`implement-wal`): WAL frames/checksums, `-shm` wal-index, read-marks/snapshots, checkpoints, crash recovery, bidirectional SQLite WAL interop
 
 ### Phase 4: Ecosystem Integration & Battle Testing

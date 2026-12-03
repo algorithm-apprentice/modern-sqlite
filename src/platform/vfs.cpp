@@ -320,6 +320,8 @@ Result<bool> File::HasReservedLock() {
   return DoHasReservedLock();
 }
 
+std::optional<DatabaseLock> File::current_lock() const noexcept { return DoCurrentLock(); }
+
 Result<FileProperties> File::Properties() const {
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kVfsCalls, 1U);
   const FileProperties properties = DoProperties();

@@ -1172,13 +1172,12 @@ TEST(WritePager, FailedCommitKeepsTheWriteCoordinatorClaimLatched) {
     writable->mutable_bytes().value()[100] = std::byte{0x7f};
   }
   const std::uint64_t transaction_generation = pager->write_transaction_generation();
-  environment.main->failing_lock = DatabaseLock::kExclusive;
-  environment.main->lock_failures_remaining = 1;
+  environment.main->failing_read_attempt = environment.main->read_attempt_count + 1U;
 
   const auto first = pager->Commit();
 
   ASSERT_FALSE(first.has_value());
-  EXPECT_EQ(ErrorCode::kBusy, first.error().code());
+  EXPECT_EQ(ErrorCode::kIo, first.error().code());
   EXPECT_GT(pager->write_transaction_generation(), transaction_generation);
   const auto reopened = pager->ClaimWriteCoordinator();
   ASSERT_FALSE(reopened.has_value());
@@ -1202,6 +1201,36 @@ TEST(WritePager, FailedCommitKeepsTheWriteCoordinatorClaimLatched) {
   ASSERT_TRUE(pager->RollbackToSavepoint(*savepoint).has_value());
   ASSERT_TRUE(pager->ClaimWriteCoordinator().has_value());
   ASSERT_TRUE(pager->Rollback().has_value());
+}
+
+TEST(WritePager, BusyExclusiveLockDuringCommitKeepsWriteTransactionUnsealed) {
+  WritableEnvironment environment;
+  std::unique_ptr<Pager> pager = OpenWritable(environment);
+  ASSERT_NE(nullptr, pager);
+  ASSERT_TRUE(pager->BeginRead().has_value());
+  ASSERT_TRUE(pager->BeginWrite().has_value());
+  {
+    auto writable = pager->WritePage(PageNumber{2});
+    ASSERT_TRUE(writable.has_value());
+    writable->mutable_bytes().value()[100] = std::byte{0x7f};
+  }
+  const std::uint64_t transaction_generation = pager->write_transaction_generation();
+  environment.main->failing_lock = DatabaseLock::kExclusive;
+  environment.main->lock_failures_remaining = 1;
+
+  const auto first = pager->Commit();
+
+  ASSERT_FALSE(first.has_value());
+  EXPECT_EQ(ErrorCode::kBusy, first.error().code());
+  EXPECT_EQ(transaction_generation, pager->write_transaction_generation());
+  {
+    auto additional = pager->WritePage(PageNumber{2});
+    ASSERT_TRUE(additional.has_value());
+    additional->mutable_bytes().value()[101] = std::byte{0x55};
+  }
+  ASSERT_TRUE(pager->Commit().has_value());
+  EXPECT_EQ(std::byte{0x7f}, environment.main->bytes[kPageSize + 100U]);
+  EXPECT_EQ(std::byte{0x55}, environment.main->bytes[kPageSize + 101U]);
 }
 
 TEST(WritePager, CoordinatorFailurePoisonsTheGenerationAndRollsBackExactly) {

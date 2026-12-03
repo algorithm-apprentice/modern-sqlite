@@ -2,6 +2,8 @@
 #define MODERN_SQLITE_PAGER_PAGER_HPP_
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -205,10 +207,18 @@ class Pager final {
   ~Pager();
 
   [[nodiscard]] Status BeginRead();
+  [[nodiscard]] Status BeginRead(std::uint32_t& busy_attempts);
   [[nodiscard]] Status EndRead();
   [[nodiscard]] Status CleanupReadState();
   [[nodiscard]] Status BeginWrite();
+  [[nodiscard]] Status AcquireExclusiveLock(std::uint32_t initial_busy_attempts = 0);
   [[nodiscard]] Status ClaimWriteCoordinator();
+  void SetBusyHandler(BusyHandler handler);
+  void SetBusyTimeout(std::chrono::milliseconds timeout);
+  void SetInterruptFlag(const std::atomic<bool>* flag) noexcept;
+  [[nodiscard]] bool IsInterrupted() const noexcept;
+  [[nodiscard]] Result<bool> WaitBusy(std::uint32_t prior_invocations);
+  [[nodiscard]] DatabaseLock database_lock() const noexcept { return database_lock_; }
   [[nodiscard]] Status Commit();
   [[nodiscard]] Status Rollback();
   [[nodiscard]] Result<JournalSavepointId> CreateSavepoint();
@@ -284,6 +294,9 @@ class Pager final {
   [[nodiscard]] Status FailBegin(Error setup_error);
   [[nodiscard]] Status ReleaseRetainedLock();
   [[nodiscard]] Status RecoverHotJournalIfNeeded();
+  void SyncDatabaseLock() noexcept;
+  [[nodiscard]] Status AcquireLockWithBusy(DatabaseLock target,
+                                           std::uint32_t initial_busy_attempts = 0);
   [[nodiscard]] Result<PageCache::Pin> AcquirePage(PageNumber page_number, bool exclusive);
   [[nodiscard]] Status MaintainCachePressure();
   [[nodiscard]] Status EnsureJournalTransaction();
@@ -343,6 +356,9 @@ class Pager final {
   bool final_image_ = false;
   bool journal_finalized_ = false;
   std::shared_ptr<pager_internal::PagerLifetime> lifetime_token_;
+  BusyHandler busy_handler_;
+  // Non-owning pointer to session-owned interrupt flag; cleared before destruction.
+  const std::atomic<bool>* interrupt_flag_ = nullptr;
   bool write_coordinator_claimed_ = false;
   bool write_attempt_sealed_ = false;
 };

@@ -1,5 +1,7 @@
 #include "modern_sqlite/session/read_session.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -117,7 +119,15 @@ struct ReadSession::State final {
       : vfs(std::move(owned_vfs)),
         database(std::move(owned_database)),
         pager(&database->pager()),
-        temporary_storage(std::move(owned_temporary_storage)) {}
+        temporary_storage(std::move(owned_temporary_storage)) {
+    pager->SetInterruptFlag(&interrupted);
+  }
+
+  ~State() {
+    if (pager != nullptr) {
+      pager->SetInterruptFlag(nullptr);
+    }
+  }
 
   [[nodiscard]] Status CleanupBarrier() {
     if (active_readers != 0U) {
@@ -174,6 +184,7 @@ struct ReadSession::State final {
     if (active_readers != 0U) {
       return {};
     }
+    interrupted.store(false, std::memory_order_release);
     return pager->EndRead();
   }
 
@@ -237,6 +248,7 @@ struct ReadSession::State final {
   bool catalog_initialized = false;
   std::uint64_t catalog_generation = 0;
   std::size_t active_readers = 0;
+  std::atomic<bool> interrupted{false};
 };
 
 struct ReadStatement::Impl final {
@@ -281,6 +293,9 @@ struct ReadStatement::Impl final {
   }
 
   [[nodiscard]] Result<ReadStep> Fail(Error error) {
+    if (error.code() == ErrorCode::kInterrupted && state->active_readers == 0U) {
+      state->interrupted.store(false, std::memory_order_release);
+    }
     last_error = error;
     lifecycle = StatementState::kError;
     return std::unexpected(std::move(error));
@@ -356,6 +371,9 @@ struct ReadStatement::Impl final {
       if (execution->program->requires_database_snapshot()) {
         auto acquired = state->AcquireReadReference();
         if (!acquired.has_value()) {
+          if (acquired.error().code() == ErrorCode::kInterrupted && state->active_readers == 0U) {
+            state->interrupted.store(false, std::memory_order_release);
+          }
           return Fail(std::move(acquired.error()));
         }
         holds_read_reference = true;
@@ -363,8 +381,8 @@ struct ReadStatement::Impl final {
       const auto generation = state->catalog_initialized
                                   ? std::optional<std::uint64_t>{state->catalog_generation}
                                   : std::nullopt;
-      auto attached = execution->vm.AttachExecutionContext(
-          VmExecutionContext{*state->database, generation, state->temporary_storage});
+      auto attached = execution->vm.AttachExecutionContext(VmExecutionContext{
+          *state->database, generation, state->temporary_storage, &state->interrupted});
       if (!attached.has_value()) {
         Error error = session_detail::ReconcileSchemaGuardFailure(
             *state, execution->vm.schema_expired(), std::move(attached.error()));
@@ -437,7 +455,11 @@ struct ReadStatement::Impl final {
         return std::unexpected(std::move(error));
       }
     }
+    const bool was_running = lifecycle == StatementState::kRow;
     lifecycle = StatementState::kReady;
+    if (was_running && state->active_readers == 0U) {
+      state->interrupted.store(false, std::memory_order_release);
+    }
     if (previous.has_value()) {
       return std::unexpected(std::move(*previous));
     }
@@ -477,6 +499,9 @@ struct ReadStatement::Impl final {
       }
     }
 
+    if (lifecycle == StatementState::kRow && state != nullptr && state->active_readers == 0U) {
+      state->interrupted.store(false, std::memory_order_release);
+    }
     execution.reset();
     parameter_names.clear();
     sql.clear();
@@ -533,6 +558,9 @@ struct ReadStatement::Impl final {
       holds_read_reference = false;
     } catch (const std::length_error&) {
       holds_read_reference = false;
+    }
+    if (lifecycle == StatementState::kRow && state != nullptr && state->active_readers == 0U) {
+      state->interrupted.store(false, std::memory_order_release);
     }
     holds_read_reference = false;
     execution.reset();
@@ -745,6 +773,9 @@ Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
     auto compiled =
         session_detail::CompilePreparedStatement(*state_, std::move(tree), Utf8View{retained_sql});
     if (!compiled.has_value()) {
+      if (compiled.error().code() == ErrorCode::kInterrupted && state_->active_readers == 0U) {
+        state_->interrupted.store(false, std::memory_order_release);
+      }
       return std::unexpected(std::move(compiled.error()));
     }
     auto impl = std::make_unique<ReadStatement::Impl>(state_, std::move(retained_sql),
@@ -761,6 +792,32 @@ Result<ReadPrepareOutput> ReadSession::Prepare(Utf8View source) {
     }
     return std::unexpected(Error::OutOfMemory());
   }
+}
+
+void ReadSession::SetBusyHandler(BusyHandler handler) {
+  if (valid()) {
+    state_->pager->SetBusyHandler(std::move(handler));
+  }
+}
+
+void ReadSession::SetBusyTimeout(std::chrono::milliseconds timeout) {
+  if (valid()) {
+    state_->pager->SetBusyTimeout(timeout);
+  }
+}
+
+void ReadSession::Interrupt() noexcept {
+  if (state_ != nullptr) {
+    state_->interrupted.store(true, std::memory_order_release);
+  }
+}
+
+bool ReadSession::is_interrupted() const noexcept {
+  return state_ != nullptr && state_->interrupted.load(std::memory_order_acquire);
+}
+
+DatabaseLock ReadSession::database_lock() const noexcept {
+  return valid() ? state_->pager->database_lock() : DatabaseLock::kNone;
 }
 
 }  // namespace modern_sqlite

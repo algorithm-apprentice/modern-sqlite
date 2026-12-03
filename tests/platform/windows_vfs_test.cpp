@@ -301,8 +301,10 @@ TEST(WindowsVfs, RetainsPendingWriterFenceUntilExclusiveUpgradeOrDowngrade) {
   auto reader = TakeValue(second_vfs.Open(path, OpenMainDatabaseOptions()));
   auto later = TakeValue(second_vfs.Open(path, OpenMainDatabaseOptions()));
   ASSERT_TRUE(writer.file->Lock(DatabaseLock::kShared).has_value());
+  EXPECT_EQ(DatabaseLock::kShared, writer.file->current_lock());
   ASSERT_TRUE(reader.file->Lock(DatabaseLock::kShared).has_value());
   ASSERT_TRUE(writer.file->Lock(DatabaseLock::kReserved).has_value());
+  EXPECT_EQ(DatabaseLock::kReserved, writer.file->current_lock());
   EXPECT_TRUE(TakeValue(reader.file->HasReservedLock()));
   auto reserved = reader.file->Lock(DatabaseLock::kReserved);
   ASSERT_FALSE(reserved.has_value());
@@ -310,14 +312,53 @@ TEST(WindowsVfs, RetainsPendingWriterFenceUntilExclusiveUpgradeOrDowngrade) {
   auto upgrade = writer.file->Lock(DatabaseLock::kExclusive);
   ASSERT_FALSE(upgrade.has_value());
   EXPECT_EQ(ErrorCode::kBusy, upgrade.error().code());
+  EXPECT_EQ(DatabaseLock::kPending, writer.file->current_lock());
   auto blocked = later.file->Lock(DatabaseLock::kShared);
   ASSERT_FALSE(blocked.has_value());
   EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+  EXPECT_EQ(DatabaseLock::kNone, later.file->current_lock());
   ASSERT_TRUE(reader.file->Unlock(DatabaseLock::kNone).has_value());
+  EXPECT_EQ(DatabaseLock::kNone, reader.file->current_lock());
   ASSERT_TRUE(writer.file->Lock(DatabaseLock::kExclusive).has_value());
+  EXPECT_EQ(DatabaseLock::kExclusive, writer.file->current_lock());
   ASSERT_TRUE(writer.file->Unlock(DatabaseLock::kShared).has_value());
+  EXPECT_EQ(DatabaseLock::kShared, writer.file->current_lock());
   ASSERT_TRUE(later.file->Lock(DatabaseLock::kShared).has_value());
   EXPECT_FALSE(TakeValue(later.file->HasReservedLock()));
+}
+
+TEST(WindowsVfs, DirectSharedToExclusiveAcquiresPendingFenceBeforeBlocking) {
+  const TemporaryDirectory directory;
+  const std::string path = directory.Path("direct-exclusive.db");
+  WindowsVfs vfs;
+  auto recoverer = TakeValue(vfs.Open(path, CreateMainDatabaseOptions()));
+  auto reader = TakeValue(vfs.Open(path, OpenMainDatabaseOptions()));
+  auto newcomer = TakeValue(vfs.Open(path, OpenMainDatabaseOptions()));
+
+  ASSERT_TRUE(recoverer.file->Lock(DatabaseLock::kShared).has_value());
+  ASSERT_TRUE(reader.file->Lock(DatabaseLock::kShared).has_value());
+  EXPECT_EQ(DatabaseLock::kShared, recoverer.file->current_lock());
+
+  // Direct SHARED -> EXCLUSIVE (hot-journal recovery path) must acquire PENDING first
+  // without acquiring RESERVED (so concurrent readers still detect hot journals).
+  const auto busy = recoverer.file->Lock(DatabaseLock::kExclusive);
+  ASSERT_FALSE(busy.has_value());
+  EXPECT_EQ(ErrorCode::kBusy, busy.error().code());
+  EXPECT_EQ(DatabaseLock::kPending, recoverer.file->current_lock());
+  EXPECT_FALSE(TakeValue(reader.file->HasReservedLock()));
+  EXPECT_FALSE(TakeValue(recoverer.file->HasReservedLock()));
+
+  // PENDING blocks new SHARED readers.
+  const auto blocked = newcomer.file->Lock(DatabaseLock::kShared);
+  ASSERT_FALSE(blocked.has_value());
+  EXPECT_EQ(ErrorCode::kBusy, blocked.error().code());
+
+  // Releasing the other reader allows PENDING -> EXCLUSIVE to complete.
+  ASSERT_TRUE(reader.file->Unlock(DatabaseLock::kNone).has_value());
+  ASSERT_TRUE(recoverer.file->Lock(DatabaseLock::kExclusive).has_value());
+  EXPECT_EQ(DatabaseLock::kExclusive, recoverer.file->current_lock());
+  ASSERT_TRUE(recoverer.file->Unlock(DatabaseLock::kNone).has_value());
+  EXPECT_EQ(DatabaseLock::kNone, recoverer.file->current_lock());
 }
 
 TEST(WindowsVfs, ClosingASiblingHandleDoesNotReleaseAnotherHandlesLocks) {

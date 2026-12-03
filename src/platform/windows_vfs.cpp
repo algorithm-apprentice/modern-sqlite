@@ -655,7 +655,8 @@ class WindowsFile final : public File {
       }
     }
     if (requested == DatabaseLock::kShared ||
-        (requested == DatabaseLock::kExclusive && lock_ == DatabaseLock::kReserved)) {
+        (requested == DatabaseLock::kExclusive &&
+         (lock_ == DatabaseLock::kShared || lock_ == DatabaseLock::kReserved))) {
       const bool exclusive = requested == DatabaseLock::kExclusive;
       Result<bool> pending = false;
       for (unsigned attempt = 0; attempt < 3; ++attempt) {
@@ -774,7 +775,7 @@ class WindowsFile final : public File {
     if (kind_ != FileKind::kMainDatabase) {
       return std::unexpected(Failure(ErrorCode::kMisuse, "database locks require a main database"));
     }
-    if (lock_ >= DatabaseLock::kReserved) {
+    if (reserved_) {
       return true;
     }
     const auto acquired = TryLock(handle_.get(), FileOffset{kReservedByte}, ByteCount{1}, false);
@@ -789,6 +790,10 @@ class WindowsFile final : public File {
       return std::unexpected(std::move(released.error()));
     }
     return false;
+  }
+
+  [[nodiscard]] std::optional<DatabaseLock> DoCurrentLock() const noexcept override {
+    return lock_;
   }
 
   [[nodiscard]] FileProperties DoProperties() const noexcept override {
