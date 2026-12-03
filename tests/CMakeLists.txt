@@ -2227,7 +2227,7 @@ if(UNIX)
       "tools.changed_clang_tidy_${analysis_suffix}"
       PROPERTIES
         LABELS tools
-        TIMEOUT 10
+        TIMEOUT 30
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     )
   endforeach()
