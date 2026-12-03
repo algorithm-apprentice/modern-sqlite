@@ -3350,17 +3350,6 @@
     },
     {
       "database": "core",
-      "expectation": "unsupported",
-      "feature": "current-time-literal",
-      "id": "unsupported-current-time",
-      "modern_rejection": {"phase": "prepare", "primary_code": "generic"},
-      "operations": [
-        {"op": "finalize"}
-      ],
-      "sql_hex": "53454c4543542043555252454e545f44415445"
-    },
-    {
-      "database": "core",
       "expectation": "compare",
       "feature": "group-by",
       "id": "group-by-category-count",

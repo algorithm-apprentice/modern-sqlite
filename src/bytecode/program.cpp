@@ -1491,16 +1491,14 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitCheckRowIdExists(
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitFindUniqueIndexConflict(
-    WriteCursorId cursor, RegisterId first_key, std::uint32_t key_count,
-    std::optional<RegisterId> ignored_rowid, RegisterId conflict_rowid_output,
-    Label no_conflict_target) {
+    WriteCursorId cursor, RegisterId first_key, std::optional<RegisterId> ignored_rowid,
+    RegisterId conflict_rowid_output, Label no_conflict_target) {
   if (auto checked = CheckLabel(no_conflict_target); !checked) {
     return std::unexpected(checked.error());
   }
   return AppendPending(PendingFindUniqueIndexConflict{
       .cursor = cursor,
       .first_key = first_key,
-      .key_count = key_count,
       .ignored_rowid = ignored_rowid,
       .conflict_rowid_output = conflict_rowid_output,
       .target = no_conflict_target,
@@ -1753,7 +1751,6 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
             return FindUniqueIndexConflictInstruction{
                 .cursor = operation.cursor,
                 .first_key = operation.first_key,
-                .key_count = operation.key_count,
                 .ignored_rowid = operation.ignored_rowid,
                 .conflict_rowid_output = operation.conflict_rowid_output,
                 .no_conflict_target = target(operation.target),

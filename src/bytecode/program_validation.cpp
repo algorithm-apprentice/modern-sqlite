@@ -751,11 +751,7 @@ class InstructionChecker final {
         return std::unexpected(
             ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
       }
-      if (operation.key_count != cursor.key_term_count) {
-        return std::unexpected(
-            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.key_count));
-      }
-      if (auto result = CheckRange(operation.first_key, operation.key_count,
+      if (auto result = CheckRange(operation.first_key, cursor.key_term_count,
                                    InstructionAddress(static_cast<std::uint32_t>(index)));
           !result) {
         return result;

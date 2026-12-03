@@ -303,8 +303,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t,
     return std::unexpected(
         VmError(ErrorCode::kInternal, "unique conflict check used a closed index write cursor"));
   }
-  const std::span<const SqlValue> key = std::span<const SqlValue>{registers_}.subspan(
-      operation.first_key.value(), operation.key_count);
+  const std::uint32_t key_count = program_->write_cursor(operation.cursor).key_term_count;
+  const std::span<const SqlValue> key =
+      std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(), key_count);
   if (std::ranges::any_of(
           key, [](const SqlValue& value) { return value.type() == SqlValueType::kNull; })) {
     program_counter_ = operation.no_conflict_target.value();

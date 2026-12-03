@@ -677,7 +677,6 @@ struct CheckRowIdExistsInstruction {
 struct FindUniqueIndexConflictInstruction {
   WriteCursorId cursor;
   RegisterId first_key;
-  std::uint32_t key_count;
   std::optional<RegisterId> ignored_rowid{};
   RegisterId conflict_rowid_output;
   InstructionAddress no_conflict_target;
@@ -1112,6 +1111,7 @@ using Instruction = std::variant<
     DeleteConflictingRowInstruction, LoadAutoIncrementInstruction,
     UpdateAutoIncrementMaxInstruction, StoreAutoIncrementInstruction>;
 
+static_assert(sizeof(FindUniqueIndexConflictInstruction) <= 24);
 static_assert(sizeof(Instruction) <= 32);
 
 enum class InstructionKind : std::uint8_t {
@@ -1644,9 +1644,8 @@ class ProgramBuilder final {
       WriteCursorId cursor, RegisterId rowid, std::optional<RegisterId> ignored_rowid,
       Label not_found_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitFindUniqueIndexConflict(
-      WriteCursorId cursor, RegisterId first_key, std::uint32_t key_count,
-      std::optional<RegisterId> ignored_rowid, RegisterId conflict_rowid_output,
-      Label no_conflict_target);
+      WriteCursorId cursor, RegisterId first_key, std::optional<RegisterId> ignored_rowid,
+      RegisterId conflict_rowid_output, Label no_conflict_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitJump(Label target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitJumpIf(RegisterId input,
                                                              JumpCondition condition, Label target);
@@ -1790,7 +1789,6 @@ class ProgramBuilder final {
   struct PendingFindUniqueIndexConflict {
     WriteCursorId cursor;
     RegisterId first_key;
-    std::uint32_t key_count;
     std::optional<RegisterId> ignored_rowid{};
     RegisterId conflict_rowid_output;
     Label target;

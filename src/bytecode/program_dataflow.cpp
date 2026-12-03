@@ -1224,7 +1224,9 @@ ProgramResult<void> ProgramAnalyzer::TransferMutationOrSchemaOp(const Operation&
     if (auto result = RequireWriteOpen(operation.cursor); !result) {
       return result;
     }
-    if (auto result = RequireRange(operation.first_key, operation.key_count); !result) {
+    if (auto result = RequireRange(operation.first_key,
+                                   input.write_cursors[operation.cursor.value()].key_term_count);
+        !result) {
       return result;
     }
     if (operation.ignored_rowid.has_value()) {

@@ -590,8 +590,7 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
       auto found =
           ConvertProgramResult(AssumeValue(builder_).EmitFindUniqueIndexConflict(
                                    index_cursor.cursor, AssumeValue(mutation_index_key_first_),
-                                   maintenance.key_term_count, ignored_rowid_register,
-                                   *mutation_conflict_rowid_register_, *ok),
+                                   ignored_rowid_register, *mutation_conflict_rowid_register_, *ok),
                                "unable to emit unique index conflict check");
       if (!found.has_value()) {
         return std::unexpected(std::move(found.error()));
