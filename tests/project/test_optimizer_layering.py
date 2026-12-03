@@ -22,12 +22,11 @@ class OptimizerLayeringTest(unittest.TestCase):
 
     def test_source_does_not_reach_into_lowering_or_execution_layers(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[2]
-        source = (root / "src/optimizer/physical_plan.cpp").read_text(
-            encoding="utf-8"
+        optimizer_dir = root / "src/optimizer"
+        sources = sorted(
+            list(optimizer_dir.glob("*.cpp")) + list(optimizer_dir.glob("*.hpp"))
         )
-        includes = set(
-            re.findall(r'^#include "([^"]+)"', source, flags=re.MULTILINE)
-        )
+        self.assertTrue(sources)
         forbidden_prefixes = (
             "modern_sqlite/api/",
             "modern_sqlite/bytecode/",
@@ -39,9 +38,27 @@ class OptimizerLayeringTest(unittest.TestCase):
             "modern_sqlite/session/",
             "modern_sqlite/storage/",
             "modern_sqlite/vm/",
+            "../api/",
+            "../bytecode/",
+            "../diagnostics/",
+            "../format/",
+            "../lowering/",
+            "../pager/",
+            "../platform/",
+            "../session/",
+            "../storage/",
+            "../vm/",
         )
-        for include in includes:
-            self.assertFalse(include.startswith(forbidden_prefixes), include)
+        for source_path in sources:
+            source = source_path.read_text(encoding="utf-8")
+            includes = set(
+                re.findall(r'^#include "([^"]+)"', source, flags=re.MULTILINE)
+            )
+            for include in includes:
+                self.assertFalse(
+                    include.startswith(forbidden_prefixes),
+                    f"{source_path.name}: {include}",
+                )
 
 
 if __name__ == "__main__":
