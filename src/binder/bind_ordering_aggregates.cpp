@@ -1013,6 +1013,7 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
     const SourceSpan span = tree_.expression(syntax).span;
     std::optional<std::size_t> result_column;
     bool ordinal_aggregate_reference = false;
+    bool ordinal_window_reference = false;
     BindExpected<std::optional<std::int64_t>> ordinal = ClassifyOrderByInteger(syntax, true);
     if (!ordinal.has_value()) {
       return std::unexpected(std::move(ordinal.error()));
@@ -1032,6 +1033,13 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
       const ResultDefinition& definition = impl_->result_definitions[*result_column];
       ordinal_aggregate_reference =
           Properties(impl_->result_columns[*result_column].expression).references_aggregate;
+      ordinal_window_reference =
+          Properties(impl_->result_columns[*result_column].expression).contains_window;
+      if (ordinal_window_reference) {
+        return std::unexpected(
+            BinderError(BindErrorCode::kAggregateMisuse, span,
+                        "window functions are not allowed in the GROUP BY clause"));
+      }
       const BindScope copy_scope{
           .source_columns = true,
           .result_aliases = false,
@@ -1060,6 +1068,11 @@ BindExpected<void> StatementBinder::BindGroupBy(const SelectCore& core) {
     }
     if (!expression.has_value()) {
       return std::unexpected(std::move(expression.error()));
+    }
+    if (Properties(*expression).contains_window || ordinal_window_reference) {
+      return std::unexpected(
+          BinderError(BindErrorCode::kAggregateMisuse, span,
+                      "window functions are not allowed in the GROUP BY clause"));
     }
     if (Properties(*expression).contains_aggregate || ordinal_aggregate_reference) {
       return std::unexpected(
@@ -1267,7 +1280,8 @@ BindExpected<void> StatementBinder::BindOrderBy(const SelectStatement& select) {
       }
     }
 
-    if (result_column.has_value()) {
+    if (result_column.has_value() &&
+        !Properties(impl_->result_columns[*result_column].expression).contains_window) {
       if (auto copied = BindDirectOrderingCopy(*result_column, term.span); !copied.has_value()) {
         return copied;
       }
@@ -1288,6 +1302,7 @@ BindExpected<void> StatementBinder::BindOrderBy(const SelectStatement& select) {
                           : source_scope_.table_sources.empty()
                               ? AggregatePermission::kDiscardedLocalOrder
                               : AggregatePermission::kOuterOnly,
+                      .windows = WindowPermission::kAllowed,
                       .requires_value = ActiveQuery().destination != BoundQueryDestination::kExists,
                   });
     if (!expression.has_value()) {
@@ -1643,6 +1658,9 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
     }
     RestoreBindingArena(aggregate_checkpoint);
     if (!retain) {
+      if (owner_scope.query == active_query_) {
+        discarded_order_saw_aggregate_ = true;
+      }
       return AppendExpression(span, BoundLiteralExpression{.value = SqlValue{}}, {},
                               ExpressionFlagSource::Syntax);
     }
@@ -1741,6 +1759,7 @@ BindExpected<BoundExpressionId> StatementBinder::FinishAggregateCall(
   }
   if (scope.aggregates == AggregatePermission::kDiscardedLocalOrder &&
       owner_scope.query == active_query_) {
+    discarded_order_saw_aggregate_ = true;
     RestoreBindingArena(aggregate_checkpoint);
     return AppendExpression(span, BoundLiteralExpression{.value = SqlValue{}}, {},
                             ExpressionFlagSource::Syntax);

@@ -328,7 +328,7 @@ inline constexpr bool kIsRelationAndAggregateInstructions =
     std::is_same_v<T, ReadRelationFieldInstruction> ||
     std::is_same_v<T, ResetAggregateInstruction> || std::is_same_v<T, ResetRelationInstruction> ||
     std::is_same_v<T, RewindRelationInstruction> || std::is_same_v<T, SealRelationInstruction> ||
-    std::is_same_v<T, StepAggregateInstruction>;
+    std::is_same_v<T, StepAggregateInstruction> || std::is_same_v<T, EvaluateWindowInstruction>;
 
 class InstructionChecker final {
  public:
@@ -1495,6 +1495,40 @@ class InstructionChecker final {
         return result;
       }
       return CheckTarget(operation.empty_target, index);
+    } else if constexpr (std::is_same_v<Operation, EvaluateWindowInstruction>) {
+      if (operation.window.value() >= input.windows.size()) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::kInvalidAggregate, index, operation.window.value()));
+      }
+      if (auto result = CheckRelation(operation.input_relation, index); !result) {
+        return result;
+      }
+      if (auto result = CheckRelation(operation.output_relation, index); !result) {
+        return result;
+      }
+      if (operation.input_relation == operation.output_relation) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index,
+                                       operation.output_relation.value()));
+      }
+      const WindowDescriptor& win = input.windows[operation.window.value()];
+      const OrderingRecordDescriptor& in_rel = input.relations[operation.input_relation.value()];
+      const OrderingRecordDescriptor& out_rel = input.relations[operation.output_relation.value()];
+      if (in_rel.relation_purpose != RelationPurpose::kMaterialized ||
+          out_rel.relation_purpose != RelationPurpose::kMaterialized ||
+          in_rel.field_count != win.input_field_count ||
+          out_rel.field_count != win.passthrough_count + win.invocations.size()) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::kInvalidOrderingDescriptor, index, operation.window.value()));
+      }
+      if (operation.bound_count != win.bound_count) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::kInvalidRegisterRange, index, operation.bound_count));
+      }
+      if (operation.bound_count > 0U) {
+        return CheckRange(operation.first_bound, operation.bound_count,
+                          InstructionAddress(static_cast<std::uint32_t>(index)));
+      }
+      return {};
     } else if constexpr (std::is_same_v<Operation, CompareRecordsInstruction>) {
       if (auto result = CheckRecordComparison(operation.comparison, index); !result) {
         return result;
@@ -1665,6 +1699,26 @@ ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input, const Pr
       total > limits.maximum_owned_bytes) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
   }
+  if (!AddArrayBytes<WindowDescriptor>(ElementCount(input.windows, measure), &total) ||
+      total > limits.maximum_owned_bytes) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+  }
+  for (const WindowDescriptor& win : input.windows) {
+    if (!AddArrayBytes<WindowInvocationDescriptor>(ElementCount(win.invocations, measure),
+                                                   &total) ||
+        total > limits.maximum_owned_bytes) {
+      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    }
+    for (const WindowInvocationDescriptor& inv : win.invocations) {
+      if (!AddArrayBytes<WindowColumnKeyDescriptor>(ElementCount(inv.partition_by, measure),
+                                                    &total) ||
+          !AddArrayBytes<WindowColumnKeyDescriptor>(ElementCount(inv.order_by, measure), &total) ||
+          !AddArrayBytes<std::uint32_t>(ElementCount(inv.argument_fields, measure), &total) ||
+          total > limits.maximum_owned_bytes) {
+        return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+      }
+    }
+  }
   if (!AddArrayBytes<SubroutineDescriptor>(ElementCount(input.subroutines, measure), &total) ||
       total > limits.maximum_owned_bytes) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
@@ -1795,6 +1849,7 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
 
   clone.instructions.assign(input.instructions.begin(), input.instructions.end());
   clone.aggregates.assign(input.aggregates.begin(), input.aggregates.end());
+  clone.windows.assign(input.windows.begin(), input.windows.end());
   clone.subroutines.assign(input.subroutines.begin(), input.subroutines.end());
   clone.coroutines.assign(input.coroutines.begin(), input.coroutines.end());
   return clone;
@@ -1854,6 +1909,10 @@ ProgramResult<void> CheckCounts(const ProgramInput& input, const ProgramLimits& 
   }
   if (input.aggregates.size() > limits.maximum_aggregates ||
       input.aggregates.size() > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAggregateLimitExceeded));
+  }
+  if (input.windows.size() > limits.maximum_aggregates ||
+      input.windows.size() > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(MakeProgramError(ProgramErrorCode::kAggregateLimitExceeded));
   }
   if (input.subroutines.size() > input.instructions.size()) {
@@ -2176,6 +2235,95 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
         descriptor.collation.value() >= input.symbols.size()) {
       return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
                                      ProgramError::kNoInstruction, aggregate_index));
+    }
+  }
+  for (std::size_t win_index = 0; win_index < input.windows.size(); ++win_index) {
+    const WindowDescriptor& win = input.windows[win_index];
+    if (win.input_field_count == 0U || win.passthrough_count > win.input_field_count ||
+        win.invocations.empty()) {
+      return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
+                                     ProgramError::kNoInstruction, win_index));
+    }
+    for (const WindowInvocationDescriptor& inv : win.invocations) {
+      if (static_cast<std::uint8_t>(inv.kind) >
+              static_cast<std::uint8_t>(BytecodeWindowFunctionKind::kLead) ||
+          static_cast<std::uint8_t>(inv.frame_units) >
+              static_cast<std::uint8_t>(BytecodeWindowFrameUnits::kGroups) ||
+          static_cast<std::uint8_t>(inv.start_kind) >
+              static_cast<std::uint8_t>(BytecodeWindowFrameBoundKind::kUnboundedFollowing) ||
+          static_cast<std::uint8_t>(inv.end_kind) >
+              static_cast<std::uint8_t>(BytecodeWindowFrameBoundKind::kUnboundedFollowing) ||
+          static_cast<std::uint8_t>(inv.exclude) >
+              static_cast<std::uint8_t>(BytecodeWindowFrameExclude::kTies)) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::kInvalidEnumValue, ProgramError::kNoInstruction, win_index));
+      }
+      const bool start_needs_offset = inv.start_kind == BytecodeWindowFrameBoundKind::kPreceding ||
+                                      inv.start_kind == BytecodeWindowFrameBoundKind::kFollowing;
+      const bool end_needs_offset = inv.end_kind == BytecodeWindowFrameBoundKind::kPreceding ||
+                                    inv.end_kind == BytecodeWindowFrameBoundKind::kFollowing;
+      const std::size_t argc = inv.argument_fields.size();
+      const bool valid_arity = inv.kind == BytecodeWindowFunctionKind::kAggregate ||
+                               ((inv.kind == BytecodeWindowFunctionKind::kRowNumber ||
+                                 inv.kind == BytecodeWindowFunctionKind::kRank ||
+                                 inv.kind == BytecodeWindowFunctionKind::kDenseRank ||
+                                 inv.kind == BytecodeWindowFunctionKind::kPercentRank ||
+                                 inv.kind == BytecodeWindowFunctionKind::kCumeDist) &&
+                                argc == 0U) ||
+                               ((inv.kind == BytecodeWindowFunctionKind::kNtile ||
+                                 inv.kind == BytecodeWindowFunctionKind::kFirstValue ||
+                                 inv.kind == BytecodeWindowFunctionKind::kLastValue) &&
+                                argc == 1U) ||
+                               (inv.kind == BytecodeWindowFunctionKind::kNthValue && argc == 2U) ||
+                               ((inv.kind == BytecodeWindowFunctionKind::kLag ||
+                                 inv.kind == BytecodeWindowFunctionKind::kLead) &&
+                                argc >= 1U && argc <= 3U);
+      const bool range_offset_valid = inv.frame_units != BytecodeWindowFrameUnits::kRange ||
+                                      (!start_needs_offset && !end_needs_offset) ||
+                                      inv.order_by.size() == 1U;
+      if (!valid_arity || !range_offset_valid ||
+          inv.start_bound_slot.has_value() != start_needs_offset ||
+          inv.end_bound_slot.has_value() != end_needs_offset ||
+          (inv.kind != BytecodeWindowFunctionKind::kAggregate &&
+           (inv.aggregate_function.has_value() || inv.filter_field.has_value())) ||
+          inv.aggregate_collation.value() >= input.symbols.size() ||
+          (inv.kind == BytecodeWindowFunctionKind::kAggregate &&
+           (!inv.aggregate_function.has_value() ||
+            inv.aggregate_function->value() >= input.symbols.size())) ||
+          (inv.filter_field.has_value() && *inv.filter_field >= win.input_field_count) ||
+          (inv.start_bound_slot.has_value() && *inv.start_bound_slot >= win.bound_count) ||
+          (inv.end_bound_slot.has_value() && *inv.end_bound_slot >= win.bound_count)) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
+                                       ProgramError::kNoInstruction, win_index));
+      }
+      for (const WindowColumnKeyDescriptor& key : inv.partition_by) {
+        if (!IsValid(key.order) || !IsValid(key.null_placement)) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue,
+                                         ProgramError::kNoInstruction, win_index));
+        }
+        if (key.field_index >= win.input_field_count ||
+            key.collation.value() >= input.symbols.size()) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
+                                         ProgramError::kNoInstruction, win_index));
+        }
+      }
+      for (const WindowColumnKeyDescriptor& key : inv.order_by) {
+        if (!IsValid(key.order) || !IsValid(key.null_placement)) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue,
+                                         ProgramError::kNoInstruction, win_index));
+        }
+        if (key.field_index >= win.input_field_count ||
+            key.collation.value() >= input.symbols.size()) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
+                                         ProgramError::kNoInstruction, win_index));
+        }
+      }
+      for (const std::uint32_t arg : inv.argument_fields) {
+        if (arg >= win.input_field_count) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidAggregateDescriptor,
+                                         ProgramError::kNoInstruction, win_index));
+        }
+      }
     }
   }
   return {};

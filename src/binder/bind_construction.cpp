@@ -231,7 +231,7 @@ std::optional<bool> StatementBinder::ParserConstantTerminal(ExpressionId id,
                      ? std::optional{true}
                      : std::nullopt;
         } else if constexpr (std::is_same_v<Payload, FunctionCallExpression>) {
-          if (payload.filter.has_value()) {
+          if (payload.filter.has_value() || payload.over.has_value()) {
             // Native EP_WinFunc prunes before argument boolean normalization.
             return false;
           }
@@ -332,7 +332,18 @@ BindExpected<void> StatementBinder::NormalizeExpressionConstruction(ExpressionId
         } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
           return child_has_subquery(payload.left) || child_has_subquery(payload.right);
         } else if constexpr (std::is_same_v<Payload, FunctionCallExpression>) {
-          return std::ranges::any_of(payload.arguments, child_has_subquery);
+          if (std::ranges::any_of(payload.arguments, child_has_subquery)) {
+            return true;
+          }
+          if (payload.over.has_value()) {
+            if (std::ranges::any_of(payload.over->partition_by, child_has_subquery) ||
+                std::ranges::any_of(payload.over->order_by, [&](const OrderingTerm& term) {
+                  return child_has_subquery(term.expression);
+                })) {
+              return true;
+            }
+          }
+          return false;
         } else if constexpr (std::is_same_v<Payload, InExpression>) {
           return child_has_subquery(payload.operand) ||
                  std::ranges::any_of(payload.values, child_has_subquery);

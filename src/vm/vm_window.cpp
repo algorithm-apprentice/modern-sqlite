@@ -1,0 +1,975 @@
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <compare>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <ranges>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "vm_internal.hpp"
+
+namespace modern_sqlite {
+namespace {
+
+using vm_detail::DispatchResult;
+using vm_detail::LosslessRowId;
+using vm_detail::NumericAsDouble;
+using vm_detail::RuntimeWindow;
+using vm_detail::RuntimeWindowInvocation;
+using vm_detail::TruthValue;
+using vm_detail::VmError;
+
+[[nodiscard]] int CompareOrderedValue(const SqlValue& left, const SqlValue& right,
+                                      const Collation& collation, BytecodeSortOrder order,
+                                      BytecodeNullPlacement null_placement) noexcept {
+  const bool left_null = left.type() == SqlValueType::kNull;
+  const bool right_null = right.type() == SqlValueType::kNull;
+  if (left_null && right_null) {
+    return 0;
+  }
+  if (left_null) {
+    return null_placement == BytecodeNullPlacement::kFirst ? -1 : 1;
+  }
+  if (right_null) {
+    return null_placement == BytecodeNullPlacement::kFirst ? 1 : -1;
+  }
+  const std::weak_ordering cmp = CompareSqlValues(left, right, collation);
+  int raw = cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+  if (order == BytecodeSortOrder::kDescending) {
+    raw = -raw;
+  }
+  return raw;
+}
+
+[[nodiscard]] Result<SqlValue> DecodeRecordFieldValue(const RecordFieldView& field,
+                                                      std::size_t max_bytes) {
+  switch (field.type()) {
+    case SqlValueType::kNull:
+      return SqlValue{};
+    case SqlValueType::kInteger:
+      return SqlValue::Integer(field.integer_value().value_or(0));
+    case SqlValueType::kReal:
+      return SqlValue::Real(field.real_value().value_or(0.0));
+    case SqlValueType::kText: {
+      const auto text = field.text_value();
+      if (!text.has_value()) {
+        return std::unexpected(VmError(ErrorCode::kInternal, "invalid text record field"));
+      }
+      if (text->size_bytes() > max_bytes) {
+        return std::unexpected(
+            VmError(ErrorCode::kTooLarge, "record text field exceeds the VM value limit"));
+      }
+      return SqlValue::Text(std::string{text->bytes()});
+    }
+    case SqlValueType::kBlob: {
+      const auto blob = field.blob_value();
+      if (!blob.has_value()) {
+        return std::unexpected(VmError(ErrorCode::kInternal, "invalid blob record field"));
+      }
+      if (blob->size_bytes() > max_bytes) {
+        return std::unexpected(
+            VmError(ErrorCode::kTooLarge, "record blob field exceeds the VM value limit"));
+      }
+      return SqlValue::Blob(ByteBuffer::CopyOf(*blob));
+    }
+  }
+  return std::unexpected(VmError(ErrorCode::kInternal, "unknown SQL record field type"));
+}
+
+[[nodiscard]] Result<std::int64_t> ValidateIntegerFrameOffset(const SqlValue& value,
+                                                              bool is_start) {
+  const auto integer = LosslessRowId(value);
+  if (!integer.has_value() || *integer < 0) {
+    return std::unexpected(VmError(
+        ErrorCode::kGeneric, is_start ? "frame starting offset must be a non-negative integer"
+                                      : "frame ending offset must be a non-negative integer"));
+  }
+  return *integer;
+}
+
+[[nodiscard]] Result<SqlValue> ValidateRangeFrameOffset(const SqlValue& value, bool is_start) {
+  const auto fail = [is_start]() -> Result<SqlValue> {
+    return std::unexpected(VmError(ErrorCode::kGeneric,
+                                   is_start ? "frame starting offset must be a non-negative number"
+                                            : "frame ending offset must be a non-negative number"));
+  };
+  if (value.type() == SqlValueType::kInteger) {
+    if (value.integer_value().value_or(-1) < 0) {
+      return fail();
+    }
+    return value.Clone();
+  }
+  if (value.type() == SqlValueType::kReal) {
+    const double d = value.real_value().value_or(-1.0);
+    if (std::isnan(d) || d < 0.0) {
+      return fail();
+    }
+    return value.Clone();
+  }
+  if (value.type() == SqlValueType::kText) {
+    SqlValue converted = ApplyAffinity(value.Clone(), TypeAffinity::kNumeric);
+    if (converted.type() == SqlValueType::kInteger && converted.integer_value().value_or(-1) >= 0) {
+      return converted;
+    }
+    if (converted.type() == SqlValueType::kReal) {
+      const double d = converted.real_value().value_or(-1.0);
+      if (!std::isnan(d) && d >= 0.0) {
+        return converted;
+      }
+    }
+  }
+  return fail();
+}
+
+[[nodiscard]] SqlValue SqliteAddOrSubtract(const SqlValue& left_orig, const SqlValue& right_orig,
+                                           bool subtract) {
+  if (left_orig.type() == SqlValueType::kNull || right_orig.type() == SqlValueType::kNull) {
+    return SqlValue{};
+  }
+  if (subtract) {
+    SqlValue out;
+    SqlValueAccess::Subtract(out, left_orig, right_orig);
+    return out;
+  }
+  std::optional<SqlValue> converted_left;
+  std::optional<SqlValue> converted_right;
+  const SqlValue& left = SqlValueAccess::NumericOperand(
+      left_orig, converted_left, SqlValueAccess::NumericOperandPolicy::Arithmetic);
+  const SqlValue& right = SqlValueAccess::NumericOperand(
+      right_orig, converted_right, SqlValueAccess::NumericOperandPolicy::Arithmetic);
+  const auto li = left.integer_value();
+  const auto ri = right.integer_value();
+  if (li.has_value() && ri.has_value()) {
+    if (const auto sum = CheckedAdd(*li, *ri); sum.has_value()) {
+      return SqlValue::Integer(*sum);
+    }
+  }
+  return SqlValue::Real(NumericAsDouble(left) + NumericAsDouble(right));
+}
+
+[[nodiscard]] SqlValue RangeShiftForward(const SqlValue& value, const SqlValue& offset,
+                                         bool is_desc) {
+  if (value.type() != SqlValueType::kInteger && value.type() != SqlValueType::kReal) {
+    return value.Clone();
+  }
+  return SqliteAddOrSubtract(value, offset, is_desc);
+}
+
+[[nodiscard]] bool RangeSatisfiesStart(const SqlValue& candidate, const SqlValue& current,
+                                       const SqlValue& offset, bool start_is_following,
+                                       const Collation& collation, BytecodeSortOrder order,
+                                       BytecodeNullPlacement null_placement) {
+  const bool cand_null = candidate.type() == SqlValueType::kNull;
+  const bool cur_null = current.type() == SqlValueType::kNull;
+  if (cand_null || cur_null) {
+    if (cand_null && cur_null) {
+      return true;
+    }
+    const bool nulls_first = null_placement == BytecodeNullPlacement::kFirst;
+    return cand_null ? !nulls_first : nulls_first;
+  }
+  const bool is_desc = order == BytecodeSortOrder::kDescending;
+  const BytecodeNullPlacement post_shift_null =
+      is_desc ? BytecodeNullPlacement::kLast : BytecodeNullPlacement::kFirst;
+  if (start_is_following) {
+    // candidate >= current + offset (in sort order)
+    const SqlValue shifted = RangeShiftForward(current, offset, is_desc);
+    return CompareOrderedValue(shifted, candidate, collation, order, post_shift_null) <= 0;
+  }
+  // start is PRECEDING: candidate + offset >= current (in sort order)
+  if ((candidate.type() == SqlValueType::kInteger || candidate.type() == SqlValueType::kReal) &&
+      CompareOrderedValue(candidate, current, collation, order, post_shift_null) >= 0) {
+    return true;
+  }
+  const SqlValue shifted = RangeShiftForward(candidate, offset, is_desc);
+  return CompareOrderedValue(shifted, current, collation, order, post_shift_null) >= 0;
+}
+
+[[nodiscard]] bool RangeSatisfiesEnd(const SqlValue& candidate, const SqlValue& current,
+                                     const SqlValue& offset, bool end_is_following,
+                                     const Collation& collation, BytecodeSortOrder order,
+                                     BytecodeNullPlacement null_placement) {
+  const bool cand_null = candidate.type() == SqlValueType::kNull;
+  const bool cur_null = current.type() == SqlValueType::kNull;
+  if (cand_null || cur_null) {
+    if (cand_null && cur_null) {
+      return true;
+    }
+    const bool nulls_first = null_placement == BytecodeNullPlacement::kFirst;
+    return cand_null ? nulls_first : !nulls_first;
+  }
+  const bool is_desc = order == BytecodeSortOrder::kDescending;
+  const BytecodeNullPlacement post_shift_null =
+      is_desc ? BytecodeNullPlacement::kLast : BytecodeNullPlacement::kFirst;
+  if (end_is_following) {
+    // candidate <= current + offset (in sort order), i.e. current + offset >= candidate
+    if ((current.type() == SqlValueType::kInteger || current.type() == SqlValueType::kReal) &&
+        CompareOrderedValue(current, candidate, collation, order, post_shift_null) >= 0) {
+      return true;
+    }
+    const SqlValue shifted = RangeShiftForward(current, offset, is_desc);
+    return CompareOrderedValue(shifted, candidate, collation, order, post_shift_null) >= 0;
+  }
+  // end is PRECEDING: candidate + offset <= current (in sort order)
+  const SqlValue shifted = RangeShiftForward(candidate, offset, is_desc);
+  return CompareOrderedValue(shifted, current, collation, order, post_shift_null) <= 0;
+}
+
+[[nodiscard]] Result<std::int64_t> ParsePositiveNthValue(const SqlValue& value) {
+  const auto n = LosslessRowId(value);
+  if (!n.has_value() || *n <= 0) {
+    return std::unexpected(
+        VmError(ErrorCode::kGeneric, "second argument to nth_value must be a positive integer"));
+  }
+  return *n;
+}
+
+[[nodiscard]] std::int64_t NtileParameterToInt64(const SqlValue& value) {
+  if (value.type() == SqlValueType::kNull) {
+    return 0;
+  }
+  if (value.type() == SqlValueType::kInteger) {
+    return value.integer_value().value_or(0);
+  }
+  const SqlValue cast = CastValue(value.Clone(), CastTarget::kInteger);
+  return cast.integer_value().value_or(0);
+}
+
+[[nodiscard]] bool RowKeysMatch(const std::vector<WindowColumnKeyDescriptor>& left,
+                                const std::vector<WindowColumnKeyDescriptor>& right) noexcept {
+  return left == right;
+}
+
+struct EvaluatedFrameOffsets {
+  std::optional<std::int64_t> start_int{};
+  std::optional<std::int64_t> end_int{};
+  std::optional<SqlValue> start_range{};
+  std::optional<SqlValue> end_range{};
+};
+
+}  // namespace
+
+DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction& operation) {
+  try {
+    auto input_res = Relation(operation.input_relation);
+    if (!input_res.has_value()) {
+      return std::unexpected(std::move(input_res.error()));
+    }
+    auto output_res = Relation(operation.output_relation);
+    if (!output_res.has_value()) {
+      return std::unexpected(std::move(output_res.error()));
+    }
+    EphemeralRelation& input = **input_res;
+    EphemeralRelation& output = **output_res;
+    InvalidateRelationBorrower(operation.input_relation);
+    InvalidateRelationBorrower(operation.output_relation);
+
+    const WindowDescriptor& win_desc = program_->window(operation.window);
+    const RuntimeWindow& runtime_win = windows_[operation.window.value()];
+
+    // 1. Read all input rows from sealed kMaterialized input relation.
+    std::vector<std::vector<SqlValue>> rows;
+    auto has_row = input.First();
+    if (!has_row.has_value()) {
+      return std::unexpected(std::move(has_row.error()));
+    }
+    std::size_t read_counter = 0U;
+    while (*has_row) {
+      if ((++read_counter & 0xffU) == 0U && interrupt_flag_ != nullptr &&
+          interrupt_flag_->load(std::memory_order_acquire)) {
+        return std::unexpected(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+      }
+      auto record = input.current_record();
+      if (!record.has_value()) {
+        return std::unexpected(std::move(record.error()));
+      }
+      std::vector<SqlValue> row;
+      row.reserve(win_desc.input_field_count);
+      for (std::uint32_t col = 0; col < win_desc.input_field_count; ++col) {
+        auto field = record->field(col + 1U);
+        if (!field.has_value()) {
+          return std::unexpected(std::move(field.error()));
+        }
+        auto value = DecodeRecordFieldValue(*field, limits_.maximum_value_bytes);
+        if (!value.has_value()) {
+          return std::unexpected(std::move(value.error()));
+        }
+        row.push_back(std::move(*value));
+      }
+      rows.push_back(std::move(row));
+      has_row = input.Advance();
+      if (!has_row.has_value()) {
+        return std::unexpected(std::move(has_row.error()));
+      }
+    }
+
+    const std::size_t row_count = rows.size();
+    if (row_count == 0U) {
+      return std::nullopt;
+    }
+
+    const std::size_t inv_count = win_desc.invocations.size();
+
+    // 2. Validate frame offset registers (matches SQLite: checked on non-empty input).
+    std::vector<EvaluatedFrameOffsets> offsets(inv_count);
+    for (std::size_t inv_idx = 0; inv_idx < inv_count; ++inv_idx) {
+      const WindowInvocationDescriptor& inv = win_desc.invocations[inv_idx];
+      if (inv.start_bound_slot.has_value()) {
+        const SqlValue& reg_val =
+            Register(RegisterId{operation.first_bound.value() + *inv.start_bound_slot});
+        if (inv.frame_units == BytecodeWindowFrameUnits::kRange) {
+          auto validated = ValidateRangeFrameOffset(reg_val, true);
+          if (!validated.has_value()) {
+            return std::unexpected(std::move(validated.error()));
+          }
+          offsets[inv_idx].start_range = std::move(*validated);
+        } else {
+          auto validated = ValidateIntegerFrameOffset(reg_val, true);
+          if (!validated.has_value()) {
+            return std::unexpected(std::move(validated.error()));
+          }
+          offsets[inv_idx].start_int = *validated;
+        }
+      }
+      if (inv.end_bound_slot.has_value()) {
+        const SqlValue& reg_val =
+            Register(RegisterId{operation.first_bound.value() + *inv.end_bound_slot});
+        if (inv.frame_units == BytecodeWindowFrameUnits::kRange) {
+          auto validated = ValidateRangeFrameOffset(reg_val, false);
+          if (!validated.has_value()) {
+            return std::unexpected(std::move(validated.error()));
+          }
+          offsets[inv_idx].end_range = std::move(*validated);
+        } else {
+          auto validated = ValidateIntegerFrameOffset(reg_val, false);
+          if (!validated.has_value()) {
+            return std::unexpected(std::move(validated.error()));
+          }
+          offsets[inv_idx].end_int = *validated;
+        }
+      }
+    }
+
+    // 3. Group invocations by identical (partition_by, order_by) keys to sort once per group.
+    struct SortGroup {
+      std::size_t leader = 0;
+      std::vector<std::size_t> members{};
+    };
+    std::vector<SortGroup> groups;
+    for (std::size_t inv_idx = 0; inv_idx < inv_count; ++inv_idx) {
+      const WindowInvocationDescriptor& inv = win_desc.invocations[inv_idx];
+      bool placed = false;
+      for (SortGroup& group : groups) {
+        const WindowInvocationDescriptor& leader = win_desc.invocations[group.leader];
+        if (RowKeysMatch(leader.partition_by, inv.partition_by) &&
+            RowKeysMatch(leader.order_by, inv.order_by)) {
+          group.members.push_back(inv_idx);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        groups.push_back(SortGroup{.leader = inv_idx, .members = {inv_idx}});
+      }
+    }
+
+    std::vector<std::vector<SqlValue>> results(row_count);
+    for (auto& row_results : results) {
+      row_results.resize(inv_count);
+    }
+
+    std::vector<std::size_t> output_order(row_count);
+    std::ranges::iota(output_order, std::size_t{0});
+    bool output_order_set = false;
+
+    const auto check_interrupt = [&](std::size_t& ticks) -> Status {
+      if ((++ticks & 0x3ffU) == 0U && interrupt_flag_ != nullptr &&
+          interrupt_flag_->load(std::memory_order_acquire)) {
+        return std::unexpected(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+      }
+      return {};
+    };
+    std::size_t work_ticks = 0U;
+
+    // 4. Evaluate each sort group across its partitions.
+    for (const SortGroup& group : groups) {
+      const WindowInvocationDescriptor& leader_desc = win_desc.invocations[group.leader];
+      const RuntimeWindowInvocation& leader_rt = runtime_win.invocations[group.leader];
+
+      std::vector<std::size_t> order(row_count);
+      std::ranges::iota(order, std::size_t{0});
+
+      const auto compare_partition = [&](std::size_t a, std::size_t b) noexcept -> int {
+        for (std::size_t k = 0; k < leader_desc.partition_by.size(); ++k) {
+          const WindowColumnKeyDescriptor& key = leader_desc.partition_by[k];
+          const int c = CompareOrderedValue(rows[a][key.field_index], rows[b][key.field_index],
+                                            *leader_rt.partition_collations[k], key.order,
+                                            key.null_placement);
+          if (c != 0) {
+            return c;
+          }
+        }
+        return 0;
+      };
+      const auto compare_order = [&](std::size_t a, std::size_t b) noexcept -> int {
+        for (std::size_t k = 0; k < leader_desc.order_by.size(); ++k) {
+          const WindowColumnKeyDescriptor& key = leader_desc.order_by[k];
+          const int c =
+              CompareOrderedValue(rows[a][key.field_index], rows[b][key.field_index],
+                                  *leader_rt.order_collations[k], key.order, key.null_placement);
+          if (c != 0) {
+            return c;
+          }
+        }
+        return 0;
+      };
+
+      if (!leader_desc.partition_by.empty() || !leader_desc.order_by.empty()) {
+        std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) noexcept {
+          const int p = compare_partition(a, b);
+          if (p != 0) {
+            return p < 0;
+          }
+          return compare_order(a, b) < 0;
+        });
+        if (!output_order_set) {
+          output_order = order;
+          output_order_set = true;
+        }
+      }
+
+      // Split into contiguous partitions.
+      std::size_t p_begin = 0U;
+      while (p_begin < row_count) {
+        std::size_t p_end = p_begin + 1U;
+        if (leader_desc.partition_by.empty()) {
+          p_end = row_count;
+        } else {
+          while (p_end < row_count && compare_partition(order[p_begin], order[p_end]) == 0) {
+            ++p_end;
+          }
+        }
+        const std::size_t part_size = p_end - p_begin;
+
+        // Precompute peer groups within this partition.
+        std::vector<std::size_t> peer_starts;
+        std::vector<std::size_t> peer_ends;
+        std::vector<std::size_t> row_to_peer(part_size, 0U);
+        if (leader_desc.order_by.empty()) {
+          peer_starts.push_back(0U);
+          peer_ends.push_back(part_size);
+        } else {
+          std::size_t g_begin = 0U;
+          while (g_begin < part_size) {
+            const std::size_t group_id = peer_starts.size();
+            std::size_t g_end = g_begin + 1U;
+            row_to_peer[g_begin] = group_id;
+            while (g_end < part_size &&
+                   compare_order(order[p_begin + g_begin], order[p_begin + g_end]) == 0) {
+              row_to_peer[g_end] = group_id;
+              ++g_end;
+            }
+            peer_starts.push_back(g_begin);
+            peer_ends.push_back(g_end);
+            g_begin = g_end;
+          }
+        }
+        const std::size_t peer_count = peer_starts.size();
+
+        // Evaluate every invocation in this sort group on [p_begin, p_end).
+        for (const std::size_t inv_idx : group.members) {
+          if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+            return std::unexpected(std::move(ok.error()));
+          }
+          const WindowInvocationDescriptor& inv = win_desc.invocations[inv_idx];
+          const RuntimeWindowInvocation& inv_rt = runtime_win.invocations[inv_idx];
+          const EvaluatedFrameOffsets& off = offsets[inv_idx];
+
+          const auto row_at = [&](std::size_t r) -> const std::vector<SqlValue>& {
+            return rows[order[p_begin + r]];
+          };
+          const auto set_result = [&](std::size_t r, SqlValue val) {
+            results[order[p_begin + r]][inv_idx] = std::move(val);
+          };
+
+          // A. Non-frame-dependent ranking & navigation functions.
+          if (inv.kind == BytecodeWindowFunctionKind::kRowNumber) {
+            for (std::size_t r = 0; r < part_size; ++r) {
+              set_result(r, SqlValue::Integer(static_cast<std::int64_t>(r) + 1));
+            }
+            continue;
+          }
+          if (inv.kind == BytecodeWindowFunctionKind::kRank) {
+            for (std::size_t r = 0; r < part_size; ++r) {
+              set_result(
+                  r, SqlValue::Integer(static_cast<std::int64_t>(peer_starts[row_to_peer[r]]) + 1));
+            }
+            continue;
+          }
+          if (inv.kind == BytecodeWindowFunctionKind::kDenseRank) {
+            for (std::size_t r = 0; r < part_size; ++r) {
+              set_result(r, SqlValue::Integer(static_cast<std::int64_t>(row_to_peer[r]) + 1));
+            }
+            continue;
+          }
+          if (inv.kind == BytecodeWindowFunctionKind::kPercentRank) {
+            for (std::size_t r = 0; r < part_size; ++r) {
+              const double pr = part_size <= 1U ? 0.0
+                                                : static_cast<double>(peer_starts[row_to_peer[r]]) /
+                                                      static_cast<double>(part_size - 1U);
+              set_result(r, SqlValue::Real(pr));
+            }
+            continue;
+          }
+          if (inv.kind == BytecodeWindowFunctionKind::kCumeDist) {
+            for (std::size_t r = 0; r < part_size; ++r) {
+              const double cd =
+                  static_cast<double>(peer_ends[row_to_peer[r]]) / static_cast<double>(part_size);
+              set_result(r, SqlValue::Real(cd));
+            }
+            continue;
+          }
+          if (inv.kind == BytecodeWindowFunctionKind::kNtile) {
+            const std::int64_t n_param = NtileParameterToInt64(row_at(0U)[inv.argument_fields[0]]);
+            if (n_param <= 0) {
+              return std::unexpected(
+                  VmError(ErrorCode::kGeneric, "argument of ntile must be a positive integer"));
+            }
+            const auto total = static_cast<std::int64_t>(part_size);
+            const std::int64_t bucket_size = total / n_param;
+            for (std::size_t r = 0; r < part_size; ++r) {
+              const auto i_row = static_cast<std::int64_t>(r);
+              if (bucket_size == 0) {
+                set_result(r, SqlValue::Integer(i_row + 1));
+              } else {
+                const std::int64_t n_large = total - n_param * bucket_size;
+                const std::int64_t i_small = n_large * (bucket_size + 1);
+                const std::int64_t bucket = i_row < i_small
+                                                ? (1 + i_row / (bucket_size + 1))
+                                                : (1 + n_large + (i_row - i_small) / bucket_size);
+                set_result(r, SqlValue::Integer(bucket));
+              }
+            }
+            continue;
+          }
+          if (inv.kind == BytecodeWindowFunctionKind::kLag ||
+              inv.kind == BytecodeWindowFunctionKind::kLead) {
+            const bool is_lead = inv.kind == BytecodeWindowFunctionKind::kLead;
+            const std::uint32_t val_col = inv.argument_fields[0];
+            for (std::size_t r = 0; r < part_size; ++r) {
+              SqlValue def_val = inv.argument_fields.size() >= 3U
+                                     ? row_at(r)[inv.argument_fields[2]].Clone()
+                                     : SqlValue{};
+              const auto cur_rowid = static_cast<std::int64_t>(r) + 1;
+              std::optional<std::int64_t> target_rowid;
+              if (inv.argument_fields.size() < 2U) {
+                target_rowid = is_lead ? (cur_rowid + 1) : (cur_rowid - 1);
+              } else {
+                const SqlValue& off_val = row_at(r)[inv.argument_fields[1]];
+                const SqlValue sum =
+                    SqliteAddOrSubtract(SqlValue::Integer(cur_rowid), off_val, !is_lead);
+                target_rowid = LosslessRowId(sum);
+              }
+              if (target_rowid.has_value() && *target_rowid >= 1 &&
+                  std::cmp_less_equal(*target_rowid, part_size)) {
+                set_result(r, row_at(static_cast<std::size_t>(*target_rowid - 1))[val_col].Clone());
+              } else {
+                set_result(r, std::move(def_val));
+              }
+            }
+            continue;
+          }
+
+          // B. Frame-dependent functions (first_value, last_value, nth_value, aggregates).
+          const auto is_excluded = [&](std::size_t i, std::size_t r) noexcept -> bool {
+            switch (inv.exclude) {
+              case BytecodeWindowFrameExclude::kNoOthers:
+                return false;
+              case BytecodeWindowFrameExclude::kCurrentRow:
+                return i == r;
+              case BytecodeWindowFrameExclude::kGroup:
+                return row_to_peer[i] == row_to_peer[r];
+              case BytecodeWindowFrameExclude::kTies:
+                return row_to_peer[i] == row_to_peer[r] && i != r;
+            }
+            return false;
+          };
+
+          const auto passes_filter = [&](std::size_t i) noexcept -> bool {
+            if (!inv.filter_field.has_value()) {
+              return true;
+            }
+            return TruthValue(row_at(i)[*inv.filter_field]) == SqlTruthValue::kTrue;
+          };
+
+          // Fast path: whole-partition aggregate with EXCLUDE NO OTHERS.
+          if (inv.kind == BytecodeWindowFunctionKind::kAggregate &&
+              inv.start_kind == BytecodeWindowFrameBoundKind::kUnboundedPreceding &&
+              inv.end_kind == BytecodeWindowFrameBoundKind::kUnboundedFollowing &&
+              inv.exclude == BytecodeWindowFrameExclude::kNoOthers) {
+            AggregateState state = inv_rt.aggregate_function->CreateState();
+            const AggregateFunctionContext agg_ctx(*inv_rt.aggregate_collation,
+                                                   ByteCount{limits_.maximum_value_bytes});
+            std::vector<SqlValue> args(inv.argument_fields.size());
+            for (std::size_t i = 0; i < part_size; ++i) {
+              if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+                return std::unexpected(std::move(ok.error()));
+              }
+              if (!passes_filter(i)) {
+                continue;
+              }
+              for (std::size_t a = 0; a < inv.argument_fields.size(); ++a) {
+                args[a] = row_at(i)[inv.argument_fields[a]].Clone();
+              }
+              auto stepped = inv_rt.aggregate_function->Step(state, agg_ctx, args);
+              if (!stepped.has_value()) {
+                return std::unexpected(std::move(stepped.error()));
+              }
+            }
+            auto final_val = inv_rt.aggregate_function->Finalize(state);
+            if (!final_val.has_value()) {
+              return std::unexpected(std::move(final_val.error()));
+            }
+            for (std::size_t r = 0; r < part_size; ++r) {
+              set_result(r, r + 1U == part_size ? std::move(*final_val) : final_val->Clone());
+            }
+            continue;
+          }
+
+          // Compute frame bounds [f_start, f_end) monotonically across r = 0..part_size-1.
+          std::size_t range_start_ptr = 0U;
+          std::size_t range_end_ptr = 0U;
+          const auto compute_bounds = [&](std::size_t r) -> std::pair<std::size_t, std::size_t> {
+            std::size_t f_start = 0U;
+            std::size_t f_end = part_size;
+            if (inv.frame_units == BytecodeWindowFrameUnits::kRows) {
+              switch (inv.start_kind) {
+                case BytecodeWindowFrameBoundKind::kUnboundedPreceding:
+                  f_start = 0U;
+                  break;
+                case BytecodeWindowFrameBoundKind::kPreceding: {
+                  const auto k = static_cast<std::uint64_t>(*off.start_int);
+                  f_start = k >= r ? 0U : (r - static_cast<std::size_t>(k));
+                  break;
+                }
+                case BytecodeWindowFrameBoundKind::kCurrentRow:
+                  f_start = r;
+                  break;
+                case BytecodeWindowFrameBoundKind::kFollowing: {
+                  const auto k = static_cast<std::uint64_t>(*off.start_int);
+                  f_start = k >= (part_size - r) ? part_size : (r + static_cast<std::size_t>(k));
+                  break;
+                }
+                case BytecodeWindowFrameBoundKind::kUnboundedFollowing:
+                  f_start = part_size;
+                  break;
+              }
+              switch (inv.end_kind) {
+                case BytecodeWindowFrameBoundKind::kUnboundedPreceding:
+                  f_end = 0U;
+                  break;
+                case BytecodeWindowFrameBoundKind::kPreceding: {
+                  const auto k = static_cast<std::uint64_t>(*off.end_int);
+                  f_end = k > r ? 0U : (r - static_cast<std::size_t>(k) + 1U);
+                  break;
+                }
+                case BytecodeWindowFrameBoundKind::kCurrentRow:
+                  f_end = r + 1U;
+                  break;
+                case BytecodeWindowFrameBoundKind::kFollowing: {
+                  const auto k = static_cast<std::uint64_t>(*off.end_int);
+                  f_end = k >= (part_size - r - 1U) ? part_size
+                                                    : (r + static_cast<std::size_t>(k) + 1U);
+                  break;
+                }
+                case BytecodeWindowFrameBoundKind::kUnboundedFollowing:
+                  f_end = part_size;
+                  break;
+              }
+            } else if (inv.frame_units == BytecodeWindowFrameUnits::kGroups ||
+                       (!off.start_range.has_value() && !off.end_range.has_value())) {
+              const std::size_t g = row_to_peer[r];
+              switch (inv.start_kind) {
+                case BytecodeWindowFrameBoundKind::kUnboundedPreceding:
+                  f_start = 0U;
+                  break;
+                case BytecodeWindowFrameBoundKind::kPreceding: {
+                  const auto k = static_cast<std::uint64_t>(*off.start_int);
+                  f_start = k >= g ? 0U : peer_starts[g - static_cast<std::size_t>(k)];
+                  break;
+                }
+                case BytecodeWindowFrameBoundKind::kCurrentRow:
+                  f_start = peer_starts[g];
+                  break;
+                case BytecodeWindowFrameBoundKind::kFollowing: {
+                  const auto k = static_cast<std::uint64_t>(*off.start_int);
+                  f_start = k >= (peer_count - g) ? part_size
+                                                  : peer_starts[g + static_cast<std::size_t>(k)];
+                  break;
+                }
+                case BytecodeWindowFrameBoundKind::kUnboundedFollowing:
+                  f_start = part_size;
+                  break;
+              }
+              switch (inv.end_kind) {
+                case BytecodeWindowFrameBoundKind::kUnboundedPreceding:
+                  f_end = 0U;
+                  break;
+                case BytecodeWindowFrameBoundKind::kPreceding: {
+                  const auto k = static_cast<std::uint64_t>(*off.end_int);
+                  f_end = k > g ? 0U : peer_ends[g - static_cast<std::size_t>(k)];
+                  break;
+                }
+                case BytecodeWindowFrameBoundKind::kCurrentRow:
+                  f_end = peer_ends[g];
+                  break;
+                case BytecodeWindowFrameBoundKind::kFollowing: {
+                  const auto k = static_cast<std::uint64_t>(*off.end_int);
+                  f_end = k >= (peer_count - g - 1U) ? part_size
+                                                     : peer_ends[g + static_cast<std::size_t>(k)];
+                  break;
+                }
+                case BytecodeWindowFrameBoundKind::kUnboundedFollowing:
+                  f_end = part_size;
+                  break;
+              }
+            } else {
+              // RANGE with offset PRECEDING/FOLLOWING (exactly one ORDER BY expression).
+              const WindowColumnKeyDescriptor& ord_key = inv.order_by[0];
+              const Collation& ord_coll = *inv_rt.order_collations[0];
+              const SqlValue& cur_val = row_at(r)[ord_key.field_index];
+              const std::size_t g = row_to_peer[r];
+
+              switch (inv.start_kind) {
+                case BytecodeWindowFrameBoundKind::kUnboundedPreceding:
+                  f_start = 0U;
+                  break;
+                case BytecodeWindowFrameBoundKind::kPreceding:
+                case BytecodeWindowFrameBoundKind::kFollowing: {
+                  const bool is_following =
+                      inv.start_kind == BytecodeWindowFrameBoundKind::kFollowing;
+                  while (range_start_ptr < part_size &&
+                         !RangeSatisfiesStart(row_at(range_start_ptr)[ord_key.field_index], cur_val,
+                                              *off.start_range, is_following, ord_coll,
+                                              ord_key.order, ord_key.null_placement)) {
+                    ++range_start_ptr;
+                  }
+                  f_start = range_start_ptr;
+                  break;
+                }
+                case BytecodeWindowFrameBoundKind::kCurrentRow:
+                  f_start = peer_starts[g];
+                  break;
+                case BytecodeWindowFrameBoundKind::kUnboundedFollowing:
+                  f_start = part_size;
+                  break;
+              }
+              switch (inv.end_kind) {
+                case BytecodeWindowFrameBoundKind::kUnboundedPreceding:
+                  f_end = 0U;
+                  break;
+                case BytecodeWindowFrameBoundKind::kPreceding:
+                case BytecodeWindowFrameBoundKind::kFollowing: {
+                  const bool is_following =
+                      inv.end_kind == BytecodeWindowFrameBoundKind::kFollowing;
+                  while (range_end_ptr < part_size &&
+                         RangeSatisfiesEnd(row_at(range_end_ptr)[ord_key.field_index], cur_val,
+                                           *off.end_range, is_following, ord_coll, ord_key.order,
+                                           ord_key.null_placement)) {
+                    ++range_end_ptr;
+                  }
+                  f_end = range_end_ptr;
+                  break;
+                }
+                case BytecodeWindowFrameBoundKind::kCurrentRow:
+                  f_end = peer_ends[g];
+                  break;
+                case BytecodeWindowFrameBoundKind::kUnboundedFollowing:
+                  f_end = part_size;
+                  break;
+              }
+            }
+            if (f_start > f_end) {
+              f_start = f_end;
+            }
+            return {f_start, f_end};
+          };
+
+          // Fast path: UNBOUNDED PRECEDING aggregate with EXCLUDE NO OTHERS (O(M) incremental).
+          if (inv.kind == BytecodeWindowFunctionKind::kAggregate &&
+              inv.start_kind == BytecodeWindowFrameBoundKind::kUnboundedPreceding &&
+              inv.exclude == BytecodeWindowFrameExclude::kNoOthers) {
+            AggregateState state = inv_rt.aggregate_function->CreateState();
+            const AggregateFunctionContext agg_ctx(*inv_rt.aggregate_collation,
+                                                   ByteCount{limits_.maximum_value_bytes});
+            std::vector<SqlValue> args(inv.argument_fields.size());
+            std::size_t stepped_until = 0U;
+            for (std::size_t r = 0; r < part_size; ++r) {
+              if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+                return std::unexpected(std::move(ok.error()));
+              }
+              const auto [f_start, f_end] = compute_bounds(r);
+              static_cast<void>(f_start);
+              while (stepped_until < f_end) {
+                if (passes_filter(stepped_until)) {
+                  for (std::size_t a = 0; a < inv.argument_fields.size(); ++a) {
+                    args[a] = row_at(stepped_until)[inv.argument_fields[a]].Clone();
+                  }
+                  auto stepped = inv_rt.aggregate_function->Step(state, agg_ctx, args);
+                  if (!stepped.has_value()) {
+                    return std::unexpected(std::move(stepped.error()));
+                  }
+                }
+                ++stepped_until;
+              }
+              auto val = inv_rt.aggregate_function->CurrentValue(state);
+              if (!val.has_value()) {
+                return std::unexpected(std::move(val.error()));
+              }
+              set_result(r, std::move(*val));
+            }
+            continue;
+          }
+
+          // General frame evaluation for first_value, last_value, nth_value, and sliding/excluded
+          // aggregates.
+          std::vector<SqlValue> args(inv.argument_fields.size());
+          for (std::size_t r = 0; r < part_size; ++r) {
+            if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+              return std::unexpected(std::move(ok.error()));
+            }
+            const auto [f_start, f_end] = compute_bounds(r);
+
+            if (inv.kind == BytecodeWindowFunctionKind::kFirstValue) {
+              SqlValue out;
+              for (std::size_t i = f_start; i < f_end; ++i) {
+                if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+                  return std::unexpected(std::move(ok.error()));
+                }
+                if (!is_excluded(i, r)) {
+                  out = row_at(i)[inv.argument_fields[0]].Clone();
+                  break;
+                }
+              }
+              set_result(r, std::move(out));
+              continue;
+            }
+            if (inv.kind == BytecodeWindowFunctionKind::kLastValue) {
+              SqlValue out;
+              for (std::size_t i = f_end; i > f_start; --i) {
+                if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+                  return std::unexpected(std::move(ok.error()));
+                }
+                if (!is_excluded(i - 1U, r)) {
+                  out = row_at(i - 1U)[inv.argument_fields[0]].Clone();
+                  break;
+                }
+              }
+              set_result(r, std::move(out));
+              continue;
+            }
+            if (inv.kind == BytecodeWindowFunctionKind::kNthValue) {
+              const SqlValue& n_arg = row_at(r)[inv.argument_fields[1]];
+              if (inv.exclude == BytecodeWindowFrameExclude::kNoOthers) {
+                auto n_res = ParsePositiveNthValue(n_arg);
+                if (!n_res.has_value()) {
+                  return std::unexpected(std::move(n_res.error()));
+                }
+                const auto n = static_cast<std::uint64_t>(*n_res);
+                if (n <= f_end - f_start) {
+                  set_result(
+                      r, row_at(f_start + static_cast<std::size_t>(n - 1U))[inv.argument_fields[0]]
+                             .Clone());
+                } else {
+                  set_result(r, SqlValue{});
+                }
+              } else {
+                SqlValue out;
+                std::int64_t seen = 0;
+                for (std::size_t i = f_start; i < f_end; ++i) {
+                  if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+                    return std::unexpected(std::move(ok.error()));
+                  }
+                  if (is_excluded(i, r)) {
+                    continue;
+                  }
+                  auto n_res = ParsePositiveNthValue(n_arg);
+                  if (!n_res.has_value()) {
+                    return std::unexpected(std::move(n_res.error()));
+                  }
+                  ++seen;
+                  if (seen == *n_res) {
+                    out = row_at(i)[inv.argument_fields[0]].Clone();
+                    break;
+                  }
+                }
+                set_result(r, std::move(out));
+              }
+              continue;
+            }
+
+            // General aggregate frame evaluation.
+            AggregateState state = inv_rt.aggregate_function->CreateState();
+            const AggregateFunctionContext agg_ctx(*inv_rt.aggregate_collation,
+                                                   ByteCount{limits_.maximum_value_bytes});
+            for (std::size_t i = f_start; i < f_end; ++i) {
+              if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+                return std::unexpected(std::move(ok.error()));
+              }
+              if (is_excluded(i, r) || !passes_filter(i)) {
+                continue;
+              }
+              for (std::size_t a = 0; a < inv.argument_fields.size(); ++a) {
+                args[a] = row_at(i)[inv.argument_fields[a]].Clone();
+              }
+              auto stepped = inv_rt.aggregate_function->Step(state, agg_ctx, args);
+              if (!stepped.has_value()) {
+                return std::unexpected(std::move(stepped.error()));
+              }
+            }
+            auto final_val = inv_rt.aggregate_function->Finalize(state);
+            if (!final_val.has_value()) {
+              return std::unexpected(std::move(final_val.error()));
+            }
+            set_result(r, std::move(*final_val));
+          }
+        }
+
+        p_begin = p_end;
+      }
+    }
+
+    // 5. Append [passthrough..., window_results...] to output_relation.
+    std::vector<SqlValue> out_row(win_desc.passthrough_count + inv_count);
+    for (const std::size_t row_idx : output_order) {
+      if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+      for (std::uint32_t p = 0; p < win_desc.passthrough_count; ++p) {
+        out_row[p] = std::move(rows[row_idx][p]);
+      }
+      for (std::size_t j = 0; j < inv_count; ++j) {
+        out_row[win_desc.passthrough_count + j] = std::move(results[row_idx][j]);
+      }
+      auto appended = output.AppendRow(out_row);
+      if (!appended.has_value()) {
+        return std::unexpected(std::move(appended.error()));
+      }
+    }
+    return std::nullopt;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+}  // namespace modern_sqlite

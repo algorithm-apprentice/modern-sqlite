@@ -679,6 +679,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     case PhysicalNodeKind::kHaving:
     case PhysicalNodeKind::kNestedLoopJoin:
     case PhysicalNodeKind::kRecursive:
+    case PhysicalNodeKind::kWindow:
       break;
   }
   return PhysicalAccessKind::kEmpty;

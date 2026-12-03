@@ -767,6 +767,63 @@ class LogicalPlanBuilder final {
       impl->root = LogicalNodeId{1};
       return {};
     }
+    if (const auto& window = bound_select.query().window; window != nullptr) {
+      const std::size_t col_count = bound_select.query().output_columns.size();
+      const std::size_t query_count = bound_select.owner().query_count();
+      if (col_count == 0U || window->input_query.value() == 0U ||
+          window->input_query.value() >= query_count ||
+          window->input_query == bound_select.query().id || window->input_column_count == 0U ||
+          window->passthrough_count > window->input_column_count || window->invocations.empty() ||
+          window->passthrough_count + window->invocations.size() != col_count) {
+        return std::unexpected{InvariantError("window query child references or shape is invalid")};
+      }
+      for (const BoundWindowInvocation& inv : window->invocations) {
+        if (inv.kind == BoundWindowFunctionKind::kAggregate &&
+            (!inv.aggregate_function.has_value() ||
+             inv.aggregate_function->value() >= bound_select.aggregate_functions().size())) {
+          return std::unexpected{InvariantError("window aggregate function ID is invalid")};
+        }
+        if (!IsValidCollationId(bound_select, inv.aggregate_collation)) {
+          return std::unexpected{InvariantError("window aggregate collation ID is invalid")};
+        }
+        for (const BoundWindowColumnKey& key : inv.partition_by) {
+          if (key.field_index >= window->input_column_count ||
+              !IsValidCollationId(bound_select, key.collation)) {
+            return std::unexpected{InvariantError("window PARTITION BY key is invalid")};
+          }
+        }
+        for (const BoundWindowColumnKey& key : inv.order_by) {
+          if (key.field_index >= window->input_column_count ||
+              !IsValidCollationId(bound_select, key.collation)) {
+            return std::unexpected{InvariantError("window ORDER BY key is invalid")};
+          }
+        }
+        for (const std::uint32_t field : inv.argument_fields) {
+          if (field >= window->input_column_count) {
+            return std::unexpected{InvariantError("window argument field is invalid")};
+          }
+        }
+        if (const auto filter = inv.filter_field;
+            filter.has_value() && *filter >= window->input_column_count) {
+          return std::unexpected{InvariantError("window FILTER field is invalid")};
+        }
+        if (const auto start_offset = inv.start_offset;
+            start_offset.has_value() && !IsValidExpressionId(bound_select, *start_offset)) {
+          return std::unexpected{InvariantError("window frame start offset expression is invalid")};
+        }
+        if (const auto end_offset = inv.end_offset;
+            end_offset.has_value() && !IsValidExpressionId(bound_select, *end_offset)) {
+          return std::unexpected{InvariantError("window frame end offset expression is invalid")};
+        }
+      }
+      impl->nodes.reserve(2U);
+      impl->nodes.push_back(LogicalNode{
+          .payload = LogicalWindowNode{.input_query = window->input_query},
+      });
+      impl->nodes.push_back(LogicalNode{.payload = LogicalOutputNode{.input = LogicalNodeId{0}}});
+      impl->root = LogicalNodeId{1};
+      return {};
+    }
     if (IsAdvancedQuery(bound_select)) {
       return BuildAdvanced(bound_select, impl);
     }
@@ -1265,6 +1322,8 @@ std::string_view LogicalNodeKindName(LogicalNodeKind kind) noexcept {
       return "join";
     case LogicalNodeKind::kRecursive:
       return "recursive";
+    case LogicalNodeKind::kWindow:
+      return "window";
   }
   return "unknown";
 }

@@ -990,10 +990,12 @@ TEST(Parser, RejectsMalformedAggregateSyntaxAndDeferredWindows) {
     EXPECT_EQ(test_case.expected, parsed.error().expected);
   }
 
-  const ParseResult filtered_window = ParseOne(Utf8View{"SELECT sum(x) FILTER (WHERE x) OVER ()"});
-  ASSERT_FALSE(filtered_window.has_value());
-  EXPECT_EQ(ParseErrorCode::kUnsupportedSyntax, filtered_window.error().code);
-  EXPECT_EQ(TokenKind::kOver, filtered_window.error().actual);
+  const ParseOutput filtered_window = ParseOrThrow("SELECT sum(x) FILTER (WHERE x) OVER ()");
+  const SyntaxTree& fw_tree = RequiredTree(filtered_window);
+  const auto& fw_call = std::get<FunctionCallExpression>(
+      fw_tree.expression(FirstSelectCore(fw_tree).result_columns[0].expression).payload);
+  EXPECT_TRUE(fw_call.filter.has_value());
+  EXPECT_TRUE(fw_call.over.has_value());
 }
 
 TEST(Parser, ParsesOwnedCommaCrossSourcesAndPreservesOperatorSpans) {
@@ -1420,22 +1422,71 @@ TEST(Parser, AppliesExactIdentifierClassesAndContextualWindowKeywords) {
   EXPECT_EQ(TokenKind::kIndexed, indexed_type.error().actual);
   EXPECT_EQ(ParseExpectation::kCommaOrRightParenthesis, indexed_type.error().expected);
 
-  struct ContextualCase {
-    std::string_view sql;
-    TokenKind token;
-  };
-  constexpr std::array contextual_cases{
-      ContextualCase{.sql = "SELECT sum(x) OVER ()", .token = TokenKind::kOver},
-      ContextualCase{.sql = "SELECT 1 WINDOW w AS ()", .token = TokenKind::kWindow},
-  };
-  for (const ContextualCase& test_case : contextual_cases) {
-    SCOPED_TRACE(test_case.sql);
-    ParseResult result = ParseOne(Utf8View{test_case.sql});
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(ParseErrorCode::kUnsupportedSyntax, result.error().code);
-    EXPECT_EQ(test_case.token, result.error().actual);
-    EXPECT_EQ(ParseExpectation::kNone, result.error().expected);
-  }
+  const ParseOutput over_parsed = ParseOrThrow("SELECT sum(x) OVER ()");
+  const SyntaxTree& over_tree = RequiredTree(over_parsed);
+  const auto& over_call = std::get<FunctionCallExpression>(
+      over_tree.expression(FirstSelectCore(over_tree).result_columns[0].expression).payload);
+  ASSERT_TRUE(over_call.over.has_value());
+  EXPECT_FALSE(over_call.over->bare_name);
+
+  const ParseOutput win_parsed = ParseOrThrow("SELECT 1 WINDOW w AS ()");
+  const SyntaxTree& win_tree = RequiredTree(win_parsed);
+  ASSERT_EQ(1U, FirstSelectCore(win_tree).windows.size());
+  EXPECT_EQ("w", SpanText(win_tree, FirstSelectCore(win_tree).windows[0].name));
+}
+
+TEST(Parser, ParsesWindowSpecificationsFramesAndNamedWindows) {
+  const ParseOutput full = ParseOrThrow(
+      "SELECT sum(x) FILTER (WHERE x > 0) OVER ("
+      "w PARTITION BY a, b ORDER BY c DESC NULLS FIRST "
+      "ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE TIES), "
+      "row_number() OVER w2 "
+      "FROM t "
+      "WINDOW w AS (PARTITION BY a), w2 AS (w ORDER BY c GROUPS UNBOUNDED PRECEDING EXCLUDE "
+      "GROUP)");
+  const SyntaxTree& tree = RequiredTree(full);
+  const SelectCore& core = FirstSelectCore(tree);
+  ASSERT_EQ(2U, core.result_columns.size());
+  ASSERT_EQ(2U, core.windows.size());
+
+  const auto& call0 =
+      std::get<FunctionCallExpression>(tree.expression(core.result_columns[0].expression).payload);
+  ASSERT_TRUE(call0.filter.has_value());
+  ASSERT_TRUE(call0.over.has_value());
+  EXPECT_FALSE(call0.over->bare_name);
+  EXPECT_EQ("w", SpanText(tree, RequiredOptional(call0.over->base_name)));
+  EXPECT_EQ(2U, call0.over->partition_by.size());
+  ASSERT_EQ(1U, call0.over->order_by.size());
+  EXPECT_EQ(SortOrder::kDescending, call0.over->order_by[0].order);
+  EXPECT_EQ(NullOrder::kFirst, call0.over->order_by[0].null_order);
+  ASSERT_TRUE(call0.over->frame.has_value());
+  EXPECT_EQ(WindowFrameUnits::kRows, call0.over->frame->units);
+  EXPECT_EQ(WindowFrameBoundKind::kPreceding, call0.over->frame->start.kind);
+  EXPECT_TRUE(call0.over->frame->start.offset.has_value());
+  EXPECT_EQ(WindowFrameBoundKind::kFollowing, call0.over->frame->end.kind);
+  EXPECT_TRUE(call0.over->frame->end.offset.has_value());
+  EXPECT_EQ(WindowFrameExclude::kTies, call0.over->frame->exclude);
+
+  const auto& call1 =
+      std::get<FunctionCallExpression>(tree.expression(core.result_columns[1].expression).payload);
+  ASSERT_TRUE(call1.over.has_value());
+  EXPECT_TRUE(call1.over->bare_name);
+  EXPECT_EQ("w2", SpanText(tree, RequiredOptional(call1.over->base_name)));
+
+  EXPECT_EQ("w", SpanText(tree, core.windows[0].name));
+  EXPECT_EQ("w2", SpanText(tree, core.windows[1].name));
+  ASSERT_TRUE(core.windows[1].specification.frame.has_value());
+  EXPECT_EQ(WindowFrameUnits::kGroups, core.windows[1].specification.frame->units);
+  EXPECT_EQ(WindowFrameBoundKind::kUnboundedPreceding,
+            core.windows[1].specification.frame->start.kind);
+  EXPECT_EQ(WindowFrameBoundKind::kCurrentRow, core.windows[1].specification.frame->end.kind);
+  EXPECT_EQ(WindowFrameExclude::kGroup, core.windows[1].specification.frame->exclude);
+
+  // Syntax errors for illegal UNBOUNDED frame bounds.
+  EXPECT_FALSE(ParseOne(Utf8View{"SELECT sum(x) OVER (ROWS UNBOUNDED FOLLOWING)"}).has_value());
+  EXPECT_FALSE(
+      ParseOne(Utf8View{"SELECT sum(x) OVER (ROWS BETWEEN 1 PRECEDING AND UNBOUNDED PRECEDING)"})
+          .has_value());
 }
 
 TEST(Parser, DistinguishesExplicitAndBareAliasAndTypeNameClasses) {

@@ -29,3 +29,4 @@ safety defects must be fixed directly rather than parked here.
   - `WITHOUT ROWID` write support and `reverse_unordered_selects`.
   - Connection-local UTF-16 collation/function adapters and value subtypes.
   - Read-only filesystem WAL-index fallback (`WAL_SHM_RDONLY` / heap-only read-only WAL on non-writable directories).
+  - `NTH_VALUE(x, 0)` on an empty frame with explicit `EXCLUDE NO OTHERS`: SQLite routes explicit `EXCLUDE NO OTHERS` through its full-scan path (returning `NULL` on empty frames), whereas Modern SQLite treats explicit and implicit `EXCLUDE NO OTHERS` identically and raises `"second argument to nth_value must be a positive integer"`.

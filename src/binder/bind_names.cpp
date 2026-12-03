@@ -171,6 +171,7 @@ BindScope StatementBinder::ResultValueScope(const NameScopeView& definition_scop
       .source_columns = definition_scope.scope.source_columns,
       .result_aliases = false,
       .aggregates = AggregatePermission::kAllowed,
+      .windows = WindowPermission::kAllowed,
       .requires_value = true,
   };
 }
@@ -255,6 +256,12 @@ BindExpected<BoundExpressionId> StatementBinder::BindAliasReference(
   const BoundExpressionId target = definition_scope.result_columns[result_index].expression;
   const ResultDefinition& definition = definition_scope.result_definitions[result_index];
   const ExpressionProperties properties = Properties(target);
+  if (properties.contains_window &&
+      (context.has_value() || definition_scope.scope.windows != WindowPermission::kAllowed)) {
+    return std::unexpected(BinderError(
+        BindErrorCode::kAggregateMisuse, span,
+        "misuse of aliased window function " + definition_scope.result_columns[result_index].name));
+  }
   if (properties.references_aggregate) {
     bool definition_owns_aggregate = false;
     auto dependency = [&](const BoundQueryCapture& capture) {
@@ -306,6 +313,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindAliasReference(
         .source_columns = definition_scope.scope.source_columns,
         .result_aliases = false,
         .aggregates = permissions.definition,
+        .windows = definition_scope.scope.windows,
         .requires_value = active_value_required_,
     };
     auto copied = BindResultDefinitionCopy(definition, definition_scope, copy_scope, span);
@@ -432,6 +440,7 @@ BindExpected<void> StatementBinder::ValidateRequiredResultDefinitions() {
                                                        .source_columns = true,
                                                        .result_aliases = false,
                                                        .aggregates = AggregatePermission::kAllowed,
+                                                       .windows = WindowPermission::kAllowed,
                                                        .requires_value = true,
                                                    },
                                                    AggregateOccurrencePhase::kResult);

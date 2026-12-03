@@ -165,11 +165,16 @@ struct LogicalRecursiveNode {
   BoundQueryId step_query{0};
 };
 
+struct LogicalWindowNode {
+  BoundQueryId input_query{0};
+};
+
 using LogicalNodePayload =
     std::variant<LogicalSingleRowNode, LogicalScanNode, LogicalFilterNode, LogicalLimitNode,
                  LogicalProjectionNode, LogicalOrderNode, LogicalOutputNode, LogicalValuesNode,
                  LogicalDistinctNode, LogicalCompoundNode, LogicalAdvancedOrderNode,
-                 LogicalAggregateNode, LogicalHavingNode, LogicalJoinNode, LogicalRecursiveNode>;
+                 LogicalAggregateNode, LogicalHavingNode, LogicalJoinNode, LogicalRecursiveNode,
+                 LogicalWindowNode>;
 
 struct LogicalNode {
   LogicalNodePayload payload;
@@ -191,6 +196,7 @@ enum class LogicalNodeKind : std::uint8_t {
   kHaving,
   kJoin,
   kRecursive,
+  kWindow,
 };
 
 [[nodiscard]] LogicalNodeKind LogicalNodeKindOf(const LogicalNode& node) noexcept;

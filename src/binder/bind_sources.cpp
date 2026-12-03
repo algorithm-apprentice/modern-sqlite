@@ -368,11 +368,42 @@ std::optional<ExpressionId> StatementBinder::SyntaxHeightChild(ExpressionId id,
           if (index < payload.arguments.size()) {
             return payload.arguments[index];
           }
-          const std::size_t attachment = index - payload.arguments.size();
+          std::size_t attachment = index - payload.arguments.size();
           if (attachment < payload.order_by.size()) {
             return payload.order_by[attachment].expression;
           }
-          return attachment == payload.order_by.size() ? payload.filter : std::nullopt;
+          attachment -= payload.order_by.size();
+          if (payload.filter.has_value()) {
+            if (attachment == 0U) {
+              return payload.filter;
+            }
+            --attachment;
+          }
+          if (payload.over.has_value()) {
+            const WindowSpecification& over = *payload.over;
+            if (attachment < over.partition_by.size()) {
+              return over.partition_by[attachment];
+            }
+            attachment -= over.partition_by.size();
+            if (attachment < over.order_by.size()) {
+              return over.order_by[attachment].expression;
+            }
+            attachment -= over.order_by.size();
+            if (over.frame.has_value()) {
+              if (over.frame->start.offset.has_value()) {
+                if (attachment == 0U) {
+                  return over.frame->start.offset;
+                }
+                --attachment;
+              }
+              if (over.frame->end.offset.has_value()) {
+                if (attachment == 0U) {
+                  return over.frame->end.offset;
+                }
+              }
+            }
+          }
+          return std::nullopt;
         } else {
           return std::nullopt;
         }
@@ -1146,6 +1177,7 @@ BindExpected<void> StatementBinder::BindResults(const SelectCore& select,
                                               .source_columns = true,
                                               .result_aliases = false,
                                               .aggregates = AggregatePermission::kAllowed,
+                                              .windows = WindowPermission::kAllowed,
                                               .requires_value = requires_value,
                                           });
     if (!bound.has_value()) {

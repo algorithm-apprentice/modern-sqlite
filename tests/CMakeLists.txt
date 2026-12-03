@@ -43,6 +43,7 @@ add_executable(
   unit/session/concurrency_locking_test.cpp
   unit/session/core_expressions_test.cpp
   unit/session/wal_mode_test.cpp
+  unit/session/window_function_test.cpp
   unit/session/read_session_test.cpp
   unit/session/write_session_test.cpp
   unit/storage/btree/cursor_test.cpp

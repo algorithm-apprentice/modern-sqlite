@@ -32,7 +32,7 @@ inline constexpr bool kIsRelationOrAggregate =
     std::is_same_v<T, ReadRelationFieldInstruction> ||
     std::is_same_v<T, ResetAggregateInstruction> || std::is_same_v<T, ResetRelationInstruction> ||
     std::is_same_v<T, RewindRelationInstruction> || std::is_same_v<T, SealRelationInstruction> ||
-    std::is_same_v<T, StepAggregateInstruction>;
+    std::is_same_v<T, StepAggregateInstruction> || std::is_same_v<T, EvaluateWindowInstruction>;
 
 template <typename T>
 inline constexpr bool kIsCursorOp =
@@ -773,6 +773,25 @@ ProgramResult<void> ProgramAnalyzer::TransferRelationOrAggregate(const Operation
       return result;
     }
     SetRelationState(operation.relation, CapabilityState::kLookupReady);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, EvaluateWindowInstruction>) {
+    if (auto result = RequireRelationLookupReady(operation.input_relation); !result) {
+      return result;
+    }
+    if (auto result = RequireRelationBorrower(operation.input_relation, false); !result) {
+      return result;
+    }
+    if (auto result = RequireRelationWriting(operation.output_relation); !result) {
+      return result;
+    }
+    if (auto result = RequireRelationBorrower(operation.output_relation, false); !result) {
+      return result;
+    }
+    if (operation.bound_count > 0U) {
+      if (auto result = RequireRange(operation.first_bound, operation.bound_count); !result) {
+        return result;
+      }
+    }
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, CheckRelationMembershipInstruction>) {
     const CapabilityState readiness = RelationState(operation.relation);

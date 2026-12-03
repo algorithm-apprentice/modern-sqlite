@@ -218,11 +218,12 @@ std::expected<std::vector<OrderingTerm>, ParseError> Parser::ParseOrderByClause(
   } while (ConsumeIf(TokenKind::kComma));
   return terms;
 }
-std::expected<std::vector<ExpressionId>, ParseError> Parser::ParseNonemptyExpressionList() {
+std::expected<std::vector<ExpressionId>, ParseError> Parser::ParseNonemptyExpressionList(
+    std::size_t recursion_depth) {
   if (options_.maximum_columns == 0U) {
     return std::unexpected(ResourceLimit(Peek()));
   }
-  ExpressionResult first = ParseGeneralExpression();
+  ExpressionResult first = ParseExpression(0, ExpressionOptions{}, recursion_depth);
   if (!first.has_value()) {
     return std::unexpected(first.error());
   }
@@ -231,13 +232,40 @@ std::expected<std::vector<ExpressionId>, ParseError> Parser::ParseNonemptyExpres
     if (expressions.size() >= options_.maximum_columns) {
       return std::unexpected(ResourceLimit(Peek()));
     }
-    ExpressionResult expression = ParseGeneralExpression();
+    ExpressionResult expression = ParseExpression(0, ExpressionOptions{}, recursion_depth);
     if (!expression.has_value()) {
       return std::unexpected(expression.error());
     }
     expressions.push_back(*expression);
   }
   return expressions;
+}
+std::expected<std::vector<NamedWindowDefinition>, ParseError> Parser::ParseWindowClause() {
+  static_cast<void>(Consume());
+  std::vector<NamedWindowDefinition> windows;
+  do {
+    if (windows.size() >= options_.maximum_columns) {
+      return std::unexpected(ResourceLimit(Peek()));
+    }
+    TokenResult name = ParseNameToken(NameClass::kNm);
+    if (!name.has_value()) {
+      return std::unexpected(name.error());
+    }
+    TokenResult as_keyword = Expect(TokenKind::kAs, ParseExpectation::kExpression);
+    if (!as_keyword.has_value()) {
+      return std::unexpected(as_keyword.error());
+    }
+    auto spec = ParseWindowSpecification(1U);
+    if (!spec.has_value()) {
+      return std::unexpected(spec.error());
+    }
+    windows.push_back(NamedWindowDefinition{
+        .span = MakeSpan(name->span.begin(), spec->span.end()),
+        .name = name->span,
+        .specification = std::move(*spec),
+    });
+  } while (ConsumeIf(TokenKind::kComma));
+  return windows;
 }
 QueryCoreResult Parser::ParseSimpleSelectCore() {
   const Token select_keyword = Consume();
@@ -371,8 +399,13 @@ QueryCoreResult Parser::ParseSimpleSelectCore() {
     having = *expression;
   }
 
+  std::vector<NamedWindowDefinition> windows;
   if (Peek().kind == TokenKind::kWindow) {
-    return std::unexpected(Unsupported(Peek()));
+    auto parsed_windows = ParseWindowClause();
+    if (!parsed_windows.has_value()) {
+      return std::unexpected(parsed_windows.error());
+    }
+    windows = std::move(*parsed_windows);
   }
 
   const ByteOffset core_end = last_consumed_end_;
@@ -404,6 +437,7 @@ QueryCoreResult Parser::ParseSimpleSelectCore() {
               .where = where,
               .group_by = std::move(group_by),
               .having = having,
+              .windows = std::move(windows),
           },
       .order_by = std::move(order_by),
       .limit = limit,

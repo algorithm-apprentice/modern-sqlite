@@ -1802,6 +1802,372 @@ void VerifyWalInterop(const std::filesystem::path& sqlite_wal_path,
   }
 }
 
+[[nodiscard]] std::string FormatSqliteCell(sqlite3_stmt* stmt, int col) {
+  switch (sqlite3_column_type(stmt, col)) {
+    case SQLITE_NULL:
+      return "NULL";
+    case SQLITE_INTEGER:
+      return "I:" + std::to_string(sqlite3_column_int64(stmt, col));
+    case SQLITE_FLOAT: {
+      std::array<char, 64> buf{};
+      static_cast<void>(
+          std::snprintf(buf.data(), buf.size(), "R:%.12g", sqlite3_column_double(stmt, col)));
+      return std::string{buf.data()};
+    }
+    case SQLITE_TEXT: {
+      const auto* ptr = reinterpret_cast<const char*>(sqlite3_column_text(stmt, col));
+      const int len = sqlite3_column_bytes(stmt, col);
+      return "T:" + std::string{ptr != nullptr ? ptr : "", static_cast<std::size_t>(len)};
+    }
+    case SQLITE_BLOB: {
+      const int len = sqlite3_column_bytes(stmt, col);
+      return "B:" + std::to_string(len);
+    }
+    default:
+      return "?";
+  }
+}
+
+[[nodiscard]] std::string FormatModernCell(const modern_sqlite::SqlValue& val) {
+  switch (val.type()) {
+    case modern_sqlite::SqlValueType::kNull:
+      return "NULL";
+    case modern_sqlite::SqlValueType::kInteger:
+      return "I:" + std::to_string(val.integer_value().value_or(0));
+    case modern_sqlite::SqlValueType::kReal: {
+      std::array<char, 64> buf{};
+      static_cast<void>(
+          std::snprintf(buf.data(), buf.size(), "R:%.12g", val.real_value().value_or(0.0)));
+      return std::string{buf.data()};
+    }
+    case modern_sqlite::SqlValueType::kText: {
+      const auto text = val.text_value();
+      return "T:" + std::string{text.has_value() ? text->bytes() : std::string_view{}};
+    }
+    case modern_sqlite::SqlValueType::kBlob: {
+      const auto blob = val.blob_value();
+      return "B:" + std::to_string(blob.has_value() ? blob->size_bytes() : std::size_t{0});
+    }
+  }
+  return "?";
+}
+
+void VerifyWindowFunctionsDifferential(const std::filesystem::path& path) {
+  {
+    const Database sqlite{path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(), "CREATE TABLE w(id INTEGER PRIMARY KEY, grp TEXT, k, v, tag TEXT)");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(1, 'a', NULL, 10, 'p')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(2, 'a', NULL, 20, 'q')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(3, 'a', 1, 30, 'p')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(4, 'a', 2, NULL, 'q')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(5, 'a', 2, 50, 'p')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(6, 'a', 5, 60, 'r')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(7, 'a', 'text', 70, 'p')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(8, 'b', 10, 100, 'x')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(9, 'b', 10, 200, 'y')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(10, 'b', 15, 300, 'x')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(11, NULL, 1, 5, 'z')");
+    ExecuteSqlite(sqlite.get(), "INSERT INTO w VALUES(12, NULL, 2, 15, 'z')");
+    ExecuteSqlite(sqlite.get(), "CREATE TABLE empty_w(id INTEGER PRIMARY KEY, x INT)");
+  }
+
+  const Database sqlite{path, kReadOnlyFlags};
+  modern_sqlite::WriteSession modern = TakeValue(modern_sqlite::WriteSession::Open(path.string()));
+
+  const auto run_sqlite = [&](std::string_view sql) -> std::optional<std::vector<std::string>> {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(sqlite.get(), sql.data(), static_cast<int>(sql.size()), &stmt,
+                           nullptr) != SQLITE_OK) {
+      return std::nullopt;
+    }
+    std::vector<std::string> rows;
+    while (true) {
+      const int rc = sqlite3_step(stmt);
+      if (rc == SQLITE_ROW) {
+        const int cols = sqlite3_column_count(stmt);
+        std::string line;
+        for (int c = 0; c < cols; ++c) {
+          if (c > 0) {
+            line.push_back('|');
+          }
+          line.append(FormatSqliteCell(stmt, c));
+        }
+        rows.push_back(std::move(line));
+      } else if (rc == SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        return rows;
+      } else {
+        sqlite3_finalize(stmt);
+        return std::nullopt;
+      }
+    }
+  };
+
+  const auto run_modern = [&](std::string_view sql) -> std::optional<std::vector<std::string>> {
+    auto prepared = modern.Prepare(modern_sqlite::Utf8View{sql});
+    if (!prepared.has_value() || !prepared->statement.has_value()) {
+      return std::nullopt;
+    }
+    std::vector<std::string> rows;
+    while (true) {
+      auto step = prepared->statement->Step();
+      if (!step.has_value()) {
+        const auto ignored_fin = prepared->statement->Finalize();
+        static_cast<void>(ignored_fin);
+        return std::nullopt;
+      }
+      if (*step != modern_sqlite::WriteStep::kRow) {
+        break;
+      }
+      std::string line;
+      const auto row = prepared->statement->row();
+      for (std::size_t c = 0; c < row.size(); ++c) {
+        if (c > 0U) {
+          line.push_back('|');
+        }
+        line.append(FormatModernCell(row[c]));
+      }
+      rows.push_back(std::move(line));
+    }
+    if (!prepared->statement->Finalize().has_value()) {
+      return std::nullopt;
+    }
+    return rows;
+  };
+
+  const std::array<std::string_view, 86> queries{
+      // Ranking & distribution functions
+      "SELECT id, ROW_NUMBER() OVER w, RANK() OVER w, DENSE_RANK() OVER w, "
+      "ROUND(PERCENT_RANK() OVER w, 6), ROUND(CUME_DIST() OVER w, 6), NTILE(3) OVER w "
+      "FROM w WINDOW w AS (PARTITION BY grp ORDER BY k, id) ORDER BY id",
+      "SELECT id, RANK() OVER (PARTITION BY grp ORDER BY k), "
+      "DENSE_RANK() OVER (PARTITION BY grp ORDER BY k), "
+      "ROUND(PERCENT_RANK() OVER (PARTITION BY grp ORDER BY k), 6), "
+      "ROUND(CUME_DIST() OVER (PARTITION BY grp ORDER BY k), 6) FROM w ORDER BY id",
+      "SELECT id, NTILE(1) OVER (ORDER BY id), NTILE(5) OVER (ORDER BY id), "
+      "NTILE(20) OVER (ORDER BY id), NTILE(2.9) OVER (ORDER BY id) FROM w ORDER BY id",
+      // LAG / LEAD / FIRST_VALUE / LAST_VALUE / NTH_VALUE
+      "SELECT id, LAG(v) OVER w, LAG(v, 2, -1) OVER w, LAG(v, 0, -1) OVER w, "
+      "LAG(v, -1, -1) OVER w, LAG(v, 1.5, -1) OVER w, LAG(v, 1.0, -1) OVER w, "
+      "LAG(v, 'nope', -1) OVER w, LAG(v, NULL, -1) OVER w "
+      "FROM w WINDOW w AS (PARTITION BY grp ORDER BY id) ORDER BY id",
+      "SELECT id, LEAD(v) OVER w, LEAD(v, 2, -1) OVER w, LEAD(v, -1, -1) OVER w "
+      "FROM w WINDOW w AS (PARTITION BY grp ORDER BY id) ORDER BY id",
+      "SELECT id, FIRST_VALUE(v) OVER w, LAST_VALUE(v) OVER w, NTH_VALUE(v, 2) OVER w, "
+      "NTH_VALUE(v, 1.0) OVER w FROM w "
+      "WINDOW w AS (PARTITION BY grp ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING) "
+      "ORDER BY id",
+      "SELECT id, FIRST_VALUE(v) OVER w, LAST_VALUE(v) OVER w, NTH_VALUE(v, 2) OVER w "
+      "FROM w WINDOW w AS (PARTITION BY grp ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND "
+      "UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) ORDER BY id",
+      "SELECT id, NTH_VALUE(v, 1) OVER w FROM w "
+      "WINDOW w AS (PARTITION BY grp ORDER BY k GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE "
+      "GROUP) "
+      "ORDER BY id",
+      // All aggregate window functions + FILTER
+      "SELECT id, COUNT(*) OVER w, COUNT(v) OVER w, SUM(v) OVER w, TOTAL(v) OVER w, "
+      "AVG(v) OVER w, MIN(v) OVER w, MAX(v) OVER w, GROUP_CONCAT(tag) OVER w, "
+      "STRING_AGG(tag, ':') OVER w FROM w WINDOW w AS (PARTITION BY grp ORDER BY id) ORDER BY id",
+      "SELECT id, SUM(v) FILTER (WHERE tag = 'p') OVER w, "
+      "COUNT(*) FILTER (WHERE v IS NOT NULL) OVER w, "
+      "GROUP_CONCAT(tag, '-') FILTER (WHERE v >= 20) OVER w "
+      "FROM w WINDOW w AS (PARTITION BY grp ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) "
+      "ORDER BY id",
+      // ROWS / GROUPS / RANGE bounds & single-bound shorthand
+      "SELECT id, SUM(v) OVER (PARTITION BY grp ORDER BY k ROWS UNBOUNDED PRECEDING), "
+      "SUM(v) OVER (PARTITION BY grp ORDER BY k ROWS 2 PRECEDING), "
+      "SUM(v) OVER (PARTITION BY grp ORDER BY k ROWS CURRENT ROW) FROM w ORDER BY id",
+      "SELECT id, SUM(v) OVER (PARTITION BY grp ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 "
+      "PRECEDING), "
+      "SUM(v) OVER (PARTITION BY grp ORDER BY k ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING), "
+      "SUM(v) OVER (PARTITION BY grp ORDER BY k ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING) "
+      "FROM w ORDER BY id",
+      "SELECT id, SUM(v) OVER (PARTITION BY grp ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 "
+      "FOLLOWING), "
+      "SUM(v) OVER (PARTITION BY grp ORDER BY k GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING), "
+      "SUM(v) OVER (PARTITION BY grp ORDER BY k GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) "
+      "FROM w ORDER BY id",
+      "SELECT id, SUM(v) OVER (ORDER BY k ASC NULLS FIRST RANGE BETWEEN 3 PRECEDING AND 3 "
+      "FOLLOWING), "
+      "SUM(v) OVER (ORDER BY k DESC NULLS LAST RANGE BETWEEN 3 PRECEDING AND 3 FOLLOWING), "
+      "SUM(v) OVER (ORDER BY k ASC NULLS LAST RANGE BETWEEN 3 PRECEDING AND 3 FOLLOWING), "
+      "SUM(v) OVER (ORDER BY k DESC NULLS FIRST RANGE BETWEEN 3 PRECEDING AND 3 FOLLOWING) "
+      "FROM w ORDER BY id",
+      "SELECT id, SUM(v) OVER (ORDER BY k ASC RANGE BETWEEN 1 FOLLOWING AND 5 FOLLOWING), "
+      "SUM(v) OVER (ORDER BY k DESC RANGE BETWEEN 1 FOLLOWING AND 5 FOLLOWING), "
+      "SUM(v) OVER (ORDER BY k ASC RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING), "
+      "SUM(v) OVER (ORDER BY k DESC RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING), "
+      "SUM(v) OVER (ORDER BY k ASC RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING) "
+      "FROM w ORDER BY id",
+      // All 4 EXCLUDE modes with ROWS / GROUPS / RANGE
+      "SELECT id, "
+      "SUM(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE NO "
+      "OTHERS), "
+      "SUM(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT "
+      "ROW), "
+      "SUM(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP), "
+      "SUM(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES) "
+      "FROM w ORDER BY id",
+      // Default frame without ORDER BY vs with ORDER BY, and OVER (ORDER BY 1) constant
+      "SELECT id, SUM(v) OVER (PARTITION BY grp), SUM(v) OVER (), "
+      "COUNT(*) OVER (ORDER BY 1), RANK() OVER (ORDER BY 1) FROM w ORDER BY id",
+      // Multiple distinct OVER specs + expressions + CASE + COALESCE
+      "SELECT id, "
+      "COALESCE(SUM(v) OVER (PARTITION BY grp ORDER BY id), 0) - "
+      "COALESCE(SUM(v) OVER (PARTITION BY tag ORDER BY id DESC), 0), "
+      "CASE WHEN ROW_NUMBER() OVER (PARTITION BY grp ORDER BY v DESC NULLS LAST, id) = 1 "
+      "THEN 'top' ELSE 'rest' END FROM w ORDER BY id",
+      // Named WINDOW chaining & shadowing
+      "SELECT id, SUM(v) OVER w2, SUM(v) OVER (w2 ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) "
+      "FROM w WINDOW w1 AS (PARTITION BY grp), w2 AS (w1 ORDER BY id) ORDER BY id",
+      "SELECT id, SUM(v) OVER w FROM w WINDOW w AS (ORDER BY id ASC), w AS (ORDER BY id DESC) "
+      "ORDER BY id",
+      // GROUP BY + HAVING + aggregates inside windows
+      "SELECT grp, COUNT(*), SUM(v), SUM(SUM(v)) OVER (ORDER BY grp NULLS FIRST), "
+      "RANK() OVER (ORDER BY SUM(v) DESC NULLS LAST) FROM w GROUP BY grp HAVING COUNT(*) >= 2 "
+      "ORDER BY grp NULLS FIRST",
+      // DISTINCT + LIMIT + OFFSET + ORDER BY window
+      "SELECT DISTINCT SUM(v) OVER (PARTITION BY grp) AS s FROM w ORDER BY s NULLS FIRST",
+      "SELECT id FROM w ORDER BY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id DESC), id LIMIT 5 "
+      "OFFSET 2",
+      // Compounds, derived tables, CTEs, correlated subqueries, empty & no-FROM
+      "SELECT 'L', id, ROW_NUMBER() OVER (ORDER BY id) FROM w WHERE grp = 'b' "
+      "UNION ALL "
+      "SELECT 'R', id, ROW_NUMBER() OVER (ORDER BY id DESC) FROM w WHERE grp IS NULL "
+      "ORDER BY 1, 3",
+      "WITH ranked AS (SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id DESC) AS rn "
+      "FROM w) "
+      "SELECT grp, id FROM ranked WHERE rn = 1 ORDER BY grp NULLS FIRST",
+      "SELECT w.id, (SELECT COUNT(*) FROM w w2 WHERE w2.grp IS w.grp), ROW_NUMBER() OVER (ORDER BY "
+      "w.id) "
+      "FROM w WHERE w.id <= 5 ORDER BY w.id",
+      "SELECT w.id, (SELECT SUM(w2.v) OVER (ORDER BY w2.id) FROM w w2 WHERE w2.grp IS w.grp ORDER "
+      "BY w2.id DESC LIMIT 1) "
+      "FROM w WHERE w.id IN (1, 8, 11) ORDER BY w.id",
+      "SELECT ROW_NUMBER() OVER (), SUM(10) OVER (), COUNT(*) OVER ()",
+      "SELECT x, ROW_NUMBER() OVER () FROM empty_w",
+      "SELECT COUNT(*), SUM(x), ROW_NUMBER() OVER () FROM empty_w",
+      "SELECT SUM(x) OVER (ORDER BY x ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM empty_w",
+      "SELECT NTH_VALUE(x, 0) OVER (ORDER BY x) FROM empty_w",
+      "SELECT id, NTH_VALUE(v, 0) OVER (ORDER BY id ROWS BETWEEN 50 PRECEDING AND 50 PRECEDING "
+      "EXCLUDE CURRENT ROW) FROM w WHERE id <= 2 ORDER BY id",
+      // Collations
+      "SELECT id, COUNT(*) OVER (PARTITION BY tag COLLATE NOCASE), "
+      "MIN(tag COLLATE NOCASE) OVER (PARTITION BY grp) FROM w ORDER BY id",
+      // Extreme RANGE inverted bounds, huge offsets, 2-level nested windows, JOIN, IN(subquery),
+      // and correlated multi-aggregate subquery alongside window
+      "SELECT id, SUM(v) OVER (ORDER BY k ROWS BETWEEN 5 FOLLOWING AND 1 FOLLOWING), "
+      "SUM(v) OVER (ORDER BY k GROUPS BETWEEN 5 FOLLOWING AND 1 FOLLOWING), "
+      "SUM(v) OVER (ORDER BY k RANGE BETWEEN 5 FOLLOWING AND 1 FOLLOWING), "
+      "SUM(v) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 5 PRECEDING), "
+      "SUM(v) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 5 PRECEDING) FROM w ORDER BY id",
+      "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN 9223372036854775807 PRECEDING AND "
+      "9223372036854775807 FOLLOWING), "
+      "SUM(v) OVER (ORDER BY id RANGE BETWEEN 9223372036854775800 PRECEDING AND "
+      "9223372036854775800 FOLLOWING) FROM w ORDER BY id",
+      "SELECT id, rn, SUM(rn) OVER (ORDER BY id) "
+      "FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id DESC) AS rn FROM w) ORDER "
+      "BY id",
+      "SELECT a.id, b.id, SUM(b.v) OVER (PARTITION BY a.grp ORDER BY a.id, b.id) "
+      "FROM w a LEFT JOIN w b ON a.id = b.id AND b.tag = 'p' WHERE a.id <= 6 ORDER BY a.id, b.id",
+      "SELECT id, ROW_NUMBER() OVER (ORDER BY id) IN (SELECT id FROM w WHERE tag = 'p') FROM w "
+      "WHERE id <= 6 ORDER BY id",
+      "SELECT grp, MIN(v), MAX(v), (SELECT COUNT(*) FROM w w2 WHERE w2.grp IS w.grp), "
+      "ROW_NUMBER() OVER (ORDER BY grp NULLS FIRST) FROM w GROUP BY grp ORDER BY grp NULLS FIRST",
+      "SELECT id, SUM(v) OVER (ORDER BY id) FROM w LIMIT 0",
+      "SELECT EXISTS (SELECT ROW_NUMBER() OVER () FROM w), EXISTS (SELECT ROW_NUMBER() OVER () "
+      "FROM empty_w)",
+      // Adversarial review P0 regression cases verified against pinned SQLite 3.54.0:
+      "SELECT EXISTS (SELECT w.id, ROW_NUMBER() OVER (ORDER BY w.id) FROM w UNION SELECT w.id, 1 "
+      "FROM w)",
+      "SELECT EXISTS (SELECT id, SUM(v) OVER win FROM w WINDOW win AS (ORDER BY k) INTERSECT "
+      "SELECT id, v FROM w)",
+      "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN ABS(1) PRECEDING AND CURRENT ROW) FROM w",
+      "SELECT SUM(x) OVER (ORDER BY x ROWS BETWEEN no_such_fn() PRECEDING AND CURRENT ROW) FROM "
+      "empty_w",
+      "SELECT SUM(x) OVER (ORDER BY x ROWS BETWEEN (SELECT nope FROM missing_tbl) PRECEDING AND "
+      "CURRENT ROW) FROM empty_w",
+      "SELECT id, MIN(tag COLLATE NOCASE) OVER (ORDER BY id) = 'P', "
+      "FIRST_VALUE(tag COLLATE NOCASE) OVER (ORDER BY id) = 'P', "
+      "LAG(tag, 0, 'p' COLLATE NOCASE) OVER (ORDER BY id) = 'P' FROM w WHERE id <= 4 ORDER BY id",
+      "WITH t_inf(id, k, v) AS (VALUES(1, -1e999, 1), (2, 10, 10), (3, 1e999, 100), (4, NULL, "
+      "1000)) "
+      "SELECT id, SUM(v) OVER (ORDER BY k ASC NULLS LAST RANGE BETWEEN 1e999 PRECEDING AND 1e999 "
+      "FOLLOWING), "
+      "SUM(v) OVER (ORDER BY k DESC NULLS FIRST RANGE BETWEEN 1e999 FOLLOWING AND 1e999 "
+      "FOLLOWING), "
+      "SUM(v) OVER (ORDER BY k DESC NULLS FIRST RANGE BETWEEN 1e999 PRECEDING AND 1e999 "
+      "FOLLOWING) "
+      "FROM t_inf ORDER BY id",
+      "SELECT EXISTS (SELECT 1 FROM w ORDER BY NTILE(0) OVER ())",
+      "SELECT 1 ORDER BY ROW_NUMBER() OVER (), COUNT(*)",
+      "SELECT 1 ORDER BY SUM(COUNT(*)) OVER ()",
+      "SELECT SUM(x) OVER (ROWS partition PRECEDING) FROM empty_w",
+      "SELECT SUM(x) OVER (ROWS rows PRECEDING) FROM empty_w",
+      "SELECT SUM(x) OVER (ROWS range PRECEDING) FROM empty_w",
+      "SELECT id AS alias_id, ROW_NUMBER() OVER (ORDER BY id) FROM w WHERE alias_id <= 3 ORDER BY "
+      "id",
+      "SELECT w.id, (SELECT COUNT(*) FROM w w2 WHERE w2.grp IS w.grp UNION ALL SELECT 1) "
+      "+ ROW_NUMBER() OVER (ORDER BY w.id) AS combo FROM w WHERE w.id <= 4 ORDER BY combo + 1, "
+      "w.id",
+      "SELECT id, ROW_NUMBER() OVER win, RANK() OVER win, SUM(v) OVER win, AVG(v) OVER win "
+      "FROM w WINDOW win AS (PARTITION BY grp ORDER BY k) ORDER BY id",
+      // Invalid queries (binary accept/reject parity!)
+      "SELECT ABS(id) OVER () FROM w",
+      "SELECT MIN(id, v) OVER () FROM w",
+      "SELECT ROW_NUMBER() FROM w",
+      "SELECT RANK() FROM w",
+      "SELECT DENSE_RANK() FROM w",
+      "SELECT PERCENT_RANK() FROM w",
+      "SELECT CUME_DIST() FROM w",
+      "SELECT NTILE(2) FROM w",
+      "SELECT FIRST_VALUE(v) FROM w",
+      "SELECT LAST_VALUE(v) FROM w",
+      "SELECT NTH_VALUE(v, 1) FROM w",
+      "SELECT LAG(v) FROM w",
+      "SELECT LEAD(v) FROM w",
+      "SELECT id FROM w WHERE ROW_NUMBER() OVER () = 1",
+      "SELECT id FROM w GROUP BY ROW_NUMBER() OVER ()",
+      "SELECT ROW_NUMBER() OVER () AS rn FROM w GROUP BY 1",
+      "SELECT ROW_NUMBER() OVER () AS rn FROM w GROUP BY rn",
+      "SELECT grp, ROW_NUMBER() OVER () AS rn FROM w GROUP BY grp HAVING rn = 1",
+      "SELECT SUM(ROW_NUMBER() OVER ()) FROM w",
+      "SELECT SUM(ROW_NUMBER() OVER ()) OVER () FROM w",
+      "SELECT COUNT(DISTINCT v) OVER () FROM w",
+      "SELECT GROUP_CONCAT(tag ORDER BY tag) OVER () FROM w",
+      "SELECT ROW_NUMBER() FILTER (WHERE id > 0) OVER () FROM w",
+      "SELECT SUM(v) OVER (RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w",
+      "SELECT SUM(v) OVER (ORDER BY grp, id RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w",
+      "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM w",
+      "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM w",
+      "SELECT NTILE(0) OVER (ORDER BY id) FROM w",
+  };
+
+  for (const std::string_view sql : queries) {
+    const auto expected = run_sqlite(sql);
+    const auto actual = run_modern(sql);
+    if (expected.has_value() != actual.has_value()) {
+      throw std::runtime_error{
+          "window differential accept/reject mismatch on: " + std::string{sql} +
+          " (sqlite=" + (expected.has_value() ? "ok" : "err") +
+          ", modern=" + (actual.has_value() ? "ok" : "err") + ")"};
+    }
+    if (expected.has_value() && *expected != *actual) {
+      std::string msg = "window differential result mismatch on: " + std::string{sql} + "\n";
+      msg += "  sqlite rows=" + std::to_string(expected->size()) +
+             " modern rows=" + std::to_string(actual->size()) + "\n";
+      for (std::size_t i = 0; i < std::min(expected->size(), actual->size()); ++i) {
+        if ((*expected)[i] != (*actual)[i]) {
+          msg += "  row " + std::to_string(i) + ":\n    sqlite: " + (*expected)[i] +
+                 "\n    modern: " + (*actual)[i] + "\n";
+          break;
+        }
+      }
+      throw std::runtime_error{msg};
+    }
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -1825,13 +2191,14 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 9> kNonPageCaseIds{
+constexpr std::array<std::string_view, 10> kNonPageCaseIds{
     "analyze-stored-indexes", "concurrent-locking",     "differential-trace",
     "modern-created",         "real-affinity-rounding", "sqlite-created",
     "alternating-ownership",  "unsupported-boundaries", "wal-interop",
+    "window-functions",
 };
 
-constexpr std::array<std::string_view, 33> kAllCaseIds{
+constexpr std::array<std::string_view, 34> kAllCaseIds{
     "alternating-ownership",
     "analyze-existing-stat1",
     "analyze-stored-indexes",
@@ -1865,6 +2232,7 @@ constexpr std::array<std::string_view, 33> kAllCaseIds{
     "transaction-savepoint-release",
     "unsupported-boundaries",
     "wal-interop",
+    "window-functions",
 };
 
 struct CommandLineOptions {
@@ -1994,6 +2362,8 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
   } else if (case_id == "wal-interop") {
     VerifyWalInterop(directory.DatabasePath("sqlite-wal"), directory.DatabasePath("modern-wal"),
                      directory, executable);
+  } else if (case_id == "window-functions") {
+    VerifyWindowFunctionsDifferential(directory.DatabasePath("window-functions"));
   } else if (case_id == "unsupported-boundaries") {
     VerifyUnsupportedMutationBoundaries(directory.DatabasePath("unsupported-boundaries"));
   } else if (case_id == "analyze-stored-indexes") {

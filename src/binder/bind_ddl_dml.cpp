@@ -1368,7 +1368,34 @@ bool StatementBinder::ValidateSelectCore(const SelectCore& core) const noexcept 
   if (!std::ranges::all_of(core.group_by, [this](ExpressionId id) { return IdIsValid(id); })) {
     return false;
   }
-  return !core.having.has_value() || IdIsValid(*core.having);
+  if (core.having.has_value() && !IdIsValid(*core.having)) {
+    return false;
+  }
+  const auto valid_spec = [this](const WindowSpecification& spec) {
+    if (!SpanIsValid(spec.span) || (spec.base_name.has_value() && !SpanIsValid(*spec.base_name))) {
+      return false;
+    }
+    if (!std::ranges::all_of(spec.partition_by,
+                             [this](ExpressionId id) { return IdIsValid(id); }) ||
+        !std::ranges::all_of(spec.order_by, [this](const OrderingTerm& term) {
+          return SpanIsValid(term.span) && IdIsValid(term.expression);
+        })) {
+      return false;
+    }
+    if (spec.frame.has_value()) {
+      const WindowFrameSpec& frame = *spec.frame;
+      if (!SpanIsValid(frame.span) || !SpanIsValid(frame.start.span) ||
+          !SpanIsValid(frame.end.span) ||
+          (frame.start.offset.has_value() && !IdIsValid(*frame.start.offset)) ||
+          (frame.end.offset.has_value() && !IdIsValid(*frame.end.offset))) {
+        return false;
+      }
+    }
+    return true;
+  };
+  return std::ranges::all_of(core.windows, [&](const NamedWindowDefinition& window) {
+    return SpanIsValid(window.span) && SpanIsValid(window.name) && valid_spec(window.specification);
+  });
 }
 
 bool StatementBinder::ValidateQueryCore(const QueryCore& core) const noexcept {
@@ -1463,6 +1490,29 @@ bool StatementBinder::ValidateExpression(const Expression& expression) const noe
   }
   if (const auto* call = std::get_if<FunctionCallExpression>(&expression.payload);
       call != nullptr) {
+    const auto valid_over = [this](const WindowSpecification& spec) {
+      if (!SpanIsValid(spec.span) ||
+          (spec.base_name.has_value() && !SpanIsValid(*spec.base_name))) {
+        return false;
+      }
+      if (!std::ranges::all_of(spec.partition_by,
+                               [this](ExpressionId id) { return IdIsValid(id); }) ||
+          !std::ranges::all_of(spec.order_by, [this](const OrderingTerm& term) {
+            return SpanIsValid(term.span) && IdIsValid(term.expression);
+          })) {
+        return false;
+      }
+      if (spec.frame.has_value()) {
+        const WindowFrameSpec& frame = *spec.frame;
+        if (!SpanIsValid(frame.span) || !SpanIsValid(frame.start.span) ||
+            !SpanIsValid(frame.end.span) ||
+            (frame.start.offset.has_value() && !IdIsValid(*frame.start.offset)) ||
+            (frame.end.offset.has_value() && !IdIsValid(*frame.end.offset))) {
+          return false;
+        }
+      }
+      return true;
+    };
     return QualifiedNameIsValid(call->name) &&
            std::ranges::all_of(call->arguments,
                                [this](ExpressionId id) { return IdIsValid(id); }) &&
@@ -1470,7 +1520,8 @@ bool StatementBinder::ValidateExpression(const Expression& expression) const noe
                                [this](const OrderingTerm& term) {
                                  return SpanIsValid(term.span) && IdIsValid(term.expression);
                                }) &&
-           (!call->filter.has_value() || IdIsValid(*call->filter));
+           (!call->filter.has_value() || IdIsValid(*call->filter)) &&
+           (!call->over.has_value() || valid_over(*call->over));
   }
   if (const auto* collate = std::get_if<CollateExpression>(&expression.payload);
       collate != nullptr) {

@@ -40,6 +40,7 @@ struct TopNIdTag;
 struct RelationIdTag;
 struct RecordComparisonIdTag;
 struct AggregateIdTag;
+struct WindowIdTag;
 struct ParameterIdTag;
 struct ConstantIdTag;
 struct SymbolIdTag;
@@ -58,6 +59,7 @@ using TopNId = BytecodeId<TopNIdTag>;
 using RelationId = BytecodeId<RelationIdTag>;
 using RecordComparisonId = BytecodeId<RecordComparisonIdTag>;
 using AggregateId = BytecodeId<AggregateIdTag>;
+using WindowId = BytecodeId<WindowIdTag>;
 using ParameterId = BytecodeId<ParameterIdTag>;
 using ConstantId = BytecodeId<ConstantIdTag>;
 using SymbolId = BytecodeId<SymbolIdTag>;
@@ -261,6 +263,74 @@ struct AggregateDescriptor {
   std::uint32_t argument_count = 0;
 
   constexpr auto operator<=>(const AggregateDescriptor&) const noexcept = default;
+};
+
+enum class BytecodeWindowFunctionKind : std::uint8_t {
+  kAggregate,
+  kRowNumber,
+  kRank,
+  kDenseRank,
+  kPercentRank,
+  kCumeDist,
+  kNtile,
+  kFirstValue,
+  kLastValue,
+  kNthValue,
+  kLag,
+  kLead,
+};
+
+enum class BytecodeWindowFrameUnits : std::uint8_t {
+  kRange,
+  kRows,
+  kGroups,
+};
+
+enum class BytecodeWindowFrameBoundKind : std::uint8_t {
+  kUnboundedPreceding,
+  kPreceding,
+  kCurrentRow,
+  kFollowing,
+  kUnboundedFollowing,
+};
+
+enum class BytecodeWindowFrameExclude : std::uint8_t {
+  kNoOthers,
+  kCurrentRow,
+  kGroup,
+  kTies,
+};
+
+struct WindowColumnKeyDescriptor {
+  std::uint32_t field_index = 0;
+  SymbolId collation{0};
+  BytecodeSortOrder order = BytecodeSortOrder::kAscending;
+  BytecodeNullPlacement null_placement = BytecodeNullPlacement::kFirst;
+
+  constexpr auto operator<=>(const WindowColumnKeyDescriptor&) const noexcept = default;
+};
+
+struct WindowInvocationDescriptor {
+  BytecodeWindowFunctionKind kind = BytecodeWindowFunctionKind::kAggregate;
+  std::optional<SymbolId> aggregate_function{};
+  SymbolId aggregate_collation{0};
+  std::vector<WindowColumnKeyDescriptor> partition_by{};
+  std::vector<WindowColumnKeyDescriptor> order_by{};
+  std::vector<std::uint32_t> argument_fields{};
+  std::optional<std::uint32_t> filter_field{};
+  BytecodeWindowFrameUnits frame_units = BytecodeWindowFrameUnits::kRange;
+  BytecodeWindowFrameBoundKind start_kind = BytecodeWindowFrameBoundKind::kUnboundedPreceding;
+  std::optional<std::uint32_t> start_bound_slot{};
+  BytecodeWindowFrameBoundKind end_kind = BytecodeWindowFrameBoundKind::kCurrentRow;
+  std::optional<std::uint32_t> end_bound_slot{};
+  BytecodeWindowFrameExclude exclude = BytecodeWindowFrameExclude::kNoOthers;
+};
+
+struct WindowDescriptor {
+  std::uint32_t input_field_count = 0;
+  std::uint32_t passthrough_count = 0;
+  std::uint32_t bound_count = 0;
+  std::vector<WindowInvocationDescriptor> invocations{};
 };
 
 struct ReadCursorDescriptor {
@@ -921,6 +991,14 @@ struct CloseAggregateInstruction {
   AggregateId aggregate;
 };
 
+struct EvaluateWindowInstruction {
+  WindowId window;
+  RelationId input_relation;
+  RelationId output_relation;
+  RegisterId first_bound;
+  std::uint32_t bound_count = 0;
+};
+
 using Instruction = std::variant<
     HaltInstruction, LoadConstantInstruction, LoadParameterInstruction, CopyInstruction,
     UnaryInstruction, BinaryInstruction, ApplyAffinityInstruction, MustBeIntegerInstruction,
@@ -954,7 +1032,7 @@ using Instruction = std::variant<
     CancelCoroutineInstruction, EncodeRecordInstruction, MoveInstruction,
     InsertEncodedSorterInstruction, InsertEncodedTopNInstruction,
     CheckRelationMembershipInstruction, ProbeRelationMembershipInstruction, OnceInstruction,
-    PopRelationInstruction>;
+    PopRelationInstruction, EvaluateWindowInstruction>;
 
 static_assert(sizeof(Instruction) <= 32);
 
@@ -1065,6 +1143,7 @@ enum class InstructionKind : std::uint8_t {
   ProbeRelationMembership,
   Once,
   kPopRelation,
+  kEvaluateWindow,
 };
 
 [[nodiscard]] InstructionKind InstructionKindOf(const Instruction& instruction) noexcept;
@@ -1092,6 +1171,7 @@ struct ProgramInput {
   std::vector<ResultColumnMetadata> result_columns;
   std::vector<Instruction> instructions;
   std::vector<AggregateDescriptor> aggregates;
+  std::vector<WindowDescriptor> windows;
   std::vector<SubroutineDescriptor> subroutines;
   std::vector<CoroutineDescriptor> coroutines;
 };
@@ -1287,6 +1367,9 @@ class BytecodeProgram final {
   [[nodiscard]] std::span<const AggregateDescriptor> aggregates() const noexcept {
     return input_.aggregates;
   }
+  [[nodiscard]] std::span<const WindowDescriptor> windows() const noexcept {
+    return input_.windows;
+  }
   [[nodiscard]] std::span<const SubroutineDescriptor> subroutines() const noexcept {
     return input_.subroutines;
   }
@@ -1311,6 +1394,7 @@ class BytecodeProgram final {
       RecordComparisonId id) const noexcept;
   [[nodiscard]] const Instruction& instruction(InstructionAddress address) const noexcept;
   [[nodiscard]] const AggregateDescriptor& aggregate(AggregateId id) const noexcept;
+  [[nodiscard]] const WindowDescriptor& window(WindowId id) const noexcept;
   [[nodiscard]] const SubroutineDescriptor& subroutine(SubroutineId id) const noexcept;
   [[nodiscard]] const CoroutineDescriptor& coroutine(CoroutineId id) const noexcept;
   [[nodiscard]] std::optional<CoroutineId> coroutine_parent(CoroutineId id) const noexcept;
@@ -1376,6 +1460,7 @@ class ProgramBuilder final {
   [[nodiscard]] ProgramResult<RecordComparisonId> AddRecordComparison(
       RecordComparisonDescriptor comparison);
   [[nodiscard]] ProgramResult<AggregateId> AddAggregate(AggregateDescriptor aggregate);
+  [[nodiscard]] ProgramResult<WindowId> AddWindow(WindowDescriptor window);
   [[nodiscard]] ProgramResult<SubroutineId> AddSubroutine(
       Label entry, Label last, SubroutineKind kind = SubroutineKind::kValue);
   [[nodiscard]] ProgramResult<CoroutineId> AddCoroutine(Label entry, Label last,

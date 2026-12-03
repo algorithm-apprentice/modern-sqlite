@@ -39,6 +39,58 @@ class PhysicalPlanBuilder final {
   friend class PhysicalStatementPlanBuilder;
 
  public:
+  [[nodiscard]] static std::expected<std::optional<std::vector<std::size_t>>, OptimizerError>
+  ComputeTopologicalQueryOrder(const BoundSelect& bound, std::size_t first_index) {
+    const std::size_t count = bound.query_count();
+    if (first_index >= count) {
+      return std::optional<std::vector<std::size_t>>{};
+    }
+    bool needs_reorder = false;
+    for (std::size_t index = first_index; index < count; ++index) {
+      const BoundQuery& declaration = bound.query(BoundQueryId{static_cast<std::uint32_t>(index)});
+      if (first_index > 0U && !declaration.parent.has_value()) {
+        return std::unexpected(InvariantFailure("mutation query has an invalid lexical parent"));
+      }
+      if (declaration.parent.has_value()) {
+        const std::size_t parent = declaration.parent->value();
+        if (parent >= count || parent == index) {
+          return std::unexpected(InvariantFailure("query parent is out of range"));
+        }
+        if (parent >= index) {
+          needs_reorder = true;
+        }
+      }
+    }
+    if (!needs_reorder) {
+      return std::optional<std::vector<std::size_t>>{};
+    }
+    const std::size_t needed = count - first_index;
+    std::vector<std::size_t> order;
+    order.reserve(needed);
+    std::vector<std::vector<std::size_t>> children(count);
+    std::vector<std::size_t> ready;
+    ready.reserve(needed);
+    for (std::size_t index = first_index; index < count; ++index) {
+      const BoundQuery& declaration = bound.query(BoundQueryId{static_cast<std::uint32_t>(index)});
+      if (!declaration.parent.has_value() || declaration.parent->value() < first_index) {
+        ready.push_back(index);
+      } else {
+        children[declaration.parent->value()].push_back(index);
+      }
+    }
+    for (std::size_t head = 0; head < ready.size(); ++head) {
+      const std::size_t current = ready[head];
+      order.push_back(current);
+      for (const std::size_t child : children[current]) {
+        ready.push_back(child);
+      }
+    }
+    if (order.size() != needed) {
+      return std::unexpected(InvariantFailure("query parent hierarchy contains a cycle"));
+    }
+    return std::optional<std::vector<std::size_t>>{std::move(order)};
+  }
+
   [[nodiscard]] static OptimizeLogicalPlanResult Build(LogicalPlan logical_plan,
                                                        OptimizerOptions options) {
     if (!logical_plan.valid()) {
@@ -48,25 +100,35 @@ class PhysicalPlanBuilder final {
     auto impl = std::make_unique<PhysicalPlan::Impl>(std::move(logical_plan), options);
     const std::size_t count = impl->logical_plan.bound_select().query_count();
     impl->nested_queries.resize(count - 1U);
+    auto plan_order = ComputeTopologicalQueryOrder(impl->logical_plan.bound_select(), 0U);
+    if (!plan_order.has_value()) {
+      return std::unexpected(std::move(plan_order.error()));
+    }
     std::vector<std::optional<LogEst>> invocation_estimates;
     if (count > 1U) {
       invocation_estimates.resize(count);
     }
-    for (std::size_t index = 0; index < count; ++index) {
+    const auto build_one = [&](std::size_t index) -> std::expected<void, OptimizerError> {
       const BoundQueryId id{static_cast<std::uint32_t>(index)};
       PhysicalQueryPlan& query = index == 0U ? impl->root_query : impl->nested_queries[index - 1U];
       query.query = id;
-      const auto& declaration = impl->logical_plan.bound_select().query(id);
-      if (declaration.parent.has_value() && declaration.parent->value() >= index) {
-        return std::unexpected(InvariantFailure("query parent is not planned before its child"));
-      }
       // Unemitted binding-only owners retain the native initial context.
       const LogEst outer_loops =
           invocation_estimates.empty() ? 0 : invocation_estimates[index].value_or(0);
-      if (auto built = BuildQuery(LogicalQueryView{impl->logical_plan, id}, &query, impl->options,
-                                  outer_loops, invocation_estimates);
-          !built.has_value()) {
-        return std::unexpected(std::move(built.error()));
+      return BuildQuery(LogicalQueryView{impl->logical_plan, id}, &query, impl->options,
+                        outer_loops, invocation_estimates);
+    };
+    if (plan_order->has_value()) {
+      for (const std::size_t index : **plan_order) {
+        if (auto built = build_one(index); !built.has_value()) {
+          return std::unexpected(std::move(built.error()));
+        }
+      }
+    } else {
+      for (std::size_t index = 0; index < count; ++index) {
+        if (auto built = build_one(index); !built.has_value()) {
+          return std::unexpected(std::move(built.error()));
+        }
       }
     }
     return PhysicalPlan{std::move(impl)};
@@ -205,6 +267,33 @@ class PhysicalPlanBuilder final {
                   .base_query = recursive->base_query,
                   .step_query = recursive->step_query,
               },
+      });
+      impl->nodes.push_back(PhysicalNode{
+          .payload =
+              PhysicalOutputNode{.input = PhysicalNodeId{0}, .logical_output = logical_plan.root()},
+      });
+      impl->root = PhysicalNodeId{1};
+      return {};
+    }
+    if (const auto& window = logical_plan.bound_select().query().window; window != nullptr) {
+      if (!invocations.empty() && window->input_query.value() < invocations.size() &&
+          !invocations[window->input_query.value()].has_value()) {
+        invocations[window->input_query.value()] = outer_loops;
+      }
+      for (const BoundWindowInvocation& inv : window->invocations) {
+        if ((inv.start_offset.has_value() &&
+             !RecordExpressionLoops(logical_plan.bound_select(), *inv.start_offset, outer_loops,
+                                    invocations)) ||
+            (inv.end_offset.has_value() &&
+             !RecordExpressionLoops(logical_plan.bound_select(), *inv.end_offset, outer_loops,
+                                    invocations))) {
+          return std::unexpected(
+              InvariantFailure("window frame offset has invalid nested dependencies"));
+        }
+      }
+      impl->nodes.reserve(2U);
+      impl->nodes.push_back(PhysicalNode{
+          .payload = PhysicalWindowNode{.input_query = window->input_query},
       });
       impl->nodes.push_back(PhysicalNode{
           .payload =
@@ -995,19 +1084,29 @@ class PhysicalStatementPlanBuilder final {
       return std::unexpected(InvariantFailure("mutation has invalid nested query dependencies"));
     }
     impl.nested_queries.resize(owner->query_count() - 1U);
-    for (std::size_t index = 0; index < impl.nested_queries.size(); ++index) {
-      const BoundQueryId id{static_cast<std::uint32_t>(index + 1U)};
-      const BoundQuery& declaration = owner->query(id);
-      if (!declaration.parent.has_value() || declaration.parent->value() >= id.value()) {
-        return std::unexpected(InvariantFailure("mutation query has an invalid lexical parent"));
-      }
-      PhysicalQueryPlan& query = impl.nested_queries[index];
+    auto plan_order = PhysicalPlanBuilder::ComputeTopologicalQueryOrder(*owner, 1U);
+    if (!plan_order.has_value()) {
+      return std::unexpected(std::move(plan_order.error()));
+    }
+    const auto build_nested = [&](std::size_t query_index) -> std::expected<void, OptimizerError> {
+      const BoundQueryId id{static_cast<std::uint32_t>(query_index)};
+      PhysicalQueryPlan& query = impl.nested_queries[query_index - 1U];
       query.query = id;
-      if (auto built = PhysicalPlanBuilder::BuildQuery(
-              LogicalQueryView{*owner, impl.logical_plan.query_plan(id)}, &query, impl.options,
-              invocations[id.value()].value_or(0), invocations);
-          !built.has_value()) {
-        return built;
+      return PhysicalPlanBuilder::BuildQuery(
+          LogicalQueryView{*owner, impl.logical_plan.query_plan(id)}, &query, impl.options,
+          invocations[id.value()].value_or(0), invocations);
+    };
+    if (plan_order->has_value()) {
+      for (const std::size_t query_index : **plan_order) {
+        if (auto built = build_nested(query_index); !built.has_value()) {
+          return built;
+        }
+      }
+    } else {
+      for (std::size_t query_index = 1U; query_index < owner->query_count(); ++query_index) {
+        if (auto built = build_nested(query_index); !built.has_value()) {
+          return built;
+        }
       }
     }
     return {};
@@ -1106,6 +1205,8 @@ std::string_view PhysicalNodeKindName(PhysicalNodeKind kind) noexcept {
       return "automatic_index";
     case PhysicalNodeKind::kRecursive:
       return "recursive";
+    case PhysicalNodeKind::kWindow:
+      return "window";
   }
   return "unknown";
 }
@@ -1290,6 +1391,10 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
       recursive != nullptr) {
     return "RECURSIVE BASE " + std::to_string(recursive->base_query.value()) + " STEP " +
            std::to_string(recursive->step_query.value());
+  }
+  if (const auto* window = std::get_if<PhysicalWindowNode>(&nodes.front().payload);
+      window != nullptr) {
+    return "WINDOW INPUT " + std::to_string(window->input_query.value());
   }
   if (optimizer_detail::IsAdvancedLogicalPlan(plan.logical_plan())) {
     std::string explain;

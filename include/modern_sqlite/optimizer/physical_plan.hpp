@@ -373,6 +373,10 @@ struct PhysicalRecursiveNode {
   BoundQueryId step_query{0};
 };
 
+struct PhysicalWindowNode {
+  BoundQueryId input_query{0};
+};
+
 using PhysicalNodePayload =
     std::variant<PhysicalSingleRowNode, PhysicalEmptyNode, PhysicalTableScanNode,
                  PhysicalRowIdLookupNode, PhysicalRowIdRangeNode, PhysicalIndexScanNode,
@@ -380,7 +384,7 @@ using PhysicalNodePayload =
                  PhysicalSortNode, PhysicalOutputNode, PhysicalValuesNode, PhysicalDistinctNode,
                  PhysicalCompoundNode, PhysicalAdvancedOrderNode, PhysicalAggregateNode,
                  PhysicalHavingNode, PhysicalNestedLoopJoinNode, PhysicalAutomaticIndexNode,
-                 PhysicalRecursiveNode>;
+                 PhysicalRecursiveNode, PhysicalWindowNode>;
 
 struct PhysicalNode {
   PhysicalNodePayload payload;
@@ -408,6 +412,7 @@ enum class PhysicalNodeKind : std::uint8_t {
   kNestedLoopJoin,
   kAutomaticIndex,
   kRecursive,
+  kWindow,
 };
 
 [[nodiscard]] PhysicalNodeKind PhysicalNodeKindOf(const PhysicalNode& node) noexcept;

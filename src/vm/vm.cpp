@@ -36,6 +36,7 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
       top_ns_(program.top_ns().size()),
       relations_(program.relations().size()),
       aggregates_(program.aggregates().size()),
+      windows_(program.windows().size()),
       record_comparison_columns_(program.record_comparisons().size()),
       coroutines_(program.coroutines().size()),
       once_epochs_(program.once_site_count()),
@@ -126,6 +127,48 @@ Status Vm::Impl::Initialize() {
     }
     aggregates_[index].function = *function;
     aggregates_[index].collation = *collation;
+  }
+  for (std::size_t index = 0; index < program_->windows().size(); ++index) {
+    const WindowDescriptor& win_desc = program_->windows()[index];
+    auto& runtime_win = windows_[index];
+    runtime_win.invocations.resize(win_desc.invocations.size());
+    for (std::size_t inv_idx = 0; inv_idx < win_desc.invocations.size(); ++inv_idx) {
+      const WindowInvocationDescriptor& inv_desc = win_desc.invocations[inv_idx];
+      auto& runtime_inv = runtime_win.invocations[inv_idx];
+      if (inv_desc.kind == BytecodeWindowFunctionKind::kAggregate) {
+        if (!inv_desc.aggregate_function.has_value()) {
+          return std::unexpected(
+              VmError(ErrorCode::kInternal, "aggregate window invocation has no function symbol"));
+        }
+        auto function = functions_->ResolveAggregate(program_->symbol(*inv_desc.aggregate_function),
+                                                     inv_desc.argument_fields.size());
+        if (!function.has_value()) {
+          return std::unexpected(std::move(function.error()));
+        }
+        runtime_inv.aggregate_function = *function;
+      }
+      auto agg_coll = ResolveCollation(inv_desc.aggregate_collation);
+      if (!agg_coll.has_value()) {
+        return std::unexpected(std::move(agg_coll.error()));
+      }
+      runtime_inv.aggregate_collation = *agg_coll;
+      runtime_inv.partition_collations.reserve(inv_desc.partition_by.size());
+      for (const WindowColumnKeyDescriptor& key : inv_desc.partition_by) {
+        auto coll = ResolveCollation(key.collation);
+        if (!coll.has_value()) {
+          return std::unexpected(std::move(coll.error()));
+        }
+        runtime_inv.partition_collations.push_back(*coll);
+      }
+      runtime_inv.order_collations.reserve(inv_desc.order_by.size());
+      for (const WindowColumnKeyDescriptor& key : inv_desc.order_by) {
+        auto coll = ResolveCollation(key.collation);
+        if (!coll.has_value()) {
+          return std::unexpected(std::move(coll.error()));
+        }
+        runtime_inv.order_collations.push_back(*coll);
+      }
+    }
   }
 
   const std::span<const Instruction> instructions = program_->instructions();

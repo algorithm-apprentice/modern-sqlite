@@ -643,7 +643,7 @@ struct SubstrSliceArgs {
     return static_cast<std::size_t>(pos);
   };
 
-  auto saturating_add = [](std::int64_t a, std::int64_t b) noexcept -> std::int64_t {
+  const auto saturating_add = [](std::int64_t a, std::int64_t b) noexcept -> std::int64_t {
     if (b > 0 && a > std::numeric_limits<std::int64_t>::max() - b) {
       return std::numeric_limits<std::int64_t>::max();
     }
@@ -1556,6 +1556,94 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
   } catch (const std::length_error&) {
     state.impl_.reset();
     state.finalized_ = true;
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Result<SqlValue> AggregateFunction::CurrentValue(const AggregateState& state) const {
+  try {
+    if (state.function_ == nullptr) {
+      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is invalid"));
+    }
+    if (state.function_ != this) {
+      return std::unexpected(
+          Error::Create(ErrorCode::kMisuse, "aggregate state belongs to another function"));
+    }
+    if (state.finalized_) {
+      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is finalized"));
+    }
+    if (state.impl_ == nullptr) {
+      if (kind_ == Kind::kCount) {
+        return SqlValue::Integer(0);
+      }
+      if (kind_ == Kind::kTotal) {
+        return SqlValue::Real(0.0);
+      }
+      return SqlValue{};
+    }
+    switch (kind_) {
+      case Kind::kCount: {
+        const auto* payload = std::get_if<CountAggregateState>(&state.impl_->payload);
+        if (payload == nullptr) {
+          return std::unexpected(
+              Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+        }
+        return SqlValue::Integer(payload->count);
+      }
+      case Kind::kSum:
+      case Kind::kTotal:
+      case Kind::kAverage: {
+        const auto* payload = std::get_if<NumericAggregateState>(&state.impl_->payload);
+        if (payload == nullptr) {
+          return std::unexpected(
+              Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+        }
+        if (payload->count == 0 && (kind_ == Kind::kSum || kind_ == Kind::kAverage)) {
+          return SqlValue{};
+        }
+        if (kind_ == Kind::kSum && payload->approximate && payload->overflow) {
+          return std::unexpected(Error::Create(ErrorCode::kGeneric, "integer overflow"));
+        }
+        if (kind_ == Kind::kSum && !payload->approximate) {
+          return SqlValue::Integer(payload->integer_sum);
+        }
+        double numeric = NumericAggregateResult(*payload);
+        if (kind_ == Kind::kAverage) {
+          numeric /= static_cast<double>(payload->count);
+        }
+        return SqlValue::Real(numeric);
+      }
+      case Kind::kMinimum:
+      case Kind::kMaximum: {
+        const auto* payload = std::get_if<MinMaxAggregateState>(&state.impl_->payload);
+        if (payload == nullptr) {
+          return std::unexpected(
+              Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+        }
+        if (payload->best.has_value()) {
+          return payload->best->Clone();
+        }
+        return SqlValue{};
+      }
+      case Kind::kGroupConcat: {
+        const auto* payload = std::get_if<GroupConcatAggregateState>(&state.impl_->payload);
+        if (payload == nullptr) {
+          return std::unexpected(
+              Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+        }
+        if (payload->error.has_value()) {
+          return std::unexpected(*payload->error);
+        }
+        if (payload->has_value) {
+          return SqlValue::Text(payload->text);
+        }
+        return SqlValue{};
+      }
+    }
+    return SqlValue{};
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
     return std::unexpected(Error::OutOfMemory());
   }
 }

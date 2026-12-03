@@ -287,6 +287,8 @@ std::string_view InstructionKindName(InstructionKind kind) noexcept {
       return "reset_aggregate";
     case InstructionKind::kCloseAggregate:
       return "close_aggregate";
+    case InstructionKind::kEvaluateWindow:
+      return "evaluate_window";
     case InstructionKind::kCheckRelationLookup:
       return "check_relation_lookup";
     case InstructionKind::CheckRelationMembership:
@@ -495,6 +497,10 @@ const Instruction& BytecodeProgram::instruction(InstructionAddress address) cons
 
 const AggregateDescriptor& BytecodeProgram::aggregate(AggregateId id) const noexcept {
   return input_.aggregates[id.value()];
+}
+
+const WindowDescriptor& BytecodeProgram::window(WindowId id) const noexcept {
+  return input_.windows[id.value()];
 }
 
 const SubroutineDescriptor& BytecodeProgram::subroutine(SubroutineId id) const noexcept {
@@ -862,6 +868,38 @@ ProgramResult<AggregateId> ProgramBuilder::AddAggregate(AggregateDescriptor aggr
     throw;
   }
   return AggregateId(static_cast<std::uint32_t>(input_.aggregates.size() - 1U));
+}
+
+ProgramResult<WindowId> ProgramBuilder::AddWindow(WindowDescriptor window) {
+  if (auto usable = CheckUsable(); !usable) {
+    return std::unexpected(usable.error());
+  }
+  if (input_.windows.size() >= limits_.maximum_aggregates ||
+      input_.windows.size() >= std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kAggregateLimitExceeded));
+  }
+  std::size_t bytes = sizeof(WindowDescriptor);
+  if (!AddArrayBytes<WindowInvocationDescriptor>(window.invocations.size(), &bytes)) {
+    return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+  }
+  for (const WindowInvocationDescriptor& inv : window.invocations) {
+    if (!AddArrayBytes<WindowColumnKeyDescriptor>(inv.partition_by.size(), &bytes) ||
+        !AddArrayBytes<WindowColumnKeyDescriptor>(inv.order_by.size(), &bytes) ||
+        !AddArrayBytes<std::uint32_t>(inv.argument_fields.size(), &bytes)) {
+      return std::unexpected(MakeProgramError(ProgramErrorCode::kOwnedBytesLimitExceeded));
+    }
+  }
+  if (auto reserved = ReserveOwnedBytes(bytes); !reserved) {
+    return std::unexpected(reserved.error());
+  }
+  try {
+    ReserveBuilderAppend(input_.windows);
+    input_.windows.push_back(std::move(window));
+  } catch (...) {
+    owned_bytes_ -= bytes;
+    throw;
+  }
+  return WindowId(static_cast<std::uint32_t>(input_.windows.size() - 1U));
 }
 
 ProgramResult<SubroutineId> ProgramBuilder::AddSubroutine(Label entry, Label last,
