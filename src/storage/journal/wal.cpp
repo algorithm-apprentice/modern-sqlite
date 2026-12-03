@@ -130,8 +130,7 @@ void AtomicCopyRegionData(MutableByteView destination, ByteView source,
 }
 
 [[nodiscard]] Status InsertHashIntoShm(MutableByteView region_bytes, std::uint32_t region,
-                                       std::uint32_t slot_one_based,
-                                       PageNumber page_number) noexcept {
+                                       std::uint32_t slot_one_based, PageNumber page_number) {
   const std::size_t pgno_offset =
       RegionPgnoByteOffset(SharedMemoryRegionIndex{region}, slot_one_based);
   AtomicStoreU32(region_bytes, ByteOffset{pgno_offset}, page_number.value(),
@@ -154,7 +153,7 @@ void AtomicCopyRegionData(MutableByteView destination, ByteView source,
 
 [[nodiscard]] Status InsertHashIntoPrivateBuffer(MutableByteView region_bytes, std::uint32_t region,
                                                  std::uint32_t slot_one_based,
-                                                 PageNumber page_number) noexcept {
+                                                 PageNumber page_number) {
   const std::size_t pgno_offset =
       RegionPgnoByteOffset(SharedMemoryRegionIndex{region}, slot_one_based);
   StoreNativeUint32(region_bytes.subspan(pgno_offset, sizeof(std::uint32_t)).first<4U>(),
@@ -238,20 +237,25 @@ void Wal::Detach() noexcept {
   if (closed_) {
     return;
   }
-  if (write_lock_) {
-    [[maybe_unused]] const auto undone = Undo();
-    UnlockSlotsNoThrow(kWalWriteLock, 1U, SharedMemoryLockMode::kExclusive);
-    write_lock_ = false;
-  }
-  if (read_lock_ >= 0) {
-    UnlockSlotsNoThrow(WalReadLockSlot(static_cast<std::uint32_t>(read_lock_)), 1U,
-                       SharedMemoryLockMode::kShared);
-    read_lock_ = -1;
-  }
-  shm_regions_.clear();
-  if (db_file_.current_lock().has_value()) {
-    [[maybe_unused]] const auto unmapped = db_file_.UnmapSharedMemory(SharedMemoryUnmapMode::kKeep);
-    [[maybe_unused]] const auto unlocked = db_file_.Unlock(DatabaseLock::kNone);
+  try {
+    if (write_lock_) {
+      [[maybe_unused]] const auto undone = Undo();
+      UnlockSlotsNoThrow(kWalWriteLock, 1U, SharedMemoryLockMode::kExclusive);
+      write_lock_ = false;
+    }
+    if (read_lock_ >= 0) {
+      UnlockSlotsNoThrow(WalReadLockSlot(static_cast<std::uint32_t>(read_lock_)), 1U,
+                         SharedMemoryLockMode::kShared);
+      read_lock_ = -1;
+    }
+    shm_regions_.clear();
+    if (db_file_.current_lock().has_value()) {
+      [[maybe_unused]] const auto unmapped =
+          db_file_.UnmapSharedMemory(SharedMemoryUnmapMode::kKeep);
+      [[maybe_unused]] const auto unlocked = db_file_.Unlock(DatabaseLock::kNone);
+    }
+  } catch (...) {
+    shm_regions_.clear();
   }
   wal_file_.reset();
   closed_ = true;
@@ -322,9 +326,13 @@ Status Wal::LockSlots(std::uint8_t first_slot, std::uint8_t count, SharedMemoryL
 
 void Wal::UnlockSlotsNoThrow(std::uint8_t first_slot, std::uint8_t count,
                              SharedMemoryLockMode mode) noexcept {
-  [[maybe_unused]] const auto released =
-      db_file_.LockSharedMemory(SharedMemoryLockRange{.offset = first_slot, .count = count},
-                                SharedMemoryLockOperation::kUnlock, mode);
+  try {
+    [[maybe_unused]] const auto released =
+        db_file_.LockSharedMemory(SharedMemoryLockRange{.offset = first_slot, .count = count},
+                                  SharedMemoryLockOperation::kUnlock, mode);
+  } catch (...) {
+    return;
+  }
 }
 
 Status Wal::BusyLockSlots(std::uint8_t first_slot, std::uint8_t count,
