@@ -139,6 +139,9 @@ set(
     src/binder/bound_select.cpp
     src/binder/expression_comparison.cpp
     src/bytecode/program.cpp
+    src/bytecode/program_analysis.cpp
+    src/bytecode/program_dataflow.cpp
+    src/bytecode/program_validation.cpp
     src/catalog/catalog.cpp
     src/catalog/catalog_loader.cpp
     src/diagnostics/storage_inspector.cpp
@@ -910,6 +913,10 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/binder/native_truth.hpp"
   "${PROJECT_SOURCE_DIR}/src/binder/statement_binder_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program.cpp"
+  "${PROJECT_SOURCE_DIR}/src/bytecode/program_analysis.cpp"
+  "${PROJECT_SOURCE_DIR}/src/bytecode/program_dataflow.cpp"
+  "${PROJECT_SOURCE_DIR}/src/bytecode/program_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/bytecode/program_validation.cpp"
   "${PROJECT_SOURCE_DIR}/src/catalog/catalog.cpp"
   "${PROJECT_SOURCE_DIR}/src/catalog/catalog_loader.cpp"
   "${PROJECT_SOURCE_DIR}/src/diagnostics/storage_inspector.cpp"
