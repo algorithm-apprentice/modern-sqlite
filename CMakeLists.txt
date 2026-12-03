@@ -157,7 +157,10 @@ set(
     src/lowering/lower_registers.cpp
     src/lowering/lower_streaming_joins.cpp
     src/lowering/plan_lowering.cpp
+    src/optimizer/aggregate_compound_validation.cpp
     src/optimizer/physical_plan.cpp
+    src/optimizer/predicate_analysis.cpp
+    src/optimizer/where_loop_solver.cpp
     src/pager/pager.cpp
     src/pager/write_pager.cpp
     src/planner/logical_plan.cpp
@@ -932,7 +935,11 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowerer_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/optimizer/aggregate_compound_validation.cpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/physical_plan.cpp"
+  "${PROJECT_SOURCE_DIR}/src/optimizer/physical_plan_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/optimizer/predicate_analysis.cpp"
+  "${PROJECT_SOURCE_DIR}/src/optimizer/where_loop_solver.cpp"
   "${PROJECT_SOURCE_DIR}/src/pager/pager.cpp"
   "${PROJECT_SOURCE_DIR}/src/pager/write_pager.cpp"
   "${PROJECT_SOURCE_DIR}/src/planner/logical_plan.cpp"
