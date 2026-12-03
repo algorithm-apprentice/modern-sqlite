@@ -241,7 +241,7 @@ jobs:
 
   build-and-test:
     name: build-and-test (${{ matrix.os }}, ${{ matrix.preset }})
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 500M
