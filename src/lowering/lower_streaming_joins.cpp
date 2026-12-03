@@ -1,0 +1,1626 @@
+#include "plan_lowerer_internal.hpp"
+
+namespace modern_sqlite::lowering_detail {
+
+void PlanLowerer::SetStreamingCoreContext(const StreamingCorePlan& core) noexcept {
+  active_streaming_core_ = &core;
+  filter_ = core.filter;
+  projection_ = core.projection;
+  read_registers_->cursor = core.cursor;
+  read_registers_->index_cursor = core.index_cursor;
+  leaf_ = core.leaf;
+  table_scan_ = core.table_scan;
+  rowid_lookup_ = core.rowid_lookup;
+  rowid_range_ = core.rowid_range;
+  index_scan_ = core.index_scan;
+  distinct_ = core.distinct;
+  read_registers_->distinct_relation = core.relation;
+  if (const auto* select = std::get_if<BoundSelectCore>(core.bound); select != nullptr) {
+    active_source_column_begin_ = select->source_column_begin;
+    active_source_column_count_ = select->source_column_count;
+  } else {
+    active_source_column_begin_ = 0;
+    active_source_column_count_ = 0;
+  }
+}
+
+void PlanLowerer::SetStreamingAggregateCoreBasics(const StreamingCorePlan& core) noexcept {
+  SetStreamingCoreContext(core);
+  aggregate_core_ = std::get_if<BoundSelectCore>(core.bound);
+  aggregate_program_ = aggregate_core_ != nullptr && aggregate_core_->aggregate.has_value()
+                           ? &*aggregate_core_->aggregate
+                           : nullptr;
+  aggregate_ = core.aggregate;
+  having_ = core.having;
+  read_registers_->grouped_sorter = core.group_sorter;
+  global_aggregate_query_ = aggregate_program_ != nullptr && aggregate_program_->group_by.empty();
+  grouped_aggregate_query_ = aggregate_program_ != nullptr && !aggregate_program_->group_by.empty();
+  global_representative_query_ =
+      global_aggregate_query_ && !core.global_representative_leaves.empty();
+  read_registers_->global_filtered_controller_defaults = core.global_filtered_controller_defaults;
+  sort_ = nullptr;
+  output_ = nullptr;
+}
+
+LoweringResult<void> PlanLowerer::SetStreamingAggregateCoreContext(const StreamingCorePlan& core) {
+  SetStreamingAggregateCoreBasics(core);
+  if (aggregate_core_ == nullptr || aggregate_program_ == nullptr || aggregate_ == nullptr) {
+    return std::unexpected(InternalFailure("streaming aggregate context is incomplete"));
+  }
+
+  if (global_aggregate_query_) {
+    global_representative_leaves_ = core.global_representative_leaves;
+    read_registers_->global_representative_registers.assign(
+        read_registers_->streaming_global_representative_registers.begin(),
+        read_registers_->streaming_global_representative_registers.begin() +
+            static_cast<std::ptrdiff_t>(global_representative_leaves_.size()));
+    if (auto mapped = MapAggregateLeafRegisters(
+            global_representative_leaves_, read_registers_->global_representative_registers,
+            read_registers_->global_representative_register_map);
+        !mapped.has_value()) {
+      return mapped;
+    }
+  } else {
+    global_representative_leaves_ = {};
+    read_registers_->global_representative_registers.clear();
+    read_registers_->global_representative_register_map.clear();
+  }
+
+  if (grouped_aggregate_query_) {
+    if (read_registers_->streaming_grouped_representative_registers.size() <
+            aggregate_program_->representative_leaves.size() ||
+        read_registers_->streaming_grouped_retained_registers.size() <
+            core.grouped_retained_leaves.size()) {
+      return std::unexpected(
+          InternalFailure("streaming grouped aggregate register pool is incomplete"));
+    }
+    read_registers_->grouped_representative_registers.assign(
+        read_registers_->streaming_grouped_representative_registers.begin(),
+        read_registers_->streaming_grouped_representative_registers.begin() +
+            static_cast<std::ptrdiff_t>(aggregate_program_->representative_leaves.size()));
+    if (auto mapped =
+            MapAggregateLeafRegisters(aggregate_program_->representative_leaves,
+                                      read_registers_->grouped_representative_registers,
+                                      read_registers_->grouped_representative_register_map);
+        !mapped.has_value()) {
+      return mapped;
+    }
+
+    grouped_retained_leaves_ = core.grouped_retained_leaves;
+    read_registers_->grouped_retained_leaf_registers.assign(
+        read_registers_->streaming_grouped_retained_registers.begin(),
+        read_registers_->streaming_grouped_retained_registers.begin() +
+            static_cast<std::ptrdiff_t>(grouped_retained_leaves_.size()));
+    if (auto mapped = MapAggregateLeafRegisters(grouped_retained_leaves_,
+                                                read_registers_->grouped_retained_leaf_registers,
+                                                read_registers_->grouped_sorted_register_map);
+        !mapped.has_value()) {
+      return mapped;
+    }
+    BuildGroupedKeyRegisterMap();
+  } else {
+    read_registers_->grouped_representative_registers.clear();
+    read_registers_->grouped_representative_register_map.clear();
+    grouped_retained_leaves_.clear();
+    read_registers_->grouped_retained_leaf_registers.clear();
+    read_registers_->grouped_sorted_register_map.clear();
+    grouped_key_expression_registers_.assign(expressions_.size(), std::nullopt);
+  }
+  return {};
+}
+
+void PlanLowerer::ClearStreamingAggregateContext() noexcept {
+  active_streaming_core_ = nullptr;
+  aggregate_core_ = nullptr;
+  aggregate_program_ = nullptr;
+  aggregate_ = nullptr;
+  having_ = nullptr;
+  leaf_ = nullptr;
+  table_scan_ = nullptr;
+  rowid_lookup_ = nullptr;
+  rowid_range_ = nullptr;
+  index_scan_ = nullptr;
+  filter_ = nullptr;
+  projection_ = nullptr;
+  distinct_ = nullptr;
+  read_registers_->cursor.reset();
+  read_registers_->index_cursor.reset();
+  read_registers_->distinct_relation.reset();
+  read_registers_->grouped_sorter.reset();
+  global_aggregate_query_ = false;
+  global_representative_query_ = false;
+  grouped_aggregate_query_ = false;
+  read_registers_->global_filtered_controller_defaults = false;
+  active_source_column_begin_ = 0;
+  active_source_column_count_ = bound_select_->source_columns().size();
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingGuards(const StreamingCorePlan& core,
+                                                      Label skipped) {
+  if (core.filter == nullptr) {
+    return {};
+  }
+  for (const BoundExpressionId predicate : core.filter->guards) {
+    if (auto emitted = EmitPredicate(predicate, skipped); !emitted.has_value()) {
+      return emitted;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingFilters(const StreamingCorePlan& core,
+                                                       Label rejected) {
+  if (core.filter == nullptr) {
+    return {};
+  }
+  for (const BoundExpressionId predicate : core.filter->predicates) {
+    if (auto emitted = EmitPredicate(predicate, rejected); !emitted.has_value()) {
+      return emitted;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingProjection(const BoundSelectCore& select,
+                                                          SelectOutputMode mode) {
+  if (select.result_columns.size() != bound_select_->result_columns().size()) {
+    return std::unexpected(InternalFailure("streaming projection width is invalid"));
+  }
+  for (std::size_t index = 0; index < select.result_columns.size(); ++index) {
+    if (auto emitted = EmitProjectionValue(select.result_columns[index].expression,
+                                           RegisterId{read_registers_->result_block_first.value() +
+                                                      static_cast<std::uint32_t>(index)},
+                                           mode);
+        !emitted.has_value()) {
+      return emitted;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingMembership(const StreamingCorePlan& core,
+                                                          Label duplicate) {
+  if (!core.relation.has_value()) {
+    return {};
+  }
+  auto inserted =
+      ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
+                               *core.relation, read_registers_->result_block_first,
+                               static_cast<std::uint32_t>(bound_select_->result_columns().size()),
+                               RelationInsertMode::kKeepExisting, duplicate),
+                           "unable to emit streaming DISTINCT membership");
+  if (!inserted.has_value()) {
+    return std::unexpected(std::move(inserted.error()));
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingCursorClose(const StreamingCorePlan& core) {
+  if (!core.cursor.has_value()) {
+    return std::unexpected(InternalFailure("streaming core has no cursor to close"));
+  }
+  if (core.index_cursor.has_value() && core.index_cursor != core.cursor) {
+    if (auto closed = Append(CloseCursorInstruction{.cursor = *core.index_cursor});
+        !closed.has_value()) {
+      return closed;
+    }
+  }
+  return Append(CloseCursorInstruction{.cursor = *core.cursor});
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingClose(const StreamingCorePlan& core,
+                                                     bool close_cursor) {
+  if (close_cursor) {
+    if (auto closed = EmitStreamingCursorClose(core); !closed.has_value()) {
+      return closed;
+    }
+  }
+  if (core.relation.has_value()) {
+    if (auto closed = Append(CloseRelationInstruction{.relation = *core.relation});
+        !closed.has_value()) {
+      return closed;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingResult(Label skipped, Label limit_completion,
+                                                      bool apply_offset) {
+  if (apply_offset) {
+    if (auto offset = EmitOffset(skipped); !offset.has_value()) {
+      return offset;
+    }
+  }
+  if (auto result = Append(ResultRowInstruction{
+          .first = read_registers_->result_block_first,
+          .count = static_cast<std::uint32_t>(bound_select_->result_columns().size()),
+      });
+      !result.has_value()) {
+    return result;
+  }
+  if (HasLimit()) {
+    return EmitDistinctLimitAfterRow(DistinctLimitTargets{
+        .advance = skipped,
+        .completion = limit_completion,
+    });
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitJoinedRow(const StreamingCorePlan& core,
+                                                const BoundSelectCore& select,
+                                                const SelectOutputContext& output,
+                                                const JoinedRowTargets& targets) {
+  switch (output.mode) {
+    case SelectOutputMode::Streaming:
+      if (!core.relation.has_value()) {
+        if (auto offset = EmitOffset(targets.rejected); !offset.has_value()) {
+          return offset;
+        }
+      }
+      if (auto projected = EmitStreamingProjection(select); !projected.has_value()) {
+        return projected;
+      }
+      if (auto membership = EmitStreamingMembership(core, targets.rejected);
+          !membership.has_value()) {
+        return membership;
+      }
+      return EmitStreamingResult(targets.rejected, targets.stopped.value_or(targets.rejected),
+                                 core.relation.has_value());
+    case SelectOutputMode::Ordered:
+      if (output.ordered_layout == nullptr || !output.ordered_record_first.has_value()) {
+        return std::unexpected(InternalFailure("joined ordering destination is incomplete"));
+      }
+      if (OrderedLayoutUsesInputFields(*output.ordered_layout)) {
+        if (auto projected = EmitStreamingProjection(select, output.mode); !projected.has_value()) {
+          return projected;
+        }
+        if (auto membership = EmitStreamingMembership(core, targets.rejected);
+            !membership.has_value()) {
+          return membership;
+        }
+      }
+      return EmitOrderedCandidate(*output.ordered_layout, output.ordered_sorter,
+                                  output.ordered_top_n, *output.ordered_record_first,
+                                  targets.ordered_rejected.value_or(targets.rejected));
+  }
+  return std::unexpected(InternalFailure("joined output destination is invalid"));
+}
+
+LoweringResult<void> PlanLowerer::EmitRightJoinKey(const StreamingCorePlan& core,
+                                                   std::size_t depth) {
+  const JoinedSourcePlan& source = core.joined_sources[depth];
+  if (!source.cursor.has_value() || !source.right_key_first.has_value() ||
+      source.right_key_count == 0U || source.declaration == nullptr) {
+    return std::unexpected(InternalFailure("RIGHT identity has no cursor or registers"));
+  }
+  const BoundTableSource& bound_source = *source.declaration;
+  const CatalogSnapshot& catalog = *bound_select_->catalog();
+  if (!bound_source.table.has_value() || !catalog.table(*bound_source.table).without_rowid) {
+    return EmitCursorRowIdValue(source.source, *source.right_key_first);
+  }
+  const auto primary_id = catalog.primary_key_index(*bound_source.table);
+  if (!primary_id.has_value()) {
+    return std::unexpected(InternalFailure("RIGHT identity has no primary index"));
+  }
+  const CatalogIndex& primary = catalog.index(*primary_id);
+  for (std::uint32_t index = 0; index < source.right_key_count; ++index) {
+    const auto* column = std::get_if<ColumnId>(&primary.terms[index].target);
+    if (column == nullptr || column->value >= bound_source.source_column_count) {
+      return std::unexpected(InternalFailure("RIGHT identity has an invalid primary term"));
+    }
+    const std::size_t field = bound_source.source_column_begin + column->value;
+    if (field >= source_cursor_fields_.size()) {
+      return std::unexpected(InternalFailure("RIGHT identity has no source field"));
+    }
+    const auto& mapped_field = source_cursor_fields_[field];
+    if (!mapped_field.has_value()) {
+      return std::unexpected(InternalFailure("RIGHT identity has no source field"));
+    }
+    if (auto read = Append(ReadFieldInstruction{
+            .cursor = *source.cursor,
+            .field = *mapped_field,
+            .output = RegisterId{source.right_key_first->value() + index},
+        });
+        !read.has_value()) {
+      return read;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitJoinedNullRow(const JoinedSourcePlan& source, bool enabled) {
+  if (auto driver = Append(NullRowInstruction{
+          .cursor = AssumeValue(source.cursor),
+          .enabled = enabled,
+      });
+      !driver.has_value()) {
+    return driver;
+  }
+  if (source.table_cursor.has_value()) {
+    return Append(NullRowInstruction{.cursor = *source.table_cursor, .enabled = enabled});
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitAutomaticIndexBuild(
+    const JoinedSourcePlan& source, const PhysicalAutomaticIndexNode& automatic) {
+  if (!source.construction_cursor.has_value() || !source.construction_record_first.has_value() ||
+      !source.automatic_relation.has_value()) {
+    return std::unexpected(
+        InternalFailure("automatic index construction resources are incomplete"));
+  }
+  const CursorId cursor = *source.construction_cursor;
+  const RegisterId first = *source.construction_record_first;
+  auto row = CreateLabel();
+  auto advance = CreateLabel();
+  auto done = CreateLabel();
+  if (!row.has_value()) {
+    return std::unexpected(std::move(row.error()));
+  }
+  if (!advance.has_value()) {
+    return std::unexpected(std::move(advance.error()));
+  }
+  if (!done.has_value()) {
+    return std::unexpected(std::move(done.error()));
+  }
+  if (auto opened = Append(OpenReadCursorInstruction{.cursor = cursor}); !opened.has_value()) {
+    return opened;
+  }
+  auto rewound = ConvertProgramResult(AssumeValue(builder_).EmitRewind(cursor, *done),
+                                      "unable to position automatic index construction");
+  if (!rewound.has_value()) {
+    return std::unexpected(std::move(rewound.error()));
+  }
+  if (auto bound = BindLabel(*row); !bound.has_value()) {
+    return bound;
+  }
+  if (!automatic.construction_predicates.empty()) {
+    auto binding = SourceCursor(automatic.source);
+    if (!binding.has_value()) {
+      return std::unexpected(std::move(binding.error()));
+    }
+    auto snapshots = std::exchange(source_snapshot_registers_, {});
+    source_cursor_bindings_[automatic.source.value()] =
+        SourceCursorBinding{.cursor = cursor, .rowid_field = binding->rowid_field};
+    const auto filtered = [&]() -> LoweringResult<void> {
+      for (const BoundExpressionId predicate : automatic.construction_predicates) {
+        if (auto emitted = EmitAggregatePredicate(
+                predicate, *advance, lowering_internal::AggregateExpressionSource::AccessRow);
+            !emitted.has_value()) {
+          return emitted;
+        }
+      }
+      return {};
+    }();
+    source_cursor_bindings_[automatic.source.value()] = *binding;
+    source_snapshot_registers_ = std::move(snapshots);
+    if (!filtered.has_value()) {
+      return filtered;
+    }
+  }
+  const CatalogTable& table = bound_select_->catalog()->table(automatic.table);
+  std::uint32_t field = 0;
+  const auto emit_column = [&](ColumnId column) -> LoweringResult<void> {
+    const std::uint32_t position = field++;
+    return EmitCursorFieldValue(cursor, CursorFieldId{position},
+                                RegisterId{first.value() + position},
+                                table.columns[column.value].affinity == TypeAffinity::kReal);
+  };
+  for (const PhysicalIndexEquality& equality : automatic.equalities) {
+    if (auto read = emit_column(equality.column); !read.has_value()) {
+      return read;
+    }
+  }
+  for (const ColumnId column : automatic.covering_columns) {
+    if (auto read = emit_column(column); !read.has_value()) {
+      return read;
+    }
+  }
+  if (auto rowid =
+          EmitCursorFieldValue(cursor, CursorFieldId{field}, RegisterId{first.value() + field});
+      !rowid.has_value()) {
+    return rowid;
+  }
+  auto inserted = ConvertProgramResult(
+      AssumeValue(builder_).EmitInsertRelation(*source.automatic_relation, first, field + 1U,
+                                               RelationInsertMode::kKeepExisting, *advance),
+      "unable to insert automatic covering record");
+  if (!inserted.has_value()) {
+    return std::unexpected(std::move(inserted.error()));
+  }
+  if (auto bound = BindLabel(*advance); !bound.has_value()) {
+    return bound;
+  }
+  auto next = ConvertProgramResult(AssumeValue(builder_).EmitNext(cursor, *row),
+                                   "unable to advance automatic index construction");
+  if (!next.has_value()) {
+    return std::unexpected(std::move(next.error()));
+  }
+  if (auto bound = BindLabel(*done); !bound.has_value()) {
+    return bound;
+  }
+  if (auto closed = Append(CloseCursorInstruction{.cursor = cursor}); !closed.has_value()) {
+    return closed;
+  }
+  return Append(SealRelationInstruction{.relation = *source.automatic_relation});
+}
+
+LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, std::size_t depth,
+                                                 bool always_stops,
+                                                 std::span<const RightJoinContinuation> replays,
+                                                 std::optional<TopNId> ordered_top_n,
+                                                 std::optional<JoinedLoopFrame>& opened) {
+  const JoinedSourcePlan& source = core.joined_sources[depth];
+  if (source.access == nullptr || !source.cursor.has_value()) {
+    return std::unexpected(InternalFailure("joined loop has no source cursor"));
+  }
+  const auto* lookup = std::get_if<PhysicalRowIdLookupNode>(&source.access->payload);
+  const auto* rowid_range = std::get_if<PhysicalRowIdRangeNode>(&source.access->payload);
+  const auto* index_scan = std::get_if<PhysicalIndexScanNode>(&source.access->payload);
+  const auto* automatic = std::get_if<PhysicalAutomaticIndexNode>(&source.access->payload);
+  const auto* table_scan = std::get_if<PhysicalTableScanNode>(&source.access->payload);
+  const bool reverse =
+      (index_scan != nullptr && index_scan->direction == PhysicalScanDirection::kReverse) ||
+      (rowid_range != nullptr && rowid_range->direction == PhysicalScanDirection::kReverse) ||
+      (table_scan != nullptr && table_scan->direction == PhysicalScanDirection::kReverse);
+  const bool has_inner = depth + 1U < core.joined_sources.size();
+  const bool left = source.join != nullptr && SourceJoinPreservesLeft(source.join->join);
+  const bool right = source.join != nullptr && SourceJoinPreservesRight(source.join->join);
+  const auto replay = std::ranges::find(replays, depth, &RightJoinContinuation::depth);
+  if (right && (replay == replays.end() || !source.replay_mode.has_value() ||
+                !source.right_matches.has_value() || !source.right_key_first.has_value())) {
+    return std::unexpected(InternalFailure("RIGHT source has no replay state"));
+  }
+  const bool has_on = std::ranges::any_of(core.source_nodes, [&](const PhysicalNode& node) {
+    const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
+    return join != nullptr && std::ranges::any_of(join->predicates, [&](const auto& predicate) {
+             return predicate.source == source.source && !predicate.consumed_by_access;
+           });
+  });
+  const bool has_predicate = core.filter != nullptr &&
+                             std::ranges::contains(core.filter->predicate_sources, source.source);
+  const bool can_advance = right || has_inner || has_predicate || has_on || !always_stops;
+  auto row = CreateLabel();
+  auto done = CreateLabel();
+  if (!row.has_value()) {
+    return std::unexpected(std::move(row.error()));
+  }
+  if (!done.has_value()) {
+    return std::unexpected(std::move(done.error()));
+  }
+  std::optional<Label> ordered_rejected;
+  if (ordered_top_n.has_value() && !has_inner && !right) {
+    const auto access = std::ranges::find(read_plan_->core_access_plans(), core.core_index,
+                                          &PhysicalCoreAccessPlan::core_index);
+    if (access == read_plan_->core_access_plans().end()) {
+      return std::unexpected(InternalFailure("joined inner loop has no access publication"));
+    }
+    if (access->ordered_inner_loop) {
+      auto label = CreateLabel();
+      if (!label.has_value()) {
+        return std::unexpected(std::move(label.error()));
+      }
+      ordered_rejected = *label;
+    }
+  }
+  std::optional<Label> positioned_end;
+  std::optional<IndexTraversal> index_traversal;
+  std::optional<IndexNullScan> null_scan;
+  std::optional<lowering_internal::RowIdTraversal> rowid_traversal;
+  if (index_scan != nullptr) {
+    auto resolved_traversal = ResolveIndexTraversal(*index_scan, *bound_select_->catalog());
+    if (!resolved_traversal.has_value()) {
+      return std::unexpected(std::move(resolved_traversal.error()));
+    }
+    index_traversal = *resolved_traversal;
+    if (index_scan->two_pass_null_order) {
+      auto created = CreateIndexNullScan(*index_traversal, source.index_null_pass);
+      if (!created.has_value()) {
+        return std::unexpected(std::move(created.error()));
+      }
+      null_scan = *created;
+    }
+    if ((index_traversal->has_start_key || index_traversal->has_end_key) &&
+        (!source.access_key_first.has_value() || source.access_key_capacity == 0U)) {
+      return std::unexpected(InternalFailure("joined index has no retained prefix registers"));
+    }
+    if (index_traversal->has_end_key && !null_scan.has_value()) {
+      auto label = CreateLabel();
+      if (!label.has_value()) {
+        return std::unexpected(std::move(label.error()));
+      }
+      positioned_end = *label;
+    }
+  } else if (rowid_range != nullptr) {
+    auto resolved = lowering_internal::ResolveRowIdTraversal(*rowid_range);
+    if (!resolved.has_value()) {
+      return std::unexpected(std::move(resolved.error()));
+    }
+    rowid_traversal = *resolved;
+    if (rowid_traversal->end != nullptr) {
+      if (!source.access_key_first.has_value() || source.access_key_capacity != 1U ||
+          !read_registers_->rowid_range_rowid_register.has_value() ||
+          !read_registers_->rowid_range_comparison_register.has_value()) {
+        return std::unexpected(InternalFailure("joined rowid range end resources are incomplete"));
+      }
+      auto label = CreateLabel();
+      if (!label.has_value()) {
+        return std::unexpected(std::move(label.error()));
+      }
+      positioned_end = *label;
+    }
+  }
+  std::optional<Label> published;
+  if (right) {
+    published = replay->published;
+  }
+  if (left) {
+    if (!source.matched.has_value()) {
+      return std::unexpected(InternalFailure("LEFT source has no match register"));
+    }
+    if (!right) {
+      auto label = CreateLabel();
+      if (!label.has_value()) {
+        return std::unexpected(std::move(label.error()));
+      }
+      published = *label;
+    }
+    auto zero = EnsureZeroConstant();
+    if (!zero.has_value()) {
+      return std::unexpected(std::move(zero.error()));
+    }
+    if (auto initialized =
+            Append(LoadConstantInstruction{.constant = *zero, .output = *source.matched});
+        !initialized.has_value()) {
+      return initialized;
+    }
+  }
+  std::optional<Label> advance;
+  if (can_advance) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    advance = *label;
+  }
+  const CursorId cursor = *source.cursor;
+  std::uint32_t end_key_count = 0;
+  if (lookup != nullptr) {
+    auto key = EmitRowIdLookupKey(lookup->key);
+    if (!key.has_value()) {
+      return std::unexpected(std::move(key.error()));
+    }
+    auto sought = ConvertProgramResult(AssumeValue(builder_).EmitSeekRowId(cursor, *key, *done),
+                                       "unable to position joined rowid lookup");
+    if (!sought.has_value()) {
+      return std::unexpected(std::move(sought.error()));
+    }
+  } else if (rowid_range != nullptr) {
+    const auto& traversal = AssumeValue(rowid_traversal);
+    if (traversal.start != nullptr) {
+      auto key = EmitExpressionAtHome(traversal.start->key);
+      if (!key.has_value()) {
+        return std::unexpected(std::move(key.error()));
+      }
+      auto sought = ConvertProgramResult(
+          AssumeValue(builder_).EmitSeekRowId(cursor, *key, *done, traversal.start_mode),
+          "unable to position joined rowid range");
+      if (!sought.has_value()) {
+        return std::unexpected(std::move(sought.error()));
+      }
+    } else {
+      auto rewound = ConvertProgramResult(reverse ? AssumeValue(builder_).EmitLast(cursor, *done)
+                                                  : AssumeValue(builder_).EmitRewind(cursor, *done),
+                                          "unable to position joined rowid range");
+      if (!rewound.has_value()) {
+        return std::unexpected(std::move(rewound.error()));
+      }
+    }
+    if (traversal.end != nullptr) {
+      if (auto emitted = EmitExpression(traversal.end->key, AssumeValue(source.access_key_first));
+          !emitted.has_value()) {
+        return emitted;
+      }
+    }
+  } else if (automatic != nullptr) {
+    if (!source.automatic_relation.has_value() || !source.access_key_first.has_value() ||
+        source.access_key_capacity == 0U) {
+      return std::unexpected(InternalFailure("automatic lookup resources are incomplete"));
+    }
+    auto check = CreateLabel();
+    auto ready = CreateLabel();
+    if (!check.has_value()) {
+      return std::unexpected(std::move(check.error()));
+    }
+    if (!ready.has_value()) {
+      return std::unexpected(std::move(ready.error()));
+    }
+    if (auto bound = BindLabel(*check); !bound.has_value()) {
+      return bound;
+    }
+    auto checked = ConvertProgramResult(
+        AssumeValue(builder_).EmitCheckRelationLookup(*source.automatic_relation, *ready, *done),
+        "unable to check automatic lookup readiness");
+    if (!checked.has_value()) {
+      return std::unexpected(std::move(checked.error()));
+    }
+    if (auto built = EmitAutomaticIndexBuild(source, *automatic); !built.has_value()) {
+      return built;
+    }
+    if (auto repeated = EmitJump(*check); !repeated.has_value()) {
+      return repeated;
+    }
+    if (auto bound = BindLabel(*ready); !bound.has_value()) {
+      return bound;
+    }
+    if (auto keys = EmitIndexEqualityExpressions(automatic->equalities, *done); !keys.has_value()) {
+      return keys;
+    }
+    auto count = EmitIndexKeyBlock(automatic->equalities, nullptr, {}, *source.access_key_first,
+                                   source.access_key_capacity);
+    if (!count.has_value()) {
+      return std::unexpected(std::move(count.error()));
+    }
+    auto sought = ConvertProgramResult(AssumeValue(builder_).EmitSeekRelationPrefix(
+                                           cursor, *source.access_key_first, *count, *done),
+                                       "unable to position automatic lookup");
+    if (!sought.has_value()) {
+      return std::unexpected(std::move(sought.error()));
+    }
+  } else if (index_scan != nullptr) {
+    const IndexTraversal& traversal = AssumeValue(index_traversal);
+    if (auto keys = EmitIndexKeyExpressions(*index_scan, traversal, IndexKeyPhase::start, *done);
+        !keys.has_value()) {
+      return keys;
+    }
+    if (traversal.has_start_key) {
+      const RegisterId first = AssumeValue(source.access_key_first);
+      auto count =
+          EmitIndexKeyBlock(*index_scan, traversal.start, first, source.access_key_capacity);
+      if (!count.has_value()) {
+        return std::unexpected(std::move(count.error()));
+      }
+      if (null_scan.has_value()) {
+        if (auto started = EmitIndexNullScanStart(*index_scan, *null_scan, cursor, first, *count);
+            !started.has_value()) {
+          return started;
+        }
+      } else {
+        auto sought =
+            ConvertProgramResult(EmitIndexTraversalSeek(AssumeValue(builder_), *index_scan,
+                                                        traversal, cursor, first, *count, *done),
+                                 "unable to position joined index prefix");
+        if (!sought.has_value()) {
+          return std::unexpected(std::move(sought.error()));
+        }
+      }
+    } else {
+      auto rewound = ConvertProgramResult(reverse ? AssumeValue(builder_).EmitLast(cursor, *done)
+                                                  : AssumeValue(builder_).EmitRewind(cursor, *done),
+                                          "unable to position joined source");
+      if (!rewound.has_value()) {
+        return std::unexpected(std::move(rewound.error()));
+      }
+    }
+    if (auto keys =
+            EmitIndexKeyExpressions(*index_scan, traversal, IndexKeyPhase::end, *done, cursor);
+        !keys.has_value()) {
+      return keys;
+    }
+    if (traversal.end.has_range_term()) {
+      auto count =
+          EmitIndexKeyBlock(*index_scan, traversal.end, AssumeValue(source.access_key_first),
+                            source.access_key_capacity, IndexKeyPhase::end);
+      if (!count.has_value()) {
+        return std::unexpected(std::move(count.error()));
+      }
+      end_key_count = *count;
+    } else {
+      end_key_count = static_cast<std::uint32_t>(index_scan->equalities.size());
+    }
+  } else {
+    auto rewound = ConvertProgramResult(reverse ? AssumeValue(builder_).EmitLast(cursor, *done)
+                                                : AssumeValue(builder_).EmitRewind(cursor, *done),
+                                        "unable to position joined source");
+    if (!rewound.has_value()) {
+      return std::unexpected(std::move(rewound.error()));
+    }
+  }
+  if (auto bound = BindLabel(*row); !bound.has_value()) {
+    return bound;
+  }
+  if (null_scan.has_value()) {
+    if (auto checked = EmitIndexNullScanEndCheck(
+            *index_scan, *null_scan, cursor, AssumeValue(source.access_key_first), end_key_count);
+        !checked.has_value()) {
+      return checked;
+    }
+  } else if (index_scan != nullptr && positioned_end.has_value()) {
+    auto checked = ConvertProgramResult(
+        EmitIndexTraversalEndCheck(AssumeValue(builder_), *index_scan, AssumeValue(index_traversal),
+                                   cursor, AssumeValue(source.access_key_first), end_key_count,
+                                   *positioned_end),
+        "unable to check joined index prefix");
+    if (!checked.has_value()) {
+      return std::unexpected(std::move(checked.error()));
+    }
+  } else if (rowid_traversal.has_value() && positioned_end.has_value()) {
+    auto binary = EnsureBinarySymbol();
+    if (!binary.has_value()) {
+      return std::unexpected(std::move(binary.error()));
+    }
+    if (auto checked = EmitRowIdTraversalEndCheck(
+            AssumeValue(builder_), *rowid_traversal, cursor, AssumeValue(source.access_key_first),
+            AssumeValue(read_registers_->rowid_range_rowid_register),
+            AssumeValue(read_registers_->rowid_range_comparison_register), *binary,
+            *positioned_end);
+        !checked.has_value()) {
+      return checked;
+    }
+  }
+  if (source.table_cursor.has_value()) {
+    if (!read_registers_->index_rowid_register.has_value()) {
+      return std::unexpected(InternalFailure("joined table lookup has no rowid register"));
+    }
+    if (auto sought = EmitIndexTableLookup(AssumeValue(builder_), cursor, *source.table_cursor,
+                                           AssumeValue(read_registers_->index_rowid_register));
+        !sought.has_value()) {
+      return sought;
+    }
+  }
+  if (left || right) {
+    for (const PhysicalJoinPredicatePlacement& predicate : source.join->predicates) {
+      if (!predicate.outer_on) {
+        continue;
+      }
+      if (predicate.source != source.source) {
+        return std::unexpected(
+            InternalFailure("outer ON predicate is not owned by its right source"));
+      }
+      if (!predicate.consumed_by_access) {
+        if (auto on = EmitPredicate(predicate.predicate, advance.value_or(*done));
+            !on.has_value()) {
+          return on;
+        }
+      }
+    }
+    if (left) {
+      auto one = EnsureOneConstant();
+      if (!one.has_value()) {
+        return std::unexpected(std::move(one.error()));
+      }
+      if (auto matched = Append(
+              LoadConstantInstruction{.constant = *one, .output = AssumeValue(source.matched)});
+          !matched.has_value()) {
+        return matched;
+      }
+    }
+  }
+  if (right) {
+    if (auto key = EmitRightJoinKey(core, depth); !key.has_value()) {
+      return key;
+    }
+    auto inserted = ConvertProgramResult(
+        AssumeValue(builder_).EmitInsertRelation(
+            *source.right_matches, *source.right_key_first, source.right_key_count,
+            RelationInsertMode::kKeepExisting, replay->published),
+        "unable to record RIGHT match");
+    if (!inserted.has_value()) {
+      return std::unexpected(std::move(inserted.error()));
+    }
+  }
+  if (left || right) {
+    if (auto bound = BindLabel(AssumeValue(published)); !bound.has_value()) {
+      return bound;
+    }
+  }
+  if (core.filter != nullptr) {
+    for (std::size_t index = 0; index < core.filter->predicates.size(); ++index) {
+      if (core.filter->predicate_sources[index] == source.source) {
+        if (auto filtered = EmitPredicate(core.filter->predicates[index], advance.value_or(*done));
+            !filtered.has_value()) {
+          return filtered;
+        }
+      }
+    }
+  }
+  for (const PhysicalNode& node : core.source_nodes) {
+    const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&node.payload);
+    if (join != nullptr) {
+      for (const PhysicalJoinPredicatePlacement& predicate : join->predicates) {
+        if (!predicate.outer_on && predicate.source == source.source &&
+            !predicate.consumed_by_access) {
+          if (auto on = EmitPredicate(predicate.predicate, advance.value_or(*done));
+              !on.has_value()) {
+            return on;
+          }
+        }
+      }
+    }
+  }
+  opened.emplace(JoinedLoopFrame{
+      .lookup = lookup,
+      .index_scan = index_scan,
+      .automatic = automatic,
+      .replay = right ? std::addressof(*replay) : nullptr,
+      .reverse = reverse,
+      .has_inner = has_inner,
+      .left = left,
+      .right = right,
+      .row = *row,
+      .done = *done,
+      .advance = advance,
+      .published = published,
+      .ordered_rejected = ordered_rejected,
+      .positioned_end = positioned_end,
+      .null_scan = null_scan,
+  });
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core, std::size_t depth,
+                                                  const JoinedLoopFrame& loop) {
+  const JoinedSourcePlan& source = core.joined_sources[depth];
+  const auto* lookup = loop.lookup;
+  const auto* index_scan = loop.index_scan;
+  const auto* automatic = loop.automatic;
+  const auto* replay = loop.replay;
+  const bool reverse = loop.reverse;
+  const bool left = loop.left;
+  const bool right = loop.right;
+  const auto* row = std::addressof(loop.row);
+  const auto* done = std::addressof(loop.done);
+  const auto& advance = loop.advance;
+  const auto& published = loop.published;
+  const auto& ordered_rejected = loop.ordered_rejected;
+  const auto& positioned_end = loop.positioned_end;
+  const auto& null_scan = loop.null_scan;
+  const CursorId cursor = AssumeValue(source.cursor);
+  if (advance.has_value()) {
+    if (auto bound = BindLabel(*advance); !bound.has_value()) {
+      return bound;
+    }
+    if (right) {
+      auto ordinary = CreateLabel();
+      if (!ordinary.has_value()) {
+        return std::unexpected(std::move(ordinary.error()));
+      }
+      if (auto normal =
+              EmitJumpIf(AssumeValue(source.replay_mode), JumpCondition::kIfFalse, *ordinary);
+          !normal.has_value()) {
+        return normal;
+      }
+      auto next =
+          ConvertProgramResult(AssumeValue(builder_).EmitNext(source.table_cursor.value_or(cursor),
+                                                              replay->replay_candidate),
+                               "unable to advance RIGHT replay");
+      if (!next.has_value()) {
+        return std::unexpected(std::move(next.error()));
+      }
+      if (auto finished = EmitJump(replay->replay_exhausted.value_or(replay->replay_done));
+          !finished.has_value()) {
+        return finished;
+      }
+      if (auto bound = BindLabel(*ordinary); !bound.has_value()) {
+        return bound;
+      }
+    }
+    if (source.table_cursor.has_value()) {
+      if (auto cleared =
+              Append(NullRowInstruction{.cursor = *source.table_cursor, .enabled = false});
+          !cleared.has_value()) {
+        return cleared;
+      }
+    }
+    if (lookup != nullptr) {
+      if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
+          !cleared.has_value()) {
+        return cleared;
+      }
+      if (auto finished = EmitJump(*done); !finished.has_value()) {
+        return finished;
+      }
+    } else if (automatic != nullptr) {
+      auto next = ConvertProgramResult(
+          AssumeValue(builder_).EmitNextRelationPrefix(cursor, AssumeValue(source.access_key_first),
+                                                       source.access_key_capacity, *row),
+          "unable to advance automatic lookup prefix");
+      if (!next.has_value()) {
+        return std::unexpected(std::move(next.error()));
+      }
+    } else {
+      auto next = ConvertProgramResult(reverse ? AssumeValue(builder_).EmitPrevious(cursor, *row)
+                                               : AssumeValue(builder_).EmitNext(cursor, *row),
+                                       "unable to advance joined source");
+      if (!next.has_value()) {
+        return std::unexpected(std::move(next.error()));
+      }
+      if (index_scan != nullptr || positioned_end.has_value()) {
+        if (auto finished = EmitJump(null_scan.has_value() ? null_scan->exhausted : *done);
+            !finished.has_value()) {
+          return finished;
+        }
+      }
+    }
+  }
+  if (ordered_rejected.has_value()) {
+    if (index_scan == nullptr && !positioned_end.has_value()) {
+      if (auto finished = EmitJump(*done); !finished.has_value()) {
+        return finished;
+      }
+    }
+    if (auto bound = BindLabel(*ordered_rejected); !bound.has_value()) {
+      return bound;
+    }
+    if (source.table_cursor.has_value()) {
+      if (auto cleared =
+              Append(NullRowInstruction{.cursor = *source.table_cursor, .enabled = false});
+          !cleared.has_value()) {
+        return cleared;
+      }
+    }
+    if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
+        !cleared.has_value()) {
+      return cleared;
+    }
+    if (auto finished = EmitJump(*done); !finished.has_value()) {
+      return finished;
+    }
+  }
+  if (positioned_end.has_value()) {
+    if (auto bound = BindLabel(*positioned_end); !bound.has_value()) {
+      return bound;
+    }
+    if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
+        !cleared.has_value()) {
+      return cleared;
+    }
+  }
+  if (null_scan.has_value()) {
+    if (auto completed =
+            EmitIndexNullScanCompletion(*null_scan, cursor, source.table_cursor, *done);
+        !completed.has_value()) {
+      return completed;
+    }
+  }
+  if (auto bound = BindLabel(*done); !bound.has_value()) {
+    return bound;
+  }
+  if (right) {
+    if (auto finished = EmitJumpIf(AssumeValue(source.replay_mode), JumpCondition::kIfTrue,
+                                   replay->replay_done);
+        !finished.has_value()) {
+      return finished;
+    }
+  }
+  if (left) {
+    auto exhausted = CreateLabel();
+    if (!exhausted.has_value()) {
+      return std::unexpected(std::move(exhausted.error()));
+    }
+    if (auto skip = EmitJumpIf(AssumeValue(source.matched), JumpCondition::kIfTrue, *exhausted);
+        !skip.has_value()) {
+      return skip;
+    }
+    if (auto null_row = EmitJoinedNullRow(source); !null_row.has_value()) {
+      return null_row;
+    }
+    auto one = EnsureOneConstant();
+    if (!one.has_value()) {
+      return std::unexpected(std::move(one.error()));
+    }
+    if (auto consumed = Append(
+            LoadConstantInstruction{.constant = *one, .output = AssumeValue(source.matched)});
+        !consumed.has_value()) {
+      return consumed;
+    }
+    if (auto publish = EmitJump(AssumeValue(published)); !publish.has_value()) {
+      return publish;
+    }
+    return BindLabel(*exhausted);
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitRightJoinReplay(const StreamingCorePlan& core,
+                                                      const RightJoinContinuation& replay) {
+  const JoinedSourcePlan& source = core.joined_sources[replay.depth];
+  auto one = EnsureOneConstant();
+  if (!one.has_value()) {
+    return std::unexpected(std::move(one.error()));
+  }
+  if (auto mode = Append(LoadConstantInstruction{
+          .constant = *one,
+          .output = AssumeValue(source.replay_mode),
+      });
+      !mode.has_value()) {
+    return mode;
+  }
+  for (std::size_t index = 0; index < replay.depth; ++index) {
+    if (auto null_row = EmitJoinedNullRow(core.joined_sources[index]); !null_row.has_value()) {
+      return null_row;
+    }
+  }
+  if (source.table_cursor.has_value()) {
+    if (auto parked = Append(NullRowInstruction{.cursor = AssumeValue(source.cursor)});
+        !parked.has_value()) {
+      return parked;
+    }
+  }
+  const CursorId cursor = source.table_cursor.value_or(AssumeValue(source.cursor));
+  const Label exhausted = replay.replay_exhausted.value_or(replay.replay_done);
+  auto rewound = ConvertProgramResult(AssumeValue(builder_).EmitRewind(cursor, exhausted),
+                                      "unable to position RIGHT replay");
+  if (!rewound.has_value()) {
+    return std::unexpected(std::move(rewound.error()));
+  }
+  if (auto bound = BindLabel(replay.replay_candidate); !bound.has_value()) {
+    return bound;
+  }
+  if (auto key = EmitRightJoinKey(core, replay.depth); !key.has_value()) {
+    return key;
+  }
+  auto skipped = CreateLabel();
+  if (!skipped.has_value()) {
+    return std::unexpected(std::move(skipped.error()));
+  }
+  auto contains = ConvertProgramResult(
+      AssumeValue(builder_).EmitContainsRelation(AssumeValue(source.right_matches),
+                                                 AssumeValue(source.right_key_first),
+                                                 source.right_key_count, *skipped),
+      "unable to test RIGHT matched key");
+  if (!contains.has_value()) {
+    return std::unexpected(std::move(contains.error()));
+  }
+  if (auto publish = EmitJump(replay.published); !publish.has_value()) {
+    return publish;
+  }
+  if (auto bound = BindLabel(*skipped); !bound.has_value()) {
+    return bound;
+  }
+  auto next = ConvertProgramResult(AssumeValue(builder_).EmitNext(cursor, replay.replay_candidate),
+                                   "unable to skip matched RIGHT row");
+  if (!next.has_value()) {
+    return std::unexpected(std::move(next.error()));
+  }
+  if (replay.replay_exhausted.has_value()) {
+    if (auto bound = BindLabel(*replay.replay_exhausted); !bound.has_value()) {
+      return bound;
+    }
+    if (auto cleared =
+            Append(NullRowInstruction{.cursor = AssumeValue(source.cursor), .enabled = false});
+        !cleared.has_value()) {
+      return cleared;
+    }
+  }
+  if (auto bound = BindLabel(replay.replay_done); !bound.has_value()) {
+    return bound;
+  }
+  for (std::size_t index = 0; index < replay.depth; ++index) {
+    if (auto cleared = EmitJoinedNullRow(core.joined_sources[index], false); !cleared.has_value()) {
+      return cleared;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitJoinedSourceClose(const StreamingCorePlan& core,
+                                                        std::optional<RelationId> membership) {
+  for (const JoinedSourcePlan& source : std::views::reverse(core.joined_sources)) {
+    if (source.right_matches.has_value()) {
+      if (auto closed = Append(CloseRelationInstruction{.relation = *source.right_matches});
+          !closed.has_value()) {
+        return closed;
+      }
+    }
+    if (source.table_cursor.has_value()) {
+      if (auto closed = Append(CloseCursorInstruction{.cursor = *source.table_cursor});
+          !closed.has_value()) {
+        return closed;
+      }
+    }
+    if (auto closed = Append(CloseCursorInstruction{.cursor = AssumeValue(source.cursor)});
+        !closed.has_value()) {
+      return closed;
+    }
+    if (source.automatic_relation.has_value()) {
+      if (auto closed = Append(CloseRelationInstruction{.relation = *source.automatic_relation});
+          !closed.has_value()) {
+        return closed;
+      }
+    }
+  }
+  return membership.has_value() ? Append(CloseRelationInstruction{.relation = *membership})
+                                : LoweringResult<void>{};
+}
+
+LoweringResult<void> PlanLowerer::EmitJoinedCore(const StreamingCorePlan& core,
+                                                 const BoundSelectCore& select,
+                                                 const SelectOutputContext& output) {
+  if (core.aggregate != nullptr) {
+    return std::unexpected(InternalFailure("aggregate join bypassed its aggregate consumer"));
+  }
+  const bool may_stop = output.mode == SelectOutputMode::Streaming && HasLimit();
+  if (may_stop && !output.final_completion.has_value()) {
+    return std::unexpected(InternalFailure("joined stop has no final completion"));
+  }
+  auto consume = [&](const JoinedRowTargets& targets) {
+    return EmitJoinedRow(core, select, output, targets);
+  };
+  return EmitJoinedSourceRows(
+      core, consume, false, may_stop ? output.final_completion : std::nullopt, core.relation,
+      output.mode == SelectOutputMode::Ordered ? output.ordered_top_n : std::nullopt);
+}
+
+LoweringResult<void> PlanLowerer::EmitJoinedAggregateInput(const StreamingCorePlan& core) {
+  if (global_aggregate_query_) {
+    if (auto opened = OpenGlobalAggregates(); !opened.has_value()) {
+      return opened;
+    }
+  } else {
+    if (auto constants = PrepareGroupedAggregateConstants(); !constants.has_value()) {
+      return constants;
+    }
+    auto input = MakeGroupedAggregateInput();
+    if (!input.has_value()) {
+      return std::unexpected(std::move(input.error()));
+    }
+    if (auto initialized = lowering_internal::EmitGroupedAggregateInitialization(*input, *this);
+        !initialized.has_value()) {
+      return initialized;
+    }
+  }
+  auto consume = [&](const JoinedRowTargets&) -> LoweringResult<void> {
+    if (global_aggregate_query_) {
+      return StepGlobalAggregates();
+    }
+    auto input = MakeGroupedAggregateInput();
+    if (!input.has_value()) {
+      return std::unexpected(std::move(input.error()));
+    }
+    return lowering_internal::EmitGroupedAggregateRow(*input, *this);
+  };
+  if (auto rows = EmitJoinedSourceRows(core, consume, false, std::nullopt, std::nullopt);
+      !rows.has_value()) {
+    return rows;
+  }
+  if (global_aggregate_query_) {
+    return EmitGlobalAggregateCompletion();
+  }
+  auto input = MakeGroupedAggregateInput();
+  if (!input.has_value()) {
+    return std::unexpected(std::move(input.error()));
+  }
+  return lowering_internal::EmitGroupedAggregateCompletion(*input, *this);
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingCursorCore(const StreamingCorePlan& core,
+                                                          const BoundSelectCore& select,
+                                                          Label final_completion) {
+  if (!core.cursor.has_value()) {
+    return std::unexpected(InternalFailure("streaming table core has no cursor"));
+  }
+  SetStreamingCoreContext(core);
+  auto after_core = CreateLabel();
+  auto opened_completion = CreateLabel();
+  std::optional<Label> positioned_completion;
+  std::optional<Label> limit_completion;
+  if (!after_core.has_value()) {
+    return std::unexpected(std::move(after_core.error()));
+  }
+  if (!opened_completion.has_value()) {
+    return std::unexpected(std::move(opened_completion.error()));
+  }
+  if (core.rowid_lookup != nullptr ||
+      (core.rowid_range != nullptr && RowIdRangeHasEnd(*core.rowid_range))) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    positioned_completion = *label;
+  }
+  if (HasLimit()) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    limit_completion = *label;
+  }
+  if (auto guards = EmitStreamingGuards(core, *after_core); !guards.has_value()) {
+    return guards;
+  }
+  if (core.relation.has_value()) {
+    if (auto opened = Append(OpenRelationInstruction{.relation = *core.relation});
+        !opened.has_value()) {
+      return opened;
+    }
+  }
+  const auto consume = [&](Label advance) -> LoweringResult<void> {
+    if (auto filters = EmitStreamingFilters(core, advance); !filters.has_value()) {
+      return filters;
+    }
+    if (!core.relation.has_value()) {
+      if (auto offset = EmitOffset(advance); !offset.has_value()) {
+        return offset;
+      }
+    }
+    if (auto projected = EmitStreamingProjection(select); !projected.has_value()) {
+      return projected;
+    }
+    if (auto membership = EmitStreamingMembership(core, advance); !membership.has_value()) {
+      return membership;
+    }
+    const Label row_limit_completion =
+        limit_completion.has_value() ? *limit_completion : final_completion;
+    return EmitStreamingResult(advance, row_limit_completion, core.relation.has_value());
+  };
+  if (auto rows = EmitStreamingCursorRows(core, *opened_completion, positioned_completion,
+                                          std::nullopt, consume);
+      !rows.has_value()) {
+    return rows;
+  }
+  if (auto bound = BindLabel(*opened_completion); !bound.has_value()) {
+    return bound;
+  }
+  if (auto closed = EmitStreamingClose(core, true); !closed.has_value()) {
+    return closed;
+  }
+  if (auto jumped = EmitJump(*after_core); !jumped.has_value()) {
+    return jumped;
+  }
+  if (positioned_completion.has_value()) {
+    if (auto bound = BindLabel(*positioned_completion); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = EmitStreamingClose(core, true); !closed.has_value()) {
+      return closed;
+    }
+    if (auto jumped = EmitJump(*after_core); !jumped.has_value()) {
+      return jumped;
+    }
+  }
+  if (limit_completion.has_value()) {
+    if (auto bound = BindLabel(*limit_completion); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = EmitStreamingClose(core, true); !closed.has_value()) {
+      return closed;
+    }
+    if (auto jumped = EmitJump(final_completion); !jumped.has_value()) {
+      return jumped;
+    }
+  }
+  return BindLabel(*after_core);
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingEmptyCore(const StreamingCorePlan& core) {
+  SetStreamingCoreContext(core);
+  auto completion = CreateLabel();
+  if (!completion.has_value()) {
+    return std::unexpected(std::move(completion.error()));
+  }
+  if (auto guards = EmitStreamingGuards(core, *completion); !guards.has_value()) {
+    return guards;
+  }
+  return BindLabel(*completion);
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingSingleCore(const StreamingCorePlan& core,
+                                                          const BoundSelectCore& select,
+                                                          Label final_completion) {
+  if (core.join != nullptr) {
+    return EmitJoinedCore(core, select,
+                          SelectOutputContext{
+                              .mode = SelectOutputMode::Streaming,
+                              .core = &core,
+                              .final_completion = final_completion,
+                          });
+  }
+  SetStreamingCoreContext(core);
+  auto after_core = CreateLabel();
+  auto opened_completion = CreateLabel();
+  std::optional<Label> limit_completion;
+  if (!after_core.has_value()) {
+    return std::unexpected(std::move(after_core.error()));
+  }
+  if (!opened_completion.has_value()) {
+    return std::unexpected(std::move(opened_completion.error()));
+  }
+  if (HasLimit() && core.relation.has_value()) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    limit_completion = *label;
+  }
+  if (auto guards = EmitStreamingGuards(core, *after_core); !guards.has_value()) {
+    return guards;
+  }
+  if (core.relation.has_value()) {
+    if (auto opened = Append(OpenRelationInstruction{.relation = *core.relation});
+        !opened.has_value()) {
+      return opened;
+    }
+  }
+  if (auto filters = EmitStreamingFilters(core, *opened_completion); !filters.has_value()) {
+    return filters;
+  }
+  if (!core.relation.has_value()) {
+    if (auto offset = EmitOffset(*opened_completion); !offset.has_value()) {
+      return offset;
+    }
+  }
+  if (auto projected = EmitStreamingProjection(select); !projected.has_value()) {
+    return projected;
+  }
+  if (auto membership = EmitStreamingMembership(core, *opened_completion);
+      !membership.has_value()) {
+    return membership;
+  }
+  const Label row_limit_completion =
+      limit_completion.has_value() ? *limit_completion : final_completion;
+  if (auto result =
+          EmitStreamingResult(*opened_completion, row_limit_completion, core.relation.has_value());
+      !result.has_value()) {
+    return result;
+  }
+  if (auto bound = BindLabel(*opened_completion); !bound.has_value()) {
+    return bound;
+  }
+  if (auto closed = EmitStreamingClose(core, false); !closed.has_value()) {
+    return closed;
+  }
+  if (auto jumped = EmitJump(*after_core); !jumped.has_value()) {
+    return jumped;
+  }
+  if (limit_completion.has_value()) {
+    if (auto bound = BindLabel(*limit_completion); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = EmitStreamingClose(core, false); !closed.has_value()) {
+      return closed;
+    }
+    if (auto jumped = EmitJump(final_completion); !jumped.has_value()) {
+      return jumped;
+    }
+  }
+  return BindLabel(*after_core);
+}
+
+LoweringResult<void> PlanLowerer::EmitValuesExpression(BoundExpressionId id, RegisterId destination,
+                                                       BoundValuesEvaluationSchedule schedule,
+                                                       SelectOutputMode output_mode) {
+  const RestoreConstantFactoring restore{
+      .mode = statement_.constant_factoring,
+      .previous = std::exchange(statement_.constant_factoring,
+                                schedule == BoundValuesEvaluationSchedule::kProducerEager
+                                    ? ConstantFactoring::Enabled
+                                    : statement_.constant_factoring),
+  };
+  const auto& payload = Expression(id).payload;
+  const bool leaf = std::holds_alternative<BoundLiteralExpression>(payload) ||
+                    std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
+                    std::holds_alternative<BoundParameterExpression>(payload);
+  if (schedule == BoundValuesEvaluationSchedule::kProducerEager &&
+      statement_.has_function_once_candidates && !leaf) {
+    if (!statement_.original_values_once.has_value()) {
+      const BoundSelect* owner = QueryOwner();
+      if (owner == nullptr) {
+        return std::unexpected(InternalFailure("original VALUES generation has no bound owner"));
+      }
+      auto& definitions = statement_.original_values_once.emplace();
+      for (const auto& root : owner->native_values_generation_roots()) {
+        if (root.expression.value() >= expressions_.size()) {
+          return std::unexpected(InternalFailure("original VALUES expression identity is invalid"));
+        }
+        const auto inserted =
+            definitions.emplace(root.expression, OriginalValuesOnceDefinition{.root = &root});
+        if (!inserted.second) {
+          return std::unexpected(
+              InternalFailure("original VALUES expression identity is ambiguous"));
+        }
+      }
+    }
+    const auto found = statement_.original_values_once->find(id);
+    if (found == statement_.original_values_once->end()) {
+      return std::unexpected(InternalFailure("eager VALUES root has no original definition"));
+    }
+    auto& definition = found->second;
+    auto emitted =
+        EmitOnceGeneration(definition.sites, definition.emitted, OnceEmissionForm::Callable,
+                           [&] { return EmitExpression(id, destination); });
+    if (!emitted.has_value()) {
+      return emitted;
+    }
+    definition.emitted = true;
+    return {};
+  }
+  return schedule == BoundValuesEvaluationSchedule::kProducerEager
+             ? EmitExpression(id, destination)
+             : EmitProjectionValue(id, destination, output_mode);
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingValuesCore(const BoundValuesCore& values,
+                                                          Label final_completion) {
+  read_registers_->cursor.reset();
+  filter_ = nullptr;
+  projection_ = nullptr;
+  distinct_ = nullptr;
+  read_registers_->distinct_relation.reset();
+  return VisitValuesRows(
+      values,
+      [&](const std::vector<BoundExpressionId>& row,
+          BoundValuesEvaluationSchedule schedule) -> LoweringResult<void> {
+        auto next_row = CreateLabel();
+        if (!next_row.has_value()) {
+          return std::unexpected(std::move(next_row.error()));
+        }
+        if (schedule == BoundValuesEvaluationSchedule::kConsumerFiltered) {
+          if (auto offset = EmitOffset(*next_row); !offset.has_value()) {
+            return offset;
+          }
+        }
+        for (std::size_t index = 0; index < row.size(); ++index) {
+          const RegisterId destination{read_registers_->result_block_first.value() +
+                                       static_cast<std::uint32_t>(index)};
+          auto emitted = EmitValuesExpression(row[index], destination, schedule);
+          if (!emitted.has_value()) {
+            return emitted;
+          }
+        }
+        if (schedule == BoundValuesEvaluationSchedule::kProducerEager) {
+          if (auto offset = EmitOffset(*next_row); !offset.has_value()) {
+            return offset;
+          }
+        }
+        if (auto result = Append(ResultRowInstruction{
+                .first = read_registers_->result_block_first,
+                .count = static_cast<std::uint32_t>(row.size()),
+            });
+            !result.has_value()) {
+          return result;
+        }
+        if (HasLimit()) {
+          if (auto limited = EmitDistinctLimitAfterRow(DistinctLimitTargets{
+                  .advance = *next_row,
+                  .completion = final_completion,
+              });
+              !limited.has_value()) {
+            return limited;
+          }
+        }
+        return BindLabel(*next_row);
+      });
+}
+
+LoweringResult<void> PlanLowerer::EmitAggregateCore(const StreamingCorePlan& core,
+                                                    SelectOutputContext output) {
+  if (core.aggregate == nullptr || output.core != &core) {
+    return std::unexpected(InternalFailure("aggregate core output metadata is invalid"));
+  }
+  auto after = CreateLabel();
+  if (!after.has_value()) {
+    return std::unexpected(std::move(after.error()));
+  }
+  auto completed = CreateLabel();
+  if (!completed.has_value()) {
+    return std::unexpected(std::move(completed.error()));
+  }
+  const bool needs_stopped = output.mode == SelectOutputMode::Streaming && HasLimit();
+  std::optional<Label> stopped;
+  if (needs_stopped) {
+    auto label = CreateLabel();
+    if (!label.has_value()) {
+      return std::unexpected(std::move(label.error()));
+    }
+    stopped = *label;
+  }
+  if (auto context = SetStreamingAggregateCoreContext(core); !context.has_value()) {
+    return context;
+  }
+  read_registers_->active_aggregate_output = output;
+  read_registers_->aggregate_core_stopped_label = stopped.value_or(*after);
+  read_registers_->aggregate_core_completion_label = *completed;
+
+  const auto close_relation = [&]() -> LoweringResult<void> {
+    if (!core.relation.has_value()) {
+      return {};
+    }
+    return Append(CloseRelationInstruction{.relation = *core.relation});
+  };
+  if (core.relation.has_value()) {
+    if (auto opened = Append(OpenRelationInstruction{.relation = *core.relation});
+        !opened.has_value()) {
+      return opened;
+    }
+  }
+  LoweringResult<void> emitted = core.join != nullptr ? EmitJoinedAggregateInput(core)
+                                 : aggregate_program_->group_by.empty()
+                                     ? EmitGlobalAggregatePlan()
+                                     : EmitGroupedAggregatePlan();
+  if (!emitted.has_value()) {
+    return emitted;
+  }
+  if (auto bound = BindLabel(*completed); !bound.has_value()) {
+    return bound;
+  }
+  if (auto closed = close_relation(); !closed.has_value()) {
+    return closed;
+  }
+  if (stopped.has_value()) {
+    if (auto jumped = EmitJump(*after); !jumped.has_value()) {
+      return jumped;
+    }
+  }
+  if (stopped.has_value()) {
+    if (auto bound = BindLabel(*stopped); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = close_relation(); !closed.has_value()) {
+      return closed;
+    }
+    if (output.final_completion.has_value()) {
+      if (auto jumped = EmitJump(*output.final_completion); !jumped.has_value()) {
+        return jumped;
+      }
+    } else if (auto jumped = EmitJump(*after); !jumped.has_value()) {
+      return jumped;
+    }
+  }
+  if (auto bound = BindLabel(*after); !bound.has_value()) {
+    return bound;
+  }
+  read_registers_->active_aggregate_output.reset();
+  read_registers_->aggregate_core_stopped_label.reset();
+  read_registers_->aggregate_core_completion_label.reset();
+  ClearStreamingAggregateContext();
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingCore(const StreamingCorePlan& core,
+                                                    Label completion) {
+  if (const auto* values = std::get_if<BoundValuesCore>(core.bound); values != nullptr) {
+    return EmitStreamingValuesCore(*values, completion);
+  }
+  const auto& select = std::get<BoundSelectCore>(*core.bound);
+  if (core.aggregate != nullptr) {
+    return EmitAggregateCore(core, SelectOutputContext{
+                                       .mode = SelectOutputMode::Streaming,
+                                       .core = &core,
+                                       .final_completion = completion,
+                                   });
+  }
+  if (core.empty != nullptr) {
+    return EmitStreamingEmptyCore(core);
+  }
+  if (core.table_scan != nullptr || core.rowid_lookup != nullptr || core.rowid_range != nullptr ||
+      core.index_scan != nullptr) {
+    return EmitStreamingCursorCore(core, select, completion);
+  }
+  return EmitStreamingSingleCore(core, select, completion);
+}
+
+LoweringResult<void> PlanLowerer::EmitStreamingPlan() {
+  if (!streaming_query_ || streaming_cores_.empty()) {
+    return std::unexpected(InternalFailure("streaming query emission has no cores"));
+  }
+  auto completion = CreateLabel();
+  if (!completion.has_value()) {
+    return std::unexpected(std::move(completion.error()));
+  }
+  if (auto limit = EmitLimitInitialization(*completion); !limit.has_value()) {
+    return limit;
+  }
+  for (const StreamingCorePlan& core : streaming_cores_) {
+    if (auto emitted = EmitStreamingCore(core, *completion); !emitted.has_value()) {
+      return emitted;
+    }
+  }
+  if (auto bound = BindLabel(*completion); !bound.has_value()) {
+    return bound;
+  }
+  return Append(HaltInstruction{});
+}
+
+}  // namespace modern_sqlite::lowering_detail

@@ -1,0 +1,1147 @@
+#include "plan_lowerer_internal.hpp"
+
+namespace modern_sqlite::lowering_detail {
+
+LoweringResult<ConstantId> PlanLowerer::AddConstant(SqlValue value) {
+  return ConvertProgramResult(AssumeValue(builder_).AddConstant(std::move(value)),
+                              "unable to add a bytecode constant");
+}
+
+LoweringResult<ConstantId> PlanLowerer::MaterializeLiteralConstant(
+    const BoundLiteralTokenExpression& literal, SourceSpan span, bool negative) {
+  auto value = MaterializeBoundLiteral(literal, span, negative);
+  if (!value.has_value()) {
+    return std::unexpected(lowering_internal::BoundValueFailure(
+        PlanLoweringErrorCode::LiteralMaterialization, std::move(value.error())));
+  }
+  return AddConstant(std::move(*value));
+}
+
+LoweringResult<ConstantId> PlanLowerer::EnsureNullConstant() {
+  if (!null_constant_.has_value()) {
+    auto constant = AddConstant(SqlValue{});
+    if (!constant.has_value()) {
+      return std::unexpected(std::move(constant.error()));
+    }
+    null_constant_ = *constant;
+  }
+  return *null_constant_;
+}
+
+LoweringResult<ConstantId> PlanLowerer::EnsureZeroConstant() {
+  if (!zero_constant_.has_value()) {
+    auto constant = AddConstant(SqlValue::Integer(0));
+    if (!constant.has_value()) {
+      return std::unexpected(std::move(constant.error()));
+    }
+    zero_constant_ = *constant;
+  }
+  return *zero_constant_;
+}
+
+LoweringResult<ConstantId> PlanLowerer::EnsureOneConstant() {
+  if (!one_constant_.has_value()) {
+    auto constant = AddConstant(SqlValue::Integer(1));
+    if (!constant.has_value()) {
+      return std::unexpected(std::move(constant.error()));
+    }
+    one_constant_ = *constant;
+  }
+  return *one_constant_;
+}
+
+LoweringResult<ConstantId> PlanLowerer::EnsureMaximumIntegerConstant() {
+  if (!maximum_integer_constant_.has_value()) {
+    auto constant = AddConstant(SqlValue::Integer(std::numeric_limits<std::int64_t>::max()));
+    if (!constant.has_value()) {
+      return std::unexpected(std::move(constant.error()));
+    }
+    maximum_integer_constant_ = *constant;
+  }
+  return *maximum_integer_constant_;
+}
+
+LoweringResult<SymbolId> PlanLowerer::EnsureBinarySymbol() {
+  if (!binary_symbol_.has_value()) {
+    auto symbol = SymbolForName("BINARY");
+    if (!symbol.has_value()) {
+      return std::unexpected(std::move(symbol.error()));
+    }
+    binary_symbol_ = *symbol;
+  }
+  return *binary_symbol_;
+}
+
+const PlanLowerer::MaterializedCursorBinding* PlanLowerer::FindMaterializedCursor(
+    CursorId cursor) const noexcept {
+  const auto found =
+      std::ranges::find(materialized_cursors_, cursor, &MaterializedCursorBinding::cursor);
+  return found != materialized_cursors_.end() ? &*found : nullptr;
+}
+
+LoweringResult<void> PlanLowerer::EmitOpenReadCursor(CursorId cursor) {
+  return Append(OpenReadCursorInstruction{.cursor = cursor});
+}
+
+LoweringResult<void> PlanLowerer::EmitCloseReadCursor(CursorId cursor) {
+  return Append(CloseCursorInstruction{.cursor = cursor});
+}
+
+LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
+  if (const auto* open = std::get_if<OpenReadCursorInstruction>(&instruction); open != nullptr) {
+    if (const auto* binding = FindMaterializedCursor(open->cursor); binding != nullptr) {
+      if (binding->query.value() == 0U || binding->query.value() > statement_.query_frames.size()) {
+        return std::unexpected(InternalFailure("materialized source has invalid query frame"));
+      }
+      if (auto opened = ConvertProgramResult(
+              AssumeValue(builder_).Append(OpenRelationInstruction{.relation = binding->relation}),
+              "unable to open materialized derived-table relation");
+          !opened.has_value()) {
+        return std::unexpected(std::move(opened.error()));
+      }
+      if (auto populated =
+              statement_.query_frames[binding->query.value() - 1U]->EmitMaterializedQuery(
+                  *this, binding->relation);
+          !populated.has_value()) {
+        return populated;
+      }
+      if (auto sealed = ConvertProgramResult(
+              AssumeValue(builder_).Append(SealRelationInstruction{.relation = binding->relation}),
+              "unable to seal materialized derived-table relation");
+          !sealed.has_value()) {
+        return std::unexpected(std::move(sealed.error()));
+      }
+    }
+  }
+  if (const auto* close = std::get_if<CloseCursorInstruction>(&instruction); close != nullptr) {
+    if (const auto* binding = FindMaterializedCursor(close->cursor); binding != nullptr) {
+      if (auto closed = ConvertProgramResult(AssumeValue(builder_).Append(instruction),
+                                             "unable to append materialized cursor close");
+          !closed.has_value()) {
+        return std::unexpected(std::move(closed.error()));
+      }
+      if (auto closed_rel = ConvertProgramResult(
+              AssumeValue(builder_).Append(CloseRelationInstruction{.relation = binding->relation}),
+              "unable to close materialized derived-table relation");
+          !closed_rel.has_value()) {
+        return std::unexpected(std::move(closed_rel.error()));
+      }
+      return {};
+    }
+  }
+  if (statement_.write_statement &&
+      (std::holds_alternative<CallScalarInstruction>(instruction) ||
+       std::holds_alternative<CallColumnScalarInstruction>(instruction) ||
+       std::holds_alternative<CheckInsertRowIdInstruction>(instruction) ||
+       std::holds_alternative<CheckUniqueIndexInstruction>(instruction))) {
+    auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
+                                       "unable to mark abortable mutation");
+    if (!marked.has_value()) {
+      return std::unexpected(std::move(marked.error()));
+    }
+  }
+  if (read_registers_->row_destination.has_value()) {
+    const SelectOutputContext& destination = *read_registers_->row_destination;
+    if (const auto* row = std::get_if<ResultRowInstruction>(&instruction); row != nullptr) {
+      if (row->count != bound_select_->result_columns().size()) {
+        return std::unexpected(InternalFailure("coroutine row destination has invalid width"));
+      }
+      if (row->first != read_registers_->result_block_first) {
+        if (auto moved = Append(MoveInstruction{.first_input = row->first,
+                                                .first_output = read_registers_->result_block_first,
+                                                .count = row->count});
+            !moved.has_value()) {
+          return moved;
+        }
+      }
+      if (destination.coroutine.has_value()) {
+        instruction = YieldCoroutineInstruction{.coroutine = *destination.coroutine};
+      } else if (destination.mode == SelectOutputMode::Ordered &&
+                 destination.ordered_layout != nullptr &&
+                 destination.ordered_record_first.has_value()) {
+        auto rejected = CreateLabel();
+        if (!rejected.has_value()) {
+          return std::unexpected(std::move(rejected.error()));
+        }
+        if (auto candidate = EmitOrderedCandidate(
+                *destination.ordered_layout, destination.ordered_sorter, destination.ordered_top_n,
+                *destination.ordered_record_first, *rejected);
+            !candidate.has_value()) {
+          return candidate;
+        }
+        return BindLabel(*rejected);
+      } else if (destination.mode != SelectOutputMode::Streaming) {
+        return std::unexpected(InternalFailure("internal row destination is incomplete"));
+      }
+    } else if (std::holds_alternative<HaltInstruction>(instruction)) {
+      if (!destination.final_completion.has_value()) {
+        return std::unexpected(InternalFailure("coroutine row destination has no completion"));
+      }
+      return EmitJump(*destination.final_completion);
+    }
+  }
+  if (bound_select_ != nullptr &&
+      bound_select_->query().destination != BoundQueryDestination::kClient) {
+    if (const auto* row = std::get_if<ResultRowInstruction>(&instruction); row != nullptr) {
+      const SubqueryCallBinding& call =
+          statement_.subqueries[bound_select_->query().id.value() - 1U];
+      if (bound_select_->query().destination == BoundQueryDestination::kScalar) {
+        if (row->count != 1U) {
+          return std::unexpected(InternalFailure("scalar result destination has invalid width"));
+        }
+        instruction = CopyInstruction{.input = row->first, .output = call.result};
+      } else if (bound_select_->query().destination == BoundQueryDestination::kMembership) {
+        if (row->count != 1U || !membership_target_.has_value()) {
+          return std::unexpected(
+              InternalFailure("membership result destination has invalid width or target"));
+        }
+        const MembershipTarget target = *membership_target_;
+        RegisterId key_reg = row->first;
+        if (target.affinity != TypeAffinity::kNone && target.affinity != TypeAffinity::kBlob) {
+          auto applied = ConvertProgramResult(
+              AssumeValue(builder_).Append(ApplyAffinityInstruction{
+                  .input = row->first, .affinity = target.affinity, .output = call.result}),
+              "unable to emit membership key affinity");
+          if (!applied.has_value()) {
+            return std::unexpected(std::move(applied.error()));
+          }
+          key_reg = call.result;
+        }
+        auto inserted = CreateLabel();
+        if (!inserted.has_value()) {
+          return std::unexpected(std::move(inserted.error()));
+        }
+        auto insertion = ConvertProgramResult(
+            AssumeValue(builder_).EmitInsertRelation(target.relation, key_reg, 1,
+                                                     RelationInsertMode::kKeepExisting, *inserted),
+            "unable to emit membership subquery key insertion");
+        if (!insertion.has_value()) {
+          return std::unexpected(std::move(insertion.error()));
+        }
+        return BindLabel(*inserted);
+      } else if (bound_select_->query().destination == BoundQueryDestination::kMaterialized) {
+        if (row->count != bound_select_->query().output_columns.size()) {
+          return std::unexpected(
+              InternalFailure("materialized result destination has invalid width"));
+        }
+        if (queue_target_.has_value()) {
+          const RecursiveQueueTarget target = *queue_target_;
+          std::optional<Label> dup_skip;
+          if (target.seen_relation.has_value()) {
+            auto skip = CreateLabel();
+            if (!skip.has_value()) {
+              return std::unexpected(std::move(skip.error()));
+            }
+            dup_skip = *skip;
+            auto inserted =
+                ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
+                                         *target.seen_relation, row->first, row->count,
+                                         RelationInsertMode::kKeepExisting, *skip),
+                                     "unable to emit recursive deduplication insertion");
+            if (!inserted.has_value()) {
+              return std::unexpected(std::move(inserted.error()));
+            }
+          }
+          RegisterId insert_first = row->first;
+          std::uint32_t insert_count = row->count;
+          if (!target.order_by.empty()) {
+            if (!target.enqueue_base.has_value()) {
+              return std::unexpected(
+                  InternalFailure("ordered recursive queue target has no enqueue registers"));
+            }
+            const auto key_count = static_cast<std::uint32_t>(target.order_by.size());
+            const RegisterId base = *target.enqueue_base;
+            for (std::uint32_t index = 0; index < key_count; ++index) {
+              auto copied = ConvertProgramResult(
+                  AssumeValue(builder_).Append(CopyInstruction{
+                      .input = RegisterId(row->first.value() + target.order_by[index].column_index),
+                      .output = RegisterId(base.value() + index),
+                  }),
+                  "unable to copy recursive order key");
+              if (!copied.has_value()) {
+                return std::unexpected(std::move(copied.error()));
+              }
+            }
+            for (std::uint32_t index = 0; index < row->count; ++index) {
+              auto copied =
+                  ConvertProgramResult(AssumeValue(builder_).Append(CopyInstruction{
+                                           .input = RegisterId(row->first.value() + index),
+                                           .output = RegisterId(base.value() + key_count + index),
+                                       }),
+                                       "unable to copy recursive payload field");
+              if (!copied.has_value()) {
+                return std::unexpected(std::move(copied.error()));
+              }
+            }
+            insert_first = base;
+            insert_count = key_count + row->count;
+          }
+          auto enq_done = CreateLabel();
+          if (!enq_done.has_value()) {
+            return std::unexpected(std::move(enq_done.error()));
+          }
+          auto enqueued =
+              ConvertProgramResult(AssumeValue(builder_).EmitInsertRelation(
+                                       target.queue_relation, insert_first, insert_count,
+                                       RelationInsertMode::kKeepExisting, *enq_done),
+                                   "unable to emit recursive queue insertion");
+          if (!enqueued.has_value()) {
+            return std::unexpected(std::move(enqueued.error()));
+          }
+          if (auto bound = BindLabel(*enq_done); !bound.has_value()) {
+            return bound;
+          }
+          if (dup_skip.has_value()) {
+            return BindLabel(*dup_skip);
+          }
+          return {};
+        }
+        if (!materialized_target_.has_value()) {
+          return std::unexpected(
+              InternalFailure("materialized result destination has no target relation"));
+        }
+        const RelationId target = *materialized_target_;
+        auto inserted = CreateLabel();
+        if (!inserted.has_value()) {
+          return std::unexpected(std::move(inserted.error()));
+        }
+        auto insertion = ConvertProgramResult(
+            AssumeValue(builder_).EmitInsertRelation(target, row->first, row->count,
+                                                     RelationInsertMode::kKeepExisting, *inserted),
+            "unable to emit materialized derived-table row insertion");
+        if (!insertion.has_value()) {
+          return std::unexpected(std::move(insertion.error()));
+        }
+        return BindLabel(*inserted);
+      } else {
+        auto one = EnsureOneConstant();
+        if (!one.has_value()) {
+          return std::unexpected(std::move(one.error()));
+        }
+        instruction = LoadConstantInstruction{.constant = *one, .output = call.result};
+      }
+    } else if (std::holds_alternative<HaltInstruction>(instruction)) {
+      if (!subquery_completion_.has_value()) {
+        return std::unexpected(InternalFailure("subquery has no private completion target"));
+      }
+      return EmitJump(*subquery_completion_);
+    }
+  }
+  auto appended = ConvertProgramResult(AssumeValue(builder_).Append(instruction),
+                                       "unable to append a bytecode instruction");
+  if (!appended.has_value()) {
+    return std::unexpected(std::move(appended.error()));
+  }
+  return {};
+}
+
+LoweringResult<Label> PlanLowerer::CreateLabel() {
+  return ConvertProgramResult(AssumeValue(builder_).CreateLabel(),
+                              "unable to create a bytecode label");
+}
+
+LoweringResult<void> PlanLowerer::BindLabel(Label label) {
+  auto bound = ConvertProgramResult(AssumeValue(builder_).BindLabel(label),
+                                    "unable to bind a bytecode label");
+  if (!bound.has_value()) {
+    return std::unexpected(std::move(bound.error()));
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitJump(Label target) {
+  auto emitted = ConvertProgramResult(AssumeValue(builder_).EmitJump(target),
+                                      lowering_internal::kEmitJumpFailureDetail);
+  if (!emitted.has_value()) {
+    return std::unexpected(std::move(emitted.error()));
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitJumpIf(RegisterId input, JumpCondition condition,
+                                             Label target) {
+  auto emitted = ConvertProgramResult(AssumeValue(builder_).EmitJumpIf(input, condition, target),
+                                      lowering_internal::kEmitConditionalJumpFailureDetail);
+  if (!emitted.has_value()) {
+    return std::unexpected(std::move(emitted.error()));
+  }
+  return {};
+}
+
+std::optional<std::size_t> PlanLowerer::ExpressionArgumentCount(
+    const BoundExpression& expression) noexcept {
+  if (const auto* call = std::get_if<BoundScalarCallExpression>(&expression.payload);
+      call != nullptr) {
+    return call->arguments.size();
+  }
+  if (std::holds_alternative<BoundInExpression>(expression.payload)) {
+    return kMembershipScratchRegisters;
+  }
+  if (std::holds_alternative<BoundBetweenExpression>(expression.payload)) {
+    return std::size_t{3U};
+  }
+  if (std::holds_alternative<BoundCaseExpression>(expression.payload)) {
+    return std::size_t{2U};
+  }
+  return std::nullopt;
+}
+
+LoweringResult<void> PlanLowerer::BeginPrivateExpressionScope(ExpressionRegisterOwner owner) {
+  if (!std::holds_alternative<std::monostate>(statement_.expression_register_owner) ||
+      std::holds_alternative<std::monostate>(owner)) {
+    return std::unexpected(InternalFailure("private expression definitions are interleaved"));
+  }
+  statement_.expression_register_owner = owner;
+  return {};
+}
+
+LoweringResult<RegisterId> PlanLowerer::AllocateExpressionRegisters(std::size_t count) {
+  return ConvertProgramResult(AssumeValue(builder_).AllocateRegisters(count),
+                              "unable to allocate expression registers");
+}
+
+LoweringResult<RegisterId> PlanLowerer::EnsureExpressionRegister(
+    std::optional<RegisterId>& destination, std::size_t count) {
+  if (!destination.has_value()) {
+    auto allocated = AllocateExpressionRegisters(count);
+    if (!allocated.has_value()) {
+      return std::unexpected(std::move(allocated.error()));
+    }
+    destination = *allocated;
+  }
+  return *destination;
+}
+
+LoweringResult<RegisterId> PlanLowerer::ExpressionRegister(BoundExpressionId id,
+                                                           ExpressionRegisterUse use) {
+  if (id.value() >= expressions_.size() ||
+      expression_register_blocks_.size() != expressions_.size()) {
+    return std::unexpected(InternalFailure("expression register identity is invalid"));
+  }
+  const auto count = use == ExpressionRegisterUse::Home ? std::optional<std::size_t>{1}
+                                                        : ExpressionArgumentCount(Expression(id));
+  if (!count.has_value()) {
+    return std::unexpected(InternalFailure("expression has no argument register range"));
+  }
+  if (use == ExpressionRegisterUse::Arguments) {
+    const auto* call = std::get_if<BoundScalarCallExpression>(&Expression(id).payload);
+    if (call != nullptr && std::ranges::any_of(call->arguments, [this](BoundExpressionId argument) {
+          return binder_detail::InspectConstantExpression(
+              expressions_, functions_, argument, binder_detail::ConstantExpressionMode::Value,
+              [](BoundExpressionId) { return binder_detail::ExpressionWalkControl::Continue; });
+        })) {
+      // Retained arguments belong to a generated call, not its bound expression.
+      return AllocateExpressionRegisters(*count);
+    }
+  }
+  const auto& owner = statement_.expression_register_owner;
+  if (std::holds_alternative<std::monostate>(owner)) {
+    if (use == ExpressionRegisterUse::Home) {
+      return RegisterId{id.value()};
+    }
+    auto& block = expression_register_blocks_[id.value()];
+    if (!block.has_value() &&
+        !std::holds_alternative<BoundScalarCallExpression>(Expression(id).payload)) {
+      return std::unexpected(InternalFailure("expression has no initial argument range"));
+    }
+    return EnsureExpressionRegister(block, *count);
+  }
+  auto& bindings = statement_.private_expression_registers;
+  if (bindings.empty()) {
+    if (expressions_.size() > bindings.max_size()) {
+      return std::unexpected(
+          ProgramFailure(ProgramError{.code = ProgramErrorCode::kRegisterLimitExceeded},
+                         "private expression register bindings exceed the container limit"));
+    }
+    bindings.resize(expressions_.size());
+  }
+  if (bindings.size() != expressions_.size()) {
+    return std::unexpected(InternalFailure("private expression register owner differs"));
+  }
+  auto& binding = bindings[id.value()];
+  if (binding.owner != owner) {
+    // Private definitions are contiguous; earlier instructions retain their concrete registers.
+    binding = PrivateExpressionRegisters{.owner = owner};
+  }
+  auto& destination = use == ExpressionRegisterUse::Home ? binding.home : binding.arguments;
+  return EnsureExpressionRegister(destination, *count);
+}
+
+LoweringResult<RegisterId> PlanLowerer::Home(BoundExpressionId id) {
+  return ExpressionRegister(id, ExpressionRegisterUse::Home);
+}
+
+LoweringResult<RegisterId> PlanLowerer::ArgumentBlock(BoundExpressionId id) {
+  return ExpressionRegister(id, ExpressionRegisterUse::Arguments);
+}
+
+LoweringResult<void> PlanLowerer::EmitSubqueryValue(BoundQueryId query, RegisterId destination) {
+  if (query.value() == 0U || query.value() > statement_.subqueries.size()) {
+    return std::unexpected(InternalFailure("subquery expression has invalid query ownership"));
+  }
+  const BoundSelect* owner = QueryOwner();
+  if (owner == nullptr) {
+    return std::unexpected(InternalFailure("subquery has no statement query owner"));
+  }
+  const BoundQuery& target = owner->query(query);
+  if (target.destination == BoundQueryDestination::kMembership ||
+      target.destination == BoundQueryDestination::kMaterialized) {
+    return std::unexpected(
+        InternalFailure("non-expression subquery cannot be lowered as an expression value"));
+  }
+  if (target.destination == BoundQueryDestination::kScalar && target.output_columns.size() != 1U) {
+    return std::unexpected(UnsupportedFailure("sub-select returns " +
+                                              std::to_string(target.output_columns.size()) +
+                                              " columns - expected 1"));
+  }
+  SubqueryCallBinding& call = statement_.subqueries[query.value() - 1U];
+  if (!target.captures.empty()) {
+    if (bound_select_ == nullptr) {
+      return std::unexpected(InternalFailure("mutation query retains unsupported captures"));
+    }
+    if (query.value() > statement_.query_frames.size()) {
+      return std::unexpected(InternalFailure("inline query has no prepared compiler frame"));
+    }
+    if (auto emitted = statement_.query_frames[query.value() - 1U]->EmitInlineQuery(*this);
+        !emitted.has_value()) {
+      return emitted;
+    }
+    return Append(CopyInstruction{.input = call.result, .output = destination});
+  }
+  if (!call.subroutine.has_value()) {
+    auto entry = CreateLabel();
+    auto last = CreateLabel();
+    if (!entry.has_value()) {
+      return std::unexpected(std::move(entry.error()));
+    }
+    if (!last.has_value()) {
+      return std::unexpected(std::move(last.error()));
+    }
+    auto subroutine = ConvertProgramResult(
+        AssumeValue(builder_).AddSubroutine(*entry, *last, SubroutineKind::kRead),
+        "unable to register a private query subroutine");
+    if (!subroutine.has_value()) {
+      return std::unexpected(std::move(subroutine.error()));
+    }
+    auto once_site = ConvertProgramResult(AssumeValue(builder_).AddOnceSite(),
+                                          "unable to allocate a private query once site");
+    if (!once_site.has_value()) {
+      return std::unexpected(std::move(once_site.error()));
+    }
+    call.entry = *entry;
+    call.last = *last;
+    call.subroutine = *subroutine;
+    call.once_site = *once_site;
+    call.factoring = statement_.constant_factoring;
+  }
+  return EmitSubroutineValue(*call.subroutine, call.result, destination);
+}
+
+LoweringResult<void> PlanLowerer::EmitSubroutineValue(SubroutineId subroutine, RegisterId result,
+                                                      RegisterId destination) {
+  if (auto called = Append(CallSubroutineInstruction{.subroutine = subroutine});
+      !called.has_value()) {
+    return called;
+  }
+  if (result == destination) {
+    return {};
+  }
+  return Append(CopyInstruction{.input = result, .output = destination});
+}
+
+const BoundExpression& PlanLowerer::Expression(BoundExpressionId id) const noexcept {
+  assert(id.value() < expressions_.size());
+  return expressions_[id.value()];
+}
+
+LoweringResult<SymbolId> PlanLowerer::CollationSymbol(BoundCollationId id) const {
+  if (id.value() >= collation_symbols_.size()) {
+    return std::unexpected(InternalFailure("bound collation ID is out of range"));
+  }
+  return collation_symbols_[id.value()];
+}
+
+LoweringResult<SymbolId> PlanLowerer::FunctionSymbol(BoundFunctionId id) const {
+  if (id.value() >= function_symbols_.size()) {
+    return std::unexpected(InternalFailure("bound function ID is out of range"));
+  }
+  return function_symbols_[id.value()];
+}
+
+UnaryOperation PlanLowerer::ToUnaryOperation(BoundUnaryOperation operation) {
+  switch (operation) {
+    case BoundUnaryOperation::kNegative:
+      return UnaryOperation::kNegate;
+    case BoundUnaryOperation::kBitwiseNot:
+      return UnaryOperation::kBitwiseNot;
+    case BoundUnaryOperation::kLogicalNot:
+      return UnaryOperation::kLogicalNot;
+    case BoundUnaryOperation::kPositive:
+      break;
+  }
+  return UnaryOperation::kNegate;
+}
+
+BinaryOperation PlanLowerer::ToBinaryOperation(BoundBinaryOperation operation) {
+  switch (operation) {
+    case BoundBinaryOperation::kAdd:
+      return BinaryOperation::kAdd;
+    case BoundBinaryOperation::kSubtract:
+      return BinaryOperation::kSubtract;
+    case BoundBinaryOperation::kMultiply:
+      return BinaryOperation::kMultiply;
+    case BoundBinaryOperation::kDivide:
+      return BinaryOperation::kDivide;
+    case BoundBinaryOperation::kRemainder:
+      return BinaryOperation::kRemainder;
+    case BoundBinaryOperation::kShiftLeft:
+      return BinaryOperation::kShiftLeft;
+    case BoundBinaryOperation::kShiftRight:
+      return BinaryOperation::kShiftRight;
+    case BoundBinaryOperation::kBitwiseAnd:
+      return BinaryOperation::kBitwiseAnd;
+    case BoundBinaryOperation::kBitwiseOr:
+      return BinaryOperation::kBitwiseOr;
+    case BoundBinaryOperation::kConcatenate:
+      return BinaryOperation::kConcatenate;
+    case BoundBinaryOperation::kLogicalAnd:
+      return BinaryOperation::kLogicalAnd;
+    case BoundBinaryOperation::kLogicalOr:
+      return BinaryOperation::kLogicalOr;
+  }
+  return BinaryOperation::kAdd;
+}
+
+std::expected<bool, PlanLoweringErrorCode> PlanLowerer::HasEffectiveOuterOnOrigin(
+    BoundExpressionId id) const {
+  const auto& properties = Expression(id).properties;
+  if (!properties.on_origin.has_value()) {
+    return false;
+  }
+  const auto ordinal = properties.on_origin->source_ordinal();
+  if (ordinal == 0U || ordinal >= kMaximumSelectSources || active_streaming_core_ == nullptr ||
+      active_streaming_core_->access_plan == nullptr || active_streaming_core_->bound == nullptr) {
+    return std::unexpected(PlanLoweringErrorCode::kInternalInvariant);
+  }
+  const auto* select = std::get_if<BoundSelectCore>(active_streaming_core_->bound);
+  if (select == nullptr || ordinal >= select->table_sources.size()) {
+    return std::unexpected(PlanLoweringErrorCode::kInternalInvariant);
+  }
+  const auto declared = select->table_sources[ordinal].join;
+  const bool effective_outer =
+      (active_streaming_core_->access_plan->outer_on_owners & (std::uint64_t{1} << ordinal)) != 0U;
+  return properties.on_origin->IsOuter(
+      SourceJoinPreservesLeft(declared) || SourceJoinPreservesRight(declared), effective_outer);
+}
+
+std::expected<BoundTruthHint, PlanLoweringErrorCode> PlanLowerer::NativeTruthHint(
+    BoundExpressionId id) const {
+  const auto outer = HasEffectiveOuterOnOrigin(id);
+  if (!outer.has_value()) {
+    return std::unexpected(outer.error());
+  }
+  return *outer ? BoundTruthHint::kNone : Expression(id).properties.truth_hint;
+}
+
+std::expected<bool, PlanLoweringErrorCode> PlanLowerer::IsConstantNotJoin(
+    BoundExpressionId id) const {
+  std::optional<PlanLoweringErrorCode> failure;
+  const bool constant = binder_detail::InspectConstantExpression(
+      expressions_, functions_, id, binder_detail::ConstantExpressionMode::Value,
+      [this, &failure](BoundExpressionId current) {
+        using Control = binder_detail::ExpressionWalkControl;
+        const auto outer = HasEffectiveOuterOnOrigin(current);
+        if (!outer.has_value()) {
+          failure = outer.error();
+          return Control::Abort;
+        }
+        return *outer ? Control::Abort : Control::Continue;
+      });
+  if (failure.has_value()) {
+    return std::unexpected(*failure);
+  }
+  return constant;
+}
+
+LoweringResult<void> PlanLowerer::NativeOriginFailure(PlanLoweringErrorCode code) {
+  return std::unexpected(
+      PlanLoweringError{.code = code, .detail = "expression ON origin has no valid core metadata"});
+}
+
+std::expected<std::optional<BoundExpressionId>, PlanLoweringErrorCode>
+PlanLowerer::SimplifiedLogicalOperand(const BoundBinaryExpression& binary) const {
+  return binder_detail::SelectLogicalOperand(
+      expressions_, binary, [this](BoundExpressionId id) { return NativeTruthHint(id); });
+}
+
+bool PlanLowerer::ExpressionHasSubqueryFlag(BoundExpressionId id) const {
+  return Expression(id).properties.has_subquery_flag;
+}
+
+std::optional<BoundExpressionId> PlanLowerer::NumericLiteralOperand(BoundExpressionId id) const {
+  const auto root = binder_detail::UnaliasedExpressionId(expressions_, id);
+  const auto& payload = Expression(root).payload;
+  if (const auto* token = std::get_if<BoundLiteralTokenExpression>(&payload); token != nullptr) {
+    return token->kind == LiteralKind::kInteger || token->kind == LiteralKind::kReal
+               ? std::optional{root}
+               : std::nullopt;
+  }
+  const auto* literal = std::get_if<BoundLiteralExpression>(&payload);
+  if (literal == nullptr) {
+    return std::nullopt;
+  }
+  if (literal->numeric_token_kind.has_value()) {
+    assert(*literal->numeric_token_kind == LiteralKind::kInteger ||
+           *literal->numeric_token_kind == LiteralKind::kReal);
+    return root;
+  }
+  return BoundExpressionIntegerLiteralValue(expressions_, root).has_value() ? std::optional{root}
+                                                                            : std::nullopt;
+}
+
+const BoundTableSource* PlanLowerer::FindSource(BoundSourceId source) const noexcept {
+  if (bound_select_ == nullptr) {
+    return nullptr;
+  }
+  for (const BoundQueryCore& core : bound_select_->query_cores()) {
+    const auto* select = std::get_if<BoundSelectCore>(&core);
+    if (select == nullptr) {
+      continue;
+    }
+    const auto found = std::ranges::find(select->table_sources, source, &BoundTableSource::id);
+    if (found != select->table_sources.end()) {
+      return &*found;
+    }
+  }
+  return lexical_parent_.has_value() ? lexical_parent_->frame->FindSource(source) : nullptr;
+}
+
+bool PlanLowerer::SourceCanBeNullExtended(BoundSourceId source) const noexcept {
+  if (bound_select_ == nullptr) {
+    return false;
+  }
+  for (const BoundQueryCore& core : bound_select_->query_cores()) {
+    const auto* select = std::get_if<BoundSelectCore>(&core);
+    if (select == nullptr) {
+      continue;
+    }
+    const auto found = std::ranges::find(select->table_sources, source, &BoundTableSource::id);
+    if (found == select->table_sources.end()) {
+      continue;
+    }
+    const auto index =
+        static_cast<std::size_t>(std::distance(select->table_sources.begin(), found));
+    if (index != 0U && SourceJoinPreservesLeft(found->join)) {
+      return true;
+    }
+    return std::ranges::any_of(
+        select->table_sources.begin() + static_cast<std::ptrdiff_t>(index + 1U),
+        select->table_sources.end(),
+        [](const BoundTableSource& candidate) { return SourceJoinPreservesRight(candidate.join); });
+  }
+  return lexical_parent_.has_value() ? lexical_parent_->frame->SourceCanBeNullExtended(source)
+                                     : true;
+}
+
+bool PlanLowerer::ExpressionMayBeNull(BoundExpressionId id) const noexcept {
+  while (true) {
+    const BoundExpression& expression = Expression(id);
+    const auto* unary = std::get_if<BoundUnaryExpression>(&expression.payload);
+    if (unary == nullptr || (unary->operation != BoundUnaryOperation::kPositive &&
+                             unary->operation != BoundUnaryOperation::kNegative)) {
+      break;
+    }
+    id = unary->operand;
+  }
+
+  const BoundExpression& expression = Expression(id);
+  if (std::holds_alternative<BoundLiteralTokenExpression>(expression.payload)) {
+    return false;
+  }
+  if (const auto* literal = std::get_if<BoundLiteralExpression>(&expression.payload);
+      literal != nullptr) {
+    return literal->value.type() == SqlValueType::kNull;
+  }
+  if (const auto* rowid = std::get_if<BoundRowIdExpression>(&expression.payload);
+      rowid != nullptr) {
+    return SourceCanBeNullExtended(rowid->source);
+  }
+  const auto* column = std::get_if<BoundColumnExpression>(&expression.payload);
+  if (column == nullptr || column->column.value() >= source_columns_.size()) {
+    return true;
+  }
+  const BoundSourceColumn& source_column = source_columns_[column->column.value()];
+  if (SourceCanBeNullExtended(source_column.source)) {
+    return true;
+  }
+  if (source_column.rowid_alias) {
+    return false;
+  }
+  const BoundTableSource* source = FindSource(source_column.source);
+  if (source == nullptr || !source->table.has_value() ||
+      !source_column.catalog_column.has_value() || bound_select_->catalog() == nullptr) {
+    return true;
+  }
+  const CatalogTable& table = bound_select_->catalog()->table(*source->table);
+  if (source_column.catalog_column->value >= table.columns.size()) {
+    return true;
+  }
+  return !table.columns[source_column.catalog_column->value]
+              .effective_not_null_conflict.has_value();
+}
+
+LoweringResult<void> PlanLowerer::EmitRegisterBranch(RegisterId value, Label target,
+                                                     ConditionalBranch branch, bool jump_on_null) {
+  const JumpCondition condition =
+      branch == ConditionalBranch::kTrue
+          ? (jump_on_null ? JumpCondition::kIfTrueOrNull : JumpCondition::kIfTrue)
+          : (jump_on_null ? JumpCondition::kIfFalseOrNull : JumpCondition::kIfFalse);
+  return EmitJumpIf(value, condition, target);
+}
+
+LoweringResult<void> PlanLowerer::EmitConditionalBranch(BoundExpressionId id, Label target,
+                                                        ConditionalBranch branch,
+                                                        bool jump_on_null) {
+  return EmitOperationLoop(EmissionRequest{.expression = id,
+                                           .factoring = statement_.constant_factoring,
+                                           .target = target,
+                                           .branch = branch,
+                                           .jump_on_null = jump_on_null});
+}
+
+LoweringResult<void> PlanLowerer::FinishTruthTest(RegisterId operand,
+                                                  const BoundTruthTestExpression& truth_test,
+                                                  RegisterId destination) {
+  const std::int64_t matching = truth_test.negated ? 0 : 1;
+  const std::int64_t nonmatching = truth_test.negated ? 1 : 0;
+  auto matching_constant = matching == 0 ? EnsureZeroConstant() : EnsureOneConstant();
+  auto nonmatching_constant = nonmatching == 0 ? EnsureZeroConstant() : EnsureOneConstant();
+  if (!matching_constant.has_value()) {
+    return std::unexpected(std::move(matching_constant.error()));
+  }
+  if (!nonmatching_constant.has_value()) {
+    return std::unexpected(std::move(nonmatching_constant.error()));
+  }
+  auto match = CreateLabel();
+  auto end = CreateLabel();
+  if (!match.has_value()) {
+    return std::unexpected(std::move(match.error()));
+  }
+  if (!end.has_value()) {
+    return std::unexpected(std::move(end.error()));
+  }
+  if (auto loaded = Append(LoadConstantInstruction{
+          .constant = *nonmatching_constant,
+          .output = destination,
+      });
+      !loaded.has_value()) {
+    return loaded;
+  }
+  const JumpCondition condition = truth_test.expected == BoundTruthValue::kTrue
+                                      ? JumpCondition::kIfTrue
+                                      : JumpCondition::kIfFalse;
+  if (auto jumped = EmitJumpIf(operand, condition, *match); !jumped.has_value()) {
+    return jumped;
+  }
+  if (auto jumped = EmitJump(*end); !jumped.has_value()) {
+    return jumped;
+  }
+  if (auto bound = BindLabel(*match); !bound.has_value()) {
+    return bound;
+  }
+  if (auto loaded = Append(LoadConstantInstruction{
+          .constant = *matching_constant,
+          .output = destination,
+      });
+      !loaded.has_value()) {
+    return loaded;
+  }
+  return BindLabel(*end);
+}
+
+LoweringResult<void> PlanLowerer::RejectConditionalValue() {
+  return std::unexpected(InternalFailure("conditional expression has too few arguments"));
+}
+
+LoweringResult<void> PlanLowerer::PropagateEmissionFailure(PlanLoweringError&& error) {
+  return std::unexpected(std::move(error));
+}
+
+LoweringResult<void> PlanLowerer::FinishConditionalArm(Label end, Label next) {
+  if (auto jumped = EmitJump(end); !jumped.has_value()) {
+    return jumped;
+  }
+  return BindLabel(next);
+}
+
+LoweringResult<void> PlanLowerer::FinishConditionalNull(RegisterId destination, Label end) {
+  auto null_constant = EnsureNullConstant();
+  if (!null_constant.has_value()) {
+    return PropagateEmissionFailure(std::move(null_constant.error()));
+  }
+  if (auto loaded =
+          Append(LoadConstantInstruction{.constant = *null_constant, .output = destination});
+      !loaded.has_value()) {
+    return loaded;
+  }
+  return BindLabel(end);
+}
+
+std::optional<RegisterId> PlanLowerer::RetainedAggregateRegister(
+    const BoundSourceLeafIdentity& identity) const noexcept {
+  const auto& mapping = global_aggregate_query_ && global_representative_query_
+                            ? read_registers_->global_representative_register_map
+                        : read_registers_->aggregate_expression_source ==
+                                lowering_internal::AggregateExpressionSource::SortedRow
+                            ? read_registers_->grouped_sorted_register_map
+                            : read_registers_->grouped_representative_register_map;
+  const auto found = std::ranges::find(mapping, identity, &AggregateLeafRegister::leaf);
+  return found != mapping.end() ? std::optional{found->reg} : std::nullopt;
+}
+
+std::optional<RegisterId> PlanLowerer::GroupedColumnRegister(
+    BoundSourceColumnId column) const noexcept {
+  const BoundExpression expression{.payload = BoundColumnExpression{.column = column}};
+  const auto identity = BoundSourceLeafIdentityOf(expression, source_columns_);
+  if (!identity.has_value()) {
+    std::terminate();
+  }
+  return RetainedAggregateRegister(*identity);
+}
+
+std::optional<RegisterId> PlanLowerer::GroupedRowIdRegister(BoundSourceId source) const noexcept {
+  return RetainedAggregateRegister(BoundSourceLeafIdentity{.source = source});
+}
+
+LoweringResult<void> PlanLowerer::EmitCursorFieldValue(CursorId cursor, CursorFieldId field,
+                                                       RegisterId destination, bool real_affinity) {
+  if (auto read =
+          Append(ReadFieldInstruction{.cursor = cursor, .field = field, .output = destination});
+      !read.has_value()) {
+    return read;
+  }
+  if (real_affinity) {
+    return Append(RealAffinityInstruction{.input = destination, .output = destination});
+  }
+  return {};
+}
+
+LoweringResult<std::optional<PlanLowerer::DirectColumnSource>> PlanLowerer::FindDirectColumnSource(
+    const BoundColumnExpression& column) {
+  if (bound_select_ == nullptr) {
+    return std::optional<DirectColumnSource>{};
+  }
+  const BoundExpression expression{.payload = column};
+  const auto identity = BoundSourceLeafIdentityOf(expression, bound_select_->source_columns());
+  auto owner = SourceFrame(AssumeValue(identity));
+  if (!owner.has_value()) {
+    return std::unexpected(std::move(owner.error()));
+  }
+  if (*owner != this) {
+    return (*owner)->FindDirectColumnSource(column);
+  }
+  if (((grouped_aggregate_query_ || global_representative_query_) &&
+       read_registers_->aggregate_expression_source !=
+           lowering_internal::AggregateExpressionSource::AccessRow) ||
+      !source_snapshot_registers_.empty()) {
+    return std::optional<DirectColumnSource>{};
+  }
+  if (column.column.value() >= source_field_real_affinity_.size() ||
+      column.column.value() >= source_cursor_fields_.size() ||
+      !source_cursor_fields_[column.column.value()].has_value()) {
+    return std::unexpected(InternalFailure("bound column has no cursor field"));
+  }
+  auto binding = SourceCursor(bound_select_->source_columns()[column.column.value()].source);
+  if (!binding.has_value()) {
+    return std::unexpected(std::move(binding.error()));
+  }
+  return std::optional<DirectColumnSource>{DirectColumnSource{
+      .cursor = binding->cursor,
+      .field = AssumeValue(source_cursor_fields_[column.column.value()]),
+      .real_affinity = source_field_real_affinity_[column.column.value()],
+  }};
+}
+
+LoweringResult<void> PlanLowerer::EmitColumnValue(const BoundColumnExpression& column,
+                                                  RegisterId destination) {
+  if (bound_select_ != nullptr) {
+    const BoundExpression expression{.payload = column};
+    const auto identity = BoundSourceLeafIdentityOf(expression, bound_select_->source_columns());
+    auto owner = SourceFrame(AssumeValue(identity));
+    if (!owner.has_value()) {
+      return std::unexpected(std::move(owner.error()));
+    }
+    if (*owner != this) {
+      return (*owner)->EmitColumnValue(column, destination);
+    }
+  }
+  if ((grouped_aggregate_query_ || global_representative_query_) &&
+      read_registers_->aggregate_expression_source !=
+          lowering_internal::AggregateExpressionSource::AccessRow) {
+    const std::optional<RegisterId> source = GroupedColumnRegister(column.column);
+    if (!source.has_value()) {
+      return std::unexpected(InternalFailure("grouped column has no retained source register"));
+    }
+    return Append(CopyInstruction{.input = *source, .output = destination});
+  }
+  if (!source_snapshot_registers_.empty()) {
+    if (column.column.value() >= source_snapshot_registers_.size() ||
+        column.column.value() >= source_field_real_affinity_.size()) {
+      return std::unexpected(InternalFailure("bound column has no source snapshot field"));
+    }
+    if (auto copied = Append(CopyInstruction{
+            .input = source_snapshot_registers_[column.column.value()],
+            .output = destination,
+        });
+        !copied.has_value()) {
+      return copied;
+    }
+    if (source_field_real_affinity_[column.column.value()]) {
+      return Append(RealAffinityInstruction{.input = destination, .output = destination});
+    }
+    return {};
+  }
+  auto direct = FindDirectColumnSource(column);
+  if (!direct.has_value()) {
+    return std::unexpected(std::move(direct.error()));
+  }
+  if (!direct->has_value()) {
+    return std::unexpected(InternalFailure("bound column has no direct source"));
+  }
+  return EmitCursorFieldValue((**direct).cursor, (**direct).field, destination,
+                              (**direct).real_affinity);
+}
+
+LoweringResult<void> PlanLowerer::EmitCursorRowIdValue(BoundSourceId source,
+                                                       RegisterId destination) {
+  auto binding = SourceCursor(source);
+  if (!binding.has_value()) {
+    return std::unexpected(std::move(binding.error()));
+  }
+  if (binding->rowid_field.has_value()) {
+    return Append(ReadFieldInstruction{
+        .cursor = binding->cursor, .field = *binding->rowid_field, .output = destination});
+  }
+  return Append(ReadRowIdInstruction{.cursor = binding->cursor, .output = destination});
+}
+
+LoweringResult<void> PlanLowerer::EmitRowIdValue(const BoundRowIdExpression& rowid,
+                                                 RegisterId destination) {
+  auto owner = SourceFrame(BoundSourceLeafIdentity{.source = rowid.source});
+  if (!owner.has_value()) {
+    return std::unexpected(std::move(owner.error()));
+  }
+  if (*owner != this) {
+    return (*owner)->EmitRowIdValue(rowid, destination);
+  }
+  if ((grouped_aggregate_query_ || global_representative_query_) &&
+      read_registers_->aggregate_expression_source !=
+          lowering_internal::AggregateExpressionSource::AccessRow) {
+    const std::optional<RegisterId> source = GroupedRowIdRegister(rowid.source);
+    if (!source.has_value()) {
+      return std::unexpected(InternalFailure("grouped rowid has no retained source register"));
+    }
+    return Append(CopyInstruction{.input = *source, .output = destination});
+  }
+  if (source_rowid_register_.has_value()) {
+    return Append(CopyInstruction{
+        .input = AssumeValue(source_rowid_register_),
+        .output = destination,
+    });
+  }
+  return EmitCursorRowIdValue(rowid.source, destination);
+}
+
+LoweringResult<PlanLowerer*> PlanLowerer::SourceFrame(const BoundSourceLeafIdentity& identity) {
+  if (bound_select_ == nullptr) {
+    return this;
+  }
+  const auto& captures = bound_select_->query().captures;
+  const auto* capture = binder_detail::FindSourceCapture(std::span{captures}, identity);
+  if (capture == nullptr) {
+    return this;
+  }
+  if (!capture->value.has_value() || !lexical_parent_.has_value()) {
+    return std::unexpected(InternalFailure("source leaf has no lexical read binding"));
+  }
+  return lexical_parent_->frame->SourceFrame(identity);
+}
+
+LoweringResult<PlanLowerer*> PlanLowerer::QueryFrame(BoundQueryId query) {
+  if (bound_select_ == nullptr) {
+    return std::unexpected(InternalFailure("aggregate owner has no bound query"));
+  }
+  if (bound_select_->query().id == query) {
+    return this;
+  }
+  if (!lexical_parent_.has_value()) {
+    return std::unexpected(InternalFailure("aggregate owner has no lexical read binding"));
+  }
+  return lexical_parent_->frame->QueryFrame(query);
+}
+
+LoweringResult<void> PlanLowerer::EmitAggregateResult(const BoundAggregateCallExpression& call,
+                                                      RegisterId destination) {
+  if (call.invocation.value() >= aggregate_invocations_.size()) {
+    return std::unexpected(InternalFailure("aggregate call has invalid invocation"));
+  }
+  const BoundAggregateInvocation& invocation = aggregate_invocations_[call.invocation.value()];
+  if (bound_select_ == nullptr) {
+    return std::unexpected(InternalFailure("aggregate call has no bound query"));
+  }
+  if (invocation.owner != bound_select_->query().id) {
+    auto owner = QueryFrame(invocation.owner);
+    if (!owner.has_value()) {
+      return std::unexpected(std::move(owner.error()));
+    }
+    return (*owner)->EmitAggregateResult(call, destination);
+  }
+  if ((!global_aggregate_query_ && !grouped_aggregate_query_) ||
+      call.invocation.value() >= aggregate_result_registers_.size() ||
+      !aggregate_result_registers_[call.invocation.value()].has_value()) {
+    return std::unexpected(InternalFailure("aggregate call has no finalized register"));
+  }
+  return Append(CopyInstruction{
+      .input = AssumeValue(aggregate_result_registers_[call.invocation.value()]),
+      .output = destination,
+  });
+}
+
+LoweringResult<void> PlanLowerer::EmitLogicalCoercion(RegisterId input, RegisterId destination) {
+  return Append(BinaryInstruction{
+      .operation = BinaryOperation::kLogicalOr,
+      .left = input,
+      .right = input,
+      .output = destination,
+  });
+}
+
+LoweringResult<void> PlanLowerer::EmitBinaryResult(BinaryOperation operation,
+                                                   const std::array<RegisterId, 2>& operands,
+                                                   RegisterId destination) {
+  return Append(BinaryInstruction{
+      .operation = operation,
+      .left = operands[0],
+      .right = operands[1],
+      .output = destination,
+  });
+}
+
+LoweringResult<void> PlanLowerer::EmitComparisonResult(const BoundComparisonExpression& comparison,
+                                                       const std::array<RegisterId, 2>& operands,
+                                                       RegisterId destination) {
+  auto collation = CollationSymbol(comparison.collation);
+  if (!collation.has_value()) {
+    return std::unexpected(std::move(collation.error()));
+  }
+  return Append(CompareInstruction{
+      .comparison = comparison.comparison,
+      .affinity = comparison.affinity,
+      .collation = *collation,
+      .left = operands[0],
+      .right = operands[1],
+      .output = destination,
+  });
+}
+
+}  // namespace modern_sqlite::lowering_detail

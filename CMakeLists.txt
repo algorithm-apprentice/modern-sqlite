@@ -146,6 +146,16 @@ set(
     src/lowering/aggregate_modifier_lowering.cpp
     src/lowering/global_aggregate_access.cpp
     src/lowering/grouped_aggregate_lowering.cpp
+    src/lowering/lower_access.cpp
+    src/lowering/lower_aggregates_ordering.cpp
+    src/lowering/lower_builder_values.cpp
+    src/lowering/lower_compound_distinct.cpp
+    src/lowering/lower_descriptors.cpp
+    src/lowering/lower_expressions.cpp
+    src/lowering/lower_inspect.cpp
+    src/lowering/lower_mutations.cpp
+    src/lowering/lower_registers.cpp
+    src/lowering/lower_streaming_joins.cpp
     src/lowering/plan_lowering.cpp
     src/optimizer/physical_plan.cpp
     src/pager/pager.cpp
@@ -909,6 +919,17 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/lowering/global_aggregate_access.hpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/grouped_aggregate_lowering.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/grouped_aggregate_lowering.hpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_access.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_aggregates_ordering.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_builder_values.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_compound_distinct.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_descriptors.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_expressions.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_inspect.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_mutations.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_registers.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/lower_streaming_joins.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowerer_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/physical_plan.cpp"
