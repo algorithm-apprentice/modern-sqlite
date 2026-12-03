@@ -47,6 +47,7 @@ class JournalSavepointId final {
 
  private:
   friend class JournalTransaction;
+  friend class Pager;
 
   constexpr JournalSavepointId(std::uint64_t owner_token, std::uint64_t value) noexcept
       : owner_token_(owner_token), value_(value) {}

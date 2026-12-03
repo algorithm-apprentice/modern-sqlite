@@ -156,6 +156,41 @@ class CoordinatorState final {
 
   [[nodiscard]] DatabaseLock database_lock() const noexcept { return pager_->database_lock(); }
 
+  [[nodiscard]] JournalMode journal_mode() const noexcept { return pager_->journal_mode(); }
+
+  [[nodiscard]] Result<JournalMode> SetJournalMode(JournalMode mode) {
+    if (active_.has_value()) {
+      return std::unexpected(Busy("cannot change journal mode with an active statement"));
+    }
+    if (terminal_phase_ != TerminalPhase::kNone ||
+        transaction_state_ != TransactionState::kAutocommit ||
+        pager_->state() != PagerState::kOpen) {
+      return std::unexpected(
+          Misuse("cannot change journal mode inside an active or pending transaction"));
+    }
+    return pager_->SetJournalMode(mode);
+  }
+
+  [[nodiscard]] Result<WalCheckpointResult> CheckpointWal(WalCheckpointMode mode) {
+    if (active_.has_value()) {
+      return std::unexpected(Busy("cannot checkpoint WAL with an active statement"));
+    }
+    if (terminal_phase_ != TerminalPhase::kNone ||
+        transaction_state_ != TransactionState::kAutocommit ||
+        pager_->state() != PagerState::kOpen) {
+      return std::unexpected(Misuse("cannot checkpoint WAL inside an active transaction"));
+    }
+    return pager_->CheckpointWal(mode);
+  }
+
+  void SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept {
+    pager_->SetWalAutoCheckpoint(frame_threshold);
+  }
+
+  [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept {
+    return pager_->wal_auto_checkpoint();
+  }
+
   void SetBusyHandler(BusyHandler handler) { pager_->SetBusyHandler(std::move(handler)); }
 
   void SetBusyTimeout(std::chrono::milliseconds timeout) { pager_->SetBusyTimeout(timeout); }
@@ -1134,6 +1169,46 @@ std::optional<PagerState> TransactionCoordinator::pager_state() const noexcept {
 
 DatabaseLock TransactionCoordinator::database_lock() const noexcept {
   return state_ == nullptr ? DatabaseLock::kNone : state_->database_lock();
+}
+
+JournalMode TransactionCoordinator::journal_mode() const noexcept {
+  return state_ == nullptr ? JournalMode::kDelete : state_->journal_mode();
+}
+
+Result<JournalMode> TransactionCoordinator::SetJournalMode(JournalMode mode) {
+  if (state_ == nullptr) {
+    return std::unexpected(Misuse("transaction coordinator is moved from"));
+  }
+  try {
+    return state_->SetJournalMode(mode);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Result<WalCheckpointResult> TransactionCoordinator::CheckpointWal(WalCheckpointMode mode) {
+  if (state_ == nullptr) {
+    return std::unexpected(Misuse("transaction coordinator is moved from"));
+  }
+  try {
+    return state_->CheckpointWal(mode);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+void TransactionCoordinator::SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept {
+  if (state_ != nullptr) {
+    state_->SetWalAutoCheckpoint(frame_threshold);
+  }
+}
+
+std::uint32_t TransactionCoordinator::wal_auto_checkpoint() const noexcept {
+  return state_ == nullptr ? 0U : state_->wal_auto_checkpoint();
 }
 
 TransactionWorkCounters TransactionCoordinator::work_counters() const noexcept {

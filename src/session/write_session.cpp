@@ -1160,4 +1160,84 @@ DatabaseLock WriteSession::database_lock() const noexcept {
   return valid() ? state_->coordinator.database_lock() : DatabaseLock::kNone;
 }
 
+bool WriteSession::wal_mode() const noexcept {
+  return valid() && state_->coordinator.journal_mode() == JournalMode::kWal;
+}
+
+Result<bool> WriteSession::SetWalMode(bool enabled) {
+  try {
+    if (!valid()) {
+      return std::unexpected(Misuse("cannot change WAL mode on a moved-from write session"));
+    }
+    auto cleaned = state_->CleanupPreparation();
+    if (!cleaned.has_value()) {
+      return std::unexpected(std::move(cleaned.error()));
+    }
+    auto switched =
+        state_->coordinator.SetJournalMode(enabled ? JournalMode::kWal : JournalMode::kDelete);
+    if (!switched.has_value()) {
+      if (switched.error().code() == ErrorCode::kInterrupted &&
+          !state_->coordinator.statement_active()) {
+        state_->interrupted.store(false, std::memory_order_release);
+      }
+      return std::unexpected(std::move(switched.error()));
+    }
+    return *switched == JournalMode::kWal;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Result<WriteSession::CheckpointResult> WriteSession::CheckpointWal(CheckpointMode mode) {
+  try {
+    if (!valid()) {
+      return std::unexpected(Misuse("cannot checkpoint WAL on a moved-from write session"));
+    }
+    auto cleaned = state_->CleanupPreparation();
+    if (!cleaned.has_value()) {
+      return std::unexpected(std::move(cleaned.error()));
+    }
+    WalCheckpointMode internal_mode = WalCheckpointMode::kPassive;
+    switch (mode) {
+      case CheckpointMode::kPassive:
+        internal_mode = WalCheckpointMode::kPassive;
+        break;
+      case CheckpointMode::kFull:
+        internal_mode = WalCheckpointMode::kFull;
+        break;
+      case CheckpointMode::kRestart:
+        internal_mode = WalCheckpointMode::kRestart;
+        break;
+      case CheckpointMode::kTruncate:
+        internal_mode = WalCheckpointMode::kTruncate;
+        break;
+    }
+    auto result = state_->coordinator.CheckpointWal(internal_mode);
+    if (!result.has_value()) {
+      if (result.error().code() == ErrorCode::kInterrupted &&
+          !state_->coordinator.statement_active()) {
+        state_->interrupted.store(false, std::memory_order_release);
+      }
+      return std::unexpected(std::move(result.error()));
+    }
+    return CheckpointResult{
+        .busy = result->busy,
+        .log_frames = result->log_frames,
+        .checkpointed_frames = result->checkpointed_frames,
+    };
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+void WriteSession::SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept {
+  if (valid()) {
+    state_->coordinator.SetWalAutoCheckpoint(frame_threshold);
+  }
+}
+
+std::uint32_t WriteSession::wal_auto_checkpoint() const noexcept {
+  return valid() ? state_->coordinator.wal_auto_checkpoint() : 0U;
+}
+
 }  // namespace modern_sqlite

@@ -28,3 +28,4 @@ safety defects must be fixed directly rather than parked here.
 - **Deferred SQLite quirks & long-tail features**:
   - `WITHOUT ROWID` write support and `reverse_unordered_selects`.
   - Connection-local UTF-16 collation/function adapters and value subtypes.
+  - Read-only filesystem WAL-index fallback (`WAL_SHM_RDONLY` / heap-only read-only WAL on non-writable directories).

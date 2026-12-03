@@ -88,6 +88,7 @@ class ReadSession final {
   void Interrupt() noexcept;
   [[nodiscard]] bool is_interrupted() const noexcept;
   [[nodiscard]] DatabaseLock database_lock() const noexcept;
+  [[nodiscard]] bool wal_mode() const noexcept;
 
  private:
   friend class ReadStatement;

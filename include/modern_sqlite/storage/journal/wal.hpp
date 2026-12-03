@@ -1,0 +1,169 @@
+#ifndef MODERN_SQLITE_STORAGE_JOURNAL_WAL_HPP_
+#define MODERN_SQLITE_STORAGE_JOURNAL_WAL_HPP_
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "modern_sqlite/base/bytes.hpp"
+#include "modern_sqlite/base/result.hpp"
+#include "modern_sqlite/platform/vfs.hpp"
+#include "modern_sqlite/storage/journal/wal_format.hpp"
+#include "modern_sqlite/storage/page_number.hpp"
+
+namespace modern_sqlite {
+
+struct WalFrameWrite {
+  PageNumber page_number{1};
+  ByteView bytes;
+};
+
+struct WalSavepoint {
+  std::uint32_t max_frame = 0;
+  std::uint32_t page_count = 0;
+  WalChecksum frame_checksum{};
+  std::uint32_t checkpoint_sequence = 0;
+
+  constexpr bool operator==(const WalSavepoint&) const noexcept = default;
+};
+
+// Coordinates SQLite 3.54.0 compatible WAL (-wal) and WAL-index (-shm) state.
+// Externally serialized per connection; Vfs and db_file must outlive Wal.
+class Wal final {
+ public:
+  [[nodiscard]] static Result<std::unique_ptr<Wal>> Open(Vfs& vfs, File& db_file,
+                                                         std::string_view db_path,
+                                                         ByteCount page_size, bool read_only);
+
+  Wal(Vfs& vfs, File& db_file, std::string wal_path, std::unique_ptr<File> wal_file,
+      ByteCount page_size, bool read_only);
+  Wal(const Wal&) = delete;
+  Wal& operator=(const Wal&) = delete;
+  Wal(Wal&&) = delete;
+  Wal& operator=(Wal&&) = delete;
+  ~Wal();
+
+  [[nodiscard]] Status BeginReadTransaction(bool& snapshot_changed, bool use_wal = false,
+                                            const std::atomic<bool>* interrupt_flag = nullptr);
+  [[nodiscard]] Status EndReadTransaction();
+
+  [[nodiscard]] Result<std::optional<std::uint32_t>> FindFrame(PageNumber page_number);
+  [[nodiscard]] Status ReadFrame(std::uint32_t frame_number, MutableByteView output);
+
+  [[nodiscard]] Status BeginWriteTransaction();
+  [[nodiscard]] Status EndWriteTransaction();
+
+  [[nodiscard]] WalSavepoint Savepoint() const noexcept;
+  [[nodiscard]] Status RollbackToSavepoint(const WalSavepoint& savepoint);
+  [[nodiscard]] Status Undo();
+
+  [[nodiscard]] Status AppendFrames(std::span<const WalFrameWrite> frames,
+                                    std::uint32_t db_size_on_commit,
+                                    std::optional<SyncMode> sync_mode);
+
+  [[nodiscard]] Result<WalCheckpointResult> Checkpoint(WalCheckpointMode mode,
+                                                       const BusyHandler* busy_handler,
+                                                       const std::atomic<bool>* interrupt_flag,
+                                                       std::optional<SyncMode> sync_mode);
+
+  [[nodiscard]] Status Close(bool sync_on_close);
+  void Detach() noexcept;
+  void SetPageSizeIfEmpty(ByteCount page_size) noexcept;
+
+  [[nodiscard]] bool in_read_transaction() const noexcept { return read_lock_ >= 0; }
+  [[nodiscard]] bool in_write_transaction() const noexcept { return write_lock_; }
+  [[nodiscard]] std::uint32_t max_frame() const noexcept { return hdr_.max_frame; }
+  [[nodiscard]] std::uint32_t page_count() const noexcept { return hdr_.page_count; }
+  [[nodiscard]] ByteCount page_size() const noexcept { return page_size_; }
+  [[nodiscard]] const WalIndexHeader& header() const noexcept { return hdr_; }
+
+ private:
+  struct ReadMarkSlot {
+    std::uint32_t index = 0;
+  };
+
+  class ShmLockGuard final {
+   public:
+    ShmLockGuard(Wal& wal, std::uint8_t first_slot, std::uint8_t count,
+                 SharedMemoryLockMode mode) noexcept
+        : wal_(&wal), first_slot_(first_slot), count_(count), mode_(mode) {}
+    ShmLockGuard(const ShmLockGuard&) = delete;
+    ShmLockGuard& operator=(const ShmLockGuard&) = delete;
+    ShmLockGuard(ShmLockGuard&& other) noexcept
+        : wal_(other.wal_),
+          first_slot_(other.first_slot_),
+          count_(other.count_),
+          mode_(other.mode_) {
+      other.wal_ = nullptr;
+    }
+    ShmLockGuard& operator=(ShmLockGuard&&) = delete;
+    ~ShmLockGuard() noexcept { Release(); }
+
+    void Release() noexcept {
+      if (wal_ != nullptr) {
+        wal_->UnlockSlotsNoThrow(first_slot_, count_, mode_);
+        wal_ = nullptr;
+      }
+    }
+
+   private:
+    Wal* wal_ = nullptr;
+    std::uint8_t first_slot_ = 0;
+    std::uint8_t count_ = 0;
+    SharedMemoryLockMode mode_ = SharedMemoryLockMode::kExclusive;
+  };
+
+  [[nodiscard]] Status EnsureWalFileOpen(bool create_if_missing);
+  [[nodiscard]] Result<MutableByteView> MapRegion(std::uint32_t region_index, bool extend);
+  [[nodiscard]] Status LockSlots(std::uint8_t first_slot, std::uint8_t count,
+                                 SharedMemoryLockMode mode);
+  void UnlockSlotsNoThrow(std::uint8_t first_slot, std::uint8_t count,
+                          SharedMemoryLockMode mode) noexcept;
+  [[nodiscard]] Status BusyLockSlots(std::uint8_t first_slot, std::uint8_t count,
+                                     const BusyHandler* busy_handler,
+                                     const std::atomic<bool>* interrupt_flag,
+                                     std::uint32_t& busy_attempts);
+
+  [[nodiscard]] Result<bool> TryReadIndexHeader(bool& snapshot_changed);
+  [[nodiscard]] Status ReadIndexHeader(bool& snapshot_changed,
+                                       const std::atomic<bool>* interrupt_flag);
+  [[nodiscard]] Status RecoverIndex(const std::atomic<bool>* interrupt_flag);
+  [[nodiscard]] Status WriteIndexHeader();
+  [[nodiscard]] Status AppendToIndex(std::uint32_t frame_number, PageNumber page_number);
+  [[nodiscard]] Status CleanupHash();
+  [[nodiscard]] Status RestartHeader();
+  [[nodiscard]] Status RestartLogForWrite();
+  [[nodiscard]] Status WriteWalFileHeader();
+
+  [[nodiscard]] std::uint32_t LoadBackfill() const noexcept;
+  void StoreBackfill(std::uint32_t value) noexcept;
+  void StoreBackfillAttempted(std::uint32_t value) noexcept;
+  [[nodiscard]] std::uint32_t LoadReadMark(std::size_t index) const noexcept;
+  void StoreReadMark(ReadMarkSlot slot, std::uint32_t value) noexcept;
+  [[nodiscard]] WalIndexHeader LoadLiveHeader(std::size_t copy_index) const noexcept;
+
+  Vfs& vfs_;
+  File& db_file_;
+  std::string wal_path_;
+  std::unique_ptr<File> wal_file_;
+  ByteCount page_size_{4096};
+  bool read_only_ = false;
+  bool closed_ = false;
+  bool has_valid_header_ = false;
+  bool write_lock_ = false;
+  int read_lock_ = -1;
+  std::uint32_t checkpoint_sequence_ = 0;
+  WalIndexHeader hdr_{};
+  WalIndexHeader write_start_hdr_{};
+  std::vector<MutableByteView> shm_regions_;
+};
+
+}  // namespace modern_sqlite
+
+#endif  // MODERN_SQLITE_STORAGE_JOURNAL_WAL_HPP_

@@ -165,6 +165,7 @@ set(
     src/optimizer/predicate_analysis.cpp
     src/optimizer/where_loop_solver.cpp
     src/pager/pager.cpp
+    src/pager/wal_pager.cpp
     src/pager/write_pager.cpp
     src/planner/logical_plan.cpp
     ${MODERN_SQLITE_PLATFORM_SOURCE}
@@ -186,6 +187,8 @@ set(
     src/storage/database_format.cpp
     src/storage/journal/journal.cpp
     src/storage/journal/rollback_journal.cpp
+    src/storage/journal/wal.cpp
+    src/storage/journal/wal_format.cpp
     src/storage/page_bitvec.cpp
     src/syntax/ast.cpp
     src/syntax/lexer.cpp
@@ -894,6 +897,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/storage/database_format.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/storage/journal/journal.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/storage/journal/rollback_journal.hpp"
+  "${PROJECT_SOURCE_DIR}/include/modern_sqlite/storage/journal/wal.hpp"
+  "${PROJECT_SOURCE_DIR}/include/modern_sqlite/storage/journal/wal_format.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/storage/page_bitvec.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/storage/page_number.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/syntax/ast.hpp"
@@ -955,6 +960,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/optimizer/predicate_analysis.cpp"
   "${PROJECT_SOURCE_DIR}/src/optimizer/where_loop_solver.cpp"
   "${PROJECT_SOURCE_DIR}/src/pager/pager.cpp"
+  "${PROJECT_SOURCE_DIR}/src/pager/wal_pager.cpp"
   "${PROJECT_SOURCE_DIR}/src/pager/write_pager.cpp"
   "${PROJECT_SOURCE_DIR}/src/planner/logical_plan.cpp"
   "${PROJECT_SOURCE_DIR}/src/platform/posix_vfs.cpp"
@@ -984,6 +990,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/storage/database_format.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/journal/journal.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/journal/rollback_journal.cpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/journal/wal.cpp"
+  "${PROJECT_SOURCE_DIR}/src/storage/journal/wal_format.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/page_bitvec.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/ast.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/lexer.cpp"
@@ -1070,6 +1078,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/runtime/sql_value_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/concurrency_locking_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/read_session_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/wal_mode_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/write_session_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/read_session_oom_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/write_session_oom_test.cpp"
@@ -1091,6 +1100,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/storage/journal/rollback_journal_allocation_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/storage/journal/rollback_journal_oom_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/storage/journal/rollback_journal_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/storage/journal/wal_format_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/storage/page_bitvec_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/storage/page_bitvec_allocation_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/storage/page_bitvec_oom_test.cpp"
