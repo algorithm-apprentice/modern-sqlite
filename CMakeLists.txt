@@ -137,6 +137,7 @@ set(
     src/binder/bind_ordering_aggregates.cpp
     src/binder/bind_query.cpp
     src/binder/bind_sources.cpp
+    src/binder/bind_views_triggers.cpp
     src/binder/bind_window.cpp
     src/binder/bound_select.cpp
     src/binder/expression_comparison.cpp
@@ -930,6 +931,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/binder/bind_ordering_aggregates.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_query.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_sources.cpp"
+  "${PROJECT_SOURCE_DIR}/src/binder/bind_views_triggers.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bind_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/bound_select.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/constant_expression.hpp"

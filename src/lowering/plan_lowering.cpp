@@ -98,6 +98,14 @@ PlanLowerer::PlanLowerer(const PhysicalMutationPlan& plan, ProgramLimits limits,
   }
   bound_create_ = std::get_if<BoundCreateTable>(&plan.logical_plan().bound_statement());
   bound_create_index_ = std::get_if<BoundCreateIndex>(&plan.logical_plan().bound_statement());
+  if (bound_create_index_ != nullptr && bound_create_index_->query_owner() != nullptr) {
+    const BoundSelect& owner = *bound_create_index_->query_owner();
+    expressions_ = owner.expressions();
+    parameters_ = owner.parameters();
+    collations_ = owner.collations();
+    functions_ = owner.functions();
+    source_columns_ = owner.source_columns();
+  }
   bound_schema_ddl_ = std::get_if<BoundSchemaDdl>(&plan.logical_plan().bound_statement());
   bound_analyze_ = std::get_if<BoundAnalyze>(&plan.logical_plan().bound_statement());
 }

@@ -389,8 +389,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstru
         continue;
       }
       SqlValue field_value;
-      if (*col < decoded_fields.size()) {
-        field_value = decoded_fields[*col].Clone();
+      const std::optional<std::uint32_t> sidx =
+          table_desc.columns[*col].storage_index.has_value()
+              ? table_desc.columns[*col].storage_index
+              : (!table_desc.columns[*col].is_virtual ? col : std::nullopt);
+      if (sidx.has_value() && *sidx < decoded_fields.size()) {
+        field_value = decoded_fields[*sidx].Clone();
         if (table_desc.columns[*col].affinity == TypeAffinity::kReal) {
           field_value = vm_detail::ApplyRealStorageAffinity(std::move(field_value));
         }
@@ -551,6 +555,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
   values.reserve(descriptor.columns.size());
   for (std::size_t index = 0; index < descriptor.columns.size(); ++index) {
     const WriteColumnDescriptor& column = descriptor.columns[index];
+    if (column.is_virtual) {
+      continue;
+    }
     SqlValue value;
     if (!column.rowid_alias) {
       value =
@@ -1496,6 +1503,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadFieldInstruction& oper
   }
   const ReadCursorDescriptor& descriptor = program_->cursor(operation.cursor);
   const CursorFieldSource& source = descriptor.fields[operation.field.value()];
+  if (source.kind == CursorFieldSourceKind::kNull) {
+    return SetNullRegister(operation.output);
+  }
   if (source.kind == CursorFieldSourceKind::kRowId) {
     if (const auto* read_cursor = std::get_if<TableBtreeCursor>(&runtime.storage);
         read_cursor != nullptr && read_cursor->valid()) {

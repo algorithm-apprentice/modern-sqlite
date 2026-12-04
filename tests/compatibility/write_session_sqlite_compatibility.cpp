@@ -3486,6 +3486,382 @@ void VerifyUpsertReturningStrictDifferential(const std::filesystem::path& modern
   }
 }
 
+void VerifyGeneratedColumnsDifferential(const std::filesystem::path& modern_path,
+                                        const std::filesystem::path& sqlite_path,
+                                        const std::filesystem::path& sqlite_created_path) {
+  const std::vector<std::string> statements{
+      // 1. CREATE TABLE validation boundaries.
+      "CREATE TABLE gbad1(g INT GENERATED ALWAYS AS (1))",
+      "CREATE TABLE gbad2(a INT, g INT AS (a+1) PRIMARY KEY)",
+      "CREATE TABLE gbad3(a INT, g INT AS (a+1), PRIMARY KEY(a, g))",
+      "CREATE TABLE gbad4(a INT, g INT DEFAULT 5 AS (a+1))",
+      "CREATE TABLE gbad5(a INT, g INT AS (a+1) DEFAULT 5)",
+      "CREATE TABLE gbad6(a INT, g INT AS (random()))",
+      "CREATE TABLE gbad7(a INT, g TEXT AS (CURRENT_TIMESTAMP))",
+      "CREATE TABLE gbad8(a INT, g INT AS (rowid + 1))",
+      "CREATE TABLE gbad9(a INT, g INT AS (gbad9.a + 1))",
+      "CREATE TABLE gbad10(a INT, g INT AS ((SELECT 1)))",
+      "CREATE TABLE gbad11(a INT, g INT AS (a+1) INVALID_STORAGE)",
+      // 2. Interleaved ordinary, VIRTUAL, STORED columns + forward references + DEFAULT VALUES.
+      "CREATE TABLE gt("
+      "  id INTEGER PRIMARY KEY,"
+      "  v_fwd INT GENERATED ALWAYS AS (s_sum + 10),"
+      "  a INT DEFAULT 2,"
+      "  v_dbl INT AS (a * 2) VIRTUAL,"
+      "  b TEXT COLLATE NOCASE,"
+      "  s_sum INT GENERATED ALWAYS AS (a + v_dbl) STORED,"
+      "  v_lbl TEXT AS (b || ':' || s_sum) VIRTUAL"
+      ")",
+      "INSERT INTO gt VALUES (1, 5, 'Hi'), (2, 10, 'Ok')",
+      "INSERT INTO gt(a, b) VALUES (3, 'Auto')",
+      "INSERT INTO gt DEFAULT VALUES",
+      "INSERT INTO gt(id, a, v_dbl) VALUES (9, 1, 2)",
+      "INSERT INTO gt(id, a, s_sum) VALUES (9, 1, 2)",
+      "UPDATE gt SET v_dbl = 99 WHERE id = 1",
+      "UPDATE gt SET s_sum = 99 WHERE id = 1",
+      "SELECT * FROM gt ORDER BY id",
+      "UPDATE gt SET a = v_dbl + 1, b = 'Upd' WHERE v_fwd = 25",
+      "SELECT id, v_fwd, a, v_dbl, b, s_sum, v_lbl FROM gt ORDER BY id",
+      // 3. LEFT JOIN null-row semantics (COALESCE in virtual column must become NULL on miss).
+      "CREATE TABLE gl(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE gr(id INTEGER PRIMARY KEY, x INT, "
+      "  v INT AS (COALESCE(x, 42)) VIRTUAL, s INT AS (COALESCE(x, 77)) STORED)",
+      "INSERT INTO gl VALUES (1), (2)",
+      "INSERT INTO gr(id, x) VALUES (1, NULL)",
+      "SELECT gl.id, gr.v, gr.s FROM gl LEFT JOIN gr ON gl.id = gr.id ORDER BY gl.id",
+      // 4. Two-pass NOT NULL ON CONFLICT REPLACE, CHECK, UNIQUE, CREATE INDEX on VIRTUAL & STORED.
+      "CREATE TABLE gci("
+      "  id INTEGER PRIMARY KEY,"
+      "  a INT NOT NULL ON CONFLICT REPLACE DEFAULT 5,"
+      "  g_virt INT AS (a * 10) VIRTUAL NOT NULL CHECK (g_virt >= 0),"
+      "  g_stor TEXT AS ('k' || a) STORED UNIQUE"
+      ")",
+      "INSERT INTO gci(id, a) VALUES (1, NULL), (2, 7)",
+      "SELECT * FROM gci ORDER BY id",
+      "INSERT INTO gci(id, a) VALUES (3, -1)",
+      "INSERT INTO gci(id, a) VALUES (3, 5)",
+      "CREATE UNIQUE INDEX idx_gci_virt ON gci(g_virt)",
+      "CREATE INDEX idx_gci_stor ON gci(g_stor)",
+      "SELECT id, g_virt FROM gci WHERE g_virt = 70",
+      "SELECT id, g_stor FROM gci WHERE g_stor = 'k5'",
+      "UPDATE gci SET a = 8 WHERE id = 2",
+      "SELECT * FROM gci ORDER BY id",
+      "DELETE FROM gci WHERE id = 1",
+      "SELECT * FROM gci ORDER BY id",
+      // 5. STRICT tables with generated columns.
+      "CREATE TABLE gst("
+      "  id INTEGER PRIMARY KEY,"
+      "  a TEXT,"
+      "  v_int INT AS (a) VIRTUAL,"
+      "  s_real REAL AS (length(a)) STORED"
+      ") STRICT",
+      "INSERT INTO gst(id, a) VALUES (1, '123')",
+      "SELECT id, a, v_int, typeof(v_int), s_real, typeof(s_real) FROM gst",
+      "INSERT INTO gst(id, a) VALUES (2, 'not_int')",
+      // 6. Triggers (BEFORE/AFTER/UPDATE OF), FKs, UPSERT, RETURNING.
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE glog(msg TEXT)",
+      "CREATE TABLE gu("
+      "  id INTEGER PRIMARY KEY,"
+      "  a INT,"
+      "  v INT AS (a * 2) VIRTUAL,"
+      "  s INT AS (a + 1) STORED UNIQUE"
+      ")",
+      "CREATE TRIGGER gu_ai AFTER INSERT ON gu BEGIN "
+      "INSERT INTO glog VALUES ('i:' || NEW.id || ':' || NEW.v || ':' || NEW.s); END",
+      "CREATE TRIGGER gu_au_gen AFTER UPDATE OF v ON gu BEGIN "
+      "INSERT INTO glog VALUES ('gen_should_not_fire'); END",
+      "CREATE TRIGGER gu_au_base AFTER UPDATE OF a ON gu BEGIN "
+      "INSERT INTO glog VALUES ('u:' || OLD.v || '->' || NEW.v || ',' || NEW.s); END",
+      "INSERT INTO gu(id, a) VALUES (1, 5), (2, 10) RETURNING *",
+      "INSERT INTO gu(id, a) VALUES (99, 5) "
+      "ON CONFLICT(s) DO UPDATE SET a = excluded.v + gu.v RETURNING id, a, v, s",
+      "INSERT INTO gu(id, a) VALUES (1, 9) ON CONFLICT(id) DO UPDATE SET v = 5",
+      "SELECT msg FROM glog",
+      "CREATE TABLE gchild(id INTEGER PRIMARY KEY, ref_s INT REFERENCES gu(s) ON UPDATE CASCADE)",
+      "INSERT INTO gchild VALUES (1, 21)",
+      "INSERT INTO gchild VALUES (2, 999)",
+      "UPDATE gu SET a = 30 WHERE id = 1",
+      "SELECT id, ref_s FROM gchild",
+      // 7. Cycle detection at CREATE TABLE time.
+      "CREATE TABLE gcyc1(a INT, b INT AS (b + 1))",
+      "CREATE TABLE gcyc2(a INT, b INT AS (c + 1), c INT AS (b + 1))",
+      // 8. Adversarial review parity suite (#1-#8, correlated subquery, window functions).
+      "CREATE TABLE adv_r1(id INTEGER PRIMARY KEY, v INT AS (a * 2) VIRTUAL, a INT UNIQUE)",
+      "INSERT INTO adv_r1(id, a) VALUES (1, 10)",
+      "INSERT OR REPLACE INTO adv_r1(id, a) VALUES (2, 10)",
+      "SELECT * FROM adv_r1",
+      "CREATE TABLE adv_r2(id INTEGER PRIMARY KEY, a INT, v INT AS (a * 2) VIRTUAL UNIQUE)",
+      "INSERT INTO adv_r2(id, a) VALUES (1, 5), (2, 7)",
+      "INSERT OR REPLACE INTO adv_r2(id, a) VALUES (3, 5)",
+      "UPDATE OR REPLACE adv_r2 SET a = 7 WHERE id = 3",
+      "SELECT * FROM adv_r2 ORDER BY id",
+      "CREATE TABLE adv_rv(a REAL, v TEXT AS (a || '') VIRTUAL)",
+      "INSERT INTO adv_rv(a) VALUES (5), (6)",
+      "CREATE INDEX idx_adv_rv ON adv_rv(v)",
+      "SELECT a, v FROM adv_rv ORDER BY a",
+      "UPDATE adv_rv SET a = 8 WHERE a = 5",
+      "DELETE FROM adv_rv WHERE a = 6",
+      "SELECT a, v FROM adv_rv",
+      "PRAGMA foreign_keys = OFF",
+      "CREATE TABLE adv_fkp(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE adv_fkc(v INT AS (a * 2) VIRTUAL, a INT, pid INT REFERENCES adv_fkp(id))",
+      "INSERT INTO adv_fkc(a, pid) VALUES (5, 999)",
+      "PRAGMA foreign_key_check(adv_fkc)",
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE adv_j1(a INT, v INT AS (a * 2) VIRTUAL)",
+      "CREATE TABLE adv_j2(b INT, v INT AS (b * 2) VIRTUAL)",
+      "INSERT INTO adv_j1 VALUES (1), (2)",
+      "INSERT INTO adv_j2 VALUES (2), (3)",
+      "SELECT * FROM adv_j1 FULL OUTER JOIN adv_j2 USING (v) ORDER BY v",
+      "SELECT * FROM adv_j1 RIGHT JOIN adv_j2 USING (v) ORDER BY v",
+      "CREATE TABLE adv_emp(a INT, v1 INT AS (42) VIRTUAL, v2 INT AS (COALESCE(a, 99)) VIRTUAL)",
+      "SELECT v1, v2, COUNT(*) FROM adv_emp",
+      "CREATE TABLE adv_est(a INT, v INT AS ('not_an_int') VIRTUAL) STRICT",
+      "SELECT * FROM adv_est WHERE v = 1",
+      "CREATE TABLE adv_bl(a INT, g1 INT AS (true) VIRTUAL, g2 INT AS (a IS TRUE) STORED, "
+      "g3 INT AS (a = false) VIRTUAL)",
+      "INSERT INTO adv_bl(a) VALUES (0), (1)",
+      "SELECT a, g1, g2, g3 FROM adv_bl ORDER BY a",
+      "CREATE TABLE adv_bi(id INTEGER PRIMARY KEY, g INT AS (id * 10) STORED)",
+      "CREATE TABLE adv_bilog(x INT, y INT)",
+      "CREATE TRIGGER adv_bi_tr BEFORE INSERT ON adv_bi BEGIN "
+      "INSERT INTO adv_bilog VALUES (NEW.id, NEW.g); END",
+      "INSERT INTO adv_bi DEFAULT VALUES",
+      "SELECT x, y FROM adv_bilog",
+      "SELECT id, g FROM adv_bi",
+      "CREATE TABLE adv_st1(id INTEGER PRIMARY KEY, "
+      "  g TEXT AS (CASE WHEN id IS NULL THEN 123 ELSE 'id=' || id END) STORED) STRICT",
+      "INSERT INTO adv_st1 DEFAULT VALUES RETURNING id, g",
+      "CREATE TABLE adv_st2(a TEXT NOT NULL ON CONFLICT REPLACE DEFAULT '123', "
+      "  v INT AS (COALESCE(a, 'bad')) VIRTUAL) STRICT",
+      "INSERT INTO adv_st2(a) VALUES (NULL) RETURNING a, v",
+      "CREATE TABLE adv_st3(a TEXT NOT NULL ON CONFLICT REPLACE DEFAULT '123', "
+      "  v INT AS (a) VIRTUAL) STRICT",
+      "INSERT INTO adv_st3(a) VALUES (NULL) RETURNING a, v",
+      "CREATE TABLE adv_dqs(a INT, g TEXT AS (a || \"suffix\"))",
+      "INSERT INTO adv_dqs(a) VALUES (7)",
+      "SELECT a, g FROM adv_dqs",
+      "CREATE TABLE adv_wv(id INTEGER PRIMARY KEY, a INT, v INT AS (a * 3) VIRTUAL)",
+      "INSERT INTO adv_wv(id, a) VALUES (1, 2), (2, 5), (3, 4)",
+      "SELECT id, v, SUM(v) OVER (ORDER BY id) FROM adv_wv ORDER BY id",
+      "SELECT id, v, (SELECT adv_wv.v) FROM adv_wv ORDER BY id",
+      "ANALYZE",
+  };
+
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(modern_path.string()));
+    const Database sqlite{sqlite_path, kCreateFlags};
+
+    struct StepOutcome {
+      bool ok = false;
+      std::string error{};
+      std::vector<std::string> rows{};
+      std::uint64_t changes = 0;
+      bool autocommit = true;
+    };
+
+    const auto run_sqlite = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      sqlite3_stmt* stmt = nullptr;
+      const int prep_rc = sqlite3_prepare_v2(sqlite.get(), sql.data(), static_cast<int>(sql.size()),
+                                             &stmt, nullptr);
+      if (prep_rc != SQLITE_OK || stmt == nullptr) {
+        out.error = sqlite3_errmsg(sqlite.get());
+        if (stmt != nullptr) {
+          sqlite3_finalize(stmt);
+        }
+        out.ok = false;
+        out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+        out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+        return out;
+      }
+      const int cols = sqlite3_column_count(stmt);
+      int step_rc = SQLITE_ROW;
+      while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        std::string line;
+        for (int c = 0; c < cols; ++c) {
+          if (c > 0) {
+            line.push_back('|');
+          }
+          line.append(FormatSqliteCell(stmt, c));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      if (step_rc != SQLITE_DONE) {
+        out.error = sqlite3_errmsg(sqlite.get());
+      }
+      const int fin_rc = sqlite3_finalize(stmt);
+      out.ok = (step_rc == SQLITE_DONE && fin_rc == SQLITE_OK);
+      out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+      out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+      return out;
+    };
+
+    const auto run_modern = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      auto prepared = modern.Prepare(modern_sqlite::Utf8View{sql});
+      if (!prepared.has_value() || !prepared->statement.has_value()) {
+        out.ok = false;
+        if (!prepared.has_value()) {
+          out.error = prepared.error().ToString();
+        }
+        out.changes = modern.changes();
+        out.autocommit = modern.autocommit();
+        return out;
+      }
+      bool ok = true;
+      while (true) {
+        auto step = prepared->statement->Step();
+        if (!step.has_value()) {
+          ok = false;
+          out.error = step.error().ToString();
+          break;
+        }
+        if (*step != modern_sqlite::WriteStep::kRow) {
+          break;
+        }
+        std::string line;
+        const auto row = prepared->statement->row();
+        for (std::size_t c = 0; c < row.size(); ++c) {
+          if (c > 0U) {
+            line.push_back('|');
+          }
+          line.append(FormatModernCell(row[c]));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      const auto fin = prepared->statement->Finalize();
+      out.ok = ok && fin.has_value();
+      out.changes = modern.changes();
+      out.autocommit = modern.autocommit();
+      return out;
+    };
+
+    for (std::size_t idx = 0; idx < statements.size(); ++idx) {
+      const std::string& sql = statements[idx];
+      const auto modern_outcome = run_modern(sql);
+      const auto sqlite_outcome = run_sqlite(sql);
+      if (modern_outcome.ok != sqlite_outcome.ok) {
+        throw std::runtime_error{
+            "generated-columns differential ok mismatch at #" + std::to_string(idx) + " (" + sql +
+            "): modern=" + (modern_outcome.ok ? "ok" : ("err:" + modern_outcome.error)) +
+            " sqlite=" + (sqlite_outcome.ok ? "ok" : ("err:" + sqlite_outcome.error))};
+      }
+      if (modern_outcome.autocommit != sqlite_outcome.autocommit) {
+        throw std::runtime_error{"generated-columns differential autocommit mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + ")"};
+      }
+      if (modern_outcome.ok && modern_outcome.rows != sqlite_outcome.rows) {
+        std::string mrows;
+        for (const auto& r : modern_outcome.rows) {
+          mrows += "[" + r + "]";
+        }
+        std::string srows;
+        for (const auto& r : sqlite_outcome.rows) {
+          srows += "[" + r + "]";
+        }
+        throw std::runtime_error{"generated-columns differential rows mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + "): modern=" + mrows +
+                                 " sqlite=" + srows};
+      }
+      const bool is_dml =
+          sql.starts_with("INSERT") || sql.starts_with("UPDATE") || sql.starts_with("DELETE");
+      if (modern_outcome.ok && is_dml && modern_outcome.changes != sqlite_outcome.changes) {
+        throw std::runtime_error{"generated-columns differential changes mismatch at #" +
+                                 std::to_string(idx) + " (" + sql +
+                                 "): modern=" + std::to_string(modern_outcome.changes) +
+                                 " sqlite=" + std::to_string(sqlite_outcome.changes)};
+      }
+    }
+  }
+
+  // Forward interoperability: pinned SQLite opens Modern-created DB and passes integrity_check.
+  {
+    const Database sqlite{modern_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+  }
+
+  // Reverse interoperability: SQLite creates tables with VIRTUAL/STORED columns (including
+  // WITHOUT ROWID read), Modern reads & mutates, SQLite verifies integrity_check and final state.
+  {
+    const Database sqlite{sqlite_created_path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(),
+                  "CREATE TABLE rg(id INTEGER PRIMARY KEY, v INT AS (a*2) VIRTUAL, a INT, "
+                  "  s INT AS (a+10) STORED);"
+                  "CREATE INDEX rg_v ON rg(v);"
+                  "CREATE INDEX rg_s ON rg(s);"
+                  "INSERT INTO rg(id, a) VALUES (1, 3), (2, 4);"
+                  "CREATE TABLE rreal(a REAL, v TEXT AS (a || '') VIRTUAL);"
+                  "CREATE INDEX rreal_v ON rreal(v);"
+                  "INSERT INTO rreal(a) VALUES (5), (6);"
+                  "CREATE TABLE rshort(id INTEGER PRIMARY KEY, v INT AS (a * 2) VIRTUAL, a INT);"
+                  "INSERT INTO rshort(id, a) VALUES (1, 10);"
+                  "ALTER TABLE rshort ADD COLUMN b TEXT DEFAULT 'def';"
+                  "CREATE TABLE wr(k TEXT PRIMARY KEY, v INT AS (length(k)) VIRTUAL, "
+                  "  s TEXT AS (upper(k)) STORED) WITHOUT ROWID;"
+                  "INSERT INTO wr(k) VALUES ('abc'), ('defg');");
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(sqlite_created_path.string()));
+    auto read_wr =
+        TakeValue(modern.Prepare(modern_sqlite::Utf8View{"SELECT k, v, s FROM wr ORDER BY k"}));
+    std::vector<std::string> wr_rows;
+    while (true) {
+      const auto step = TakeValue(read_wr.statement->Step());
+      if (step == modern_sqlite::WriteStep::kDone) {
+        break;
+      }
+      const auto r = read_wr.statement->row();
+      wr_rows.push_back(FormatModernCell(r[0]) + "|" + FormatModernCell(r[1]) + "|" +
+                        FormatModernCell(r[2]));
+    }
+    if (const auto fin = read_wr.statement->Finalize(); !fin.has_value()) {
+      throw std::runtime_error{fin.error().ToString()};
+    }
+    if (wr_rows != (std::vector<std::string>{"T:abc|I:3|T:ABC", "T:defg|I:4|T:DEFG"})) {
+      throw std::runtime_error{"generated-columns WITHOUT ROWID reverse read mismatch"};
+    }
+    // Verify shorter record (ALTER TABLE ADD COLUMN) with interspersed VIRTUAL column.
+    auto read_short =
+        TakeValue(modern.Prepare(modern_sqlite::Utf8View{"SELECT id, v, a, b FROM rshort"}));
+    std::vector<std::string> short_rows;
+    while (true) {
+      const auto step = TakeValue(read_short.statement->Step());
+      if (step == modern_sqlite::WriteStep::kDone) {
+        break;
+      }
+      const auto r = read_short.statement->row();
+      short_rows.push_back(FormatModernCell(r[0]) + "|" + FormatModernCell(r[1]) + "|" +
+                           FormatModernCell(r[2]) + "|" + FormatModernCell(r[3]));
+    }
+    if (const auto fin = read_short.statement->Finalize(); !fin.has_value()) {
+      throw std::runtime_error{fin.error().ToString()};
+    }
+    if (short_rows != (std::vector<std::string>{"I:1|I:20|I:10|T:def"})) {
+      throw std::runtime_error{"generated-columns shorter record reverse read mismatch"};
+    }
+    ExecuteModern(modern, "INSERT INTO rg(id, a) VALUES (3, 5)");
+    ExecuteModern(modern, "UPDATE rg SET a = 9 WHERE id = 1");
+    ExecuteModern(modern, "DELETE FROM rg WHERE id = 2");
+    // Reverse REAL + indexed VIRTUAL column: CREATE INDEX backfill + DELETE + UPDATE.
+    ExecuteModern(modern, "CREATE INDEX rreal_v2 ON rreal(v)");
+    ExecuteModern(modern, "DELETE FROM rreal WHERE a = 5");
+    ExecuteModern(modern, "UPDATE rreal SET a = 9 WHERE a = 6");
+  }
+  {
+    const Database sqlite{sqlite_created_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(id||':'||v||':'||a||':'||s,',') FROM "
+                  "(SELECT id, v, a, s FROM rg ORDER BY id)") != "1:18:9:19,3:10:5:15") {
+      throw std::runtime_error{"generated-columns reverse interop rows mismatch"};
+    }
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -3509,12 +3885,13 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 14> kNonPageCaseIds{
+constexpr std::array<std::string_view, 15> kNonPageCaseIds{
     "analyze-stored-indexes",
     "concurrent-locking",
     "constraints-and-insert-select",
     "differential-trace",
     "foreign-keys",
+    "generated-columns",
     "modern-created",
     "real-affinity-rounding",
     "sqlite-created",
@@ -3526,7 +3903,7 @@ constexpr std::array<std::string_view, 14> kNonPageCaseIds{
     "window-functions",
 };
 
-constexpr std::array<std::string_view, 38> kAllCaseIds{
+constexpr std::array<std::string_view, 39> kAllCaseIds{
     "alternating-ownership",
     "analyze-existing-stat1",
     "analyze-stored-indexes",
@@ -3540,6 +3917,7 @@ constexpr std::array<std::string_view, 38> kAllCaseIds{
     "explicit-commit",
     "foreign-keys",
     "full-dml-rollback",
+    "generated-columns",
     "implicit-analyze",
     "implicit-create",
     "implicit-create-index",
@@ -3712,6 +4090,10 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
     VerifyUpsertReturningStrictDifferential(directory.DatabasePath("urs-modern"),
                                             directory.DatabasePath("urs-sqlite"),
                                             directory.DatabasePath("urs-reverse"));
+  } else if (case_id == "generated-columns") {
+    VerifyGeneratedColumnsDifferential(directory.DatabasePath("gencol-modern"),
+                                       directory.DatabasePath("gencol-sqlite"),
+                                       directory.DatabasePath("gencol-reverse"));
   } else if (case_id == "unsupported-boundaries") {
     VerifyUnsupportedMutationBoundaries(directory.DatabasePath("unsupported-boundaries"));
   } else if (case_id == "analyze-stored-indexes") {

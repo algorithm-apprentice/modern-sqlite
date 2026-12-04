@@ -829,6 +829,8 @@ struct BoundCreateIndex::Impl final {
   bool no_op = false;
   std::string canonical_sql;
   std::vector<BoundCreateIndexTerm> terms;
+  std::optional<BoundSelect> query_owner;
+  std::optional<BoundMutationTarget> virtual_target;
 };
 
 struct BoundAnalyze::Impl final {
@@ -948,7 +950,13 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<BoundExpressionId> BindSchemaExpression(
       const SyntaxTree& schema_tree, ExpressionId root, SourceSpan owner_span,
       const BoundMutationTarget* target, bool allow_columns,
-      std::vector<bool>* references_column = nullptr, bool* references_rowid = nullptr);
+      std::vector<bool>* references_column = nullptr, bool* references_rowid = nullptr,
+      bool allow_rowid = true, bool require_deterministic = false,
+      bool expand_virtual_columns = false,
+      ExpressionFlagSource virtual_flag_source = ExpressionFlagSource::ExplicitProperties);
+
+  [[nodiscard]] BindExpected<void> BindTargetGeneratedColumns(BoundMutationTarget& target,
+                                                              bool publish_source);
 
   [[nodiscard]] BindExpected<void> BindTargetCheckConstraints(BoundMutationTarget& target,
                                                               bool publish_source);
@@ -956,6 +964,9 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<void> BindUpdateNotNullDefaults(BoundUpdate::Impl& update);
 
   [[nodiscard]] BindExpected<void> ValidateCreateCheckExpression(
+      ExpressionId root, std::span<const std::string> column_names) const;
+
+  [[nodiscard]] BindExpected<void> ValidateCreateGeneratedExpression(
       ExpressionId root, std::span<const std::string> column_names) const;
 
   [[nodiscard]] static bool HasSqlitePrefix(std::string_view name) noexcept;
@@ -2086,6 +2097,11 @@ class StatementBinder final {
       std::string_view name, SourceSpan span, std::optional<SourceQualification> qualification,
       std::span<const SourceState> sources, std::span<const BoundTableSource> table_sources);
 
+  [[nodiscard]] BindExpected<BoundExpressionId> BindVirtualColumn(
+      BoundSourceColumnId source_column, TableId table_id, ColumnId col_id, BoundSourceId source_id,
+      std::size_t source_column_begin, bool attach_null_guard, SourceSpan span,
+      ExpressionFlagSource flag_source);
+
   [[nodiscard]] BindExpected<BoundExpressionId> BindColumn(BoundSourceColumnId id, SourceSpan span,
                                                            ExpressionFlagSource flag_source);
 
@@ -2365,6 +2381,8 @@ class StatementBinder final {
   ValuesTypeInfoScope values_type_info_scope_;
   bool record_values_type_info_ = true;
   bool validating_expression_values_ = false;
+  std::vector<std::pair<TableId, ColumnId>> active_virtual_columns_;
+  std::size_t virtual_expansion_steps_ = 0U;
 };
 
 extern template BindExpected<void> StatementBinder::BindQuery<true>(const SelectStatement&,

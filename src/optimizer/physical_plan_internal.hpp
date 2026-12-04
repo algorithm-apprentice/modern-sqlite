@@ -518,7 +518,8 @@ template <typename Bound>
                              std::is_same_v<Payload, BoundTruthTestExpression> ||
                              std::is_same_v<Payload, BoundLikelihoodExpression> ||
                              std::is_same_v<Payload, BoundCollateExpression> ||
-                             std::is_same_v<Payload, BoundCastExpression>) {
+                             std::is_same_v<Payload, BoundCastExpression> ||
+                             std::is_same_v<Payload, BoundAffinityExpression>) {
           return ExpressionIsDeterministic(bound_select, payload.operand);
         } else if constexpr (std::is_same_v<Payload, BoundBinaryExpression> ||
                              std::is_same_v<Payload, BoundComparisonExpression>) {

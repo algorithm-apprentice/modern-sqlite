@@ -1255,6 +1255,16 @@ std::optional<std::string> StatementBinder::ExpressionDeclaredType(BoundExpressi
       const auto type = impl_->source_columns[column->column.value()].declared_type;
       return type.has_value() ? std::optional<std::string>{std::string{*type}} : std::nullopt;
     }
+    if (const auto* aff = std::get_if<BoundAffinityExpression>(&expression.payload);
+        aff != nullptr) {
+      if (catalog_ != nullptr && aff->catalog_table.value < catalog_->tables().size()) {
+        const CatalogTable& table = catalog_->table(aff->catalog_table);
+        if (aff->catalog_column.value < table.columns.size()) {
+          return table.columns[aff->catalog_column.value].declared_type;
+        }
+      }
+      return std::nullopt;
+    }
     if (const auto* rowid = std::get_if<BoundRowIdExpression>(&expression.payload);
         rowid != nullptr) {
       for (const BoundSourceColumn& column : impl_->source_columns) {

@@ -293,7 +293,14 @@ struct NormalizedToken {
     if (!cname.has_value()) {
       return std::unexpected(std::move(cname.error()));
     }
-    if (!catalog->FindColumn(table_id, *cname).has_value() && !IsRowIdAliasName(*cname)) {
+    const auto col_found = catalog->FindColumn(table_id, *cname);
+    if (col_found.has_value()) {
+      if (table.columns[col_found->value].is_generated()) {
+        return std::unexpected(TriggerError(
+            ErrorCode::kGeneric,
+            "cannot UPDATE generated column \"" + table.columns[col_found->value].name + "\""));
+      }
+    } else if (!IsRowIdAliasName(*cname)) {
       return std::unexpected(TriggerError(ErrorCode::kGeneric, "no such column: " + *cname));
     }
     if (i > 0U) {
@@ -504,7 +511,8 @@ struct ResolvedUpsertTarget {
 
 }  // namespace
 
-Status CheckStrictRowTypes(const CatalogTable& table, std::vector<SqlValue>& vals) {
+Status CheckStrictRowTypes(const CatalogTable& table, std::vector<SqlValue>& vals,
+                           bool skip_generated) {
   if (!table.strict) {
     return {};
   }
@@ -513,6 +521,9 @@ Status CheckStrictRowTypes(const CatalogTable& table, std::vector<SqlValue>& val
       continue;
     }
     const CatalogColumn& col = table.columns[c];
+    if (skip_generated && col.is_generated()) {
+      continue;
+    }
     if (!col.declared_type.has_value() || vals[c].type() == SqlValueType::kNull) {
       continue;
     }
@@ -729,6 +740,11 @@ Result<std::vector<PreparedUpsertClause>> BuildPreparedUpsertClauses(
         }
         prepared.updated_cols.push_back(*cname);
         if (const auto found = catalog->FindColumn(table_id, *cname); found.has_value()) {
+          if (table.columns[found->value].is_generated()) {
+            return std::unexpected(TriggerError(
+                ErrorCode::kGeneric,
+                "cannot UPDATE generated column \"" + table.columns[found->value].name + "\""));
+          }
           prepared.targets.push_back(TableUpdateTarget{
               .column = found->value,
               .is_rowid = table.rowid_alias.has_value() && *table.rowid_alias == *found,
@@ -833,14 +849,15 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
     }
   }
 
-  // Step 1: Verify NOT NULL (honoring both statement-level OR REPLACE and column-level ON
-  // CONFLICT REPLACE default substitution, updating candidate_values in place for excluded.*).
+  // Step 1: Verify NOT NULL on ordinary columns (honoring both statement-level OR REPLACE and
+  // column-level ON CONFLICT REPLACE default substitution, updating candidate_values in place for
+  // excluded.*).
   for (std::size_t c = 0; c < table.columns.size(); ++c) {
     if (table.rowid_alias.has_value() && table.rowid_alias->value == c) {
       continue;
     }
     const CatalogColumn& col = table.columns[c];
-    if (!col.effective_not_null_conflict.has_value() ||
+    if (col.is_generated() || !col.effective_not_null_conflict.has_value() ||
         candidate_values[c].type() != SqlValueType::kNull) {
       continue;
     }
@@ -858,6 +875,26 @@ TriggerExecutor::FindFirstUpsertConflict(TableId table_id, const CatalogTable& t
       candidate_values[c] = ApplyAffinity(std::move(*def), col.affinity);
     } else {
       return std::optional<UpsertConflictHit>{};  // Let fast-path INSERT fail on NOT NULL.
+    }
+  }
+
+  // Step 1b: Recompute generated columns (after omitted rowid allocation and NOT NULL REPLACE
+  // defaults) and verify generated NOT NULL constraints before STRICT/CHECK/uniqueness.
+  if (table.has_generated_columns) {
+    if (const auto strict_ord = CheckStrictRowTypes(table, candidate_values, true);
+        !strict_ord.has_value()) {
+      return std::optional<UpsertConflictHit>{};
+    }
+    if (auto gen = ComputeGeneratedColumnsForRow(table, candidate_values, effective_rowid);
+        !gen.has_value()) {
+      return std::unexpected(std::move(gen.error()));
+    }
+    for (std::size_t c = 0; c < table.columns.size(); ++c) {
+      if (table.columns[c].is_generated() &&
+          table.columns[c].effective_not_null_conflict.has_value() &&
+          candidate_values[c].type() == SqlValueType::kNull) {
+        return std::optional<UpsertConflictHit>{};
+      }
     }
   }
 

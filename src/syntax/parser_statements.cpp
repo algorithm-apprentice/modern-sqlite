@@ -1297,13 +1297,17 @@ std::expected<ByteOffset, ParseError> Parser::ParseSignedTypeNumber() {
   }
   return Consume().span.end();
 }
-std::expected<std::optional<SourceSpan>, ParseError> Parser::ParseTypeName() {
-  if (!IsNameToken(Peek().kind, NameClass::kIds)) {
+std::expected<std::optional<SourceSpan>, ParseError> Parser::ParseTypeName(bool stop_at_generated) {
+  const auto at_generated_constraint = [&]() noexcept {
+    return stop_at_generated && Peek().kind == TokenKind::kGenerated &&
+           Peek(1).kind == TokenKind::kAlways && Peek(2).kind == TokenKind::kAs;
+  };
+  if (at_generated_constraint() || !IsNameToken(Peek().kind, NameClass::kIds)) {
     return std::optional<SourceSpan>{};
   }
   const Token first = Consume();
   ByteOffset end = first.span.end();
-  while (IsNameToken(Peek().kind, NameClass::kIds)) {
+  while (!at_generated_constraint() && IsNameToken(Peek().kind, NameClass::kIds)) {
     end = Consume().span.end();
   }
   if (ConsumeIf(TokenKind::kLeftParenthesis)) {
@@ -1556,12 +1560,58 @@ std::expected<ColumnConstraint, ParseError> Parser::ParseColumnConstraint() {
   const Token constraint = Peek();
   ColumnConstraintPayload payload;
 
-  if (constraint.kind == TokenKind::kGenerated || constraint.kind == TokenKind::kAs ||
-      constraint.kind == TokenKind::kForeign) {
+  if (constraint.kind == TokenKind::kForeign) {
     return std::unexpected(Unsupported(constraint));
   }
 
-  if (constraint.kind == TokenKind::kNull) {
+  if (constraint.kind == TokenKind::kGenerated || constraint.kind == TokenKind::kAs) {
+    if (constraint.kind == TokenKind::kGenerated) {
+      static_cast<void>(Consume());
+      TokenResult always_kw = Expect(TokenKind::kAlways, ParseExpectation::kConstraint);
+      if (!always_kw.has_value()) {
+        return std::unexpected(always_kw.error());
+      }
+      TokenResult as_kw = Expect(TokenKind::kAs, ParseExpectation::kConstraint);
+      if (!as_kw.has_value()) {
+        return std::unexpected(as_kw.error());
+      }
+    } else {
+      static_cast<void>(Consume());
+    }
+    TokenResult lp = Expect(TokenKind::kLeftParenthesis, ParseExpectation::kExpression);
+    if (!lp.has_value()) {
+      return std::unexpected(lp.error());
+    }
+    ExpressionResult expression = ParseGeneralExpression();
+    if (!expression.has_value()) {
+      return std::unexpected(expression.error());
+    }
+    TokenResult rp = Expect(TokenKind::kRightParenthesis, ParseExpectation::kRightParenthesis);
+    if (!rp.has_value()) {
+      return std::unexpected(rp.error());
+    }
+    GeneratedColumnStorage storage = GeneratedColumnStorage::kVirtual;
+    if (ConsumeIf(TokenKind::kVirtual)) {
+      storage = GeneratedColumnStorage::kVirtual;
+    } else if (Peek().kind == TokenKind::kIdentifier) {
+      const Token storage_tok = Peek();
+      const std::string_view raw = source_.bytes().substr(storage_tok.span.begin().value(),
+                                                          storage_tok.span.length().value());
+      if (raw.size() == 6U && (raw[0] == 'S' || raw[0] == 's') &&
+          (raw[1] == 'T' || raw[1] == 't') && (raw[2] == 'O' || raw[2] == 'o') &&
+          (raw[3] == 'R' || raw[3] == 'r') && (raw[4] == 'E' || raw[4] == 'e') &&
+          (raw[5] == 'D' || raw[5] == 'd')) {
+        static_cast<void>(Consume());
+        storage = GeneratedColumnStorage::kStored;
+      } else {
+        return std::unexpected(Unexpected(storage_tok, ParseExpectation::kConstraint));
+      }
+    }
+    payload = GeneratedColumnConstraint{
+        .expression = *expression,
+        .storage = storage,
+    };
+  } else if (constraint.kind == TokenKind::kNull) {
     static_cast<void>(Consume());
     auto conflict = ParseConflictClause();
     if (!conflict.has_value()) {
@@ -1667,7 +1717,7 @@ std::expected<ColumnDefinition, ParseError> Parser::ParseColumnDefinition() {
   if (!name.has_value()) {
     return std::unexpected(name.error());
   }
-  auto type = ParseTypeName();
+  auto type = ParseTypeName(true);
   if (!type.has_value()) {
     return std::unexpected(type.error());
   }

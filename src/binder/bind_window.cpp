@@ -1366,6 +1366,7 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
                         std::is_same_v<Payload, BoundLikelihoodExpression> ||
                         std::is_same_v<Payload, BoundCollateExpression> ||
                         std::is_same_v<Payload, BoundCastExpression> ||
+                        std::is_same_v<Payload, BoundAffinityExpression> ||
                         std::is_same_v<Payload, BoundAliasReferenceExpression> ||
                         std::is_same_v<Payload, BoundBinaryExpression> ||
                         std::is_same_v<Payload, BoundComparisonExpression> ||
@@ -1406,7 +1407,8 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
                         std::is_same_v<Payload, BoundTruthTestExpression> ||
                         std::is_same_v<Payload, BoundLikelihoodExpression> ||
                         std::is_same_v<Payload, BoundCollateExpression> ||
-                        std::is_same_v<Payload, BoundCastExpression>) {
+                        std::is_same_v<Payload, BoundCastExpression> ||
+                        std::is_same_v<Payload, BoundAffinityExpression>) {
             return rewrite_child(node.operand);
           } else if constexpr (std::is_same_v<Payload, BoundAliasReferenceExpression>) {
             return rewrite_child(node.target);

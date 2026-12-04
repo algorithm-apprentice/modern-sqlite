@@ -361,7 +361,8 @@ class Parser final {
   [[nodiscard]] SortOrder ParseSortOrder() noexcept;
   [[nodiscard]] bool IsTypeNumber(TokenKind kind) const noexcept;
   [[nodiscard]] std::expected<ByteOffset, ParseError> ParseSignedTypeNumber();
-  [[nodiscard]] std::expected<std::optional<SourceSpan>, ParseError> ParseTypeName();
+  [[nodiscard]] std::expected<std::optional<SourceSpan>, ParseError> ParseTypeName(
+      bool stop_at_generated = false);
   [[nodiscard]] bool IsDefaultTerm(TokenKind kind) const noexcept;
   [[nodiscard]] ExpressionResult ParseDefaultValue();
   [[nodiscard]] bool IsColumnConstraintStart(TokenKind kind) const noexcept;

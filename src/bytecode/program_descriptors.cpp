@@ -526,6 +526,12 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
           return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
                                          ProgramError::kNoInstruction, cursor_index));
         }
+      } else if (field.kind == CursorFieldSourceKind::kNull) {
+        if (field.record_field != 0 || field.missing_value_kind != MissingFieldValueKind::kNull ||
+            field.missing_value.has_value()) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+                                         ProgramError::kNoInstruction, cursor_index));
+        }
       } else if (cursor.storage != CursorStorageKind::kRowIdTable || field.record_field != 0 ||
                  field.missing_value_kind != MissingFieldValueKind::kNull ||
                  field.missing_value.has_value()) {

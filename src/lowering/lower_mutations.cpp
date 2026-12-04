@@ -62,7 +62,7 @@ LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
   const bool has_replace = HasAnyReplaceConflict(target, conflict, true);
   const bool multi_write =
       bound_insert_->source_query().has_value() || target.autoincrement || has_replace;
-  const bool may_abort = multi_write || target.strict ||
+  const bool may_abort = multi_write || target.strict || !target.generated_columns.empty() ||
                          EffectiveConflictAction(conflict, target.rowid_primary_key_conflict) ==
                              ConflictAction::kAbort;
   auto metadata = ConvertProgramResult(
@@ -251,6 +251,7 @@ LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
               .may_abort = update.access.kind != MutationAccessKind::kEmpty &&
                            (bound_update_->changes_rowid() || has_replace ||
                             bound_update_->target().strict ||
+                            !bound_update_->target().generated_columns.empty() ||
                             !bound_update_->target().check_constraints.empty()),
           }),
       "unable to set UPDATE execution metadata");
@@ -435,8 +436,35 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
         ProgramFailure(ProgramError{.code = ProgramErrorCode::kRegisterLimitExceeded},
                        "CREATE INDEX register count exceeds the bytecode identity range"));
   }
-  const std::uint32_t register_count =
-      create.no_op ? 0U : static_cast<std::uint32_t>(8U + key_register_count);
+  const BoundMutationTarget* const virtual_target = bound_create_index_->virtual_target();
+  std::uint32_t register_count = 0U;
+  if (!create.no_op) {
+    if (virtual_target != nullptr) {
+      if (auto layout = BeginExpressionRegisterLayout(); !layout.has_value()) {
+        return std::unexpected(std::move(layout.error()));
+      }
+      if (next_register_ < 8U) {
+        next_register_ = 8U;
+      }
+      auto key_block = AllocateRegisters(key_register_count);
+      if (!key_block.has_value()) {
+        return std::unexpected(std::move(key_block.error()));
+      }
+      create_index_key_first_ = *key_block;
+      auto row_block = AllocateRegisters(virtual_target->columns.size());
+      if (!row_block.has_value()) {
+        return std::unexpected(std::move(row_block.error()));
+      }
+      create_index_row_first_ = *row_block;
+      if (auto finished = FinishRegisterLayout(); !finished.has_value()) {
+        return std::unexpected(std::move(finished.error()));
+      }
+      register_count = static_cast<std::uint32_t>(next_register_);
+    } else {
+      create_index_key_first_ = RegisterId{8};
+      register_count = static_cast<std::uint32_t>(8U + key_register_count);
+    }
+  }
   const CatalogVersion version = bound_create_index_->required_catalog_version();
   auto created = ConvertProgramResult(ProgramBuilder::Create(
                                           SchemaVersionRequirement{
@@ -480,29 +508,39 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
       return std::unexpected(std::move(halted.error()));
     }
   } else {
+    if (virtual_target != nullptr) {
+      if (auto constants = AddBoundConstants(); !constants.has_value()) {
+        return std::unexpected(std::move(constants.error()));
+      }
+      if (auto symbols = AddBoundSymbols(); !symbols.has_value()) {
+        return std::unexpected(std::move(symbols.error()));
+      }
+    }
     if (auto descriptors = AddCreateIndexDescriptors(); !descriptors.has_value()) {
       return std::unexpected(std::move(descriptors.error()));
     }
-    constexpr std::size_t kCreateIndexFixedInstructions = 25;
-    constexpr std::size_t kCreateIndexBranchLabels = 4;
-    const std::size_t key_term_count = bound_create_index_->terms().size();
-    if (key_term_count >
-        std::numeric_limits<std::uint32_t>::max() - kCreateIndexFixedInstructions) {
-      return std::unexpected(
-          ProgramFailure(ProgramError{.code = ProgramErrorCode::kInstructionLimitExceeded},
-                         "CREATE INDEX instruction count exceeds the bytecode identity range"));
-    }
-    auto instructions = ConvertProgramResult(AssumeValue(builder_).ReserveInstructionCapacity(
-                                                 key_term_count + kCreateIndexFixedInstructions),
-                                             "unable to reserve CREATE INDEX instructions");
-    if (!instructions.has_value()) {
-      return std::unexpected(std::move(instructions.error()));
-    }
-    auto labels =
-        ConvertProgramResult(AssumeValue(builder_).ReserveLabelCapacity(kCreateIndexBranchLabels),
-                             "unable to reserve CREATE INDEX branch labels");
-    if (!labels.has_value()) {
-      return std::unexpected(std::move(labels.error()));
+    if (virtual_target == nullptr) {
+      constexpr std::size_t kCreateIndexFixedInstructions = 25;
+      constexpr std::size_t kCreateIndexBranchLabels = 4;
+      const std::size_t key_term_count = bound_create_index_->terms().size();
+      if (key_term_count >
+          std::numeric_limits<std::uint32_t>::max() - kCreateIndexFixedInstructions) {
+        return std::unexpected(
+            ProgramFailure(ProgramError{.code = ProgramErrorCode::kInstructionLimitExceeded},
+                           "CREATE INDEX instruction count exceeds the bytecode identity range"));
+      }
+      auto instructions = ConvertProgramResult(AssumeValue(builder_).ReserveInstructionCapacity(
+                                                   key_term_count + kCreateIndexFixedInstructions),
+                                               "unable to reserve CREATE INDEX instructions");
+      if (!instructions.has_value()) {
+        return std::unexpected(std::move(instructions.error()));
+      }
+      auto labels =
+          ConvertProgramResult(AssumeValue(builder_).ReserveLabelCapacity(kCreateIndexBranchLabels),
+                               "unable to reserve CREATE INDEX branch labels");
+      if (!labels.has_value()) {
+        return std::unexpected(std::move(labels.error()));
+      }
     }
     if (auto emitted = EmitCreateIndex(); !emitted.has_value()) {
       return std::unexpected(std::move(emitted.error()));
@@ -906,6 +944,28 @@ LoweringResult<void> PlanLowerer::SnapshotMutationRow(bool close_cursor) {
       return field;
     }
   }
+  const BoundMutationTarget* active_target =
+      bound_update_ != nullptr ? &bound_update_->target()
+                               : (bound_delete_ != nullptr ? &bound_delete_->target() : nullptr);
+  if (active_target != nullptr && active_target->has_virtual_columns &&
+      !active_target->generated_columns.empty() && !source_snapshot_registers_.empty()) {
+    for (std::size_t index = 0; index < source_snapshot_registers_.size(); ++index) {
+      if (source_field_real_affinity_[index] && index < active_target->columns.size() &&
+          active_target->columns[index].generated_kind != GeneratedColumnKind::kVirtual) {
+        const RegisterId destination = source_snapshot_registers_[index];
+        if (auto real =
+                Append(RealAffinityInstruction{.input = destination, .output = destination});
+            !real.has_value()) {
+          return real;
+        }
+      }
+    }
+    if (auto gen = EmitGeneratedColumns(*active_target, source_snapshot_registers_.front(),
+                                        AssumeValue(source_rowid_register_), true);
+        !gen.has_value()) {
+      return gen;
+    }
+  }
   if (close_cursor) {
     return Append(CloseCursorInstruction{.cursor = AssumeValue(read_registers_->cursor)});
   }
@@ -989,6 +1049,18 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
     const BoundMutationColumn& column = target.columns[index];
     const RegisterId destination{AssumeValue(update_values_first_).value() +
                                  static_cast<std::uint32_t>(index)};
+    if (column.generated_kind != GeneratedColumnKind::kNone) {
+      auto null_const = EnsureNullConstant();
+      if (!null_const.has_value()) {
+        return std::unexpected(std::move(null_const.error()));
+      }
+      if (auto loaded =
+              Append(LoadConstantInstruction{.constant = *null_const, .output = destination});
+          !loaded.has_value()) {
+        return loaded;
+      }
+      continue;
+    }
     const auto assignment =
         column.rowid_alias
             ? std::nullopt
@@ -1010,26 +1082,42 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
     }
   }
   if (skip_row.has_value()) {
-    if (auto nn =
-            EmitNotNullChecks(target, conflict, AssumeValue(update_values_first_), true, skip_row);
+    if (auto nn = EmitNotNullChecks(target, conflict, AssumeValue(update_values_first_), true,
+                                    skip_row, false);
         !nn.has_value()) {
       return nn;
     }
   }
-  const bool preapply_affinity =
-      target.strict || !index_write_cursors_.empty() || !target.check_constraints.empty();
+  const bool has_generated = !target.generated_columns.empty();
+  const bool preapply_affinity = target.strict || has_generated || !index_write_cursors_.empty() ||
+                                 !target.check_constraints.empty();
   const TableRecordAffinityMode affinity_mode = preapply_affinity
                                                     ? TableRecordAffinityMode::kAffinityPreapplied
                                                     : TableRecordAffinityMode::kApplyColumnAffinity;
   if (preapply_affinity) {
-    if (auto applied = EmitMutationValueAffinity(target, AssumeValue(update_values_first_));
+    if (auto applied =
+            EmitMutationValueAffinity(target, AssumeValue(update_values_first_), has_generated);
         !applied.has_value()) {
       return applied;
     }
   }
-  if (auto strict = EmitStrictTypeChecks(target, AssumeValue(update_values_first_));
+  if (auto strict = EmitStrictTypeChecks(target, AssumeValue(update_values_first_), has_generated);
       !strict.has_value()) {
     return strict;
+  }
+  if (has_generated) {
+    if (auto gen = EmitGeneratedColumns(target, AssumeValue(update_values_first_),
+                                        AssumeValue(update_new_rowid_register_), false);
+        !gen.has_value()) {
+      return gen;
+    }
+    if (skip_row.has_value()) {
+      if (auto gen_nn = EmitNotNullChecks(target, conflict, AssumeValue(update_values_first_), true,
+                                          skip_row, true);
+          !gen_nn.has_value()) {
+        return gen_nn;
+      }
+    }
   }
   if (skip_row.has_value()) {
     if (auto checks = EmitCheckConstraints(target, conflict, AssumeValue(update_values_first_),
@@ -1786,10 +1874,11 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
   const auto key_count = static_cast<std::uint32_t>(terms.size());
   constexpr RegisterId kRootPage{3};
   constexpr RegisterId kSchemaCookie{7};
-  constexpr RegisterId kFirstKey{8};
+  const RegisterId kFirstKey = create_index_key_first_.value_or(RegisterId{8});
   const CursorId table_cursor = AssumeValue(create_index_table_cursor_);
   const WriteCursorId index_cursor = AssumeValue(create_index_write_cursor_);
   const SorterId sorter = AssumeValue(create_index_sorter_);
+  const BoundMutationTarget* const virtual_target = bound_create_index_->virtual_target();
 
   if (auto root = Append(CreateIndexRootInstruction{
           .cursor = index_cursor,
@@ -1828,18 +1917,6 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
   if (auto bound = BindLabel(*loop); !bound.has_value()) {
     return bound;
   }
-  for (std::size_t index = 0; index < terms.size(); ++index) {
-    const RegisterId output{kFirstKey.value() + static_cast<std::uint32_t>(index)};
-    if (auto field = Append(ReadFieldInstruction{
-            .cursor = table_cursor,
-            .field = CursorFieldId{static_cast<std::uint32_t>(index)},
-            .output = output,
-            .missing_value_affinity = terms[index].affinity,
-        });
-        !field.has_value()) {
-      return field;
-    }
-  }
   const RegisterId rowid{kFirstKey.value() + key_count};
   if (auto read = Append(ReadRowIdInstruction{
           .cursor = table_cursor,
@@ -1847,6 +1924,56 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
       });
       !read.has_value()) {
     return read;
+  }
+  if (virtual_target != nullptr && create_index_row_first_.has_value()) {
+    const RegisterId row_first = *create_index_row_first_;
+    for (std::size_t col_idx = 0; col_idx < virtual_target->columns.size(); ++col_idx) {
+      const RegisterId col_reg{row_first.value() + static_cast<std::uint32_t>(col_idx)};
+      if (auto field = Append(ReadFieldInstruction{
+              .cursor = table_cursor,
+              .field = CursorFieldId{static_cast<std::uint32_t>(col_idx)},
+              .output = col_reg,
+              .missing_value_affinity = virtual_target->columns[col_idx].affinity,
+          });
+          !field.has_value()) {
+        return field;
+      }
+      if (virtual_target->columns[col_idx].generated_kind != GeneratedColumnKind::kVirtual &&
+          virtual_target->columns[col_idx].affinity == TypeAffinity::kReal) {
+        if (auto real = Append(RealAffinityInstruction{.input = col_reg, .output = col_reg});
+            !real.has_value()) {
+          return real;
+        }
+      }
+    }
+    if (auto gen = EmitGeneratedColumns(*virtual_target, row_first, rowid, true);
+        !gen.has_value()) {
+      return gen;
+    }
+    for (std::size_t index = 0; index < terms.size(); ++index) {
+      const RegisterId output{kFirstKey.value() + static_cast<std::uint32_t>(index)};
+      const RegisterId src =
+          terms[index].rowid ? rowid
+                             : RegisterId{row_first.value() +
+                                          static_cast<std::uint32_t>(terms[index].column.value)};
+      if (auto copied = Append(CopyInstruction{.input = src, .output = output});
+          !copied.has_value()) {
+        return copied;
+      }
+    }
+  } else {
+    for (std::size_t index = 0; index < terms.size(); ++index) {
+      const RegisterId output{kFirstKey.value() + static_cast<std::uint32_t>(index)};
+      if (auto field = Append(ReadFieldInstruction{
+              .cursor = table_cursor,
+              .field = CursorFieldId{static_cast<std::uint32_t>(index)},
+              .output = output,
+              .missing_value_affinity = terms[index].affinity,
+          });
+          !field.has_value()) {
+        return field;
+      }
+    }
   }
   if (auto inserted = Append(InsertSorterInstruction{
           .sorter = sorter,
@@ -2080,10 +2207,12 @@ LoweringResult<void> PlanLowerer::EmitAnalyze(const PhysicalAnalyzeMutation& ana
 }
 
 LoweringResult<void> PlanLowerer::EmitMutationValueAffinity(const BoundMutationTarget& target,
-                                                            RegisterId first_value) {
+                                                            RegisterId first_value,
+                                                            bool skip_generated) {
   for (std::size_t index = 0; index < target.columns.size(); ++index) {
     const BoundMutationColumn& column = target.columns[index];
-    if (column.rowid_alias) {
+    if (column.rowid_alias ||
+        (skip_generated && column.generated_kind != GeneratedColumnKind::kNone)) {
       continue;
     }
     const RegisterId value{

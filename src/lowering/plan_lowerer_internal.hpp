@@ -1007,6 +1007,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     UnaryOperand,
     GeneralUnaryOperand,
     CastOperand,
+    AffinityOperand,
     RaiseMessage,
     BetweenOperand,
     BetweenLow,
@@ -1460,10 +1461,17 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   [[nodiscard]] LoweringResult<void> EmitNotNullChecks(const BoundMutationTarget& target,
                                                        ConflictAction statement_conflict,
                                                        RegisterId values_first, bool is_update,
-                                                       std::optional<Label>& skip_row);
+                                                       std::optional<Label>& skip_row,
+                                                       bool only_generated = false);
 
   [[nodiscard]] LoweringResult<void> EmitStrictTypeChecks(const BoundMutationTarget& target,
-                                                          RegisterId first_value_register);
+                                                          RegisterId first_value_register,
+                                                          bool skip_generated = false);
+
+  [[nodiscard]] LoweringResult<void> EmitGeneratedColumns(const BoundMutationTarget& target,
+                                                          RegisterId values_first,
+                                                          RegisterId rowid_register,
+                                                          bool virtual_only = false);
   [[nodiscard]] LoweringResult<void> EmitCheckConstraints(const BoundMutationTarget& target,
                                                           ConflictAction statement_conflict,
                                                           RegisterId values_first,
@@ -1522,7 +1530,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   };
 
   [[nodiscard]] LoweringResult<void> EmitMutationValueAffinity(const BoundMutationTarget& target,
-                                                               RegisterId first_value);
+                                                               RegisterId first_value,
+                                                               bool skip_generated = false);
 
   [[nodiscard]] LoweringResult<std::uint32_t> EmitMutationIndexKey(
       const BoundMutationTarget& target, const BoundIndexMaintenance& index,
@@ -2417,6 +2426,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   std::optional<WriteCursorId> write_cursor_;
   std::vector<MutationIndexCursor> index_write_cursors_;
   std::optional<CursorId> create_index_table_cursor_;
+  std::optional<RegisterId> create_index_row_first_;
+  std::optional<RegisterId> create_index_key_first_;
   std::optional<WriteCursorId> schema_write_cursor_;
   std::optional<WriteCursorId> create_index_write_cursor_;
   std::optional<SorterId> create_index_sorter_;

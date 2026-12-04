@@ -609,10 +609,21 @@ struct DeferrableColumnConstraint {
   ForeignKeyDeferrable deferrable = ForeignKeyDeferrable::kNone;
 };
 
+enum class GeneratedColumnStorage : std::uint8_t {
+  kVirtual,
+  kStored,
+};
+
+struct GeneratedColumnConstraint {
+  ExpressionId expression;
+  GeneratedColumnStorage storage = GeneratedColumnStorage::kVirtual;
+};
+
 using ColumnConstraintPayload =
     std::variant<PrimaryKeyColumnConstraint, NullColumnConstraint, NotNullColumnConstraint,
                  UniqueColumnConstraint, CheckColumnConstraint, DefaultColumnConstraint,
-                 CollateColumnConstraint, ForeignKeyColumnConstraint, DeferrableColumnConstraint>;
+                 CollateColumnConstraint, ForeignKeyColumnConstraint, DeferrableColumnConstraint,
+                 GeneratedColumnConstraint>;
 
 struct ColumnConstraint {
   SourceSpan span;

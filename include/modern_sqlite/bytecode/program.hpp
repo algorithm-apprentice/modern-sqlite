@@ -142,6 +142,7 @@ struct ProgramWriteEffects {
 enum class CursorFieldSourceKind : std::uint8_t {
   kRecordField,
   kRowId,
+  kNull,
 };
 
 enum class MissingFieldValueKind : std::uint8_t {
@@ -375,6 +376,8 @@ struct WriteColumnDescriptor {
   TypeAffinity affinity = TypeAffinity::kNone;
   bool not_null = false;
   bool rowid_alias = false;
+  bool is_virtual = false;
+  std::optional<std::uint32_t> storage_index{};
   std::optional<ConstantId> default_value{};
 };
 

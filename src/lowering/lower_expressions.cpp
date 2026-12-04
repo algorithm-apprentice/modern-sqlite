@@ -264,6 +264,10 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
       frame.phase = EmissionPhase::CastOperand;
       return DescendPreferred(cast->operand);
     }
+    if (const auto* aff = std::get_if<BoundAffinityExpression>(&payload); aff != nullptr) {
+      frame.phase = EmissionPhase::AffinityOperand;
+      return DescendPreferred(aff->operand);
+    }
     if (const auto* raise = std::get_if<BoundRaiseExpression>(&payload); raise != nullptr) {
       if (raise->message.has_value()) {
         frame.phase = EmissionPhase::RaiseMessage;
@@ -899,6 +903,82 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
                                                .target = cast.target,
                                                .output = output,
                                            }));
+    }
+    case EmissionPhase::AffinityOperand: {
+      const auto& aff = std::get<BoundAffinityExpression>(payload);
+      const RegisterId src = AssumeValue(child_value);
+      if (aff.affinity == TypeAffinity::kReal) {
+        if (const auto applied =
+                Append(RealStorageAffinityInstruction{.input = src, .output = output});
+            !applied.has_value()) {
+          return CompleteValueEmission(output, applied);
+        }
+      } else if (aff.affinity != TypeAffinity::kNone && aff.affinity != TypeAffinity::kBlob) {
+        if (const auto applied = Append(
+                ApplyAffinityInstruction{.input = src, .affinity = aff.affinity, .output = output});
+            !applied.has_value()) {
+          return CompleteValueEmission(output, applied);
+        }
+      } else if (src != output) {
+        if (const auto copied = Append(CopyInstruction{.input = src, .output = output});
+            !copied.has_value()) {
+          return CompleteValueEmission(output, copied);
+        }
+      }
+      if (aff.check_strict) {
+        const CatalogSnapshot* catalog =
+            bound_select_ != nullptr
+                ? bound_select_->catalog()
+                : (bound_update_ != nullptr
+                       ? bound_update_->catalog()
+                       : (bound_delete_ != nullptr
+                              ? bound_delete_->catalog()
+                              : (bound_insert_ != nullptr ? bound_insert_->catalog() : nullptr)));
+        if (catalog != nullptr && aff.catalog_table.value < catalog->tables().size()) {
+          const CatalogTable& tbl = catalog->table(aff.catalog_table);
+          if (aff.catalog_column.value < tbl.columns.size()) {
+            const CatalogColumn& col = tbl.columns[aff.catalog_column.value];
+            if (col.declared_type.has_value()) {
+              const std::string_view type_name = *col.declared_type;
+              StrictColumnType strict_type = StrictColumnType::kAny;
+              if (CatalogNamesEqual(type_name, "INT") || CatalogNamesEqual(type_name, "INTEGER")) {
+                strict_type = StrictColumnType::kInt;
+              } else if (CatalogNamesEqual(type_name, "REAL")) {
+                strict_type = StrictColumnType::kReal;
+              } else if (CatalogNamesEqual(type_name, "TEXT")) {
+                strict_type = StrictColumnType::kText;
+              } else if (CatalogNamesEqual(type_name, "BLOB")) {
+                strict_type = StrictColumnType::kBlob;
+              }
+              if (strict_type != StrictColumnType::kAny) {
+                auto msg_const =
+                    AddConstant(SqlValue::Text("cannot store value in " + std::string{type_name} +
+                                               " column " + tbl.name + "." + col.name));
+                if (!msg_const.has_value()) {
+                  return std::unexpected(msg_const.error());
+                }
+                if (const auto checked = Append(StrictTypeCheckInstruction{
+                        .value = output,
+                        .message = *msg_const,
+                        .type = strict_type,
+                    });
+                    !checked.has_value()) {
+                  return CompleteValueEmission(output, checked);
+                }
+                if (bound_select_ == nullptr) {
+                  if (const auto marked =
+                          ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
+                                               "unable to mark STRICT virtual check may-abort");
+                      !marked.has_value()) {
+                    return CompleteValueEmission(output, marked);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      return CompleteValueEmission(output, {});
     }
     case EmissionPhase::RaiseMessage: {
       const auto& raise = std::get<BoundRaiseExpression>(payload);

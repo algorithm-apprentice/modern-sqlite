@@ -51,10 +51,11 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       const bool has_ins =
           TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kInsert, false);
       const bool has_rep_del =
-          ctx_.recursive_triggers &&
           (effective_conflict == ConflictAction::kReplace ||
            TableHasReplaceConstraint(*ctx_.catalog, *table_id, table)) &&
-          TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kDelete, false);
+          ((ctx_.recursive_triggers &&
+            TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kDelete, false)) ||
+           TableHasVirtualColumnIndex(*ctx_.catalog, *table_id, table));
       if (has_upsert_or_ret || has_fk || has_ins || has_rep_del) {
         return PrepareTableInsertFrame(sql, tree, *ins, *table_id, effective_conflict,
                                        param_occurrences, bound_parameters, trigger_bind_ctx,
@@ -119,10 +120,11 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       const bool has_upd = TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kUpdate,
                                                  false, updated_cols);
       const bool has_rep_del =
-          ctx_.recursive_triggers &&
           (effective_conflict == ConflictAction::kReplace ||
            TableHasReplaceConstraint(*ctx_.catalog, *table_id, table)) &&
-          TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kDelete, false);
+          ((ctx_.recursive_triggers &&
+            TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kDelete, false)) ||
+           TableHasVirtualColumnIndex(*ctx_.catalog, *table_id, table));
       if (has_ret || has_fk || has_upd || has_rep_del) {
         return PrepareTableUpdateFrame(sql, tree, *upd, *table_id, effective_conflict, updated_cols,
                                        param_occurrences, bound_parameters, trigger_bind_ctx,
@@ -199,6 +201,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableInse
     if (ins.columns.empty()) {
       slots.reserve(table.columns.size());
       for (std::size_t i = 0; i < table.columns.size(); ++i) {
+        if (table.columns[i].is_generated()) {
+          continue;
+        }
         slots.push_back(TableInsertTargetSlot{
             .column = i,
             .is_rowid = table.rowid_alias.has_value() && table.rowid_alias->value == i,
@@ -212,6 +217,11 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableInse
           return std::unexpected(MakeFailure(std::move(col_name.error())));
         }
         if (const auto found = ctx_.catalog->FindColumn(table_id, *col_name); found.has_value()) {
+          if (table.columns[found->value].is_generated()) {
+            return std::unexpected(MakeFailure(
+                TriggerError(ErrorCode::kGeneric, "cannot INSERT into generated column \"" +
+                                                      table.columns[found->value].name + "\"")));
+          }
           slots.push_back(TableInsertTargetSlot{
               .column = found->value,
               .is_rowid = table.rowid_alias.has_value() && *table.rowid_alias == *found,
@@ -356,6 +366,11 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
       return std::unexpected(MakeFailure(std::move(col_name.error())));
     }
     if (const auto found = ctx_.catalog->FindColumn(table_id, *col_name); found.has_value()) {
+      if (table.columns[found->value].is_generated()) {
+        return std::unexpected(MakeFailure(TriggerError(
+            ErrorCode::kGeneric,
+            "cannot UPDATE generated column \"" + table.columns[found->value].name + "\"")));
+      }
       targets.push_back(TableUpdateTarget{
           .column = found->value,
           .is_rowid = table.rowid_alias.has_value() && *table.rowid_alias == *found,
@@ -439,7 +454,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
     }
   }
   if (ctx_.foreign_keys) {
-    auto fk_valid = ValidateForeignKeysForDml(table_id, TriggerEvent::kUpdate, updated_cols, false);
+    std::vector<std::string> fk_cols(updated_cols.begin(), updated_cols.end());
+    AppendDirtyGeneratedColumns(*ctx_.catalog, table, fk_cols);
+    auto fk_valid = ValidateForeignKeysForDml(table_id, TriggerEvent::kUpdate, fk_cols, false);
     if (!fk_valid.has_value()) {
       return std::unexpected(std::move(fk_valid.error()));
     }
@@ -1149,7 +1166,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
       }
     }
     for (std::size_t c = 0; c < table.columns.size(); ++c) {
-      if (supplied[c]) {
+      if (supplied[c] || table.columns[c].is_generated()) {
         continue;
       }
       if (table.rowid_alias.has_value() && table.rowid_alias->value == c) {
@@ -1162,28 +1179,50 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
       }
       f.new_vals[c] = std::move(*def);
     }
-    // Enforce STRICT column types BEFORE BEFORE INSERT triggers (matching SQLite OP_TypeCheck).
-    if (table.strict) {
-      if (const auto strict_ok = CheckStrictRowTypes(table, f.new_vals); !strict_ok.has_value()) {
-        return std::unexpected(MakeFailure(strict_ok.error(), VmFailureAction::kAbort));
+    const bool has_before_ins =
+        !CollectMatchingTriggersLifo(*ctx_.catalog, table.name, TriggerTiming::kBefore,
+                                     TriggerEvent::kInsert)
+             .empty();
+    if (has_before_ins) {
+      const std::int64_t before_rowid = f.explicit_rowid_int.value_or(-1);
+      std::vector<SqlValue> before_vals;
+      before_vals.reserve(f.new_vals.size());
+      for (std::size_t c = 0; c < f.new_vals.size(); ++c) {
+        if (table.rowid_alias.has_value() && table.rowid_alias->value == c) {
+          before_vals.push_back(SqlValue::Integer(before_rowid));
+        } else {
+          before_vals.push_back(f.new_vals[c].Clone());
+        }
       }
-    }
-
-    const std::int64_t before_rowid = f.explicit_rowid_int.value_or(-1);
-    std::vector<SqlValue> before_vals;
-    before_vals.reserve(f.new_vals.size());
-    for (std::size_t c = 0; c < f.new_vals.size(); ++c) {
-      if (table.rowid_alias.has_value() && table.rowid_alias->value == c) {
-        before_vals.push_back(SqlValue::Integer(before_rowid));
-      } else {
-        before_vals.push_back(f.new_vals[c].Clone());
+      // Enforce STRICT types on ordinary columns, compute generated columns using before_rowid
+      // (-1 when IPK is omitted, matching SQLite generated-column evaluation before BEFORE INSERT
+      // triggers), then enforce STRICT types on generated columns.
+      if (table.strict) {
+        if (const auto strict_ord = CheckStrictRowTypes(table, before_vals, true);
+            !strict_ord.has_value()) {
+          return std::unexpected(MakeFailure(strict_ord.error(), VmFailureAction::kAbort));
+        }
       }
+      if (table.has_generated_columns) {
+        if (auto gen = ComputeGeneratedColumnsForRow(table, before_vals, before_rowid);
+            !gen.has_value()) {
+          return std::unexpected(std::move(gen.error()));
+        }
+      }
+      if (table.strict) {
+        if (const auto strict_ok = CheckStrictRowTypes(table, before_vals);
+            !strict_ok.has_value()) {
+          return std::unexpected(MakeFailure(strict_ok.error(), VmFailureAction::kAbort));
+        }
+      }
+      f.phase = TableInsertFrame::Phase::kAfterBefore;
+      PushFireTriggers(table.name, TriggerTiming::kBefore, TriggerEvent::kInsert, std::nullopt,
+                       MakeTableTriggerRow(table, std::move(before_vals), before_rowid),
+                       f.effective_conflict);
+      return {};
     }
     f.phase = TableInsertFrame::Phase::kAfterBefore;
-    PushFireTriggers(table.name, TriggerTiming::kBefore, TriggerEvent::kInsert, std::nullopt,
-                     MakeTableTriggerRow(table, std::move(before_vals), before_rowid),
-                     f.effective_conflict);
-    return {};
+    last_outcome_ = TriggerOutcome::kContinue;
   }
 
   if (f.phase == TableInsertFrame::Phase::kAfterBefore) {
@@ -1250,8 +1289,10 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
             }
           }
           if (ctx_.foreign_keys) {
-            auto fk_valid = ValidateForeignKeysForDml(f.table_id, TriggerEvent::kUpdate,
-                                                      matched_clause->updated_cols, false);
+            std::vector<std::string> fk_cols = matched_clause->updated_cols;
+            AppendDirtyGeneratedColumns(*ctx_.catalog, table, fk_cols);
+            auto fk_valid =
+                ValidateForeignKeysForDml(f.table_id, TriggerEvent::kUpdate, fk_cols, false);
             if (!fk_valid.has_value()) {
               return std::unexpected(std::move(fk_valid.error()));
             }
@@ -1336,10 +1377,15 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
     ins_sql.append("INTO " + QuoteIdent(table.name) + " (");
     std::vector<SqlValue> ins_params;
     ins_params.reserve(table.columns.size() + 1U);
+    bool first_ins_col = true;
     for (std::size_t c = 0; c < table.columns.size(); ++c) {
-      if (c > 0U) {
+      if (table.columns[c].is_generated()) {
+        continue;
+      }
+      if (!first_ins_col) {
         ins_sql.append(", ");
       }
+      first_ins_col = false;
       ins_sql.append(QuoteIdent(table.columns[c].name));
       ins_params.push_back(f.new_vals[c].Clone());
     }
@@ -1470,10 +1516,30 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
           f.new_vals[*col_idx] = ApplyAffinity(rhs.Clone(), table.columns[*col_idx].affinity);
         }
       }
-      // Enforce STRICT column types BEFORE BEFORE UPDATE triggers (matching SQLite OP_TypeCheck).
-      if (table.strict) {
-        if (const auto strict_ok = CheckStrictRowTypes(table, f.new_vals); !strict_ok.has_value()) {
-          return std::unexpected(MakeFailure(strict_ok.error(), VmFailureAction::kAbort));
+      // Enforce STRICT types and compute generated columns before BEFORE UPDATE triggers when
+      // any BEFORE UPDATE trigger exists.
+      const bool has_before_upd =
+          !CollectMatchingTriggersLifo(*ctx_.catalog, table.name, TriggerTiming::kBefore,
+                                       TriggerEvent::kUpdate, f.updated_cols)
+               .empty();
+      if (has_before_upd) {
+        if (table.strict) {
+          if (const auto strict_ord = CheckStrictRowTypes(table, f.new_vals, true);
+              !strict_ord.has_value()) {
+            return std::unexpected(MakeFailure(strict_ord.error(), VmFailureAction::kAbort));
+          }
+        }
+        if (table.has_generated_columns) {
+          if (auto gen = ComputeGeneratedColumnsForRow(table, f.new_vals, f.new_rowid);
+              !gen.has_value()) {
+            return std::unexpected(std::move(gen.error()));
+          }
+        }
+        if (table.strict) {
+          if (const auto strict_ok = CheckStrictRowTypes(table, f.new_vals);
+              !strict_ok.has_value()) {
+            return std::unexpected(MakeFailure(strict_ok.error(), VmFailureAction::kAbort));
+          }
         }
       }
 
@@ -1568,9 +1634,12 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
     const std::int64_t saved_imm = immediate_fk_violations_;
     const std::int64_t saved_def = delta_deferred_fk_;
     const std::int64_t saved_def_imm = delta_deferred_imm_fk_;
+    std::vector<std::string> fk_updated_cols;
     if (ctx_.foreign_keys) {
+      fk_updated_cols = f.updated_cols;
+      AppendDirtyGeneratedColumns(*ctx_.catalog, table, fk_updated_cols);
       auto fk_old_ok = CheckForeignKeysForRow(f.table_id, table, &pre_update_old_vals, f.old_rowid,
-                                              nullptr, 0, f.updated_cols);
+                                              nullptr, 0, fk_updated_cols);
       if (!fk_old_ok.has_value()) {
         return std::unexpected(std::move(fk_old_ok.error()));
       }
@@ -1627,7 +1696,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
         stored->has_value() ? std::move(**stored) : CloneValues(f.new_vals);
     if (ctx_.foreign_keys) {
       auto fk_new_ok = CheckForeignKeysForRow(f.table_id, table, nullptr, 0, &after_vals,
-                                              f.new_rowid, f.updated_cols);
+                                              f.new_rowid, fk_updated_cols);
       if (!fk_new_ok.has_value()) {
         return std::unexpected(std::move(fk_new_ok.error()));
       }
@@ -1638,7 +1707,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
       TriggerRowValues action_old =
           MakeTableTriggerRow(table, std::move(pre_update_old_vals), f.old_rowid);
       PushFkActions(f.table_id, TriggerEvent::kUpdate, std::move(action_old),
-                    CloneTriggerRow(*f.after_new_row), f.updated_cols);
+                    CloneTriggerRow(*f.after_new_row), fk_updated_cols);
       return {};
     }
   }

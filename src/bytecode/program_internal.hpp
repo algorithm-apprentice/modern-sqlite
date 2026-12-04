@@ -292,6 +292,7 @@ template <typename T>
   switch (kind) {
     case CursorFieldSourceKind::kRecordField:
     case CursorFieldSourceKind::kRowId:
+    case CursorFieldSourceKind::kNull:
       return true;
   }
   return false;

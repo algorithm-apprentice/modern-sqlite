@@ -705,6 +705,18 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
 BindExpected<BoundExpressionId> StatementBinder::BindColumn(BoundSourceColumnId id, SourceSpan span,
                                                             ExpressionFlagSource flag_source) {
   const BoundSourceColumn& column = impl_->source_columns[id.value()];
+  if (column.catalog_table.has_value() && column.catalog_column.has_value() &&
+      catalog_ != nullptr) {
+    const CatalogTable& cat_table = catalog_->table(*column.catalog_table);
+    if (column.catalog_column->value < cat_table.columns.size() &&
+        cat_table.columns[column.catalog_column->value].is_virtual()) {
+      const TableId tid = *column.catalog_table;
+      const ColumnId cid = *column.catalog_column;
+      const BoundSourceId sid = column.source;
+      const std::size_t col_begin = column.source_column_begin;
+      return BindVirtualColumn(id, tid, cid, sid, col_begin, true, span, flag_source);
+    }
+  }
   const std::string_view collation_name =
       column.rowid_alias ? std::string_view{"BINARY"} : column.collation_name;
   BindExpected<std::optional<BoundCollationId>> collation =

@@ -61,7 +61,7 @@ window_expression	ok	ok	SELECT sum(1) OVER ();
 filter_expression	ok	ok	SELECT sum(1) FILTER (WHERE 1);
 window_clause	ok	ok	SELECT 1 WINDOW w AS ();
 create_table_as	ok	unsupported	CREATE TABLE x AS SELECT 1;
-generated_column	ok	unsupported	CREATE TABLE x(a INT, b INT GENERATED ALWAYS AS (a + 1));
+generated_column	ok	ok	CREATE TABLE x(a INT, b INT GENERATED ALWAYS AS (a + 1));
 references_constraint	ok	ok	CREATE TABLE x(a REFERENCES y);
 indexed_nested_collation	ok	ok	CREATE INDEX idx ON t(a COLLATE nocase + b);
 indexed_repeated_collation	ok	ok	CREATE INDEX idx ON t(a COLLATE nocase COLLATE binary);
