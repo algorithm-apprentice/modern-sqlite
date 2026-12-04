@@ -42,7 +42,20 @@ Result<SyntaxTree> ParseAlterSql(Utf8View sql, std::string_view context) {
 }
 
 bool HasSqliteInternalPrefix(std::string_view name) noexcept {
-  return name.size() >= 7U && CatalogNamesEqual(name.substr(0U, 7U), "sqlite_");
+  constexpr std::string_view kPrefix = "sqlite_";
+  if (name.size() < kPrefix.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < kPrefix.size(); ++i) {
+    char ch = name[i];
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (ch != kPrefix[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 namespace {
