@@ -129,6 +129,13 @@ if(WIN32)
   )
 endif()
 
+set(
+  MODERN_SQLITE_CTEST_UNIT_SHARDS
+  "0"
+  CACHE STRING
+  "When > 0, run modern_sqlite_unit_tests as N GoogleTest shard batches instead of per-test CTest processes"
+)
+
 set(_modern_sqlite_sanitizer_serial_properties)
 set(_modern_sqlite_unit_discovery_filter)
 set(_modern_sqlite_unit_timeout 10)
@@ -136,29 +143,48 @@ if(MODERN_SQLITE_ENABLE_ASAN)
   set(_modern_sqlite_sanitizer_serial_properties RUN_SERIAL TRUE)
   set(_modern_sqlite_unit_timeout 30)
   set(_modern_sqlite_sanitizer_serial_unit_filter "ReadLowering*.*")
+  if(NOT MODERN_SQLITE_CTEST_UNIT_SHARDS GREATER 0)
+    gtest_discover_tests(
+      modern_sqlite_unit_tests
+      DISCOVERY_MODE PRE_TEST
+      DISCOVERY_TIMEOUT 30
+      TEST_FILTER "${_modern_sqlite_sanitizer_serial_unit_filter}"
+      PROPERTIES
+        LABELS unit
+        TIMEOUT ${_modern_sqlite_unit_timeout}
+        ${_modern_sqlite_sanitizer_serial_properties}
+    )
+    set(_modern_sqlite_unit_discovery_filter
+      TEST_FILTER "-${_modern_sqlite_sanitizer_serial_unit_filter}")
+  endif()
+endif()
+
+if(MODERN_SQLITE_CTEST_UNIT_SHARDS GREATER 0)
+  math(EXPR _modern_sqlite_last_unit_shard "${MODERN_SQLITE_CTEST_UNIT_SHARDS} - 1")
+  foreach(_modern_sqlite_unit_shard RANGE 0 ${_modern_sqlite_last_unit_shard})
+    add_test(
+      NAME unit.modern_sqlite_unit_tests.shard_${_modern_sqlite_unit_shard}
+      COMMAND modern_sqlite_unit_tests --gtest_brief=1
+    )
+    set_tests_properties(
+      unit.modern_sqlite_unit_tests.shard_${_modern_sqlite_unit_shard}
+      PROPERTIES
+        LABELS unit
+        TIMEOUT 180
+        ENVIRONMENT "GTEST_TOTAL_SHARDS=${MODERN_SQLITE_CTEST_UNIT_SHARDS};GTEST_SHARD_INDEX=${_modern_sqlite_unit_shard}"
+    )
+  endforeach()
+else()
   gtest_discover_tests(
     modern_sqlite_unit_tests
     DISCOVERY_MODE PRE_TEST
     DISCOVERY_TIMEOUT 30
-    TEST_FILTER "${_modern_sqlite_sanitizer_serial_unit_filter}"
+    ${_modern_sqlite_unit_discovery_filter}
     PROPERTIES
       LABELS unit
       TIMEOUT ${_modern_sqlite_unit_timeout}
-      ${_modern_sqlite_sanitizer_serial_properties}
   )
-  set(_modern_sqlite_unit_discovery_filter
-    TEST_FILTER "-${_modern_sqlite_sanitizer_serial_unit_filter}")
 endif()
-
-gtest_discover_tests(
-  modern_sqlite_unit_tests
-  DISCOVERY_MODE PRE_TEST
-  DISCOVERY_TIMEOUT 30
-  ${_modern_sqlite_unit_discovery_filter}
-  PROPERTIES
-    LABELS unit
-    TIMEOUT ${_modern_sqlite_unit_timeout}
-)
 
 add_executable(
   modern_sqlite_record_codec_allocation_test

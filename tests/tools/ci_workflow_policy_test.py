@@ -491,7 +491,11 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             self.assertIn("runs-on: macos-26-intel", block)
             self.assertIn("clang-format==23.1.2", block)
             self.assertIn("cmake --build --preset clang-tidy", block)
-        self.assertIn('ctest --preset "${{ matrix.preset }}" --parallel 2', runtime)
+        self.assertIn(
+            'ctest --preset "${{ matrix.preset }}" --parallel ${{ runner.os == \'Linux\' && 4 || 3 }}',
+            runtime,
+        )
+        self.assertIn("-DMODERN_SQLITE_CTEST_UNIT_SHARDS=8", runtime)
         self.assertIn("python3 tools/verify.py build-native", native)
         self.assertNotIn("continue-on-error", ci + full)
 
@@ -510,9 +514,13 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         self.assertEqual(1, len(set(guards)))
         for block in (runtime, event_block(ci, "sanitizer"), native):
             keys = re.findall(r"^\s+(?:key|restore-keys): (.+)$", block, re.MULTILINE)
-            self.assertEqual(2, len(keys))
+            self.assertGreaterEqual(len(keys), 2)
             for key in keys:
-                self.assertTrue(key.startswith("ccache-${{ runner.os }}-${{ runner.arch }}-"))
+                self.assertTrue(
+                    key.startswith("ccache-${{ runner.os }}-${{ runner.arch }}-")
+                    or key.startswith("pinned-sqlite-${{ runner.os }}-${{ runner.arch }}-"),
+                    key,
+                )
 
         if sys.platform != "win32":
             script = (
@@ -943,16 +951,41 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             STANDARD_CI_WORKFLOW.read_text(encoding="utf-8"), "sanitizer"
         )
         self.assertIn("timeout-minutes: 25", workflow)
-        self.assertIn(
-            "cmake --preset asan-ubsan -DCMAKE_CXX_COMPILER_LAUNCHER=ccache", workflow
-        )
-        self.assertIn("cmake --build --preset asan-ubsan --parallel 3", workflow)
+        self.assertIn("cmake --preset asan-ubsan", workflow)
+        self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", workflow)
+        self.assertIn("-DMODERN_SQLITE_CTEST_UNIT_SHARDS=8", workflow)
+        self.assertIn("cmake --build --preset asan-ubsan --parallel 4", workflow)
         self.assertEqual(
-            ["ctest --preset asan-ubsan --parallel 2"],
+            ["ctest --preset asan-ubsan --parallel 4"],
             re.findall(r"^\s+run:\s+(ctest[^\n]+)$", workflow, re.MULTILINE),
         )
         for excluded in ("run_fast_tests.py", "ASAN_OPTIONS", "UBSAN_OPTIONS"):
             self.assertNotIn(excluded, workflow)
+
+    def test_unit_sharding_option_partitions_unit_tests_without_dropping_coverage(self) -> None:
+        cmake = (REPOSITORY_ROOT / "tests/CMakeLists.txt").read_text(encoding="utf-8")
+        start = cmake.index("set(\n  MODERN_SQLITE_CTEST_UNIT_SHARDS")
+        end = cmake.index("add_executable(\n  modern_sqlite_record_codec_allocation_test", start)
+        snippet = cmake[start:end]
+        project = (
+            "cmake_minimum_required(VERSION 3.25)\n"
+            "project(UnitShardPolicy NONE)\nenable_testing()\n"
+            "set(MODERN_SQLITE_ENABLE_ASAN ON)\n"
+            "set(MODERN_SQLITE_CTEST_UNIT_SHARDS 8)\n"
+            "add_executable(modern_sqlite_unit_tests IMPORTED)\n"
+            f"set_target_properties(modern_sqlite_unit_tests PROPERTIES IMPORTED_LOCATION [==[{sys.executable}]==])\n"
+            + snippet
+        )
+        tests = configured_test_cases([project])[0].result()
+        self.assertEqual(8, len(tests))
+        expected_names = [f"unit.modern_sqlite_unit_tests.shard_{i}" for i in range(8)]
+        self.assertEqual(expected_names, [test["name"] for test in tests])
+        for index, test in enumerate(tests):
+            props = {item["name"]: item["value"] for item in test["properties"]}
+            self.assertEqual(["unit"], props["LABELS"])
+            self.assertEqual(180, props["TIMEOUT"])
+            self.assertIn("GTEST_TOTAL_SHARDS=8", props["ENVIRONMENT"])
+            self.assertIn(f"GTEST_SHARD_INDEX={index}", props["ENVIRONMENT"])
 
     def test_lowering_oom_retains_one_complete_two_cpu_watchdog_owner(self) -> None:
         cmake = (REPOSITORY_ROOT / "tests/CMakeLists.txt").read_text(encoding="utf-8")
