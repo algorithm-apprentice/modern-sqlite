@@ -85,6 +85,7 @@ class TransactionWriter final {
   [[nodiscard]] Result<TableBtreeWriter> CreateTableBtree();
   [[nodiscard]] Result<IndexBtreeWriter> CreateIndexBtree(IndexComparisonInfo comparison_info);
   [[nodiscard]] Result<std::uint32_t> IncrementSchemaCookie();
+  [[nodiscard]] Status EnsureMinimumSchemaFormat(DatabaseSchemaFormat minimum_format);
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(PageNumber root_page);
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);

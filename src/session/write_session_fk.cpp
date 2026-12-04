@@ -288,6 +288,8 @@ struct ResolvedForeignKey {
   return where;
 }
 
+}  // namespace
+
 [[nodiscard]] Result<SubQueryResult> RunReadOnlyQuery(
     const CatalogSnapshotPtr& catalog, std::uint64_t catalog_generation, BtreeDatabase& database,
     const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
@@ -363,8 +365,6 @@ struct ResolvedForeignKey {
   }
   return out;
 }
-
-}  // namespace
 
 bool TableHasForeignKeyInvolvement(const CatalogSnapshot& catalog,
                                    const CatalogTable& table) noexcept {

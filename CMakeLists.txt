@@ -182,6 +182,8 @@ set(
     src/runtime/sql_value.cpp
     src/session/read_session.cpp
     src/session/write_session.cpp
+    src/session/write_session_alter.cpp
+    src/session/write_session_alter_rewrite.cpp
     src/session/write_session_triggers.cpp
     src/session/write_session_triggers_steps.cpp
     src/session/write_session_fk.cpp
@@ -203,6 +205,7 @@ set(
     src/syntax/ast.cpp
     src/syntax/lexer.cpp
     src/syntax/parser.cpp
+    src/syntax/parser_ddl.cpp
     src/syntax/parser_statements.cpp
     src/temporary_storage/bounded_top_n.cpp
     src/temporary_storage/ephemeral_relation.cpp
@@ -992,6 +995,10 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/read_session.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/session_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_alter.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_alter.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_alter_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_alter_rewrite.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_fk.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.hpp"
@@ -1020,6 +1027,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/syntax/lexer.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/literal_expression.hpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/parser.cpp"
+  "${PROJECT_SOURCE_DIR}/src/syntax/parser_ddl.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/parser_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/parser_statements.cpp"
   "${PROJECT_SOURCE_DIR}/src/temporary_storage/bounded_top_n.cpp"

@@ -1876,5 +1876,90 @@ TEST(Parser, ParsesWithClausesOnSelectValuesSubqueriesAndMutations) {
   }
 }
 
+TEST(ParserTest, ParsesAlterTableStatements) {
+  {
+    auto parsed = ParseOne(Utf8View{"ALTER TABLE main.t RENAME TO t2"});
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_TRUE(parsed->tree.has_value());
+    const auto* alter = std::get_if<AlterTableStatement>(&parsed->tree->statement());
+    ASSERT_NE(alter, nullptr);
+    EXPECT_EQ(2U, alter->table.parts.size());
+    EXPECT_TRUE(std::holds_alternative<AlterTableRenameTable>(alter->action));
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"ALTER TABLE t RENAME COLUMN a TO b"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* alter = std::get_if<AlterTableStatement>(&parsed->tree->statement());
+    ASSERT_NE(alter, nullptr);
+    EXPECT_TRUE(std::holds_alternative<AlterTableRenameColumn>(alter->action));
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"ALTER TABLE t RENAME COLUMN column TO b"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* alter = std::get_if<AlterTableStatement>(&parsed->tree->statement());
+    ASSERT_NE(alter, nullptr);
+    EXPECT_TRUE(std::holds_alternative<AlterTableRenameColumn>(alter->action));
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"ALTER TABLE t RENAME \"column\" TO b"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* alter = std::get_if<AlterTableStatement>(&parsed->tree->statement());
+    ASSERT_NE(alter, nullptr);
+    EXPECT_TRUE(std::holds_alternative<AlterTableRenameColumn>(alter->action));
+  }
+  {
+    // Matches SQLite LALR(1): bare COLUMN after RENAME is always shifted as kwcolumn_opt.
+    auto parsed = ParseOne(Utf8View{"ALTER TABLE t RENAME column TO b"});
+    ASSERT_FALSE(parsed.has_value());
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"ALTER TABLE t ADD CONSTRAINT c CHECK(a > 0)"});
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(ParseErrorCode::kUnsupportedSyntax, parsed.error().code);
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"ALTER TABLE t ADD CHECK(a > 0)"});
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(ParseErrorCode::kUnsupportedSyntax, parsed.error().code);
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"ALTER TABLE t ADD COLUMN c INT DEFAULT 5 CHECK(c > 0)"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* alter = std::get_if<AlterTableStatement>(&parsed->tree->statement());
+    ASSERT_NE(alter, nullptr);
+    EXPECT_TRUE(std::holds_alternative<AlterTableAddColumn>(alter->action));
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"ALTER TABLE t ADD d TEXT"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* alter = std::get_if<AlterTableStatement>(&parsed->tree->statement());
+    ASSERT_NE(alter, nullptr);
+    EXPECT_TRUE(std::holds_alternative<AlterTableAddColumn>(alter->action));
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"ALTER TABLE t DROP COLUMN d"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* alter = std::get_if<AlterTableStatement>(&parsed->tree->statement());
+    ASSERT_NE(alter, nullptr);
+    EXPECT_TRUE(std::holds_alternative<AlterTableDropColumn>(alter->action));
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"ALTER TABLE t DROP d"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* alter = std::get_if<AlterTableStatement>(&parsed->tree->statement());
+    ASSERT_NE(alter, nullptr);
+    EXPECT_TRUE(std::holds_alternative<AlterTableDropColumn>(alter->action));
+  }
+  for (const std::string_view invalid : {
+           "ALTER VIEW v RENAME TO v2",
+           "ALTER TABLE t RENAME",
+           "ALTER TABLE t ADD COLUMN",
+           "ALTER TABLE t DROP",
+       }) {
+    SCOPED_TRACE(invalid);
+    EXPECT_FALSE(ParseOne(Utf8View{invalid}).has_value());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -3862,6 +3862,436 @@ void VerifyGeneratedColumnsDifferential(const std::filesystem::path& modern_path
   }
 }
 
+void VerifyAlterTableDifferential(const std::filesystem::path& modern_path,
+                                  const std::filesystem::path& sqlite_path,
+                                  const std::filesystem::path& sqlite_created_path) {
+  const std::vector<std::string> statements{
+      // 1. RENAME TABLE with indexes, autoindex, AUTOINCREMENT, FKs, views, CTEs, triggers.
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE p(id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE, val INT)",
+      "CREATE INDEX idx_p_val ON p(val)",
+      "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) ON UPDATE CASCADE)",
+      "CREATE TABLE alog(msg TEXT)",
+      "CREATE VIEW vp AS SELECT p.id, p.code, val FROM p WHERE p.val > 0",
+      "CREATE VIEW vcte AS WITH p AS (SELECT 77 AS id) SELECT id FROM p",
+      "CREATE TRIGGER tp_ai AFTER INSERT ON p BEGIN INSERT INTO alog VALUES ('i:' || NEW.code); "
+      "END",
+      "CREATE TRIGGER tc_ai AFTER INSERT ON c BEGIN UPDATE p SET val = val + 1 WHERE p.id = "
+      "NEW.pid; END",
+      "INSERT INTO p(code, val) VALUES ('a', 10), ('b', 20)",
+      "INSERT INTO c VALUES (1, 1)",
+      "ANALYZE",
+      "ALTER TABLE p RENAME TO items",
+      "SELECT * FROM p",
+      "SELECT id, code, val FROM items ORDER BY id",
+      "SELECT id, code, val FROM vp ORDER BY id",
+      "SELECT id FROM vcte",
+      "INSERT INTO items(code, val) VALUES ('c', 30)",
+      "INSERT INTO c VALUES (2, 3)",
+      "INSERT INTO c VALUES (3, 999)",
+      "SELECT id, code, val FROM items ORDER BY id",
+      "SELECT msg FROM alog",
+      "ALTER TABLE items RENAME TO \"select\"",
+      "SELECT id, code, val FROM \"select\" ORDER BY id",
+      "SELECT id, code, val FROM vp ORDER BY id",
+      // Rename rejections.
+      "ALTER TABLE nope RENAME TO x",
+      "ALTER TABLE vp RENAME TO vp2",
+      "ALTER TABLE sqlite_sequence RENAME TO s2",
+      "ALTER TABLE \"select\" RENAME TO sqlite_bad",
+      "ALTER TABLE \"select\" RENAME TO c",
+      "ALTER TABLE \"select\" RENAME TO idx_p_val",
+      "ALTER TABLE \"select\" RENAME TO \"SELECT\"",
+      // 2. ADD COLUMN with constraints, virtual generated, empty vs non-empty, STRICT.
+      "CREATE TABLE at1(a INT, b TEXT, PRIMARY KEY(a), CHECK(a > 0))",
+      "INSERT INTO at1 VALUES (1, 'one'), (2, 'two')",
+      "ALTER TABLE at1 ADD COLUMN c INT DEFAULT 42",
+      "ALTER TABLE at1 ADD d TEXT DEFAULT 'hi'",
+      "ALTER TABLE at1 ADD COLUMN v INT AS (a * 10 + c) VIRTUAL",
+      "SELECT a, b, c, d, v FROM at1 ORDER BY a",
+      "ALTER TABLE at1 ADD COLUMN nn INT NOT NULL",
+      "ALTER TABLE at1 ADD COLUMN nn2 INT NOT NULL DEFAULT NULL",
+      "ALTER TABLE at1 ADD COLUMN st INT AS (a + 1) STORED",
+      "ALTER TABLE at1 ADD COLUMN ts TEXT DEFAULT CURRENT_TIMESTAMP",
+      "ALTER TABLE at1 ADD COLUMN bad_ck INT DEFAULT -1 CHECK(bad_ck > 0)",
+      "ALTER TABLE at1 ADD COLUMN bad_v INT AS (NULL) VIRTUAL NOT NULL",
+      "CREATE TABLE at_empty(a INT)",
+      "ALTER TABLE at_empty ADD COLUMN nn INT NOT NULL",
+      "ALTER TABLE at_empty ADD COLUMN st INT AS (a + nn) STORED",
+      "INSERT INTO at_empty(a, nn) VALUES (5, 7)",
+      "SELECT a, nn, st FROM at_empty",
+      "CREATE TABLE at_strict(id INT PRIMARY KEY) STRICT",
+      "ALTER TABLE at_strict ADD COLUMN untyped",
+      "ALTER TABLE at_strict ADD COLUMN bad VARCHAR",
+      "ALTER TABLE at_strict ADD COLUMN ok_col INT DEFAULT 10",
+      "INSERT INTO at_strict(id) VALUES (1)",
+      "ALTER TABLE at_strict ADD COLUMN bad_def INT DEFAULT 'nope'",
+      "ALTER TABLE at_strict ADD COLUMN bad_v INT AS ('nope') VIRTUAL",
+      "ALTER TABLE at_strict ADD COLUMN good_v INT AS (id + ok_col) VIRTUAL",
+      "SELECT id, ok_col, good_v FROM at_strict",
+      "ALTER TABLE at_empty ADD COLUMN pk INT PRIMARY KEY",
+      "ALTER TABLE at_empty ADD COLUMN uq INT UNIQUE",
+      "ALTER TABLE at_empty ADD COLUMN rowid INT",
+      // 3. RENAME COLUMN across CHECK, generated, index, FK, view, trigger.
+      "CREATE TABLE rc(id INTEGER PRIMARY KEY, x INT CHECK(x >= 0), vx INT AS (x * 2) VIRTUAL, "
+      "  sx INT AS (x + 1) STORED, UNIQUE(x))",
+      "CREATE INDEX idx_rc_x ON rc(x)",
+      "CREATE TABLE rc_child(id INTEGER PRIMARY KEY, rx INT REFERENCES rc(x))",
+      "CREATE TABLE rc_log(msg TEXT)",
+      "CREATE VIEW v_rc AS SELECT id, x, rc.x + 1 AS p1, vx, sx FROM rc",
+      "CREATE TRIGGER tr_rc AFTER UPDATE OF x ON rc WHEN NEW.x > OLD.x BEGIN "
+      "INSERT INTO rc_log VALUES (OLD.x || '->' || NEW.x); END",
+      "INSERT INTO rc(id, x) VALUES (1, 5)",
+      "INSERT INTO rc_child VALUES (1, 5)",
+      "ALTER TABLE rc RENAME COLUMN x TO y",
+      "SELECT id, y, p1, vx, sx FROM v_rc",
+      "SELECT id, y, vx, sx FROM rc",
+      "UPDATE rc SET y = 8 WHERE id = 1",
+      "DELETE FROM rc_child",
+      "UPDATE rc SET y = 9 WHERE id = 1",
+      "SELECT msg FROM rc_log",
+      "ALTER TABLE rc RENAME y TO Y",
+      "SELECT Y FROM rc",
+      "CREATE TABLE ru1(k INT, a INT)",
+      "CREATE TABLE ru2(k INT, b INT)",
+      "CREATE VIEW vru AS SELECT * FROM ru1 JOIN ru2 USING (k)",
+      "ALTER TABLE ru1 RENAME COLUMN k TO k2",
+      "ALTER TABLE rc RENAME COLUMN missing TO z",
+      "ALTER TABLE rc RENAME COLUMN Y TO rowid",
+      // 4. DROP COLUMN (virtual, ordinary, stored, last col before CHECK, rejections).
+      "CREATE TABLE dc(id INTEGER PRIMARY KEY, a INT, v INT AS (a * 2) VIRTUAL, "
+      "  b TEXT CHECK(length(b) > 0), s INT AS (a + 5) STORED, c INT, CHECK(a >= 0))",
+      "INSERT INTO dc(id, a, b, c) VALUES (1, 10, 'x', 100), (2, 20, 'yy', 200)",
+      "ALTER TABLE dc ADD COLUMN d TEXT DEFAULT 'def'",
+      "INSERT INTO dc(id, a, b, c, d) VALUES (3, 30, 'zzz', 300, 'custom')",
+      "ALTER TABLE dc DROP COLUMN v",
+      "ALTER TABLE dc DROP b",
+      "ALTER TABLE dc DROP COLUMN s",
+      "ALTER TABLE dc DROP COLUMN d",
+      "SELECT id, a, c FROM dc ORDER BY id",
+      "INSERT INTO dc(id, a, c) VALUES (4, -1, 0)",
+      "ALTER TABLE dc DROP COLUMN id",
+      "ALTER TABLE dc DROP COLUMN a",
+      "CREATE TABLE dc_one(only_c INT)",
+      "ALTER TABLE dc_one DROP COLUMN only_c",
+      "CREATE TABLE dc_fk_tbl(id INT, pid INT, FOREIGN KEY(pid) REFERENCES \"select\"(id))",
+      "ALTER TABLE dc_fk_tbl DROP COLUMN pid",
+      "CREATE TABLE dc_fk_col(id INT, pid INT REFERENCES \"select\"(id))",
+      "ALTER TABLE dc_fk_col DROP COLUMN pid",
+      "INSERT INTO dc_fk_col VALUES (1)",
+      "SELECT id FROM dc_fk_col",
+      // 5. Adversarial review parity suite (#1-#15).
+      "CREATE TABLE adv_s1(a INT)",
+      "INSERT INTO adv_s1 VALUES (1), (2)",
+      "ALTER TABLE adv_s1 ADD COLUMN b INT DEFAULT 42",
+      "ALTER TABLE adv_s1 DROP COLUMN a",
+      "SELECT b FROM adv_s1",
+      "CREATE TABLE adv_up_a(k INT PRIMARY KEY, v INT)",
+      "CREATE TABLE adv_up_b(x INT)",
+      "CREATE TRIGGER adv_tr_up AFTER INSERT ON adv_up_b BEGIN "
+      "INSERT INTO adv_up_a VALUES (NEW.x, 1) ON CONFLICT(k) DO UPDATE SET v = excluded.v + 1; END",
+      "ALTER TABLE adv_up_b RENAME TO adv_up_b2",
+      "INSERT INTO adv_up_b2 VALUES (10)",
+      "SELECT k, v FROM adv_up_a",
+      "CREATE TABLE\"adv_qt\"(\"a\"INT)",
+      "INSERT INTO adv_qt VALUES (7)",
+      "CREATE VIEW adv_qv AS SELECT\"a\"FROM\"adv_qt\"WHERE\"a\"=7",
+      "CREATE VIEW adv_qv2 AS SELECT a\"al\" FROM adv_qt\"tal\"",
+      "ALTER TABLE adv_qt RENAME COLUMN a TO \"b\"",
+      "ALTER TABLE adv_qt RENAME TO \"adv_qt2\"",
+      "SELECT b FROM adv_qt2",
+      "SELECT b FROM adv_qv",
+      "SELECT al FROM adv_qv2",
+      "CREATE TABLE adv_dqs(a INT, b INT)",
+      "INSERT INTO adv_dqs VALUES (1, 2)",
+      "CREATE VIEW adv_dqs_v AS SELECT a, \"hello\" AS msg FROM adv_dqs",
+      "ALTER TABLE adv_dqs RENAME TO adv_dqs2",
+      "ALTER TABLE adv_dqs2 RENAME COLUMN a TO a2",
+      "ALTER TABLE adv_dqs2 DROP COLUMN b",
+      "SELECT a2, msg FROM adv_dqs_v",
+      "CREATE TABLE adv_st_dqs(id INT, a INT, s INT AS (\"a\" + 1) STORED)",
+      "ALTER TABLE adv_st_dqs DROP COLUMN a",
+      "CREATE TABLE adv_ob(a INT, x INT)",
+      "INSERT INTO adv_ob VALUES (1, 20), (2, 10)",
+      "CREATE VIEW adv_ob_v AS SELECT x AS a FROM adv_ob ORDER BY a",
+      "ALTER TABLE adv_ob RENAME COLUMN a TO b",
+      "SELECT a FROM adv_ob_v",
+      "CREATE TABLE adv_cmp_o(y INT)",
+      "INSERT INTO adv_cmp_o VALUES (5)",
+      "CREATE VIEW adv_cmp_v AS SELECT b FROM adv_ob UNION SELECT y FROM adv_cmp_o ORDER BY b",
+      "ALTER TABLE adv_ob RENAME COLUMN b TO c",
+      "SELECT c FROM adv_cmp_v",
+      "CREATE TABLE adv_cor_t(a INT, x INT)",
+      "CREATE TABLE adv_cor_o(y INT)",
+      "INSERT INTO adv_cor_t VALUES (99, 1)",
+      "INSERT INTO adv_cor_o VALUES (7)",
+      "CREATE VIEW adv_cor_v AS SELECT adv_cor_t.x, "
+      "(SELECT a FROM (SELECT y AS a FROM adv_cor_o)) AS sub FROM adv_cor_t",
+      "ALTER TABLE adv_cor_t RENAME COLUMN a TO a_new",
+      "SELECT x, sub FROM adv_cor_v",
+      "CREATE TABLE adv_cte_t(a INT)",
+      "CREATE VIEW adv_cte_v AS WITH adv_cte_t(n) AS "
+      "(SELECT 1 UNION ALL SELECT n+1 FROM adv_cte_t WHERE n<3) SELECT n FROM adv_cte_t",
+      "ALTER TABLE adv_cte_t RENAME TO adv_cte_t2",
+      "SELECT n FROM adv_cte_v ORDER BY n",
+      "CREATE TABLE adv_sj(a INT, v INT)",
+      "CREATE VIEW adv_sj_v AS SELECT * FROM adv_sj t1 JOIN adv_sj t2 USING (a)",
+      "ALTER TABLE adv_sj RENAME COLUMN a TO a2",
+      "DROP VIEW adv_sj_v",
+      "CREATE TABLE adv_nj_l(a INT, lv INT)",
+      "CREATE TABLE adv_nj_r(a INT, rv INT)",
+      "INSERT INTO adv_nj_l VALUES (1, 10)",
+      "INSERT INTO adv_nj_r VALUES (2, 20)",
+      "CREATE VIEW adv_nj_v AS SELECT a FROM adv_nj_l NATURAL JOIN adv_nj_r",
+      "ALTER TABLE adv_nj_l RENAME COLUMN a TO a_l",
+      "SELECT a_l FROM adv_nj_v",
+      "CREATE TABLE adv_sa(a INT)",
+      "INSERT INTO adv_sa VALUES (1), (2)",
+      "CREATE VIEW adv_sa_v AS SELECT adv_sa.a, (SELECT MAX(adv_sa.a) FROM adv_sa AS adv_sa) AS m "
+      "FROM adv_sa",
+      "ALTER TABLE adv_sa RENAME TO adv_sa2",
+      "SELECT a, m FROM adv_sa_v ORDER BY a",
+      "CREATE TABLE adv_mx_t(a INT)",
+      "CREATE TABLE adv_mx_o(b INT)",
+      "INSERT INTO adv_mx_t VALUES (3)",
+      "INSERT INTO adv_mx_o VALUES (4)",
+      "CREATE VIEW adv_mx_v AS SELECT adv_mx_t.a, adv_mx_t.b FROM adv_mx_t JOIN adv_mx_o AS "
+      "adv_mx_t",
+      "ALTER TABLE adv_mx_t RENAME TO adv_mx_t2",
+      "SELECT a, b FROM adv_mx_v",
+      "CREATE TABLE adv_iv_t(a INT, b INT)",
+      "CREATE VIEW adv_iv_v AS SELECT a, b FROM adv_iv_t",
+      "CREATE TRIGGER adv_tr_iv INSTEAD OF UPDATE OF a ON adv_iv_v BEGIN SELECT 1; END",
+      "ALTER TABLE adv_iv_t DROP COLUMN a",
+      "ALTER TABLE adv_iv_t RENAME COLUMN a TO a2",
+      "CREATE TABLE adv_iv2_t(a INT, b INT)",
+      "CREATE VIEW adv_iv2_v AS SELECT a, b FROM adv_iv2_t",
+      "CREATE TRIGGER adv_tr_iv2 INSTEAD OF UPDATE OF a ON adv_iv2_v BEGIN SELECT NEW.a; END",
+      "ALTER TABLE adv_iv2_t RENAME COLUMN a TO a2",
+      "SELECT tbl FROM sqlite_stat1 ORDER BY tbl",
+      "CREATE TABLE adv_cast(a INT)",
+      "INSERT INTO adv_cast VALUES (1)",
+      "ALTER TABLE adv_cast ADD COLUMN b TEXT DEFAULT (CAST(5 AS TEXT))",
+      "SELECT a, b, typeof(b) FROM adv_cast",
+      "CREATE TABLE adv_sq(a INT, b INT, UNIQUE('a'))",
+      "INSERT INTO adv_sq VALUES (1, 2)",
+      "ALTER TABLE adv_sq RENAME COLUMN a TO a2",
+      "SELECT a2, b FROM adv_sq",
+      "ALTER TABLE adv_sq RENAME column TO b3",
+  };
+
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(modern_path.string()));
+    const Database sqlite{sqlite_path, kCreateFlags};
+    struct StepOutcome {
+      bool ok = false;
+      std::vector<std::string> rows{};
+      std::uint64_t changes = 0;
+      bool autocommit = true;
+      std::string error{};
+    };
+    const auto run_sqlite = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      sqlite3_stmt* stmt = nullptr;
+      const int prep_rc = sqlite3_prepare_v2(sqlite.get(), sql.data(), static_cast<int>(sql.size()),
+                                             &stmt, nullptr);
+      if (prep_rc != SQLITE_OK || stmt == nullptr) {
+        out.error = sqlite3_errmsg(sqlite.get());
+        if (stmt != nullptr) {
+          sqlite3_finalize(stmt);
+        }
+        out.ok = false;
+        out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+        out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+        return out;
+      }
+      const int cols = sqlite3_column_count(stmt);
+      int step_rc = SQLITE_ROW;
+      while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        std::string line;
+        for (int c = 0; c < cols; ++c) {
+          if (c > 0) {
+            line.push_back('|');
+          }
+          line.append(FormatSqliteCell(stmt, c));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      if (step_rc != SQLITE_DONE) {
+        out.error = sqlite3_errmsg(sqlite.get());
+      }
+      const int fin_rc = sqlite3_finalize(stmt);
+      out.ok = (step_rc == SQLITE_DONE && fin_rc == SQLITE_OK);
+      out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+      out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+      return out;
+    };
+    const auto run_modern = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      auto prepared = modern.Prepare(modern_sqlite::Utf8View{sql});
+      if (!prepared.has_value() || !prepared->statement.has_value()) {
+        out.ok = false;
+        if (!prepared.has_value()) {
+          out.error = prepared.error().ToString();
+        }
+        out.changes = modern.changes();
+        out.autocommit = modern.autocommit();
+        return out;
+      }
+      bool ok = true;
+      while (true) {
+        auto step = prepared->statement->Step();
+        if (!step.has_value()) {
+          ok = false;
+          out.error = step.error().ToString();
+          break;
+        }
+        if (*step != modern_sqlite::WriteStep::kRow) {
+          break;
+        }
+        std::string line;
+        const auto row = prepared->statement->row();
+        for (std::size_t c = 0; c < row.size(); ++c) {
+          if (c > 0U) {
+            line.push_back('|');
+          }
+          line.append(FormatModernCell(row[c]));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      const auto fin = prepared->statement->Finalize();
+      out.ok = ok && fin.has_value();
+      out.changes = modern.changes();
+      out.autocommit = modern.autocommit();
+      return out;
+    };
+
+    for (std::size_t idx = 0; idx < statements.size(); ++idx) {
+      const std::string& sql = statements[idx];
+      const StepOutcome modern_outcome = run_modern(sql);
+      const StepOutcome sqlite_outcome = run_sqlite(sql);
+      if (modern_outcome.ok != sqlite_outcome.ok) {
+        throw std::runtime_error{
+            "alter-table differential ok mismatch at #" + std::to_string(idx) + " (" + sql +
+            "): modern=" + (modern_outcome.ok ? "ok" : ("err:" + modern_outcome.error)) +
+            " sqlite=" + (sqlite_outcome.ok ? "ok" : ("err:" + sqlite_outcome.error))};
+      }
+      if (modern_outcome.autocommit != sqlite_outcome.autocommit) {
+        throw std::runtime_error{"alter-table differential autocommit mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + ")"};
+      }
+      if (modern_outcome.ok && modern_outcome.rows != sqlite_outcome.rows) {
+        std::string mrows;
+        for (const auto& r : modern_outcome.rows) {
+          mrows += "[" + r + "]";
+        }
+        std::string srows;
+        for (const auto& r : sqlite_outcome.rows) {
+          srows += "[" + r + "]";
+        }
+        throw std::runtime_error{"alter-table differential rows mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + "): modern=" + mrows +
+                                 " sqlite=" + srows};
+      }
+    }
+  }
+  // Forward interop: pinned SQLite 3.54.0 verifies integrity and reads altered DB.
+  {
+    const Database sqlite{modern_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(id||':'||a||':'||c,',') FROM "
+                  "(SELECT id, a, c FROM dc ORDER BY id)") != "1:10:100,2:20:200,3:30:300") {
+      throw std::runtime_error{"alter-table forward interop dc mismatch"};
+    }
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(id||':'||code||':'||val,',') FROM "
+                  "(SELECT id, code, val FROM vp ORDER BY id)") != "1:a:11,2:b:20,3:c:31") {
+      throw std::runtime_error{"alter-table forward interop vp mismatch"};
+    }
+  }
+  // Reverse interop: SQLite creates rowid + WITHOUT ROWID tables, modern runs ALTER TABLE on both,
+  // then SQLite verifies PRAGMA integrity_check and exact data.
+  {
+    const Database sqlite{sqlite_created_path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(),
+                  "CREATE TABLE rt(id INTEGER PRIMARY KEY, a INT, b TEXT, c INT);"
+                  "CREATE INDEX idx_rt_partial ON rt(c) WHERE c > 0;"
+                  "CREATE INDEX idx_rt_expr ON rt(c + 10);"
+                  "CREATE INDEX idx_rt_sq ON rt('c');"
+                  "INSERT INTO rt VALUES (1, 10, 'x', 100), (2, 20, 'y', 200);"
+                  "CREATE TABLE wr(k TEXT PRIMARY KEY, m INT, n TEXT, v INT AS (m * 2) VIRTUAL) "
+                  "WITHOUT ROWID;"
+                  "INSERT INTO wr(k, m, n) VALUES ('a', 3, 'three'), ('b', 5, 'five');");
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(sqlite_created_path.string()));
+    ExecuteModern(modern, "ALTER TABLE rt ADD COLUMN d TEXT DEFAULT 'added'");
+    ExecuteModern(modern, "ALTER TABLE rt DROP COLUMN b");
+    ExecuteModern(modern, "ALTER TABLE rt RENAME COLUMN c TO c_new");
+    ExecuteModern(modern, "ALTER TABLE rt RENAME TO rt_renamed");
+    ExecuteModern(modern, "ALTER TABLE wr ADD COLUMN extra TEXT DEFAULT 'wr_def'");
+    ExecuteModern(modern, "ALTER TABLE wr DROP COLUMN n");
+    ExecuteModern(modern, "ALTER TABLE wr RENAME COLUMN m TO m_new");
+    ExecuteModern(modern, "ALTER TABLE wr RENAME TO wr_renamed");
+  }
+  {
+    const Database sqlite{sqlite_created_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(id||':'||a||':'||c_new||':'||d,',') FROM "
+                  "(SELECT id, a, c_new, d FROM rt_renamed ORDER BY id)") !=
+        "1:10:100:added,2:20:200:added") {
+      throw std::runtime_error{"alter-table reverse interop rt_renamed mismatch"};
+    }
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(k||':'||m_new||':'||v||':'||extra,',') FROM "
+                  "(SELECT k, m_new, v, extra FROM wr_renamed ORDER BY k)") !=
+        "a:3:6:wr_def,b:5:10:wr_def") {
+      throw std::runtime_error{"alter-table reverse interop wr_renamed mismatch"};
+    }
+  }
+  // Legacy format-1 interop (H7/H8): SQLite creates a schema_format=1 DB, modern runs RENAME TO
+  // (preserving format 1 without emitting serial types 8/9), then ADD COLUMN (upgrading to >= 3),
+  // then DROP COLUMN, and SQLite verifies PRAGMA integrity_check.
+  const std::filesystem::path legacy_path =
+      sqlite_created_path.parent_path() / "alter-legacy-fmt1.db";
+  {
+    const Database sqlite{legacy_path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(),
+                  "PRAGMA legacy_file_format = ON;"
+                  "CREATE TABLE lf(a INT, b INT);"
+                  "INSERT INTO lf VALUES (0, 1), (1, 0);"
+                  "CREATE VIEW lfv AS SELECT a FROM lf;");
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(legacy_path.string()));
+    ExecuteModern(modern, "ALTER TABLE lf RENAME TO lf2");
+    ExecuteModern(modern, "ALTER TABLE lf2 DROP COLUMN b");
+  }
+  {
+    const Database sqlite{legacy_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(legacy_path.string()));
+    ExecuteModern(modern, "ALTER TABLE lf2 ADD COLUMN c INT DEFAULT 9");
+  }
+  {
+    const Database sqlite{legacy_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(a||':'||c,',') FROM (SELECT a, c FROM lf2 ORDER BY a)") !=
+        "0:9,1:9") {
+      throw std::runtime_error{"alter-table legacy format-1 interop mismatch"};
+    }
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -3885,7 +4315,8 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 15> kNonPageCaseIds{
+constexpr std::array<std::string_view, 16> kNonPageCaseIds{
+    "alter-table",
     "analyze-stored-indexes",
     "concurrent-locking",
     "constraints-and-insert-select",
@@ -3903,7 +4334,8 @@ constexpr std::array<std::string_view, 15> kNonPageCaseIds{
     "window-functions",
 };
 
-constexpr std::array<std::string_view, 39> kAllCaseIds{
+constexpr std::array<std::string_view, 40> kAllCaseIds{
+    "alter-table",
     "alternating-ownership",
     "analyze-existing-stat1",
     "analyze-stored-indexes",
@@ -4090,6 +4522,10 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
     VerifyUpsertReturningStrictDifferential(directory.DatabasePath("urs-modern"),
                                             directory.DatabasePath("urs-sqlite"),
                                             directory.DatabasePath("urs-reverse"));
+  } else if (case_id == "alter-table") {
+    VerifyAlterTableDifferential(directory.DatabasePath("alter-modern"),
+                                 directory.DatabasePath("alter-sqlite"),
+                                 directory.DatabasePath("alter-reverse"));
   } else if (case_id == "generated-columns") {
     VerifyGeneratedColumnsDifferential(directory.DatabasePath("gencol-modern"),
                                        directory.DatabasePath("gencol-sqlite"),

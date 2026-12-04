@@ -554,6 +554,44 @@ Result<std::uint32_t> Pager::IncrementSchemaCookie() {
   return next;
 }
 
+Status Pager::EnsureMinimumSchemaFormat(std::uint32_t minimum_format) {
+  if (current_page_count_ == 0U) {
+    return std::unexpected(Misuse("schema format update requires an initialized database"));
+  }
+  if (current_header_.has_value() && current_header_->schema_format() >= minimum_format) {
+    return {};
+  }
+  auto page_one = WritePage(PageNumber{1});
+  if (!page_one.has_value()) {
+    return std::unexpected(std::move(page_one.error()));
+  }
+  auto bytes = page_one->mutable_bytes();
+  if (!bytes.has_value()) {
+    return std::unexpected(std::move(bytes.error()));
+  }
+  constexpr std::size_t kSchemaFormatOffset = 44U;
+  if (bytes->size() < kSchemaFormatOffset + sizeof(std::uint32_t)) {
+    return std::unexpected(
+        MakeError(ErrorCode::kCorruption, "database page 1 is too small for the schema format"));
+  }
+  const auto encoded = std::span<const std::byte, sizeof(std::uint32_t)>{
+      bytes->data() + kSchemaFormatOffset, sizeof(std::uint32_t)};
+  const auto current = LoadBigEndian<std::uint32_t>(encoded);
+  if (current >= minimum_format) {
+    return {};
+  }
+  StoreBigEndian<std::uint32_t>(
+      std::span<std::byte, sizeof(std::uint32_t)>{bytes->data() + kSchemaFormatOffset,
+                                                  sizeof(std::uint32_t)},
+      minimum_format);
+  auto parsed = ParseDatabaseHeader(*bytes);
+  if (!parsed.has_value()) {
+    return std::unexpected(std::move(parsed.error()));
+  }
+  current_header_ = *parsed;
+  return {};
+}
+
 Status Pager::PermutePageNumbers(std::span<const PageNumberRekey> pages) {
   if (state_ == PagerState::kError) {
     return StoredError();

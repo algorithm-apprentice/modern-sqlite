@@ -27,6 +27,7 @@
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "modern_sqlite/vm/vm.hpp"
 #include "session_internal.hpp"
+#include "write_session_alter.hpp"
 #include "write_session_triggers.hpp"
 
 namespace modern_sqlite {
@@ -119,6 +120,7 @@ struct CompiledStatement {
   std::vector<SqlValue> triggered_parameters;
   std::optional<BoundPragma> pragma;
   std::vector<ResultColumnMetadata> pragma_columns;
+  std::optional<BoundAlterTable> alter;
   std::optional<TransactionCommand> transaction;
   std::vector<std::optional<std::string>> parameter_names;
   bool refreshes_catalog = false;
@@ -276,6 +278,7 @@ struct WriteSession::State final {
           .triggered_parameters = std::move(trig_values),
           .pragma = std::nullopt,
           .pragma_columns = {},
+          .alter = std::nullopt,
           .transaction = std::nullopt,
           .parameter_names = std::move(trig_params),
           .refreshes_catalog = false,
@@ -308,6 +311,7 @@ struct WriteSession::State final {
         .triggered_parameters = {},
         .pragma = std::nullopt,
         .pragma_columns = {},
+        .alter = std::nullopt,
         .transaction = std::nullopt,
         .parameter_names = std::move(parameter_names),
         .refreshes_catalog = false,
@@ -377,12 +381,17 @@ struct WriteSession::State final {
       }
       return output;
     }
+    if (const auto* alter_stmt = std::get_if<BoundAlterTable>(&*physical); alter_stmt != nullptr) {
+      output.alter = *alter_stmt;
+      output.refreshes_catalog = true;
+      return output;
+    }
     std::visit(
         [&](auto&& command) {
           using T = std::decay_t<decltype(command)>;
           if constexpr (!std::is_same_v<T, PhysicalPlan> &&
                         !std::is_same_v<T, PhysicalMutationPlan> &&
-                        !std::is_same_v<T, BoundPragma>) {
+                        !std::is_same_v<T, BoundPragma> && !std::is_same_v<T, BoundAlterTable>) {
             output.transaction.emplace(std::forward<decltype(command)>(command));
           }
         },
@@ -441,6 +450,7 @@ struct WriteStatement::Impl final {
         triggered(std::move(compiled.triggered)),
         pragma(std::move(compiled.pragma)),
         pragma_columns(std::move(compiled.pragma_columns)),
+        alter(std::move(compiled.alter)),
         transaction(std::move(compiled.transaction)),
         compiled_fk_config_generation(state != nullptr ? state->fk_config_generation : 0U),
         refreshes_catalog(compiled.refreshes_catalog) {}
@@ -450,7 +460,7 @@ struct WriteStatement::Impl final {
   [[nodiscard]] bool valid() const noexcept {
     return lifecycle != StatementState::kFinalized &&
            (execution != nullptr || triggered != nullptr || pragma.has_value() ||
-            transaction.has_value());
+            alter.has_value() || transaction.has_value());
   }
 
   [[nodiscard]] Result<void> Recompile() {
@@ -468,6 +478,7 @@ struct WriteStatement::Impl final {
     }
     if (compiled->parameter_names != parameter_names ||
         pragma.has_value() != compiled->pragma.has_value() ||
+        alter.has_value() != compiled->alter.has_value() ||
         transaction.has_value() != compiled->transaction.has_value()) {
       return std::unexpected(Internal("automatic reprepare changed statement metadata"));
     }
@@ -499,6 +510,7 @@ struct WriteStatement::Impl final {
     triggered = std::move(compiled->triggered);
     pragma = std::move(compiled->pragma);
     pragma_columns = std::move(compiled->pragma_columns);
+    alter = std::move(compiled->alter);
     transaction = std::move(compiled->transaction);
     compiled_fk_config_generation = state->fk_config_generation;
     refreshes_catalog = compiled->refreshes_catalog;
@@ -560,7 +572,8 @@ struct WriteStatement::Impl final {
         (state->explicit_transaction || !state->savepoint_fk_stack.empty() ||
          state->deferred_fk_violations != 0 || state->deferred_imm_fk_violations != 0 ||
          mode_override == StatementRollbackMode::kTransaction ||
-         (execution != nullptr && !execution->program->read_only()) || triggered != nullptr)) {
+         (execution != nullptr && !execution->program->read_only()) || triggered != nullptr ||
+         alter.has_value())) {
       state->ResetTransactionForeignKeyState();
     }
     return rolled_back;
@@ -816,6 +829,15 @@ struct WriteStatement::Impl final {
           }
           prepared_before_entry = true;
         }
+        if (alter.has_value() && !state->coordinator.pending_completion().has_value() &&
+            (!state->catalog_initialized || state->catalog == nullptr ||
+             alter->required_catalog_version != state->catalog->version())) {
+          auto recompiled = Recompile();
+          if (!recompiled.has_value()) {
+            return Fail(std::move(recompiled.error()));
+          }
+          prepared_before_entry = true;
+        }
         const auto pending = state->coordinator.pending_completion();
         const bool completes_transaction =
             transaction.has_value() &&
@@ -957,8 +979,109 @@ struct WriteStatement::Impl final {
       }
       return StepTriggered(prepared_before_entry);
     }
+    if (alter.has_value()) {
+      return StepAlterTable(prepared_before_entry);
+    }
 
     return session_detail::StepDataStatement(*this, prepared_before_entry);
+  }
+
+  [[nodiscard]] Result<WriteStep> StepAlterTable(bool already_recompiled = false) try {
+    if (!alter.has_value()) {
+      return Fail(Internal("ALTER TABLE execution missing bound command"));
+    }
+    if (!state->catalog_initialized || state->catalog == nullptr) {
+      auto refreshed = state->RefreshCatalog();
+      if (!refreshed.has_value()) {
+        return Fail(std::move(refreshed.error()));
+      }
+      if (alter->required_catalog_version != state->catalog->version()) {
+        auto recompiled = Recompile();
+        if (!recompiled.has_value()) {
+          return Fail(std::move(recompiled.error()));
+        }
+        if (!alter.has_value()) {
+          return Fail(Internal("ALTER TABLE recompile lost bound command"));
+        }
+        already_recompiled = true;
+      }
+    }
+    auto statement = state->coordinator.BeginStatement(TransactionStatementOptions{
+        .access = StatementAccess::kWrite,
+        .rollback = StatementRollbackMode::kStatement,
+        .uses_statement_journal = true,
+        .read_only = false,
+    });
+    if (!statement.has_value()) {
+      if (statement.error().code() == ErrorCode::kInterrupted) {
+        state->interrupted.store(false, std::memory_order_release);
+        return Fail(std::move(statement.error()));
+      }
+      return statement.error().code() == ErrorCode::kBusy
+                 ? Fail(std::move(statement.error()))
+                 : FailAndRollback(std::move(statement.error()));
+    }
+    active_statement.emplace(std::move(*statement));
+    TransactionWriter* const writer = active_statement->writer();
+    if (writer == nullptr) {
+      return FailAndRollback(Internal("ALTER TABLE execution requires a transaction writer"));
+    }
+    if (state->pager->header() != nullptr &&
+        state->pager->header()->schema_cookie() != alter->required_catalog_version.schema_cookie) {
+      auto rolled = RollbackActiveStatement();
+      if (!rolled.has_value()) {
+        return Fail(std::move(rolled.error()));
+      }
+      state->catalog_initialized = false;
+      if (already_recompiled) {
+        return Fail(SessionError(ErrorCode::kSchemaChanged, "database schema has changed"));
+      }
+      auto recompiled = Recompile();
+      if (!recompiled.has_value()) {
+        return Fail(std::move(recompiled.error()));
+      }
+      return StepAlterTable(true);
+    }
+    const std::uint32_t current_schema_format =
+        state->pager->header() != nullptr ? state->pager->header()->schema_format() : 4U;
+    const session_detail::AlterTableExecutionContext alter_ctx{
+        .database = state->database,
+        .writer = writer,
+        .current_catalog = state->catalog,
+        .catalog_generation = state->catalog_generation,
+        .schema_format = current_schema_format,
+        .temporary_storage = &state->temporary_storage,
+        .interrupted = &state->interrupted,
+        .foreign_keys = state->foreign_keys,
+    };
+    const Status executed = session_detail::ExecuteAlterTable(*alter, alter_ctx);
+    if (!executed.has_value()) {
+      const Status rolled = RollbackActiveStatement(executed.error().code());
+      if (!rolled.has_value()) {
+        return Fail(CombineErrors(executed.error(), rolled.error(), "ALTER TABLE rollback"));
+      }
+      return Fail(executed.error());
+    }
+    if (auto succeeded = active_statement->Succeed(); !succeeded.has_value()) {
+      if (!active_statement->valid()) {
+        DiscardPendingCompletion();
+      }
+      state->expired_catalog_generation = state->catalog_generation;
+      state->catalog_initialized = false;
+      return Fail(std::move(succeeded.error()));
+    }
+    active_statement.reset();
+    if (state->coordinator.autocommit()) {
+      state->ResetTransactionForeignKeyState();
+    }
+    state->expired_catalog_generation = state->catalog_generation;
+    state->catalog_initialized = false;
+    lifecycle = StatementState::kDone;
+    return WriteStep::kDone;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(FailForOutOfMemory(true));
+  } catch (const std::length_error&) {
+    return std::unexpected(FailForOutOfMemory(true));
   }
 
   [[nodiscard]] Result<WriteStep> StepTriggered(bool already_recompiled = false) try {
@@ -1340,6 +1463,7 @@ struct WriteStatement::Impl final {
     execution.reset();
     triggered.reset();
     pragma.reset();
+    alter.reset();
     pragma_columns.clear();
     pragma_rows.clear();
     pragma_row_index = 0U;
@@ -1419,6 +1543,7 @@ struct WriteStatement::Impl final {
     execution.reset();
     triggered.reset();
     pragma.reset();
+    alter.reset();
     pragma_columns.clear();
     pragma_rows.clear();
     pragma_row_index = 0U;
@@ -1441,6 +1566,7 @@ struct WriteStatement::Impl final {
   std::unique_ptr<session_detail::TriggeredMutation> triggered;
   std::optional<BoundPragma> pragma;
   std::vector<ResultColumnMetadata> pragma_columns;
+  std::optional<BoundAlterTable> alter;
   std::vector<std::vector<SqlValue>> pragma_rows{};
   std::size_t pragma_row_index = 0U;
   std::vector<std::vector<SqlValue>> returning_rows{};

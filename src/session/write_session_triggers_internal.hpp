@@ -109,6 +109,11 @@ struct SubQueryResult {
   std::vector<std::string> column_names{};
 };
 
+[[nodiscard]] Result<SubQueryResult> RunReadOnlyQuery(
+    const CatalogSnapshotPtr& catalog, std::uint64_t catalog_generation, BtreeDatabase& database,
+    const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
+    std::string_view sql, std::span<const SqlValue> params);
+
 struct SubDmlResult {
   std::uint64_t changes = 0;
   std::optional<std::int64_t> last_insert_rowid{};

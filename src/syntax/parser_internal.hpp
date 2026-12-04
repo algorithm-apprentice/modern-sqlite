@@ -384,6 +384,7 @@ class Parser final {
   [[nodiscard]] std::expected<bool, ParseError> ParseIfExists();
   [[nodiscard]] StatementResult ParseDrop();
   [[nodiscard]] StatementResult ParsePragma();
+  [[nodiscard]] StatementResult ParseAlter();
   [[nodiscard]] StatementResult ParseAnalyze();
   [[nodiscard]] StatementResult ParseCreate();
   [[nodiscard]] bool IsUnsupportedStatementStart(TokenKind kind) const noexcept;

@@ -758,6 +758,15 @@ class CoordinatorState final {
     return pager_->IncrementSchemaCookie();
   }
 
+  [[nodiscard]] Status EnsureMinimumSchemaFormat(std::uint64_t token,
+                                                 DatabaseSchemaFormat minimum_format) {
+    auto writer = WriterFor(token);
+    if (!writer.has_value()) {
+      return std::unexpected(std::move(writer.error()));
+    }
+    return pager_->EnsureMinimumSchemaFormat(static_cast<std::uint32_t>(minimum_format));
+  }
+
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(std::uint64_t token, PageNumber root_page) {
     auto writer = WriterFor(token);
     if (!writer.has_value()) {
@@ -1108,6 +1117,10 @@ Result<IndexBtreeWriter> TransactionWriter::CreateIndexBtree(IndexComparisonInfo
 
 Result<std::uint32_t> TransactionWriter::IncrementSchemaCookie() {
   return state_->IncrementSchemaCookie(token_);
+}
+
+Status TransactionWriter::EnsureMinimumSchemaFormat(DatabaseSchemaFormat minimum_format) {
+  return state_->EnsureMinimumSchemaFormat(token_, minimum_format);
 }
 
 Result<TableBtreeWriter> TransactionWriter::OpenTableBtree(PageNumber root_page) {

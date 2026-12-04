@@ -288,6 +288,7 @@ class Pager final {
   }
   [[nodiscard]] Status RandomBytes(MutableByteView output);
   [[nodiscard]] Result<std::uint32_t> IncrementSchemaCookie();
+  [[nodiscard]] Status EnsureMinimumSchemaFormat(std::uint32_t minimum_format);
   [[nodiscard]] std::optional<ErrorCode> write_failure_code() const noexcept;
   void ReportWriteCoordinatorFailure(ErrorCode code) noexcept;
   [[nodiscard]] Status MarkPageContentRequired(PageNumber page_number);

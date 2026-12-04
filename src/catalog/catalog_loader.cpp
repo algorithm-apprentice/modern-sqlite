@@ -336,6 +336,37 @@ struct IndexedTermClassification {
     }
     return std::optional<SqlValue>{std::in_place, ApplyAffinity(std::move(value), affinity)};
   }
+  if (const auto* cast = std::get_if<CastExpression>(&expression.payload); cast != nullptr) {
+    auto operand_value = MaterializeDefaultValue(tree, cast->operand, TypeAffinity::kBlob);
+    if (!operand_value.has_value()) {
+      return std::unexpected(std::move(operand_value.error()));
+    }
+    if (!operand_value->has_value()) {
+      return std::optional<SqlValue>{};
+    }
+    const TypeAffinity target_aff = DetermineTypeAffinity(SpanText(tree, cast->type_name));
+    CastTarget cast_target = CastTarget::kNumeric;
+    switch (target_aff) {
+      case TypeAffinity::kInteger:
+        cast_target = CastTarget::kInteger;
+        break;
+      case TypeAffinity::kReal:
+        cast_target = CastTarget::kReal;
+        break;
+      case TypeAffinity::kText:
+        cast_target = CastTarget::kText;
+        break;
+      case TypeAffinity::kBlob:
+      case TypeAffinity::kNone:
+        cast_target = CastTarget::kBlob;
+        break;
+      case TypeAffinity::kNumeric:
+        cast_target = CastTarget::kNumeric;
+        break;
+    }
+    SqlValue cast_result = CastValue(std::move(**operand_value), cast_target);
+    return std::optional<SqlValue>{std::in_place, ApplyAffinity(std::move(cast_result), affinity)};
+  }
   return std::optional<SqlValue>{};
 }
 

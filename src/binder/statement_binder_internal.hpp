@@ -883,6 +883,8 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<BoundPragma> RunPragma();
 
+  [[nodiscard]] BindExpected<BoundAlterTable> RunAlterTable();
+
   [[nodiscard]] BindExpected<BoundAnalyze> RunAnalyze();
 
  private:

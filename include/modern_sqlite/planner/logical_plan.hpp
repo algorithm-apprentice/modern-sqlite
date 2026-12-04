@@ -377,9 +377,9 @@ class LogicalMutationPlan final {
 };
 
 using LogicalStatementPlan =
-    std::variant<LogicalPlan, LogicalMutationPlan, BoundPragma, BoundBeginTransaction,
-                 BoundCommitTransaction, BoundRollbackTransaction, BoundSavepoint,
-                 BoundReleaseSavepoint, BoundRollbackToSavepoint>;
+    std::variant<LogicalPlan, LogicalMutationPlan, BoundPragma, BoundAlterTable,
+                 BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
+                 BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
 using BuildLogicalStatementPlanResult = std::expected<LogicalStatementPlan, LogicalPlanError>;
 
