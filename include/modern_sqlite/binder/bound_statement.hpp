@@ -68,6 +68,7 @@ struct BoundMutationTarget {
   std::optional<ColumnId> rowid_alias{};
   ConflictAction rowid_primary_key_conflict = ConflictAction::kDefault;
   bool autoincrement = false;
+  bool strict = false;
   std::optional<RootPageId> sequence_root_page{};
   std::vector<BoundIndexMaintenance> indexes{};
   std::vector<BoundCheckConstraint> check_constraints{};
@@ -397,6 +398,9 @@ struct TriggerRowValues {
 struct TriggerBindContext {
   const TriggerRowValues* old_row = nullptr;
   const TriggerRowValues* new_row = nullptr;
+  const TriggerRowValues* excluded_row = nullptr;
+  const TriggerRowValues* returning_row = nullptr;
+  std::string_view returning_table_name{};
   ConflictAction conflict_override = ConflictAction::kDefault;
 };
 

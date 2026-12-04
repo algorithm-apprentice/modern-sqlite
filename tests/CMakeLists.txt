@@ -46,6 +46,7 @@ add_executable(
   unit/session/constraints_and_insert_select_test.cpp
   unit/session/views_and_triggers_test.cpp
   unit/session/foreign_keys_test.cpp
+  unit/session/upsert_returning_strict_test.cpp
   unit/session/window_function_test.cpp
   unit/session/read_session_test.cpp
   unit/session/write_session_test.cpp

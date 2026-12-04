@@ -3982,7 +3982,6 @@ TEST(StatementBinder, RejectsUnsupportedCreateTableShapes) {
   for (const std::string_view sql : {
            "CREATE TEMP TABLE temp_items(id)",
            "CREATE TABLE bad(value TEXT) WITHOUT ROWID",
-           "CREATE TABLE bad(value TEXT) STRICT",
        }) {
     const BindStatementResult bound = BindStatement(ParseTree(sql), catalog);
     ASSERT_FALSE(bound.has_value()) << sql;

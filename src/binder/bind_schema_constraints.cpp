@@ -1524,14 +1524,26 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
       return {};
     };
     if (const auto* ins = std::get_if<InsertStatement>(&body_stmt); ins != nullptr) {
+      if (!ins->returning.empty()) {
+        return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, ins->span,
+                                           "cannot use RETURNING in a trigger"));
+      }
       if (auto ok = check_unqualified(ins->table); !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
       }
     } else if (const auto* upd = std::get_if<UpdateStatement>(&body_stmt); upd != nullptr) {
+      if (!upd->returning.empty()) {
+        return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, upd->span,
+                                           "cannot use RETURNING in a trigger"));
+      }
       if (auto ok = check_unqualified(upd->table); !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
       }
     } else if (const auto* del = std::get_if<DeleteStatement>(&body_stmt); del != nullptr) {
+      if (!del->returning.empty()) {
+        return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, del->span,
+                                           "cannot use RETURNING in a trigger"));
+      }
       if (auto ok = check_unqualified(del->table); !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
       }

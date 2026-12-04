@@ -573,7 +573,8 @@ StatementBinder::BindingStepResult StatementBinder::BeginBinding(BindingFrame& f
         } else if constexpr (std::is_same_v<Payload, InExpression>) {
           return BeginMembershipBinding(frame, payload, expression.span);
         } else if constexpr (std::is_same_v<Payload, RaiseExpression>) {
-          if (trigger_context_ == nullptr) {
+          if (trigger_context_ == nullptr ||
+              (trigger_context_->old_row == nullptr && trigger_context_->new_row == nullptr)) {
             return CompleteBinding(
                 RejectExpression(BindErrorCode::kUnsupportedFeature, expression.span,
                                  "RAISE() may only be used within a trigger-program"));

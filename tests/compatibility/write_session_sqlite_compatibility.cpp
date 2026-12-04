@@ -3172,6 +3172,320 @@ void VerifyForeignKeysDifferential(const std::filesystem::path& modern_path,
   }
 }
 
+void VerifyUpsertReturningStrictDifferential(const std::filesystem::path& modern_path,
+                                             const std::filesystem::path& sqlite_path,
+                                             const std::filesystem::path& sqlite_created_path) {
+  const std::vector<std::string> statements{
+      // 1. STRICT table creation & runtime type enforcement.
+      "CREATE TABLE bad_no_type(a) STRICT",
+      "CREATE TABLE bad_type(a VARCHAR(10)) STRICT",
+      "CREATE TABLE st(id INTEGER PRIMARY KEY, i INT, r REAL, t TEXT, b BLOB, a ANY) STRICT",
+      "INSERT INTO st VALUES (1, '42', 3, 99, X'ABCD', '123')",
+      "INSERT INTO st VALUES (2, 42.0, '2.5', 1.5, NULL, 456)",
+      "SELECT id, typeof(i), i, typeof(r), r, typeof(t), t, typeof(b), typeof(a), a FROM st "
+      "ORDER BY id",
+      "INSERT INTO st(id, i) VALUES (3, 'not_int')",
+      "INSERT OR IGNORE INTO st(id, i) VALUES (3, 'not_int')",
+      "INSERT INTO st(id, r) VALUES (3, 'not_real')",
+      "INSERT INTO st(id, t) VALUES (3, X'0102')",
+      "INSERT INTO st(id, b) VALUES (3, 'not_blob')",
+      "UPDATE st SET i = 'bad' WHERE id = 1",
+      "CREATE TABLE spk(k INT PRIMARY KEY, v TEXT) STRICT",
+      "INSERT INTO spk VALUES (NULL, 'x')",
+      "INSERT INTO spk VALUES (1, 'ok')",
+      // 2. UPSERT: DO NOTHING, DO UPDATE with excluded.*, AS alias, WHERE, chained clauses.
+      "CREATE TABLE kv(k TEXT PRIMARY KEY, v INT, hits INT DEFAULT 1)",
+      "INSERT INTO kv VALUES ('a', 10, 1), ('b', 20, 1)",
+      "INSERT INTO kv VALUES ('a', 99, 1), ('c', 30, 1) ON CONFLICT DO NOTHING",
+      "SELECT k, v, hits FROM kv ORDER BY k",
+      "INSERT INTO kv AS cur VALUES ('a', 5, 1), ('b', 100, 1), ('d', 40, 1) "
+      "ON CONFLICT(k) DO UPDATE SET v = cur.v + excluded.v, hits = cur.hits + 1 "
+      "WHERE excluded.v > cur.v",
+      "SELECT k, v, hits FROM kv ORDER BY k",
+      "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT UNIQUE, qty INT)",
+      "INSERT INTO items VALUES (1, 'X', 10), (2, 'Y', 20)",
+      "INSERT INTO items VALUES (1, 'Z', 5), (3, 'Y', 99), (4, 'W', 40) "
+      "ON CONFLICT(id) DO UPDATE SET qty = items.qty + excluded.qty "
+      "ON CONFLICT(code) DO NOTHING",
+      "SELECT id, code, qty FROM items ORDER BY id",
+      "CREATE TABLE comp(id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE, cnt INT, "
+      "UNIQUE(a, b))",
+      "INSERT INTO comp VALUES (1, 10, 'Hello', 1)",
+      "INSERT INTO comp VALUES (2, 10, 'HELLO', 5), (3, 20, 'World', 1) "
+      "ON CONFLICT(b COLLATE nocase, a) DO UPDATE SET cnt = comp.cnt + excluded.cnt",
+      "SELECT id, a, b, cnt FROM comp ORDER BY id",
+      "CREATE TABLE plain(a INT, b INT)",
+      "INSERT INTO plain VALUES (1, 2) ON CONFLICT(a) DO NOTHING",
+      // 3. STRICT + UPSERT interaction: datatype error must NOT trigger ON CONFLICT DO NOTHING!
+      "INSERT INTO spk VALUES (1, X'01') ON CONFLICT(k) DO NOTHING",
+      // 4. RETURNING on INSERT, UPDATE, DELETE, UPSERT, views, and error boundaries.
+      "CREATE TABLE rt(id INTEGER PRIMARY KEY, name TEXT, score INT DEFAULT 10)",
+      "INSERT INTO rt(name) VALUES ('a'), ('b') RETURNING id, name AS label, score * 2",
+      "UPDATE rt SET score = score + 5 RETURNING *",
+      "INSERT INTO rt VALUES (1, 'ig', 100), (2, 'skip', 5), (3, 'c', 30) "
+      "ON CONFLICT(id) DO UPDATE SET score = excluded.score WHERE excluded.score > rt.score "
+      "RETURNING id, name, score",
+      "DELETE FROM rt WHERE id <= 2 RETURNING id, name, (SELECT COUNT(*) FROM rt)",
+      "CREATE VIEW rtv AS SELECT id, name FROM rt",
+      "CREATE TRIGGER rtv_ins INSTEAD OF INSERT ON rtv BEGIN "
+      "INSERT INTO rt(id, name, score) VALUES (NEW.id, NEW.name, 77); END",
+      "INSERT INTO rtv VALUES (20, 'vrow') RETURNING id, name",
+      "SELECT id, name, score FROM rt ORDER BY id",
+      "INSERT INTO rt VALUES (30, 'x', 1) RETURNING rt.*",
+      "INSERT INTO rt VALUES (30, 'x', 1) RETURNING COUNT(*)",
+      "INSERT INTO rt VALUES (30, 'x', 1) RETURNING sum(score) OVER ()",
+      "CREATE TRIGGER bad_ret AFTER INSERT ON rt BEGIN INSERT INTO rt VALUES (99, 'z', 1) "
+      "RETURNING id; END",
+      // 5. Adversarial review differential parity suite (C1-C7, H1-H5, M2).
+      "CREATE TABLE adv_s(id INTEGER PRIMARY KEY, x INT, CHECK(x > -999999)) STRICT",
+      "INSERT INTO adv_s VALUES (1, 10), (2, 20)",
+      "BEGIN",
+      "UPDATE adv_s SET x = CASE WHEN id = 1 THEN 100 ELSE 'bad' END",
+      "SELECT id, x FROM adv_s ORDER BY id",
+      "COMMIT",
+      "CREATE TABLE adv_sn(a INT NOT NULL, b INT) STRICT",
+      "INSERT OR IGNORE INTO adv_sn VALUES (NULL, 'bad')",
+      "CREATE TABLE adv_ord(id INTEGER PRIMARY KEY, code TEXT UNIQUE, val INT)",
+      "INSERT INTO adv_ord VALUES (1, 'A', 10), (2, 'B', 20)",
+      "INSERT INTO adv_ord VALUES (1, 'B', 99) "
+      "ON CONFLICT(code) DO UPDATE SET val = 200 ON CONFLICT(id) DO UPDATE SET val = 100",
+      "SELECT id, code, val FROM adv_ord ORDER BY id",
+      "INSERT INTO adv_ord VALUES (1, 'B', 99) ON CONFLICT(code) DO UPDATE SET val = 300",
+      "SELECT id, code, val FROM adv_ord ORDER BY id",
+      "CREATE TABLE adv_excl(id INTEGER PRIMARY KEY, v TEXT)",
+      "INSERT INTO adv_excl VALUES (1, 'old')",
+      "INSERT INTO adv_excl VALUES ('1', 'x') ON CONFLICT(id) DO UPDATE SET v = "
+      "typeof(excluded.id)",
+      "SELECT id, v FROM adv_excl",
+      "CREATE TABLE adv_rid(id INTEGER PRIMARY KEY, code TEXT UNIQUE, v INT)",
+      "INSERT INTO adv_rid VALUES (1, 'A', 10)",
+      "INSERT INTO adv_rid(code, v) VALUES ('A', 20) ON CONFLICT(code) DO UPDATE SET v = "
+      "excluded.id",
+      "SELECT id, code, v FROM adv_rid",
+      "CREATE TABLE adv_chk(a INT UNIQUE, CHECK(rowid > 0))",
+      "INSERT INTO adv_chk VALUES (10)",
+      "INSERT INTO adv_chk VALUES (10) ON CONFLICT(a) DO NOTHING",
+      "CREATE TABLE adv_nnr(id INTEGER PRIMARY KEY, x INT NOT NULL ON CONFLICT REPLACE DEFAULT 42)",
+      "INSERT INTO adv_nnr VALUES (1, 10)",
+      "INSERT INTO adv_nnr VALUES (1, NULL) ON CONFLICT(id) DO UPDATE SET x = excluded.x",
+      "SELECT id, x FROM adv_nnr",
+      "CREATE TABLE adv_orr(id INTEGER PRIMARY KEY, x INT NOT NULL DEFAULT 5)",
+      "INSERT INTO adv_orr VALUES (1, 10)",
+      "INSERT OR REPLACE INTO adv_orr VALUES (1, NULL) ON CONFLICT(id) DO NOTHING",
+      "SELECT id, x FROM adv_orr",
+      "CREATE TABLE adv_ret(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, n INT)",
+      "INSERT INTO adv_ret VALUES (1, 'Alice', 10)",
+      "DELETE FROM adv_ret WHERE id = 1 RETURNING rowid, name = 'alice', n = '10', (SELECT "
+      "COUNT(*) FROM adv_ret)",
+      "CREATE TABLE adv_mm(id INTEGER PRIMARY KEY, a INT, b INT)",
+      "INSERT INTO adv_mm VALUES (1, 3, 7) RETURNING min(a, b), max(a, b)",
+      "INSERT INTO adv_mm VALUES (2, 1, 2) RETURNING count(*) IS NOT NULL",
+      "DELETE FROM adv_mm WHERE id = 1 RETURNING (SELECT id FROM adv_mm WHERE id = 1) IS NULL",
+      "CREATE TABLE adv_sb(id INTEGER PRIMARY KEY, x INT) STRICT",
+      "CREATE TRIGGER adv_sb_bi BEFORE INSERT ON adv_sb BEGIN SELECT RAISE(IGNORE); END",
+      "INSERT INTO adv_sb VALUES (1, 'bad')",
+      "CREATE TABLE adv_dv(a INT PRIMARY KEY DEFAULT 1)",
+      "INSERT INTO adv_dv DEFAULT VALUES ON CONFLICT DO NOTHING",
+      "INSERT INTO adv_ord VALUES (1, 'X', 1) ON CONFLICT(id) DO UPDATE SET val = sum(val)",
+      "INSERT INTO adv_ord VALUES (1, 'X', 1) ON CONFLICT(id) DO UPDATE SET val = count(*) OVER ()",
+      "INSERT INTO adv_ord VALUES (1, 'X', 1) ON CONFLICT(id) WHERE nonexistent = 1 DO NOTHING",
+      "INSERT INTO adv_ord VALUES (9, 'X', 1) ON CONFLICT(id) DO UPDATE SET val = 1 WHERE "
+      "nonexistent = 1",
+      "INSERT INTO adv_ord VALUES (1, 'X', 1) ON CONFLICT(id COLLATE nocase) DO NOTHING",
+      "CREATE TABLE adv_qp(a INT, b INT)",
+      "CREATE UNIQUE INDEX adv_qp_u ON adv_qp(\"a\")",
+      "INSERT INTO adv_qp VALUES (1, 2)",
+      "INSERT INTO adv_qp VALUES (1, 3) ON CONFLICT(a) WHERE b > 0 DO NOTHING",
+      "SELECT a, b FROM adv_qp",
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE adv_fkp(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE adv_fkc(id INTEGER PRIMARY KEY, pid INT REFERENCES adv_fkp(id) ON DELETE "
+      "CASCADE)",
+      "INSERT INTO adv_fkp VALUES (1)",
+      "INSERT INTO adv_fkc VALUES (10, 1)",
+      "DELETE FROM adv_fkp WHERE id = 1 RETURNING id, (SELECT COUNT(*) FROM adv_fkc)",
+      "CREATE TABLE adv_bd(id INTEGER PRIMARY KEY, x INT)",
+      "INSERT INTO adv_bd VALUES (1, 10)",
+      "CREATE TRIGGER adv_bd_tr BEFORE DELETE ON adv_bd BEGIN UPDATE adv_bd SET x = 99 WHERE id = "
+      "OLD.id; END",
+      "DELETE FROM adv_bd WHERE id = 1 RETURNING id, x",
+  };
+
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(modern_path.string()));
+    const Database sqlite{sqlite_path, kCreateFlags};
+
+    struct StepOutcome {
+      bool ok = false;
+      std::string error{};
+      std::vector<std::string> rows{};
+      std::uint64_t changes = 0;
+      bool autocommit = true;
+    };
+
+    const auto run_sqlite = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      sqlite3_stmt* stmt = nullptr;
+      const int prep_rc = sqlite3_prepare_v2(sqlite.get(), sql.data(), static_cast<int>(sql.size()),
+                                             &stmt, nullptr);
+      if (prep_rc != SQLITE_OK || stmt == nullptr) {
+        out.error = sqlite3_errmsg(sqlite.get());
+        if (stmt != nullptr) {
+          sqlite3_finalize(stmt);
+        }
+        out.ok = false;
+        out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+        out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+        return out;
+      }
+      const int cols = sqlite3_column_count(stmt);
+      int step_rc = SQLITE_ROW;
+      while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        std::string line;
+        for (int c = 0; c < cols; ++c) {
+          if (c > 0) {
+            line.push_back('|');
+          }
+          line.append(FormatSqliteCell(stmt, c));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      if (step_rc != SQLITE_DONE) {
+        out.error = sqlite3_errmsg(sqlite.get());
+      }
+      const int fin_rc = sqlite3_finalize(stmt);
+      out.ok = (step_rc == SQLITE_DONE && fin_rc == SQLITE_OK);
+      out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+      out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+      return out;
+    };
+
+    const auto run_modern = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      auto prepared = modern.Prepare(modern_sqlite::Utf8View{sql});
+      if (!prepared.has_value() || !prepared->statement.has_value()) {
+        out.ok = false;
+        if (!prepared.has_value()) {
+          out.error = prepared.error().ToString();
+        }
+        out.changes = modern.changes();
+        out.autocommit = modern.autocommit();
+        return out;
+      }
+      bool ok = true;
+      while (true) {
+        auto step = prepared->statement->Step();
+        if (!step.has_value()) {
+          ok = false;
+          out.error = step.error().ToString();
+          break;
+        }
+        if (*step != modern_sqlite::WriteStep::kRow) {
+          break;
+        }
+        std::string line;
+        const auto row = prepared->statement->row();
+        for (std::size_t c = 0; c < row.size(); ++c) {
+          if (c > 0U) {
+            line.push_back('|');
+          }
+          line.append(FormatModernCell(row[c]));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      const auto fin = prepared->statement->Finalize();
+      out.ok = ok && fin.has_value();
+      out.changes = modern.changes();
+      out.autocommit = modern.autocommit();
+      return out;
+    };
+
+    for (std::size_t idx = 0; idx < statements.size(); ++idx) {
+      const std::string& sql = statements[idx];
+      const auto modern_outcome = run_modern(sql);
+      const auto sqlite_outcome = run_sqlite(sql);
+      if (modern_outcome.ok != sqlite_outcome.ok) {
+        throw std::runtime_error{
+            "upsert-returning-strict differential ok mismatch at #" + std::to_string(idx) + " (" +
+            sql + "): modern=" + (modern_outcome.ok ? "ok" : ("err:" + modern_outcome.error)) +
+            " sqlite=" + (sqlite_outcome.ok ? "ok" : ("err:" + sqlite_outcome.error))};
+      }
+      if (modern_outcome.autocommit != sqlite_outcome.autocommit) {
+        throw std::runtime_error{"upsert-returning-strict differential autocommit mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + ")"};
+      }
+      if (modern_outcome.ok && modern_outcome.rows != sqlite_outcome.rows) {
+        std::string mrows;
+        for (const auto& r : modern_outcome.rows) {
+          mrows += "[" + r + "]";
+        }
+        std::string srows;
+        for (const auto& r : sqlite_outcome.rows) {
+          srows += "[" + r + "]";
+        }
+        throw std::runtime_error{"upsert-returning-strict differential rows mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + "): modern=" + mrows +
+                                 " sqlite=" + srows};
+      }
+      const bool is_dml =
+          sql.starts_with("INSERT") || sql.starts_with("UPDATE") || sql.starts_with("DELETE");
+      if (modern_outcome.ok && is_dml && modern_outcome.changes != sqlite_outcome.changes) {
+        throw std::runtime_error{"upsert-returning-strict differential changes mismatch at #" +
+                                 std::to_string(idx) + " (" + sql +
+                                 "): modern=" + std::to_string(modern_outcome.changes) +
+                                 " sqlite=" + std::to_string(sqlite_outcome.changes)};
+      }
+    }
+  }
+
+  // Forward interoperability: pinned SQLite opens Modern-created DB and passes integrity_check.
+  {
+    const Database sqlite{modern_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+  }
+
+  // Reverse interoperability: SQLite creates STRICT table, Modern runs UPSERT + RETURNING,
+  // SQLite verifies integrity_check and final state.
+  {
+    const Database sqlite{sqlite_created_path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(),
+                  "CREATE TABLE rst(id INTEGER PRIMARY KEY, val INT) STRICT;"
+                  "INSERT INTO rst VALUES (1, 10);");
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(sqlite_created_path.string()));
+    auto prep = TakeValue(modern.Prepare(modern_sqlite::Utf8View{
+        "INSERT INTO rst VALUES (1, 5), (2, 20) "
+        "ON CONFLICT(id) DO UPDATE SET val = rst.val + excluded.val RETURNING *"}));
+    std::vector<std::string> returned;
+    while (true) {
+      const auto step = TakeValue(prep.statement->Step());
+      if (step == modern_sqlite::WriteStep::kDone) {
+        break;
+      }
+      const auto r = prep.statement->row();
+      returned.push_back(FormatModernCell(r[0]) + "|" + FormatModernCell(r[1]));
+    }
+    if (const auto fin = prep.statement->Finalize(); !fin.has_value()) {
+      throw std::runtime_error{fin.error().ToString()};
+    }
+    if (returned != (std::vector<std::string>{"I:1|I:15", "I:2|I:20"})) {
+      throw std::runtime_error{"upsert-returning-strict reverse interop returning mismatch"};
+    }
+  }
+  {
+    const Database sqlite{sqlite_created_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(id||':'||val,',') FROM (SELECT id, val FROM "
+                  "rst ORDER BY id)") != "1:15,2:20") {
+      throw std::runtime_error{"upsert-returning-strict reverse interop rows mismatch"};
+    }
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -3195,15 +3509,24 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 13> kNonPageCaseIds{
-    "analyze-stored-indexes", "concurrent-locking", "constraints-and-insert-select",
-    "differential-trace",     "foreign-keys",       "modern-created",
-    "real-affinity-rounding", "sqlite-created",     "alternating-ownership",
-    "unsupported-boundaries", "views-and-triggers", "wal-interop",
+constexpr std::array<std::string_view, 14> kNonPageCaseIds{
+    "analyze-stored-indexes",
+    "concurrent-locking",
+    "constraints-and-insert-select",
+    "differential-trace",
+    "foreign-keys",
+    "modern-created",
+    "real-affinity-rounding",
+    "sqlite-created",
+    "alternating-ownership",
+    "unsupported-boundaries",
+    "upsert-returning-strict",
+    "views-and-triggers",
+    "wal-interop",
     "window-functions",
 };
 
-constexpr std::array<std::string_view, 37> kAllCaseIds{
+constexpr std::array<std::string_view, 38> kAllCaseIds{
     "alternating-ownership",
     "analyze-existing-stat1",
     "analyze-stored-indexes",
@@ -3238,6 +3561,7 @@ constexpr std::array<std::string_view, 37> kAllCaseIds{
     "sqlite-created",
     "transaction-savepoint-release",
     "unsupported-boundaries",
+    "upsert-returning-strict",
     "views-and-triggers",
     "wal-interop",
     "window-functions",
@@ -3384,6 +3708,10 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
     VerifyForeignKeysDifferential(directory.DatabasePath("fk-modern"),
                                   directory.DatabasePath("fk-sqlite"),
                                   directory.DatabasePath("fk-reverse"));
+  } else if (case_id == "upsert-returning-strict") {
+    VerifyUpsertReturningStrictDifferential(directory.DatabasePath("urs-modern"),
+                                            directory.DatabasePath("urs-sqlite"),
+                                            directory.DatabasePath("urs-reverse"));
   } else if (case_id == "unsupported-boundaries") {
     VerifyUnsupportedMutationBoundaries(directory.DatabasePath("unsupported-boundaries"));
   } else if (case_id == "analyze-stored-indexes") {

@@ -405,6 +405,52 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
   return {};
 }
 
+LoweringResult<void> PlanLowerer::EmitStrictTypeChecks(const BoundMutationTarget& target,
+                                                       RegisterId first_value_register) {
+  if (!target.strict) {
+    return {};
+  }
+  for (std::size_t col_idx = 0; col_idx < target.columns.size(); ++col_idx) {
+    const BoundMutationColumn& col = target.columns[col_idx];
+    if (col.rowid_alias || !col.declared_type.has_value()) {
+      continue;
+    }
+    const std::string_view type_name = *col.declared_type;
+    StrictColumnType strict_type = StrictColumnType::kAny;
+    if (CatalogNamesEqual(type_name, "INT") || CatalogNamesEqual(type_name, "INTEGER")) {
+      strict_type = StrictColumnType::kInt;
+    } else if (CatalogNamesEqual(type_name, "REAL")) {
+      strict_type = StrictColumnType::kReal;
+    } else if (CatalogNamesEqual(type_name, "TEXT")) {
+      strict_type = StrictColumnType::kText;
+    } else if (CatalogNamesEqual(type_name, "BLOB")) {
+      strict_type = StrictColumnType::kBlob;
+    } else {
+      continue;
+    }
+    auto msg_const =
+        AddConstant(SqlValue::Text("cannot store value in " + std::string{type_name} + " column " +
+                                   std::string{target.table_name} + "." + std::string{col.name}));
+    if (!msg_const.has_value()) {
+      return std::unexpected(msg_const.error());
+    }
+    if (auto emitted = Append(StrictTypeCheckInstruction{
+            .value = RegisterId{static_cast<std::uint32_t>(first_value_register.value() + col_idx)},
+            .message = *msg_const,
+            .type = strict_type,
+        });
+        !emitted.has_value()) {
+      return emitted;
+    }
+    if (auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
+                                           "unable to mark STRICT type check as may-abort");
+        !marked.has_value()) {
+      return marked;
+    }
+  }
+  return {};
+}
+
 LoweringResult<void> PlanLowerer::EmitCheckConstraints(const BoundMutationTarget& target,
                                                        ConflictAction statement_conflict,
                                                        RegisterId values_first,
@@ -681,7 +727,8 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
       !not_null.has_value()) {
     return not_null;
   }
-  const bool preapply_affinity = !index_write_cursors_.empty() || !target.check_constraints.empty();
+  const bool preapply_affinity =
+      target.strict || !index_write_cursors_.empty() || !target.check_constraints.empty();
   const TableRecordAffinityMode affinity_mode = preapply_affinity
                                                     ? TableRecordAffinityMode::kAffinityPreapplied
                                                     : TableRecordAffinityMode::kApplyColumnAffinity;
@@ -690,6 +737,10 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
         !applied.has_value()) {
       return applied;
     }
+  }
+  if (auto strict = EmitStrictTypeChecks(target, AssumeValue(insert_values_first_));
+      !strict.has_value()) {
+    return strict;
   }
   if (auto checks = EmitCheckConstraints(target, conflict, AssumeValue(insert_values_first_),
                                          AssumeValue(insert_rowid_register_), false, skip_row);

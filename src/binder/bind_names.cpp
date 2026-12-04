@@ -92,24 +92,36 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
 
 BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerColumn(
     const DecodedNameParts& qualified_parts, SourceSpan span) {
-  if (trigger_context_ == nullptr || qualified_parts.size() != 2U) {
+  if (trigger_context_ == nullptr ||
+      (qualified_parts.size() != 1U && qualified_parts.size() != 2U)) {
     return std::optional<BoundExpressionId>{};
   }
-  const std::string_view qualifier = qualified_parts[0];
-  const std::string_view column = qualified_parts[1];
   const TriggerRowValues* row = nullptr;
-  if (NamesEqual(qualifier, "NEW")) {
-    if (trigger_context_->new_row == nullptr) {
+  std::string_view column;
+  if (qualified_parts.size() == 1U) {
+    if (trigger_context_->returning_row == nullptr) {
       return std::optional<BoundExpressionId>{};
     }
-    row = trigger_context_->new_row;
-  } else if (NamesEqual(qualifier, "OLD")) {
-    if (trigger_context_->old_row == nullptr) {
-      return std::optional<BoundExpressionId>{};
-    }
-    row = trigger_context_->old_row;
+    row = trigger_context_->returning_row;
+    column = qualified_parts[0];
   } else {
-    return std::optional<BoundExpressionId>{};
+    const std::string_view qualifier = qualified_parts[0];
+    column = qualified_parts[1];
+    if (NamesEqual(qualifier, "NEW")) {
+      row = trigger_context_->new_row;
+    } else if (NamesEqual(qualifier, "OLD")) {
+      row = trigger_context_->old_row;
+    } else if (NamesEqual(qualifier, "EXCLUDED")) {
+      row = trigger_context_->excluded_row;
+    }
+    if (row == nullptr && trigger_context_->returning_row != nullptr &&
+        !trigger_context_->returning_table_name.empty() &&
+        NamesEqual(qualifier, trigger_context_->returning_table_name)) {
+      row = trigger_context_->returning_row;
+    }
+    if (row == nullptr) {
+      return std::optional<BoundExpressionId>{};
+    }
   }
   for (std::size_t index = 0; index < row->column_names.size(); ++index) {
     if (NamesEqual(row->column_names[index], column)) {
@@ -446,8 +458,17 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSingleNam
     return resolved;
   }
   if (scope.source_columns) {
-    return ResolveOuterSourceName(name, span, std::nullopt, VisibleOuterNames(current),
-                                  scope.aggregates);
+    auto outer = ResolveOuterSourceName(name, span, std::nullopt, VisibleOuterNames(current),
+                                        scope.aggregates);
+    if (!outer.has_value() || outer->has_value()) {
+      return outer;
+    }
+    if (trigger_context_ != nullptr && trigger_context_->returning_row != nullptr) {
+      DecodedNameParts single;
+      single.parts[0].borrowed = name;
+      single.count = 1U;
+      return ResolveTriggerColumn(single, span);
+    }
   }
   return std::optional<BoundExpressionId>{};
 }

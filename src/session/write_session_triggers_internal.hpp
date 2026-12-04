@@ -44,6 +44,60 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 [[nodiscard]] std::optional<std::int64_t> LosslessRowIdValue(const SqlValue& value);
 [[nodiscard]] std::vector<SqlValue> CloneValues(std::span<const SqlValue> values);
 [[nodiscard]] TriggerRowValues CloneTriggerRow(const TriggerRowValues& src);
+[[nodiscard]] Status CheckStrictRowTypes(const CatalogTable& table, std::vector<SqlValue>& vals);
+
+enum class UpsertTargetKind : std::uint8_t {
+  kCatchAll,
+  kRowId,
+  kIndex,
+};
+
+struct TableUpdateTarget {
+  std::optional<std::size_t> column{};
+  bool is_rowid = false;
+  SourceSpan expr_span{};
+};
+
+struct PreparedUpsertClause {
+  UpsertTargetKind target_kind = UpsertTargetKind::kCatchAll;
+  std::optional<IndexId> target_index{};
+  bool is_do_update = false;
+  std::vector<std::string> updated_cols{};
+  std::vector<TableUpdateTarget> targets{};
+  std::string eval_prefix{};
+  std::string update_where_sql{};
+};
+
+struct PreparedReturning {
+  std::string with_sql{};
+  std::string select_list_sql{};
+  std::string expanded_select_list_sql{};  // '*' expanded to table columns (for subquery fallback)
+  bool has_subquery = false;
+  std::vector<SqlValue> bound_parameters{};
+};
+
+struct UpsertConflictHit {
+  std::int64_t conflict_rowid = 0;
+  bool is_rowid_conflict = false;
+  std::optional<IndexId> index_id{};
+};
+
+[[nodiscard]] Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
+    const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, std::optional<TableId> table_id,
+    std::optional<ViewId> view_id, std::span<const TriggeredParameterOccurrence> param_occurrences,
+    bool* schema_check);
+
+[[nodiscard]] Result<PreparedReturning> BuildPreparedReturning(
+    std::string_view full_sql, const SyntaxTree& tree, const std::optional<WithClause>& with_clause,
+    std::span<const ResultColumn> returning, std::span<const std::string> target_columns,
+    std::span<const TriggeredParameterOccurrence> param_occurrences,
+    std::span<const SqlValue> bound_parameters);
+
+[[nodiscard]] Result<std::vector<PreparedUpsertClause>> BuildPreparedUpsertClauses(
+    std::string_view full_sql, const SyntaxTree& tree, const CatalogSnapshotPtr& catalog,
+    TableId table_id, const InsertStatement& ins,
+    std::span<const TriggeredParameterOccurrence> param_occurrences,
+    const TriggerBindContext* outer_trigger_ctx = nullptr);
 
 struct SubQueryResult {
   std::vector<std::vector<SqlValue>> rows{};
@@ -83,6 +137,7 @@ struct DeleteRowIdFrame {
   ConflictAction outer_conflict = ConflictAction::kDefault;
   bool is_top_level = false;
   bool fire_delete_triggers = true;
+  std::optional<PreparedReturning> returning{};
   Phase phase = Phase::kStart;
   std::optional<TriggerRowValues> old_row{};
 };
@@ -104,6 +159,15 @@ struct TableInsertFrame {
   ConflictAction effective_conflict = ConflictAction::kDefault;
   bool is_top_level = false;
   bool single_row_top_level = false;
+  std::optional<std::string> table_alias{};
+  std::string with_sql{};
+  std::vector<PreparedUpsertClause> upserts{};
+  std::optional<PreparedReturning> returning{};
+  std::vector<SqlValue> bound_parameters{};
+  std::optional<TriggerRowValues> outer_old_row{};
+  std::optional<TriggerRowValues> outer_new_row{};
+  ConflictAction outer_conflict_override = ConflictAction::kDefault;
+  bool has_outer_trigger_ctx = false;
   std::vector<TableInsertTargetSlot> slots{};
   std::vector<std::vector<SqlValue>> source_rows{};
   std::size_t row_index = 0;
@@ -114,12 +178,6 @@ struct TableInsertFrame {
   std::optional<std::int64_t> explicit_rowid_int{};
   std::vector<std::int64_t> conflict_rowids{};
   std::size_t conflict_index = 0;
-};
-
-struct TableUpdateTarget {
-  std::optional<std::size_t> column{};
-  bool is_rowid = false;
-  SourceSpan expr_span{};
 };
 
 struct TableUpdateFrame {
@@ -136,10 +194,12 @@ struct TableUpdateFrame {
   std::vector<std::string> updated_cols{};
   std::vector<TableUpdateTarget> targets{};
   std::vector<std::int64_t> matched_rowids{};
-  std::string eval_prefix{};  // "WITH ... SELECT <exprs> FROM main.<table> WHERE <rid> = "
+  std::string eval_prefix{};  // "WITH ... SELECT <exprs> FROM main.<table> [AS a] WHERE <rid> = "
   std::vector<SqlValue> bound_parameters{};
+  std::optional<PreparedReturning> returning{};
   std::optional<TriggerRowValues> outer_old_row{};
   std::optional<TriggerRowValues> outer_new_row{};
+  std::optional<TriggerRowValues> outer_excluded_row{};
   ConflictAction outer_conflict_override = ConflictAction::kDefault;
   bool has_outer_trigger_ctx = false;
   std::size_t row_index = 0;
@@ -158,6 +218,7 @@ struct TableUpdateFrame {
 struct TableDeleteFrame {
   TableId table_id{};
   bool is_top_level = false;
+  std::optional<PreparedReturning> returning{};
   std::vector<std::int64_t> matched_rowids{};
   std::size_t row_index = 0;
 };
@@ -167,9 +228,12 @@ struct ViewDmlFrame {
   TriggerEvent event = TriggerEvent::kInsert;
   ConflictAction effective_conflict = ConflictAction::kDefault;
   std::vector<std::string> updated_cols{};
+  std::vector<std::string> view_columns{};
+  std::optional<PreparedReturning> returning{};
   std::vector<std::optional<TriggerRowValues>> old_rows{};
   std::vector<std::optional<TriggerRowValues>> new_rows{};
   std::size_t row_index = 0;
+  bool waiting_after_instead_of = false;
 };
 
 struct FkActionsFrame {
@@ -326,6 +390,23 @@ class TriggerExecutor final {
                      std::optional<TriggerRowValues> new_row,
                      std::span<const std::string> updated_cols);
 
+  [[nodiscard]] std::expected<std::optional<UpsertConflictHit>, TriggeredExecutionFailure>
+  FindFirstUpsertConflict(TableId table_id, const CatalogTable& table,
+                          ConflictAction effective_conflict,
+                          std::span<const PreparedUpsertClause> upserts,
+                          std::vector<SqlValue>& candidate_values,
+                          std::optional<std::int64_t>& candidate_rowid);
+  [[nodiscard]] std::expected<std::vector<SqlValue>, TriggeredExecutionFailure>
+  EvaluateReturningForTableRow(const CatalogTable& table, const PreparedReturning& returning,
+                               std::int64_t rowid, std::span<const SqlValue> row_vals);
+  [[nodiscard]] std::expected<std::vector<SqlValue>, TriggeredExecutionFailure>
+  EvaluateReturningForViewRow(std::string_view view_name, std::span<const std::string> view_cols,
+                              const PreparedReturning& returning,
+                              std::span<const SqlValue> row_vals);
+  [[nodiscard]] TriggerRowValues MakeExcludedTriggerRow(const CatalogTable& table,
+                                                        std::span<const SqlValue> values,
+                                                        std::int64_t rowid) const;
+
   const TriggeredExecutionContext& ctx_;
   std::vector<std::unique_ptr<ExecFrame>> frames_{};
   std::vector<TriggerId> active_triggers_{};
@@ -337,6 +418,7 @@ class TriggerExecutor final {
   std::int64_t immediate_fk_violations_ = 0;
   std::int64_t delta_deferred_fk_ = 0;
   std::int64_t delta_deferred_imm_fk_ = 0;
+  std::vector<std::vector<SqlValue>> returning_rows_{};
 };
 
 }  // namespace modern_sqlite::session_detail::trigger_internal

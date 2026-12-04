@@ -1891,6 +1891,88 @@ class Validator final {
     return ValidateName(*analyze.target, analyze.span, 2U);
   }
 
+  [[nodiscard]] Status ValidateReturningClause(std::span<const ResultColumn> returning,
+                                               SourceSpan statement_span,
+                                               ByteOffset& previous_end) {
+    for (const ResultColumn& column : returning) {
+      const Status column_status = ValidateResultColumn(column, statement_span);
+      if (!column_status.has_value()) {
+        return column_status;
+      }
+      if (column.span.begin() < previous_end) {
+        return Misuse("RETURNING columns must be in source order");
+      }
+      previous_end = column.span.end();
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status ValidateUpsertClause(const UpsertClause& upsert, SourceSpan statement_span,
+                                            ByteOffset& previous_end) {
+    const Status span_status = ValidateContainedSpan(upsert.span, statement_span);
+    if (!span_status.has_value()) {
+      return span_status;
+    }
+    if (upsert.span.begin() < previous_end) {
+      return Misuse("UPSERT clauses must be in source order");
+    }
+    if (upsert.conflict_target.empty() && upsert.target_where.has_value()) {
+      return Misuse("catch-all UPSERT clause must not have a target WHERE clause");
+    }
+    if (!upsert.conflict_target.empty()) {
+      const Status target_status = ValidateIndexedTerms(upsert.conflict_target, upsert.span);
+      if (!target_status.has_value()) {
+        return target_status;
+      }
+    }
+    if (upsert.target_where.has_value()) {
+      const Status where_status =
+          ReferenceExpression(*upsert.target_where, upsert.span, std::nullopt);
+      if (!where_status.has_value()) {
+        return where_status;
+      }
+    }
+    if (upsert.is_do_update) {
+      if (upsert.update_assignments.empty()) {
+        return Misuse("UPSERT DO UPDATE requires at least one assignment");
+      }
+      ByteOffset assign_end = upsert.span.begin();
+      for (const UpdateAssignment& assignment : upsert.update_assignments) {
+        const Status a_span = ValidateContainedSpan(assignment.span, upsert.span);
+        if (!a_span.has_value()) {
+          return a_span;
+        }
+        const Status c_span = ValidateContainedSpan(assignment.column, assignment.span);
+        if (!c_span.has_value()) {
+          return c_span;
+        }
+        if (assignment.span.begin() < assign_end) {
+          return Misuse("UPSERT update assignments must be in source order");
+        }
+        if (assignment.column.begin() != assignment.span.begin()) {
+          return Misuse("UPSERT assignment must begin with its column");
+        }
+        const Status expr_status =
+            ReferenceExpression(assignment.expression, assignment.span, std::nullopt);
+        if (!expr_status.has_value()) {
+          return expr_status;
+        }
+        assign_end = assignment.span.end();
+      }
+      if (upsert.update_where.has_value()) {
+        const Status uw_status =
+            ReferenceExpression(*upsert.update_where, upsert.span, std::nullopt);
+        if (!uw_status.has_value()) {
+          return uw_status;
+        }
+      }
+    } else if (!upsert.update_assignments.empty() || upsert.update_where.has_value()) {
+      return Misuse("UPSERT DO NOTHING must not have update assignments or WHERE clause");
+    }
+    previous_end = upsert.span.end();
+    return {};
+  }
+
   [[nodiscard]] Status ValidateInsert(const InsertStatement& insert, bool is_root = true) {
     const Status root_status =
         is_root ? ValidateRootSpan(insert.span) : ValidateRequiredSpan(insert.span);
@@ -1915,6 +1997,16 @@ class Validator final {
       return table_status;
     }
     ByteOffset previous_end = insert.table.span.end();
+    if (insert.alias.has_value()) {
+      const Status alias_status = ValidateContainedSpan(*insert.alias, insert.span);
+      if (!alias_status.has_value()) {
+        return alias_status;
+      }
+      if (insert.alias->begin() < previous_end) {
+        return Misuse("insert table alias must follow the table name");
+      }
+      previous_end = insert.alias->end();
+    }
     for (const SourceSpan column : insert.columns) {
       const Status column_status = ValidateContainedSpan(column, insert.span);
       if (!column_status.has_value()) {
@@ -1986,8 +2078,33 @@ class Validator final {
     if (!source_status.has_value()) {
       return source_status;
     }
-    if (source_span.end() != insert.span.end()) {
-      return Misuse("insert source must end the statement");
+    previous_end = source_span.end();
+    if (std::holds_alternative<InsertDefaultValuesSource>(insert.source) &&
+        !insert.upserts.empty()) {
+      return Misuse("INSERT DEFAULT VALUES must not have an ON CONFLICT clause");
+    }
+    bool saw_catch_all = false;
+    for (const UpsertClause& upsert : insert.upserts) {
+      if (saw_catch_all) {
+        return Misuse("UPSERT clauses must not follow a catch-all ON CONFLICT clause");
+      }
+      const Status upsert_status = ValidateUpsertClause(upsert, insert.span, previous_end);
+      if (!upsert_status.has_value()) {
+        return upsert_status;
+      }
+      if (upsert.conflict_target.empty()) {
+        saw_catch_all = true;
+      }
+    }
+    if (!insert.returning.empty()) {
+      const Status ret_status =
+          ValidateReturningClause(insert.returning, insert.span, previous_end);
+      if (!ret_status.has_value()) {
+        return ret_status;
+      }
+    }
+    if (previous_end != insert.span.end()) {
+      return Misuse("insert final clause must end the statement");
     }
     return {};
   }
@@ -2052,13 +2169,20 @@ class Validator final {
         return where_status;
       }
       const SourceSpan where_span = expressions_[update.where->value].span;
-      if (where_span.begin() < previous_end || where_span.end() != update.span.end()) {
-        return Misuse("update predicate must follow assignments and end the statement");
+      if (where_span.begin() < previous_end) {
+        return Misuse("update predicate must follow assignments");
       }
-      return {};
+      previous_end = where_span.end();
+    }
+    if (!update.returning.empty()) {
+      const Status ret_status =
+          ValidateReturningClause(update.returning, update.span, previous_end);
+      if (!ret_status.has_value()) {
+        return ret_status;
+      }
     }
     if (previous_end != update.span.end()) {
-      return Misuse("final update assignment must end the statement");
+      return Misuse("final update clause must end the statement");
     }
     return {};
   }
@@ -2085,6 +2209,7 @@ class Validator final {
     if (!table_status.has_value()) {
       return table_status;
     }
+    ByteOffset previous_end = delete_statement.table.span.end();
     if (delete_statement.where.has_value()) {
       const Status where_status =
           ReferenceExpression(*delete_statement.where, delete_statement.span, std::nullopt);
@@ -2092,14 +2217,20 @@ class Validator final {
         return where_status;
       }
       const SourceSpan where_span = expressions_[delete_statement.where->value].span;
-      if (where_span.begin() < delete_statement.table.span.end() ||
-          where_span.end() != delete_statement.span.end()) {
-        return Misuse("delete predicate must follow the table and end the statement");
+      if (where_span.begin() < previous_end) {
+        return Misuse("delete predicate must follow the table");
       }
-      return {};
+      previous_end = where_span.end();
     }
-    if (delete_statement.table.span.end() != delete_statement.span.end()) {
-      return Misuse("delete table must end a predicate-free statement");
+    if (!delete_statement.returning.empty()) {
+      const Status ret_status =
+          ValidateReturningClause(delete_statement.returning, delete_statement.span, previous_end);
+      if (!ret_status.has_value()) {
+        return ret_status;
+      }
+    }
+    if (previous_end != delete_statement.span.end()) {
+      return Misuse("final delete clause must end the statement");
     }
     return {};
   }

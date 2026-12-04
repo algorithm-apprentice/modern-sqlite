@@ -699,19 +699,31 @@ struct InsertDefaultValuesSource {
 using InsertSource =
     std::variant<InsertValuesSource, InsertSelectSource, InsertDefaultValuesSource>;
 
-struct InsertStatement {
-  SourceSpan span;
-  ConflictAction conflict = ConflictAction::kDefault;
-  QualifiedName table;
-  std::vector<SourceSpan> columns;
-  InsertSource source;
-  std::optional<WithClause> with_clause{};
-};
-
 struct UpdateAssignment {
   SourceSpan span;
   SourceSpan column;
   ExpressionId expression;
+};
+
+struct UpsertClause {
+  SourceSpan span;
+  std::vector<IndexedTerm> conflict_target{};
+  std::optional<ExpressionId> target_where{};
+  bool is_do_update = false;
+  std::vector<UpdateAssignment> update_assignments{};
+  std::optional<ExpressionId> update_where{};
+};
+
+struct InsertStatement {
+  SourceSpan span;
+  ConflictAction conflict = ConflictAction::kDefault;
+  QualifiedName table;
+  std::optional<SourceSpan> alias{};
+  std::vector<SourceSpan> columns;
+  InsertSource source;
+  std::optional<WithClause> with_clause{};
+  std::vector<UpsertClause> upserts{};
+  std::vector<ResultColumn> returning{};
 };
 
 struct UpdateStatement {
@@ -721,6 +733,7 @@ struct UpdateStatement {
   std::vector<UpdateAssignment> assignments;
   std::optional<ExpressionId> where{};
   std::optional<WithClause> with_clause{};
+  std::vector<ResultColumn> returning{};
 };
 
 struct DeleteStatement {
@@ -728,6 +741,7 @@ struct DeleteStatement {
   QualifiedName table;
   std::optional<ExpressionId> where{};
   std::optional<WithClause> with_clause{};
+  std::vector<ResultColumn> returning{};
 };
 
 enum class BeginTransactionMode : std::uint8_t {

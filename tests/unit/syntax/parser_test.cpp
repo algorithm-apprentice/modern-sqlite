@@ -460,20 +460,15 @@ TEST(ParserTransactions, ParsesTransactionAndSavepointStatements) {
 
 TEST(ParserDml, RejectsDeferredWritableSqlExtensions) {
   for (const std::string_view sql : {
-           "INSERT INTO t AS target VALUES(1)",
-           "INSERT INTO t VALUES(1) ON CONFLICT DO NOTHING",
-           "INSERT INTO t VALUES(1) RETURNING rowid",
            "UPDATE t AS target SET a=1",
            "UPDATE t SET a=1 FROM other",
            "UPDATE t INDEXED BY i SET a=1",
            "UPDATE t NOT INDEXED SET a=1",
            "UPDATE t SET (a, b)=(1, 2)",
-           "UPDATE t SET a=1 RETURNING a",
            "DELETE FROM t AS target",
            "DELETE FROM t INDEXED BY i",
            "DELETE FROM t NOT INDEXED",
            "DELETE FROM t LIMIT 1",
-           "DELETE FROM t RETURNING a",
            "BEGIN TRANSACTION tx",
            "BEGIN IMMEDIATE TRANSACTION tx",
            "COMMIT TRANSACTION tx",

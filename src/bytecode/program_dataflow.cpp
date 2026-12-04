@@ -81,8 +81,8 @@ inline constexpr bool kIsValueOrControlOp =
     std::is_same_v<T, ComputeTableStat1Instruction> || std::is_same_v<T, CopyInstruction> ||
     std::is_same_v<T, CurrentTimeInstruction> || std::is_same_v<T, EncodeRecordInstruction> ||
     std::is_same_v<T, EndCoroutineInstruction> || std::is_same_v<T, HaltConstraintInstruction> ||
-    std::is_same_v<T, RaiseInstruction> || std::is_same_v<T, HaltInstruction> ||
-    std::is_same_v<T, IncrementSchemaCookieInstruction> ||
+    std::is_same_v<T, RaiseInstruction> || std::is_same_v<T, StrictTypeCheckInstruction> ||
+    std::is_same_v<T, HaltInstruction> || std::is_same_v<T, IncrementSchemaCookieInstruction> ||
     std::is_same_v<T, InitCoroutineInstruction> || std::is_same_v<T, JumpIfInstruction> ||
     std::is_same_v<T, JumpInstruction> || std::is_same_v<T, LoadConstantInstruction> ||
     std::is_same_v<T, LoadParameterInstruction> || std::is_same_v<T, MoveInstruction> ||
@@ -1404,6 +1404,12 @@ ProgramResult<void> ProgramAnalyzer::TransferValueOrControlOp(const Operation& o
       }
     }
     InitializeRegister(operation.output);
+    return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, StrictTypeCheckInstruction>) {
+    if (auto result = RequireInitialized(operation.value); !result) {
+      return result;
+    }
+    InitializeRegister(operation.value);
     return Fallthrough();
   } else if constexpr (std::is_same_v<Operation, LoadConstantInstruction> ||
                        std::is_same_v<Operation, LoadParameterInstruction> ||
