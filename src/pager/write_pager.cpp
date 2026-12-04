@@ -554,6 +554,49 @@ Result<std::uint32_t> Pager::IncrementSchemaCookie() {
   return next;
 }
 
+Status Pager::WriteHeaderField32(HeaderField32Offset field, std::uint32_t value) {
+  if (state_ == PagerState::kError) {
+    return StoredError();
+  }
+  if (current_page_count_ == 0U) {
+    return std::unexpected(Misuse("database header update requires an initialized database"));
+  }
+  auto page_one = WritePage(PageNumber{1});
+  if (!page_one.has_value()) {
+    return std::unexpected(std::move(page_one.error()));
+  }
+  auto bytes = page_one->mutable_bytes();
+  if (!bytes.has_value()) {
+    return std::unexpected(std::move(bytes.error()));
+  }
+  const auto offset = static_cast<std::size_t>(field);
+  if (bytes->size() < offset + sizeof(std::uint32_t)) {
+    return std::unexpected(
+        MakeError(ErrorCode::kCorruption, "database page 1 is too small for header field"));
+  }
+  StoreBigEndian<std::uint32_t>(
+      std::span<std::byte, sizeof(std::uint32_t)>{bytes->data() + offset, sizeof(std::uint32_t)},
+      value);
+  auto parsed = ParseDatabaseHeader(*bytes);
+  if (!parsed.has_value()) {
+    return std::unexpected(std::move(parsed.error()));
+  }
+  current_header_ = *parsed;
+  return {};
+}
+
+Status Pager::SetSchemaCookie(std::uint32_t cookie) {
+  return WriteHeaderField32(HeaderField32Offset::kSchemaCookie, cookie);
+}
+
+Status Pager::SetUserVersion(std::uint32_t user_version) {
+  return WriteHeaderField32(HeaderField32Offset::kUserVersion, user_version);
+}
+
+Status Pager::SetApplicationId(std::uint32_t application_id) {
+  return WriteHeaderField32(HeaderField32Offset::kApplicationId, application_id);
+}
+
 Status Pager::EnsureMinimumSchemaFormat(std::uint32_t minimum_format) {
   if (current_page_count_ == 0U) {
     return std::unexpected(Misuse("schema format update requires an initialized database"));

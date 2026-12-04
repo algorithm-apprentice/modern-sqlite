@@ -386,16 +386,44 @@ struct BoundSchemaDdl {
 };
 
 enum class BoundPragmaKind : std::uint8_t {
+  kNoOp,
   kRecursiveTriggers,
   kForeignKeys,
   kDeferForeignKeys,
   kForeignKeyCheck,
+  kForeignKeyList,
+  kTableInfo,
+  kTableXInfo,
+  kIndexList,
+  kIndexInfo,
+  kIndexXInfo,
+  kTableList,
+  kDatabaseList,
+  kIntegrityCheck,
+  kQuickCheck,
+  kJournalMode,
+  kWalCheckpoint,
+  kWalAutoCheckpoint,
+  kSynchronous,
+  kPageSize,
+  kCacheSize,
+  kPageCount,
+  kFreelistCount,
+  kUserVersion,
+  kSchemaVersion,
+  kApplicationId,
+  kEncoding,
+  kBusyTimeout,
 };
 
 struct BoundPragma {
-  BoundPragmaKind kind = BoundPragmaKind::kRecursiveTriggers;
+  BoundPragmaKind kind = BoundPragmaKind::kNoOp;
   std::optional<bool> bool_value{};
+  std::optional<std::int64_t> int_value{};
+  std::optional<std::string> text_value{};
   std::optional<std::string> target_name{};
+  bool has_argument = false;
+  bool schema_qualified = false;
 };
 
 enum class BoundAlterTableKind : std::uint8_t {

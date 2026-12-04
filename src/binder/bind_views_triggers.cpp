@@ -445,76 +445,305 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
   if (!parts.has_value()) {
     return std::unexpected(std::move(parts.error()));
   }
-  if (parts->empty() || parts->size() > 2U ||
-      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, pragma.name.span,
-                                       "PRAGMA schema is not supported"));
+  if (parts->empty() || parts->size() > 2U) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kInvalidInput, pragma.name.span, "invalid PRAGMA name"));
+  }
+  const bool schema_qualified = parts->size() == 2U;
+  if (schema_qualified && !NamesEqual(parts->front(), catalog_->schema_name())) {
+    return std::unexpected(BinderError(BindErrorCode::kNoSuchTable, pragma.name.span,
+                                       "unknown database " + std::string{parts->front()}));
   }
   const std::string_view name = parts->back();
-  if (NamesEqual(name, "foreign_key_check")) {
-    std::optional<std::string> target_name;
-    if (pragma.has_value && pragma.value.has_value()) {
-      auto raw = Dequote(*pragma.value);
-      std::string target = raw.has_value() ? std::move(*raw) : std::string{SpanText(*pragma.value)};
-      if (!catalog_->FindTable(target).has_value() && !catalog_->FindView(target).has_value()) {
-        return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, *pragma.value,
-                                                 "no such table: " + target));
+
+  const auto read_arg_text = [&]() -> std::optional<std::string> {
+    if (!pragma.has_value || !pragma.value.has_value()) {
+      return std::nullopt;
+    }
+    auto raw = Dequote(*pragma.value);
+    if (raw.has_value()) {
+      return std::move(*raw);
+    }
+    return std::string{SpanText(*pragma.value)};
+  };
+
+  // Parses SQLite PRAGMA integer arguments (optional whitespace, optional +/- sign, optional 0x/0X
+  // hex prefix). If `clamp_int32` is true, out-of-range signed 32-bit values return 0 (matching
+  // SQLite's 32-bit integer PRAGMA parser behavior for header/option PRAGMAs).
+  const auto parse_int_prefix = [](std::string_view text,
+                                   bool clamp_int32) -> std::optional<std::int64_t> {
+    std::size_t pos = 0U;
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) {
+      ++pos;
+    }
+    bool negative = false;
+    if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+      negative = (text[pos] == '-');
+      ++pos;
+      while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) {
+        ++pos;
       }
-      target_name = std::move(target);
     }
-    return BoundPragma{
-        .kind = BoundPragmaKind::kForeignKeyCheck,
-        .bool_value = std::nullopt,
-        .target_name = std::move(target_name),
-    };
-  }
-  BoundPragmaKind kind = BoundPragmaKind::kRecursiveTriggers;
-  if (NamesEqual(name, "recursive_triggers")) {
-    kind = BoundPragmaKind::kRecursiveTriggers;
-  } else if (NamesEqual(name, "foreign_keys")) {
-    kind = BoundPragmaKind::kForeignKeys;
-  } else if (NamesEqual(name, "defer_foreign_keys")) {
-    kind = BoundPragmaKind::kDeferForeignKeys;
-  } else {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, pragma.name.span,
-                                       "PRAGMA " + std::string{name} + " is not supported"));
-  }
-  if (!pragma.has_value || !pragma.value.has_value()) {
-    return BoundPragma{.kind = kind, .bool_value = std::nullopt};
-  }
-  const SourceSpan value_span = *pragma.value;
-  auto raw = Dequote(value_span);
-  const std::string_view val_text = raw.has_value() ? std::string_view{*raw} : SpanText(value_span);
-  if (NamesEqual(val_text, "on") || NamesEqual(val_text, "true") || NamesEqual(val_text, "yes")) {
-    return BoundPragma{.kind = kind, .bool_value = true};
-  }
-  if (NamesEqual(val_text, "off") || NamesEqual(val_text, "false") || NamesEqual(val_text, "no")) {
-    return BoundPragma{.kind = kind, .bool_value = false};
-  }
-  // Parse optional sign + whitespace + numeric prefix (matching SQLite boolean PRAGMA rules).
-  std::string cleaned;
-  cleaned.reserve(val_text.size());
-  std::size_t pos = 0U;
-  while (pos < val_text.size() && (val_text[pos] == ' ' || val_text[pos] == '\t')) {
-    ++pos;
-  }
-  if (pos < val_text.size() && (val_text[pos] == '+' || val_text[pos] == '-')) {
-    if (val_text[pos] == '-') {
-      cleaned.push_back('-');
+    int base = 10;
+    if (pos + 2U <= text.size() && text[pos] == '0' &&
+        (text[pos + 1U] == 'x' || text[pos + 1U] == 'X')) {
+      base = 16;
+      pos += 2U;
     }
-    ++pos;
+    if (pos >= text.size()) {
+      return std::nullopt;
+    }
+    std::uint64_t mag = 0U;
+    const auto [ptr, ec] = std::from_chars(text.data() + pos, text.data() + text.size(), mag, base);
+    if (ptr == text.data() + pos) {
+      return std::nullopt;
+    }
+    if (ec == std::errc::result_out_of_range) {
+      return clamp_int32 ? std::optional<std::int64_t>{0} : std::nullopt;
+    }
+    if (clamp_int32) {
+      constexpr std::uint64_t kMaxPos = 2147483647ULL;
+      constexpr std::uint64_t kMaxNeg = 2147483648ULL;
+      if (base == 16 && !negative) {
+        if (mag > 0xFFFFFFFFULL) {
+          return std::int64_t{0};
+        }
+        return static_cast<std::int64_t>(
+            static_cast<std::int32_t>(static_cast<std::uint32_t>(mag)));
+      }
+      if (negative) {
+        if (mag > kMaxNeg) {
+          return std::int64_t{0};
+        }
+        return mag == kMaxNeg ? static_cast<std::int64_t>(-2147483648LL)
+                              : -static_cast<std::int64_t>(mag);
+      }
+      if (mag > kMaxPos) {
+        return std::int64_t{0};
+      }
+      return static_cast<std::int64_t>(mag);
+    }
+    if (negative) {
+      constexpr std::uint64_t kMaxNeg64 = 9223372036854775808ULL;
+      if (mag >= kMaxNeg64) {
+        return (std::numeric_limits<std::int64_t>::min)();
+      }
+      return -static_cast<std::int64_t>(mag);
+    }
+    constexpr std::uint64_t kMaxPos64 = 9223372036854775807ULL;
+    return mag >= kMaxPos64 ? (std::numeric_limits<std::int64_t>::max)()
+                            : static_cast<std::int64_t>(mag);
+  };
+
+  const auto parse_bool = [&](std::string_view val_text) -> bool {
+    if (NamesEqual(val_text, "on") || NamesEqual(val_text, "true") || NamesEqual(val_text, "yes")) {
+      return true;
+    }
+    if (NamesEqual(val_text, "off") || NamesEqual(val_text, "false") ||
+        NamesEqual(val_text, "no")) {
+      return false;
+    }
+    std::size_t pos = 0U;
     while (pos < val_text.size() && (val_text[pos] == ' ' || val_text[pos] == '\t')) {
       ++pos;
     }
+    // SQLite's grammar accepts `+1` as positive number (true) while `-1` returns false in
+    // boolean PRAGMA parsing because `-` is not a digit.
+    if (pos < val_text.size() && val_text[pos] == '-') {
+      return false;
+    }
+    const auto parsed = parse_int_prefix(val_text, false);
+    return parsed.has_value() && *parsed != 0;
+  };
+
+  const bool has_arg = pragma.has_value && pragma.value.has_value();
+
+  if (NamesEqual(name, "foreign_key_check")) {
+    std::optional<std::string> target_name;
+    if (pragma.has_value && pragma.value.has_value()) {
+      if (auto arg = read_arg_text(); arg.has_value()) {
+        if (!catalog_->FindTable(*arg).has_value() && !catalog_->FindView(*arg).has_value()) {
+          return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, *pragma.value,
+                                                   "no such table: " + *arg));
+        }
+        target_name = std::move(*arg);
+      }
+    }
+    return BoundPragma{
+        .kind = BoundPragmaKind::kForeignKeyCheck,
+        .target_name = std::move(target_name),
+        .has_argument = has_arg,
+        .schema_qualified = schema_qualified,
+    };
   }
-  cleaned.append(val_text.substr(pos));
-  std::int64_t parsed_int = 0;
-  const auto [ptr, ec] =
-      std::from_chars(cleaned.data(), cleaned.data() + cleaned.size(), parsed_int);
-  if (ec == std::errc{} && ptr != cleaned.data()) {
-    return BoundPragma{.kind = kind, .bool_value = parsed_int != 0};
+
+  if (NamesEqual(name, "integrity_check") || NamesEqual(name, "quick_check")) {
+    const BoundPragmaKind kind = NamesEqual(name, "integrity_check")
+                                     ? BoundPragmaKind::kIntegrityCheck
+                                     : BoundPragmaKind::kQuickCheck;
+    std::optional<std::int64_t> max_errors;
+    std::optional<std::string> target_name;
+    if (pragma.has_value && pragma.value.has_value()) {
+      const SourceSpan value_span = *pragma.value;
+      const std::string_view raw_span = SpanText(value_span);
+      const bool quoted =
+          !raw_span.empty() && (raw_span.front() == '\'' || raw_span.front() == '"' ||
+                                raw_span.front() == '`' || raw_span.front() == '[');
+      const auto arg = read_arg_text();
+      if (!quoted && arg.has_value()) {
+        max_errors = parse_int_prefix(*arg, true);
+      }
+      if (!max_errors.has_value() && arg.has_value()) {
+        if (!catalog_->FindTable(*arg).has_value() && !catalog_->FindView(*arg).has_value() &&
+            !IsSchemaTableName(*arg)) {
+          return std::unexpected(
+              SchemaLookupError(BindErrorCode::kNoSuchTable, value_span, "no such table: " + *arg));
+        }
+        target_name = *arg;
+      }
+    }
+    return BoundPragma{
+        .kind = kind,
+        .int_value = max_errors,
+        .target_name = std::move(target_name),
+        .has_argument = has_arg,
+        .schema_qualified = schema_qualified,
+    };
   }
-  return BoundPragma{.kind = kind, .bool_value = false};
+
+  // Boolean connection flags.
+  if (NamesEqual(name, "recursive_triggers") || NamesEqual(name, "foreign_keys") ||
+      NamesEqual(name, "defer_foreign_keys")) {
+    const BoundPragmaKind kind =
+        NamesEqual(name, "recursive_triggers") ? BoundPragmaKind::kRecursiveTriggers
+        : NamesEqual(name, "foreign_keys")     ? BoundPragmaKind::kForeignKeys
+                                               : BoundPragmaKind::kDeferForeignKeys;
+    std::optional<bool> bval;
+    if (const auto arg = read_arg_text(); arg.has_value()) {
+      bval = parse_bool(*arg);
+    }
+    return BoundPragma{
+        .kind = kind,
+        .bool_value = bval,
+        .has_argument = has_arg,
+        .schema_qualified = schema_qualified,
+    };
+  }
+
+  // Schema introspection PRAGMAs taking an optional target name (unknown target -> 0 rows).
+  const auto target_pragma = [&](BoundPragmaKind kind) -> BoundPragma {
+    return BoundPragma{
+        .kind = kind,
+        .target_name = read_arg_text(),
+        .has_argument = has_arg,
+        .schema_qualified = schema_qualified,
+    };
+  };
+  if (NamesEqual(name, "table_info")) {
+    return target_pragma(BoundPragmaKind::kTableInfo);
+  }
+  if (NamesEqual(name, "table_xinfo")) {
+    return target_pragma(BoundPragmaKind::kTableXInfo);
+  }
+  if (NamesEqual(name, "index_list")) {
+    return target_pragma(BoundPragmaKind::kIndexList);
+  }
+  if (NamesEqual(name, "index_info")) {
+    return target_pragma(BoundPragmaKind::kIndexInfo);
+  }
+  if (NamesEqual(name, "index_xinfo")) {
+    return target_pragma(BoundPragmaKind::kIndexXInfo);
+  }
+  if (NamesEqual(name, "foreign_key_list")) {
+    return target_pragma(BoundPragmaKind::kForeignKeyList);
+  }
+  if (NamesEqual(name, "table_list")) {
+    return target_pragma(BoundPragmaKind::kTableList);
+  }
+  if (NamesEqual(name, "database_list")) {
+    return BoundPragma{
+        .kind = BoundPragmaKind::kDatabaseList,
+        .has_argument = has_arg,
+        .schema_qualified = schema_qualified,
+    };
+  }
+
+  // Text-argument PRAGMAs.
+  const auto text_pragma = [&](BoundPragmaKind kind) -> BoundPragma {
+    return BoundPragma{
+        .kind = kind,
+        .text_value = read_arg_text(),
+        .has_argument = has_arg,
+        .schema_qualified = schema_qualified,
+    };
+  };
+  if (NamesEqual(name, "journal_mode")) {
+    return text_pragma(BoundPragmaKind::kJournalMode);
+  }
+  if (NamesEqual(name, "wal_checkpoint")) {
+    return text_pragma(BoundPragmaKind::kWalCheckpoint);
+  }
+  if (NamesEqual(name, "synchronous")) {
+    std::optional<std::string> text = read_arg_text();
+    std::optional<std::int64_t> ival;
+    if (text.has_value()) {
+      ival = parse_int_prefix(*text, true);
+    }
+    return BoundPragma{
+        .kind = BoundPragmaKind::kSynchronous,
+        .int_value = ival,
+        .text_value = std::move(text),
+        .has_argument = has_arg,
+        .schema_qualified = schema_qualified,
+    };
+  }
+  if (NamesEqual(name, "encoding")) {
+    return text_pragma(BoundPragmaKind::kEncoding);
+  }
+
+  // Integer-argument / read-only storage & header PRAGMAs.
+  const auto int_pragma = [&](BoundPragmaKind kind, bool clamp_int32) -> BoundPragma {
+    std::optional<std::int64_t> ival;
+    if (const auto arg = read_arg_text(); arg.has_value()) {
+      ival = parse_int_prefix(*arg, clamp_int32);
+    }
+    return BoundPragma{
+        .kind = kind,
+        .int_value = ival,
+        .has_argument = has_arg,
+        .schema_qualified = schema_qualified,
+    };
+  };
+  if (NamesEqual(name, "wal_autocheckpoint")) {
+    return int_pragma(BoundPragmaKind::kWalAutoCheckpoint, true);
+  }
+  if (NamesEqual(name, "page_size")) {
+    return int_pragma(BoundPragmaKind::kPageSize, true);
+  }
+  if (NamesEqual(name, "cache_size")) {
+    return int_pragma(BoundPragmaKind::kCacheSize, true);
+  }
+  if (NamesEqual(name, "page_count")) {
+    return int_pragma(BoundPragmaKind::kPageCount, true);
+  }
+  if (NamesEqual(name, "freelist_count")) {
+    return int_pragma(BoundPragmaKind::kFreelistCount, true);
+  }
+  if (NamesEqual(name, "user_version")) {
+    return int_pragma(BoundPragmaKind::kUserVersion, true);
+  }
+  if (NamesEqual(name, "schema_version")) {
+    return int_pragma(BoundPragmaKind::kSchemaVersion, true);
+  }
+  if (NamesEqual(name, "application_id")) {
+    return int_pragma(BoundPragmaKind::kApplicationId, true);
+  }
+  if (NamesEqual(name, "busy_timeout")) {
+    return int_pragma(BoundPragmaKind::kBusyTimeout, true);
+  }
+
+  // Unrecognized PRAGMA names are silent no-ops in SQLite.
+  return BoundPragma{.kind = BoundPragmaKind::kNoOp};
 }
 
 BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {

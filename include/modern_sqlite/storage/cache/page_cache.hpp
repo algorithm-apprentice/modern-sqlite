@@ -125,6 +125,7 @@ class PageCache final {
   [[nodiscard]] Status DiscardAfter(std::uint32_t page_count);
   [[nodiscard]] Status Clear();
   [[nodiscard]] std::size_t ReclaimClean() noexcept;
+  void SetCapacityPages(std::size_t capacity_pages) noexcept;
   void ClearSyncFlags() noexcept;
 
   [[nodiscard]] std::optional<PageWritebackRequest> writeback_candidate() const noexcept;

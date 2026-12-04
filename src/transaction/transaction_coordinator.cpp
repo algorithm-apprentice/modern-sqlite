@@ -175,10 +175,8 @@ class CoordinatorState final {
     if (active_.has_value()) {
       return std::unexpected(Busy("cannot checkpoint WAL with an active statement"));
     }
-    if (terminal_phase_ != TerminalPhase::kNone ||
-        transaction_state_ != TransactionState::kAutocommit ||
-        pager_->state() != PagerState::kOpen) {
-      return std::unexpected(Misuse("cannot checkpoint WAL inside an active transaction"));
+    if (terminal_phase_ != TerminalPhase::kNone || pager_->state() != PagerState::kOpen) {
+      return std::unexpected(MakeError(ErrorCode::kLocked, "database table is locked"));
     }
     return pager_->CheckpointWal(mode);
   }
@@ -189,6 +187,30 @@ class CoordinatorState final {
 
   [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept {
     return pager_->wal_auto_checkpoint();
+  }
+
+  [[nodiscard]] Status SetEmptyDatabasePageSize(ByteCount page_size) {
+    if (active_.has_value() || terminal_phase_ != TerminalPhase::kNone ||
+        pager_->state() != PagerState::kOpen) {
+      return {};
+    }
+    return pager_->SetEmptyDatabasePageSize(page_size);
+  }
+
+  void SetCacheCapacityPages(std::size_t capacity_pages) noexcept {
+    pager_->SetCacheCapacityPages(capacity_pages);
+  }
+
+  void SetSynchronousMode(SynchronousMode mode) noexcept { pager_->SetSynchronousMode(mode); }
+
+  void SetSynchronousLevel(std::uint8_t level) noexcept { pager_->SetSynchronousLevel(level); }
+
+  [[nodiscard]] SynchronousMode synchronous_mode() const noexcept {
+    return pager_->synchronous_mode();
+  }
+
+  [[nodiscard]] std::uint8_t synchronous_level() const noexcept {
+    return pager_->synchronous_level();
   }
 
   void SetBusyHandler(BusyHandler handler) { pager_->SetBusyHandler(std::move(handler)); }
@@ -758,6 +780,35 @@ class CoordinatorState final {
     return pager_->IncrementSchemaCookie();
   }
 
+  struct HeaderFieldValue {
+    std::uint32_t value = 0U;
+  };
+
+  [[nodiscard]] Status SetSchemaCookie(std::uint64_t token, HeaderFieldValue field) {
+    auto writer = WriterFor(token);
+    if (!writer.has_value()) {
+      return std::unexpected(std::move(writer.error()));
+    }
+    schema_changed_ = true;
+    return pager_->SetSchemaCookie(field.value);
+  }
+
+  [[nodiscard]] Status SetUserVersion(std::uint64_t token, HeaderFieldValue field) {
+    auto writer = WriterFor(token);
+    if (!writer.has_value()) {
+      return std::unexpected(std::move(writer.error()));
+    }
+    return pager_->SetUserVersion(field.value);
+  }
+
+  [[nodiscard]] Status SetApplicationId(std::uint64_t token, HeaderFieldValue field) {
+    auto writer = WriterFor(token);
+    if (!writer.has_value()) {
+      return std::unexpected(std::move(writer.error()));
+    }
+    return pager_->SetApplicationId(field.value);
+  }
+
   [[nodiscard]] Status EnsureMinimumSchemaFormat(std::uint64_t token,
                                                  DatabaseSchemaFormat minimum_format) {
     auto writer = WriterFor(token);
@@ -1127,6 +1178,21 @@ Result<std::uint32_t> TransactionWriter::IncrementSchemaCookie() {
   return state_->IncrementSchemaCookie(token_);
 }
 
+Status TransactionWriter::SetSchemaCookie(std::uint32_t cookie) {
+  return state_->SetSchemaCookie(token_,
+                                 transaction_detail::CoordinatorState::HeaderFieldValue{cookie});
+}
+
+Status TransactionWriter::SetUserVersion(std::uint32_t user_version) {
+  return state_->SetUserVersion(
+      token_, transaction_detail::CoordinatorState::HeaderFieldValue{user_version});
+}
+
+Status TransactionWriter::SetApplicationId(std::uint32_t application_id) {
+  return state_->SetApplicationId(
+      token_, transaction_detail::CoordinatorState::HeaderFieldValue{application_id});
+}
+
 Status TransactionWriter::EnsureMinimumSchemaFormat(DatabaseSchemaFormat minimum_format) {
   return state_->EnsureMinimumSchemaFormat(token_, minimum_format);
 }
@@ -1239,6 +1305,40 @@ void TransactionCoordinator::SetWalAutoCheckpoint(std::uint32_t frame_threshold)
 
 std::uint32_t TransactionCoordinator::wal_auto_checkpoint() const noexcept {
   return state_ == nullptr ? 0U : state_->wal_auto_checkpoint();
+}
+
+Status TransactionCoordinator::SetEmptyDatabasePageSize(ByteCount page_size) {
+  if (state_ == nullptr) {
+    return std::unexpected(Misuse("transaction coordinator is moved from"));
+  }
+  return state_->SetEmptyDatabasePageSize(page_size);
+}
+
+void TransactionCoordinator::SetCacheCapacityPages(std::size_t capacity_pages) noexcept {
+  if (state_ != nullptr) {
+    state_->SetCacheCapacityPages(capacity_pages);
+  }
+}
+
+void TransactionCoordinator::SetSynchronousMode(SynchronousMode mode) noexcept {
+  if (state_ != nullptr) {
+    state_->SetSynchronousMode(mode);
+  }
+}
+
+void TransactionCoordinator::SetSynchronousLevel(std::uint8_t level) noexcept {
+  if (state_ != nullptr) {
+    state_->SetSynchronousLevel(level);
+  }
+}
+
+SynchronousMode TransactionCoordinator::synchronous_mode() const noexcept {
+  return state_ == nullptr ? SynchronousMode::kFull : state_->synchronous_mode();
+}
+
+std::uint8_t TransactionCoordinator::synchronous_level() const noexcept {
+  return state_ == nullptr ? static_cast<std::uint8_t>(SynchronousMode::kFull)
+                           : state_->synchronous_level();
 }
 
 TransactionWorkCounters TransactionCoordinator::work_counters() const noexcept {

@@ -40,9 +40,9 @@ class SessionLayeringTest(unittest.TestCase):
 
     def test_session_source_does_not_reach_into_future_layers(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[2]
-        for name in ("read_session.cpp", "write_session.cpp"):
-            source = root / f"src/session/{name}"
-            if not source.exists():
+        session_dir = root / "src/session"
+        for source in sorted(session_dir.iterdir()):
+            if source.suffix not in {".hpp", ".cpp"}:
                 continue
             includes = set(
                 re.findall(
@@ -59,7 +59,7 @@ class SessionLayeringTest(unittest.TestCase):
                 "modern_sqlite/verification/",
             )
             for include in includes:
-                self.assertFalse(include.startswith(forbidden_prefixes), include)
+                self.assertFalse(include.startswith(forbidden_prefixes), f"{source}: {include}")
 
 
 if __name__ == "__main__":

@@ -4744,6 +4744,398 @@ void VerifyDropTableAndCtasDifferential(const std::filesystem::path& modern_path
   }
 }
 
+void VerifyCorePragmasDifferential(const std::filesystem::path& modern_path,
+                                   const std::filesystem::path& sqlite_path,
+                                   const std::filesystem::path& sqlite_created_path) {
+  const std::vector<std::string> statements = {
+      // 1. Defaults & pre-init page_size.
+      "PRAGMA page_size",
+      "PRAGMA page_size = 1024",
+      "PRAGMA page_size",
+      "PRAGMA page_size = 1000",
+      "PRAGMA page_size",
+      "PRAGMA cache_size",
+      "PRAGMA synchronous",
+      "PRAGMA journal_mode",
+      "PRAGMA encoding",
+      "PRAGMA user_version",
+      "PRAGMA schema_version",
+      "PRAGMA application_id",
+      "PRAGMA page_count",
+      "PRAGMA freelist_count",
+      "PRAGMA busy_timeout",
+      "PRAGMA wal_autocheckpoint",
+      "PRAGMA integrity_check",
+      "PRAGMA quick_check",
+      "PRAGMA unknown_pragma_xyz",
+      "PRAGMA unknown_pragma_xyz = 1",
+      "PRAGMA bogus.page_size",
+      "PRAGMA encoding = 'garbage'",
+      "PRAGMA encoding = 'UTF-8'",
+      "PRAGMA foreign_keys = +1",
+      "PRAGMA foreign_keys",
+      "PRAGMA foreign_keys = -1",
+      "PRAGMA foreign_keys",
+      "PRAGMA foreign_keys = 0x1",
+      "PRAGMA foreign_keys",
+      "PRAGMA foreign_keys = OFF",
+      // 2. Schema introspection PRAGMAs.
+      "CREATE TABLE t(a INT DEFAULT 5, b TEXT NOT NULL DEFAULT 'hi', c INT DEFAULT (1+2), "
+      "v INT GENERATED ALWAYS AS (a * 2) VIRTUAL, s INT GENERATED ALWAYS AS (a + 1) STORED, "
+      "d INT DEFAULT NULL, e, PRIMARY KEY(b, a))",
+      "CREATE INDEX i1 ON t(a)",
+      "CREATE UNIQUE INDEX i2 ON t(b COLLATE NOCASE DESC, a)",
+      "CREATE VIEW v1 AS SELECT a, b FROM t",
+      "CREATE TABLE p(id INTEGER PRIMARY KEY, u INT UNIQUE)",
+      "CREATE TABLE ch(x INT, y INT, "
+      "FOREIGN KEY(x) REFERENCES p ON DELETE CASCADE, "
+      "FOREIGN KEY(y) REFERENCES p(u) ON UPDATE RESTRICT)",
+      "CREATE TABLE st(id INT PRIMARY KEY, z TEXT NOT NULL) STRICT",
+      "CREATE TABLE dup(a INT, b INT, PRIMARY KEY(a, b, a))",
+      "CREATE VIEW v_types AS SELECT a, e, 1 + 1 AS s, CAST(1 AS BLOB) AS bl FROM t",
+      "PRAGMA table_info(t)",
+      "PRAGMA table_xinfo(t)",
+      "PRAGMA table_info(st)",
+      "PRAGMA table_info(dup)",
+      "PRAGMA table_info(v1)",
+      "PRAGMA table_info(v_types)",
+      "PRAGMA integrity_check(v1)",
+      "PRAGMA integrity_check(0)",
+      "PRAGMA table_info(sqlite_schema)",
+      "PRAGMA table_info(no_such_tbl)",
+      "PRAGMA index_list(t)",
+      "PRAGMA index_info(i2)",
+      "PRAGMA index_xinfo(i2)",
+      "PRAGMA index_info(no_such_idx)",
+      "PRAGMA foreign_key_list(ch)",
+      "PRAGMA foreign_key_list(t)",
+      "PRAGMA table_list(t)",
+      "PRAGMA table_list(st)",
+      "PRAGMA table_list(v1)",
+      // 3. Storage & header mutations, transaction rollback, and error boundaries.
+      "PRAGMA page_size = 8192",
+      "PRAGMA page_size",
+      "PRAGMA user_version = -5",
+      "PRAGMA user_version",
+      "PRAGMA application_id = 0x47504b47",
+      "PRAGMA application_id",
+      "PRAGMA application_id = 123456",
+      "PRAGMA application_id",
+      "PRAGMA user_version = 3000000000",
+      "PRAGMA user_version",
+      "PRAGMA user_version = -5",
+      "PRAGMA user_version",
+      "PRAGMA defer_foreign_keys = ON",
+      "PRAGMA user_version = -5",
+      "PRAGMA defer_foreign_keys",
+      "PRAGMA cache_size = -4000",
+      "PRAGMA cache_size",
+      "PRAGMA synchronous = ON",
+      "PRAGMA synchronous",
+      "PRAGMA synchronous = FALSE",
+      "PRAGMA synchronous",
+      "PRAGMA synchronous = garbage",
+      "PRAGMA synchronous",
+      "PRAGMA synchronous = 4",
+      "PRAGMA synchronous",
+      "PRAGMA synchronous = NORMAL",
+      "PRAGMA synchronous",
+      "PRAGMA synchronous = FULL",
+      "PRAGMA synchronous",
+      "PRAGMA busy_timeout = 250",
+      "PRAGMA busy_timeout = -10",
+      "PRAGMA busy_timeout",
+      "PRAGMA wal_autocheckpoint = 500",
+      "PRAGMA wal_autocheckpoint",
+      "PRAGMA wal_checkpoint(NOOP)",
+      "PRAGMA wal_checkpoint(PASSIVE)",
+      "BEGIN IMMEDIATE",
+      "PRAGMA journal_mode = WAL",
+      "ROLLBACK",
+      "BEGIN",
+      "PRAGMA wal_checkpoint",
+      "PRAGMA journal_mode = WAL",
+      "PRAGMA user_version = 99",
+      "PRAGMA user_version",
+      "PRAGMA wal_checkpoint",
+      "PRAGMA synchronous = NORMAL",
+      "PRAGMA journal_mode = WAL",
+      "ROLLBACK",
+      "PRAGMA user_version",
+      // 4. Integrity checks & freelist tracking.
+      "INSERT INTO p VALUES (1, 10), (2, 20)",
+      "INSERT INTO st VALUES (1, 'one'), (2, 'two')",
+      "PRAGMA integrity_check",
+      "PRAGMA quick_check",
+      "PRAGMA integrity_check(st)",
+      "PRAGMA quick_check(st)",
+      "PRAGMA integrity_check(10)",
+      "PRAGMA integrity_check(no_such_tbl)",
+      "PRAGMA freelist_count",
+      "DROP TABLE ch",
+      "PRAGMA freelist_count",
+      "PRAGMA integrity_check",
+      // 5. WAL mode switch & checkpoint via PRAGMA.
+      "PRAGMA journal_mode = WAL",
+      "PRAGMA journal_mode",
+      "INSERT INTO st VALUES (3, 'three')",
+      "PRAGMA integrity_check",
+      "PRAGMA journal_mode = DELETE",
+      "PRAGMA journal_mode",
+      "PRAGMA schema_version = 99",
+      "PRAGMA schema_version",
+  };
+
+  {
+    const Database sqlite{sqlite_path, kCreateFlags};
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(modern_path.string()));
+
+    struct StepOutcome {
+      bool ok = false;
+      bool autocommit = true;
+      std::vector<std::string> cols{};
+      std::vector<std::string> rows{};
+      std::string error{};
+    };
+
+    const auto run_sqlite = [&](const std::string& sql) -> StepOutcome {
+      StepOutcome out;
+      sqlite3_stmt* stmt = nullptr;
+      const int prep = sqlite3_prepare_v2(sqlite.get(), sql.c_str(), static_cast<int>(sql.size()),
+                                          &stmt, nullptr);
+      if (prep != SQLITE_OK) {
+        out.ok = false;
+        out.error = sqlite3_errmsg(sqlite.get());
+        out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+        return out;
+      }
+      const int ncols = sqlite3_column_count(stmt);
+      for (int c = 0; c < ncols; ++c) {
+        const char* cname = sqlite3_column_name(stmt, c);
+        out.cols.emplace_back(cname != nullptr ? cname : "");
+      }
+      int rc = SQLITE_OK;
+      while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        std::string line;
+        for (int c = 0; c < ncols; ++c) {
+          if (c > 0) {
+            line.push_back('|');
+          }
+          const int t = sqlite3_column_type(stmt, c);
+          if (t == SQLITE_NULL) {
+            line.append("NULL");
+          } else if (t == SQLITE_INTEGER) {
+            line.append("I:" + std::to_string(sqlite3_column_int64(stmt, c)));
+          } else if (t == SQLITE_FLOAT) {
+            line.append("R:" + std::to_string(sqlite3_column_double(stmt, c)));
+          } else if (t == SQLITE_TEXT) {
+            const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, c));
+            const int len = sqlite3_column_bytes(stmt, c);
+            line.append("T:");
+            line.append(txt != nullptr ? std::string_view{txt, static_cast<std::size_t>(len)}
+                                       : std::string_view{});
+          } else if (t == SQLITE_BLOB) {
+            line.append("B:" + std::to_string(sqlite3_column_bytes(stmt, c)));
+          }
+        }
+        out.rows.push_back(std::move(line));
+      }
+      if (rc == SQLITE_DONE) {
+        out.ok = true;
+      } else {
+        out.ok = false;
+        out.error = sqlite3_errmsg(sqlite.get());
+      }
+      sqlite3_finalize(stmt);
+      out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+      return out;
+    };
+
+    const auto run_modern = [&](const std::string& sql) -> StepOutcome {
+      StepOutcome out;
+      auto prepared = modern.Prepare(modern_sqlite::Utf8View{sql});
+      if (!prepared.has_value()) {
+        out.ok = false;
+        out.error = prepared.error().ToString();
+        out.autocommit = modern.autocommit();
+        return out;
+      }
+      if (!prepared->statement.has_value()) {
+        out.ok = true;
+        out.autocommit = modern.autocommit();
+        return out;
+      }
+      for (const auto& meta : prepared->statement->result_columns()) {
+        out.cols.push_back(meta.name);
+      }
+      bool ok = true;
+      while (true) {
+        auto step = prepared->statement->Step();
+        if (!step.has_value()) {
+          ok = false;
+          out.error = step.error().ToString();
+          break;
+        }
+        if (*step == modern_sqlite::WriteStep::kDone) {
+          break;
+        }
+        std::string line;
+        const auto row = prepared->statement->row();
+        for (std::size_t c = 0; c < row.size(); ++c) {
+          if (c > 0U) {
+            line.push_back('|');
+          }
+          switch (row[c].type()) {
+            case modern_sqlite::SqlValueType::kNull:
+              line.append("NULL");
+              break;
+            case modern_sqlite::SqlValueType::kInteger:
+              line.append("I:" + std::to_string(*row[c].integer_value()));
+              break;
+            case modern_sqlite::SqlValueType::kReal:
+              line.append("R:" + std::to_string(*row[c].real_value()));
+              break;
+            case modern_sqlite::SqlValueType::kText:
+              line.append("T:");
+              line.append(row[c].text_value()->bytes());
+              break;
+            case modern_sqlite::SqlValueType::kBlob:
+              line.append("B:" + std::to_string(row[c].blob_value()->size()));
+              break;
+          }
+        }
+        out.rows.push_back(std::move(line));
+      }
+      const auto fin = prepared->statement->Finalize();
+      out.ok = ok && fin.has_value();
+      out.autocommit = modern.autocommit();
+      return out;
+    };
+
+    for (std::size_t idx = 0; idx < statements.size(); ++idx) {
+      const std::string& sql = statements[idx];
+      const StepOutcome modern_outcome = run_modern(sql);
+      const StepOutcome sqlite_outcome = run_sqlite(sql);
+      if (modern_outcome.ok != sqlite_outcome.ok) {
+        throw std::runtime_error{
+            "core-pragmas differential ok mismatch at #" + std::to_string(idx) + " (" + sql +
+            "): modern=" + (modern_outcome.ok ? "ok" : ("err:" + modern_outcome.error)) +
+            " sqlite=" + (sqlite_outcome.ok ? "ok" : ("err:" + sqlite_outcome.error))};
+      }
+      if (modern_outcome.autocommit != sqlite_outcome.autocommit) {
+        throw std::runtime_error{"core-pragmas differential autocommit mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + ")"};
+      }
+      if (modern_outcome.ok && modern_outcome.cols != sqlite_outcome.cols) {
+        throw std::runtime_error{"core-pragmas differential column names mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + ")"};
+      }
+      if (modern_outcome.ok && modern_outcome.rows != sqlite_outcome.rows) {
+        std::string mrows;
+        for (const auto& r : modern_outcome.rows) {
+          mrows += "[" + r + "]";
+        }
+        std::string srows;
+        for (const auto& r : sqlite_outcome.rows) {
+          srows += "[" + r + "]";
+        }
+        throw std::runtime_error{"core-pragmas differential rows mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + "): modern=" + mrows +
+                                 " sqlite=" + srows};
+      }
+    }
+  }
+
+  // Forward interop: pinned SQLite verifies Modern's 1024-byte DB headers and integrity!
+  {
+    const Database sqlite{modern_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryInteger(sqlite.get(), "PRAGMA page_size") != 1024 ||
+        QueryInteger(sqlite.get(), "PRAGMA user_version") != -5 ||
+        QueryInteger(sqlite.get(), "PRAGMA application_id") != 123456 ||
+        QueryInteger(sqlite.get(), "PRAGMA schema_version") != 99) {
+      throw std::runtime_error{"core-pragmas forward interop header values mismatch"};
+    }
+  }
+
+  // Reverse interop: SQLite creates WITHOUT ROWID + expression/partial indexes + header values;
+  // Modern introspects and verifies PRAGMA integrity_check / quick_check.
+  {
+    const Database sqlite{sqlite_created_path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(),
+                  "PRAGMA page_size = 2048;"
+                  "PRAGMA user_version = -9;"
+                  "PRAGMA application_id = 999;"
+                  "CREATE TABLE wr(k TEXT, m INT, v TEXT, PRIMARY KEY(m DESC, k)) WITHOUT ROWID;"
+                  "CREATE INDEX idx_wr_v ON wr(v) WHERE v IS NOT NULL;"
+                  "CREATE INDEX idx_wr_expr ON wr(m + 1, k);"
+                  "INSERT INTO wr VALUES ('a', 1, 'one'), ('b', 2, NULL);");
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(sqlite_created_path.string()));
+    const auto query_one = [&](std::string_view sql) -> std::string {
+      auto prep = TakeValue(modern.Prepare(modern_sqlite::Utf8View{sql}));
+      std::string result;
+      while (true) {
+        const auto step = TakeValue(prep.statement->Step());
+        if (step == modern_sqlite::WriteStep::kDone) {
+          break;
+        }
+        if (!result.empty()) {
+          result.push_back(';');
+        }
+        const auto row = prep.statement->row();
+        for (std::size_t i = 0; i < row.size(); ++i) {
+          if (i > 0U) {
+            result.push_back('|');
+          }
+          if (row[i].type() == modern_sqlite::SqlValueType::kInteger) {
+            result.append(std::to_string(*row[i].integer_value()));
+          } else if (row[i].type() == modern_sqlite::SqlValueType::kText) {
+            result.append(row[i].text_value()->bytes());
+          } else {
+            result.append("NULL");
+          }
+        }
+      }
+      if (const auto fin = prep.statement->Finalize(); !fin.has_value()) {
+        throw std::runtime_error{fin.error().ToString()};
+      }
+      return result;
+    };
+    if (query_one("PRAGMA page_size") != "2048" || query_one("PRAGMA user_version") != "-9" ||
+        query_one("PRAGMA application_id") != "999" ||
+        query_one("PRAGMA integrity_check") != "ok" || query_one("PRAGMA quick_check") != "ok") {
+      throw std::runtime_error{"core-pragmas reverse interop header/integrity mismatch"};
+    }
+    if (query_one("PRAGMA table_info(wr)") !=
+        "0|k|TEXT|1|NULL|2;1|m|INT|1|NULL|1;2|v|TEXT|0|NULL|0") {
+      throw std::runtime_error{"core-pragmas reverse interop table_info(wr) mismatch: " +
+                               query_one("PRAGMA table_info(wr)")};
+    }
+    if (query_one("PRAGMA index_info(idx_wr_expr)") != "0|-2|NULL;1|0|k") {
+      throw std::runtime_error{"core-pragmas reverse interop index_info(idx_wr_expr) mismatch: " +
+                               query_one("PRAGMA index_info(idx_wr_expr)")};
+    }
+    if (query_one("PRAGMA index_info(wr)") != "0|1|m;1|0|k") {
+      throw std::runtime_error{"core-pragmas reverse interop index_info(wr) mismatch: " +
+                               query_one("PRAGMA index_info(wr)")};
+    }
+    if (query_one("PRAGMA index_xinfo(wr)") !=
+        "0|1|m|1|BINARY|1;1|0|k|0|BINARY|1;2|2|v|0|BINARY|0") {
+      throw std::runtime_error{"core-pragmas reverse interop index_xinfo(wr) mismatch: " +
+                               query_one("PRAGMA index_xinfo(wr)")};
+    }
+    if (query_one("PRAGMA index_list(wr)") !=
+        "0|idx_wr_expr|0|c|0;1|idx_wr_v|0|c|1;2|sqlite_autoindex_wr_1|1|pk|0") {
+      throw std::runtime_error{"core-pragmas reverse interop index_list(wr) mismatch: " +
+                               query_one("PRAGMA index_list(wr)")};
+    }
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -4767,11 +5159,12 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 17> kNonPageCaseIds{
+constexpr std::array<std::string_view, 18> kNonPageCaseIds{
     "alter-table",
     "analyze-stored-indexes",
     "concurrent-locking",
     "constraints-and-insert-select",
+    "core-pragmas",
     "differential-trace",
     "drop-table-ctas",
     "foreign-keys",
@@ -4787,7 +5180,7 @@ constexpr std::array<std::string_view, 17> kNonPageCaseIds{
     "window-functions",
 };
 
-constexpr std::array<std::string_view, 41> kAllCaseIds{
+constexpr std::array<std::string_view, 42> kAllCaseIds{
     "alter-table",
     "alternating-ownership",
     "analyze-existing-stat1",
@@ -4795,6 +5188,7 @@ constexpr std::array<std::string_view, 41> kAllCaseIds{
     "concurrent-locking",
     "constraint-then-commit",
     "constraints-and-insert-select",
+    "core-pragmas",
     "create-full-rollback",
     "create-rollback-to",
     "differential-trace",
@@ -4984,6 +5378,10 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
     VerifyDropTableAndCtasDifferential(directory.DatabasePath("drop-ctas-modern"),
                                        directory.DatabasePath("drop-ctas-sqlite"),
                                        directory.DatabasePath("drop-ctas-reverse"));
+  } else if (case_id == "core-pragmas") {
+    VerifyCorePragmasDifferential(directory.DatabasePath("pragmas-modern"),
+                                  directory.DatabasePath("pragmas-sqlite"),
+                                  directory.DatabasePath("pragmas-reverse"));
   } else if (case_id == "generated-columns") {
     VerifyGeneratedColumnsDifferential(directory.DatabasePath("gencol-modern"),
                                        directory.DatabasePath("gencol-sqlite"),

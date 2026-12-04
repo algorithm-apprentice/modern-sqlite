@@ -101,6 +101,13 @@ enum class PagerState : std::uint8_t {
   kError,
 };
 
+enum class SynchronousMode : std::uint8_t {
+  kOff = 0,
+  kNormal = 1,
+  kFull = 2,
+  kExtra = 3,
+};
+
 class Pager;
 
 namespace pager_internal {
@@ -288,7 +295,21 @@ class Pager final {
   }
   [[nodiscard]] Status RandomBytes(MutableByteView output);
   [[nodiscard]] Result<std::uint32_t> IncrementSchemaCookie();
+  [[nodiscard]] Status SetSchemaCookie(std::uint32_t cookie);
+  [[nodiscard]] Status SetUserVersion(std::uint32_t user_version);
+  [[nodiscard]] Status SetApplicationId(std::uint32_t application_id);
   [[nodiscard]] Status EnsureMinimumSchemaFormat(std::uint32_t minimum_format);
+  [[nodiscard]] Status SetEmptyDatabasePageSize(ByteCount page_size);
+  void SetCacheCapacityPages(std::size_t capacity_pages) noexcept;
+  void SetSynchronousMode(SynchronousMode mode) noexcept {
+    synchronous_level_ = static_cast<std::uint8_t>(mode);
+  }
+  void SetSynchronousLevel(std::uint8_t level) noexcept { synchronous_level_ = level; }
+  [[nodiscard]] SynchronousMode synchronous_mode() const noexcept {
+    return synchronous_level_ <= 3U ? static_cast<SynchronousMode>(synchronous_level_)
+                                    : SynchronousMode::kExtra;
+  }
+  [[nodiscard]] std::uint8_t synchronous_level() const noexcept { return synchronous_level_; }
   [[nodiscard]] std::optional<ErrorCode> write_failure_code() const noexcept;
   void ReportWriteCoordinatorFailure(ErrorCode code) noexcept;
   [[nodiscard]] Status MarkPageContentRequired(PageNumber page_number);
@@ -323,6 +344,13 @@ class Pager final {
   [[nodiscard]] Status FlushAllDirtyPagesToWal();
   [[nodiscard]] Result<bool> CheckHotJournal(FileSize database_size);
   [[nodiscard]] Status CheckWal();
+  enum class HeaderField32Offset : std::size_t {
+    kSchemaCookie = 40U,
+    kUserVersion = 60U,
+    kApplicationId = 68U,
+  };
+
+  [[nodiscard]] Status WriteHeaderField32(HeaderField32Offset field, std::uint32_t value);
   [[nodiscard]] Status SetPageSize(ByteCount page_size);
   [[nodiscard]] Status ApplySnapshot(Snapshot snapshot);
   [[nodiscard]] Status FailBegin(Error setup_error);
@@ -385,6 +413,7 @@ class Pager final {
   std::uint64_t data_version_ = 0;
   std::uint64_t write_transaction_generation_ = 0;
   PagerState state_ = PagerState::kOpen;
+  std::uint8_t synchronous_level_ = static_cast<std::uint8_t>(SynchronousMode::kFull);
   DatabaseLock database_lock_ = DatabaseLock::kNone;
   WriteCompletion completion_ = WriteCompletion::kNone;
   std::optional<ErrorCode> persistent_error_;
