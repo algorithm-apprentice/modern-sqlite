@@ -292,7 +292,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
                 self.assertIn("cmake --version", installation)
                 self.assertIn("ctest --version", installation)
         cmake = (REPOSITORY_ROOT / "tests" / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertNotIn("DISCOVERY_TIMEOUT", cmake)
+        self.assertIn("DISCOVERY_TIMEOUT 30", cmake)
 
     def test_ci_cmake_publication_requires_a_complete_verified_tool_pair(self) -> None:
         installer = tool_module("install_ci_cmake")
