@@ -48,11 +48,11 @@ namespace {
     case BoundSourceKind::kCatalogTable:
       return source.table.has_value() && !source.subquery.has_value();
     case BoundSourceKind::kSchemaTable:
+    case BoundSourceKind::kRecursiveWorkingTable:
+    case BoundSourceKind::kVirtualTable:
       return !source.table.has_value() && !source.subquery.has_value();
     case BoundSourceKind::kSubquery:
       return !source.table.has_value() && source.subquery.has_value();
-    case BoundSourceKind::kRecursiveWorkingTable:
-      return !source.table.has_value() && !source.subquery.has_value();
   }
   return false;
 }
@@ -1192,6 +1192,12 @@ class LogicalStatementPlanBuilder final {
               .query_plan = std::move(query_plan),
               .no_op = ctas.no_op,
           },
+      };
+    }
+    if (std::holds_alternative<BoundCreateVirtualTable>(bound_statement)) {
+      return LogicalStatementPlan{
+          std::in_place_type<BoundCreateVirtualTable>,
+          std::get<BoundCreateVirtualTable>(std::move(bound_statement)),
       };
     }
     if (std::holds_alternative<BoundDropObject>(bound_statement)) {

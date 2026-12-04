@@ -48,6 +48,12 @@ struct TriggerId {
   constexpr auto operator<=>(const TriggerId&) const noexcept = default;
 };
 
+struct VirtualTableId {
+  std::size_t value = 0;
+
+  constexpr auto operator<=>(const VirtualTableId&) const noexcept = default;
+};
+
 struct SchemaDefinitionId {
   std::size_t value = 0;
 
@@ -285,6 +291,13 @@ struct CatalogTriggerInput {
   std::optional<SchemaExpression> when_expression{};
 };
 
+struct CatalogVirtualTableInput {
+  SchemaDefinitionId definition{};
+  std::string name{};
+  std::string module_name{};
+  std::vector<std::string> module_arguments{};
+};
+
 struct CatalogView {
   SchemaDefinitionId definition{};
   std::string name{};
@@ -301,6 +314,13 @@ struct CatalogTrigger {
   std::optional<SchemaExpression> when_expression{};
 };
 
+struct CatalogVirtualTable {
+  SchemaDefinitionId definition{};
+  std::string name{};
+  std::string module_name{};
+  std::vector<std::string> module_arguments{};
+};
+
 // Canonical records derived by the catalog loader. Create() validates model
 // invariants but does not replay identifier dequoting or constraint positions.
 struct CatalogInput {
@@ -311,6 +331,7 @@ struct CatalogInput {
   std::vector<CatalogIndexInput> indexes{};
   std::vector<CatalogViewInput> views{};
   std::vector<CatalogTriggerInput> triggers{};
+  std::vector<CatalogVirtualTableInput> virtual_tables{};
 };
 
 class CatalogSnapshot;
@@ -339,6 +360,9 @@ class CatalogSnapshot final {
   [[nodiscard]] std::span<const CatalogIndex> indexes() const noexcept { return indexes_; }
   [[nodiscard]] std::span<const CatalogView> views() const noexcept { return views_; }
   [[nodiscard]] std::span<const CatalogTrigger> triggers() const noexcept { return triggers_; }
+  [[nodiscard]] std::span<const CatalogVirtualTable> virtual_tables() const noexcept {
+    return virtual_tables_;
+  }
 
   [[nodiscard]] const SyntaxTree& definition(SchemaDefinitionId id) const noexcept;
   [[nodiscard]] const Expression& expression(SchemaExpression expression) const noexcept;
@@ -347,6 +371,7 @@ class CatalogSnapshot final {
   [[nodiscard]] const CatalogIndex& index(IndexId id) const noexcept;
   [[nodiscard]] const CatalogView& view(ViewId id) const noexcept;
   [[nodiscard]] const CatalogTrigger& trigger(TriggerId id) const noexcept;
+  [[nodiscard]] const CatalogVirtualTable& virtual_table(VirtualTableId id) const noexcept;
   [[nodiscard]] std::span<const IndexId> table_indexes(TableId table) const noexcept;
   [[nodiscard]] std::optional<IndexId> primary_key_index(TableId table) const noexcept;
 
@@ -354,6 +379,8 @@ class CatalogSnapshot final {
   [[nodiscard]] std::optional<IndexId> FindIndex(std::string_view name) const noexcept;
   [[nodiscard]] std::optional<ViewId> FindView(std::string_view name) const noexcept;
   [[nodiscard]] std::optional<TriggerId> FindTrigger(std::string_view name) const noexcept;
+  [[nodiscard]] std::optional<VirtualTableId> FindVirtualTable(
+      std::string_view name) const noexcept;
   [[nodiscard]] std::optional<ColumnId> FindColumn(TableId table,
                                                    std::string_view name) const noexcept;
 
@@ -361,9 +388,11 @@ class CatalogSnapshot final {
   CatalogSnapshot(std::string schema_name, CatalogVersion version,
                   std::vector<SyntaxTree> definitions, std::vector<CatalogTable> tables,
                   std::vector<CatalogIndex> indexes, std::vector<CatalogView> views,
-                  std::vector<CatalogTrigger> triggers, std::vector<TableId> table_lookup,
-                  std::vector<IndexId> index_lookup, std::vector<ViewId> view_lookup,
-                  std::vector<TriggerId> trigger_lookup,
+                  std::vector<CatalogTrigger> triggers,
+                  std::vector<CatalogVirtualTable> virtual_tables,
+                  std::vector<TableId> table_lookup, std::vector<IndexId> index_lookup,
+                  std::vector<ViewId> view_lookup, std::vector<TriggerId> trigger_lookup,
+                  std::vector<VirtualTableId> virtual_table_lookup,
                   std::vector<std::vector<ColumnId>> column_lookups,
                   std::vector<std::vector<IndexId>> table_indexes,
                   std::vector<std::optional<IndexId>> primary_key_indexes) noexcept;
@@ -375,10 +404,12 @@ class CatalogSnapshot final {
   std::vector<CatalogIndex> indexes_;
   std::vector<CatalogView> views_;
   std::vector<CatalogTrigger> triggers_;
+  std::vector<CatalogVirtualTable> virtual_tables_;
   std::vector<TableId> table_lookup_;
   std::vector<IndexId> index_lookup_;
   std::vector<ViewId> view_lookup_;
   std::vector<TriggerId> trigger_lookup_;
+  std::vector<VirtualTableId> virtual_table_lookup_;
   std::vector<std::vector<ColumnId>> column_lookups_;
   std::vector<std::vector<IndexId>> table_indexes_;
   std::vector<std::optional<IndexId>> primary_key_indexes_;

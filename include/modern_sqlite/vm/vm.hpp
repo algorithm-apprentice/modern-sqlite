@@ -16,6 +16,7 @@ namespace modern_sqlite {
 
 class Collation;
 class FunctionRegistry;
+class VirtualTableRegistry;
 class Pager;
 class BtreeDatabase;
 class TemporaryStorageFactory;
@@ -49,9 +50,9 @@ struct VmLimits {
 
 class VmEnvironment final {
  public:
-  VmEnvironment(const FunctionRegistry& functions,
-                std::span<const Collation* const> collations) noexcept
-      : functions_(&functions), collations_(collations) {}
+  VmEnvironment(const FunctionRegistry& functions, std::span<const Collation* const> collations,
+                const VirtualTableRegistry* virtual_tables = nullptr) noexcept
+      : functions_(&functions), collations_(collations), virtual_tables_(virtual_tables) {}
 
   [[nodiscard]] static VmEnvironment Core() noexcept;
 
@@ -60,6 +61,7 @@ class VmEnvironment final {
 
   const FunctionRegistry* functions_;
   std::span<const Collation* const> collations_;
+  const VirtualTableRegistry* virtual_tables_;
 };
 
 class VmExecutionContext final {

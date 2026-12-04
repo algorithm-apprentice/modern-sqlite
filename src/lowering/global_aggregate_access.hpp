@@ -40,6 +40,8 @@ class GlobalAggregateAccessServices {
   [[nodiscard]] virtual LoweringResult<std::uint32_t> EmitIndexKeyBlock(
       const PhysicalIndexScanNode& index, IndexTraversalBound range_bound,
       IndexKeyPhase phase = IndexKeyPhase::start) = 0;
+  [[nodiscard]] virtual LoweringResult<void> EmitVirtualTableFilter(
+      CursorId cursor, const PhysicalVirtualTablePlan& plan, Label empty_target) = 0;
 };
 
 struct GlobalAggregateAccessInput {

@@ -14,6 +14,7 @@
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/session/write_session.hpp"
 
 struct sqlite3_value final {
@@ -88,6 +89,14 @@ struct sqlite3 final {
   bool zombie = false;
   std::size_t active_exec_depth = 0U;
   std::string filename{};
+  bool in_vtab_connect = false;
+  std::optional<modern_sqlite::VirtualTableSchema> pending_vtab_schema{};
+  int vtab_on_conflict = SQLITE_ABORT;
+
+  ~sqlite3() {
+    // Destroy session first so module xDisconnect/xDestroy callbacks see intact db members.
+    session.reset();
+  }
 
   void SetOk() noexcept {
     last_error_code = SQLITE_OK;

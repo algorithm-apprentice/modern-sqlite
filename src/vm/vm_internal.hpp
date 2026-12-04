@@ -31,6 +31,7 @@
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/storage/database_format.hpp"
 #include "modern_sqlite/storage/page_number.hpp"
@@ -394,8 +395,9 @@ struct RuntimeColumnCache {
 
 struct RuntimeCursor {
   enum class RowState : std::uint8_t { Ordinary, VirtualNull, DeletedNull };
-  using Storage = std::variant<std::monostate, TableBtreeCursor, IndexBtreeCursor,
-                               TableBtreeMutationCursor, RelationId>;
+  using Storage =
+      std::variant<std::monostate, TableBtreeCursor, IndexBtreeCursor, TableBtreeMutationCursor,
+                   RelationId, std::unique_ptr<VirtualTableCursor>>;
 
   void ClearRecordCache() noexcept {
     row_state = RowState::Ordinary;
@@ -740,6 +742,9 @@ struct Vm::Impl {
                                                   const ResolveInsertRowIdInstruction& operation);
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
+                                                  const FilterVirtualCursorInstruction& operation);
+
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
                                                   const BuildTableRecordInstruction& operation);
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
@@ -1067,6 +1072,7 @@ struct Vm::Impl {
   const std::atomic<bool>* interrupt_flag_ = nullptr;
   const FunctionRegistry* functions_;
   std::span<const Collation* const> available_collations_;
+  const VirtualTableRegistry* virtual_tables_;
   VmLimits limits_;
   std::vector<SqlValue> registers_;
   std::vector<SqlValue> parameters_;

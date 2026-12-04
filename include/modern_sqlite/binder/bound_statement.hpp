@@ -468,12 +468,29 @@ struct BoundDropObject {
   std::string object_name{};
   std::vector<RootPageId> root_pages_to_drop{};
   std::optional<TableId> table_id{};
+  std::optional<VirtualTableId> virtual_table_id{};
   BoundDropObjectKind kind = BoundDropObjectKind::kTable;
   bool no_op = false;
   bool clear_sqlite_sequence = false;
   bool is_sqlite_stat_table = false;
+  bool is_virtual_table = false;
 
   [[nodiscard]] bool valid() const noexcept { return catalog != nullptr && !object_name.empty(); }
+};
+
+struct BoundCreateVirtualTable {
+  CatalogSnapshotPtr catalog{};
+  CatalogVersion required_catalog_version{};
+  bool if_not_exists = false;
+  bool no_op = false;
+  std::string table_name{};
+  std::string module_name{};
+  std::vector<std::string> module_arguments{};
+  std::string canonical_sql{};
+
+  [[nodiscard]] bool valid() const noexcept {
+    return catalog != nullptr && !table_name.empty() && !module_name.empty();
+  }
 };
 
 struct BoundCreateTableAsSelectColumn {
@@ -540,10 +557,10 @@ struct BoundRollbackToSavepoint {
 
 using BoundStatement =
     std::variant<BoundSelect, BoundInsert, BoundUpdate, BoundDelete, BoundCreateTable,
-                 BoundCreateTableAsSelect, BoundCreateIndex, BoundSchemaDdl, BoundDropObject,
-                 BoundPragma, BoundAlterTable, BoundAnalyze, BoundBeginTransaction,
-                 BoundCommitTransaction, BoundRollbackTransaction, BoundSavepoint,
-                 BoundReleaseSavepoint, BoundRollbackToSavepoint>;
+                 BoundCreateTableAsSelect, BoundCreateIndex, BoundCreateVirtualTable,
+                 BoundSchemaDdl, BoundDropObject, BoundPragma, BoundAlterTable, BoundAnalyze,
+                 BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
+                 BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
 using BindStatementResult = std::expected<BoundStatement, BindError>;
 

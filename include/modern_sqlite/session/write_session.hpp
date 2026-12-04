@@ -16,6 +16,7 @@
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/text/text.hpp"
 
@@ -70,6 +71,10 @@ struct WritePrepareOutput {
   ByteOffset next_offset;
 };
 
+struct WritePrepareOptions {
+  bool allow_virtual_tables = true;
+};
+
 struct WriteSessionOptions {
   TemporaryStorageOptions temporary_storage{};
   bool read_only = false;
@@ -109,7 +114,8 @@ class WriteSession final {
   [[nodiscard]] bool read_only() const noexcept;
   [[nodiscard]] bool in_memory() const noexcept;
   [[nodiscard]] std::string_view path() const noexcept;
-  [[nodiscard]] Result<WritePrepareOutput> Prepare(Utf8View source);
+  [[nodiscard]] Result<WritePrepareOutput> Prepare(Utf8View source,
+                                                   WritePrepareOptions options = {});
   [[nodiscard]] std::uint64_t changes() const noexcept;
   [[nodiscard]] std::uint64_t total_changes() const noexcept;
   [[nodiscard]] std::int64_t last_insert_rowid() const noexcept;
@@ -140,6 +146,9 @@ class WriteSession final {
                                       std::optional<FunctionArity> arity = std::nullopt);
   [[nodiscard]] Status RegisterCollation(std::shared_ptr<Collation> collation);
   [[nodiscard]] Status RemoveCollation(std::string_view name);
+  [[nodiscard]] Status RegisterVirtualTableModule(std::shared_ptr<VirtualTableModule> module);
+  [[nodiscard]] Status RemoveVirtualTableModule(std::string_view name);
+  [[nodiscard]] Status DropVirtualTableModules(std::span<const std::string_view> keep_names);
 
  private:
   friend class WriteStatement;

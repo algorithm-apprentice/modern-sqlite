@@ -130,7 +130,8 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
       }
       node_cores[index] = scan->core_index;
       if (scan->source_kind != BoundSourceKind::kSubquery &&
-          scan->source_kind != BoundSourceKind::kRecursiveWorkingTable) {
+          scan->source_kind != BoundSourceKind::kRecursiveWorkingTable &&
+          scan->source_kind != BoundSourceKind::kVirtualTable) {
         streaming_requires_snapshot_ = true;
       }
     } else if (const auto* join = std::get_if<PhysicalNestedLoopJoinNode>(&physical.payload);

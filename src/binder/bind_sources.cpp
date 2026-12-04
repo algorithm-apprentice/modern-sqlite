@@ -178,6 +178,14 @@ std::optional<std::size_t> StatementBinder::FindSourceColumn(const TableSourceDe
     }
     return std::nullopt;
   }
+  if (source.kind == BoundSourceKind::kVirtualTable) {
+    for (std::size_t index = 0; index < source.virtual_columns.size(); ++index) {
+      if (NamesEqual(source.virtual_columns[index].name, name)) {
+        return index;
+      }
+    }
+    return std::nullopt;
+  }
   assert(source.kind == BoundSourceKind::kSchemaTable);
   return FindNamedSourceColumn(name, std::span<const SchemaColumnDefinition>{kSchemaColumns});
 }
@@ -186,12 +194,15 @@ const CatalogTable* StatementBinder::SourceCatalogTable(
     const TableSourceDefinition& definition) const noexcept {
   if (definition.kind == BoundSourceKind::kSchemaTable ||
       definition.kind == BoundSourceKind::kSubquery ||
-      definition.kind == BoundSourceKind::kRecursiveWorkingTable) {
+      definition.kind == BoundSourceKind::kRecursiveWorkingTable ||
+      definition.kind == BoundSourceKind::kVirtualTable) {
     assert(!definition.table.has_value());
     return nullptr;
   }
   assert(definition.kind == BoundSourceKind::kCatalogTable);
-  assert(definition.table.has_value());
+  if (!definition.table.has_value()) {
+    return nullptr;
+  }
   return &catalog_->table(*definition.table);
 }
 
@@ -200,6 +211,9 @@ std::string_view StatementBinder::PreparedColumnName(const PreparedTableSource& 
   if (source.definition.kind == BoundSourceKind::kSubquery ||
       source.definition.kind == BoundSourceKind::kRecursiveWorkingTable) {
     return source.definition.subquery_columns[column];
+  }
+  if (source.definition.kind == BoundSourceKind::kVirtualTable) {
+    return source.definition.virtual_columns[column].name;
   }
   const CatalogTable* table = SourceCatalogTable(source.definition);
   return table != nullptr ? table->columns[column].name : kSchemaColumns[column].name;
@@ -212,12 +226,20 @@ bool StatementBinder::PreparedColumnIsMerged(const PreparedTableSource& source,
       [column](const PreparedUsingColumn& using_column) { return using_column.right == column; });
 }
 
+bool StatementBinder::PreparedColumnIsHidden(const PreparedTableSource& source,
+                                             std::size_t column) noexcept {
+  return source.definition.kind == BoundSourceKind::kVirtualTable &&
+         column < source.definition.virtual_columns.size() &&
+         source.definition.virtual_columns[column].hidden;
+}
+
 std::optional<PreparedColumnPosition> StatementBinder::FindVisibleLeftColumn(
     std::string_view name, std::span<const PreparedTableSource> sources,
     std::size_t end) const noexcept {
   for (std::size_t index = 0; index < end; ++index) {
     const auto column = FindSourceColumn(sources[index].definition, name);
-    if (column.has_value() && !PreparedColumnIsMerged(sources[index], *column)) {
+    if (column.has_value() && !PreparedColumnIsMerged(sources[index], *column) &&
+        !PreparedColumnIsHidden(sources[index], *column)) {
       return PreparedColumnPosition{.source = index, .column = *column};
     }
   }
@@ -512,6 +534,9 @@ BindExpected<void> StatementBinder::PrepareJoinedColumns(const SelectCore& core,
       }
     } else if (source.natural) {
       for (std::size_t column = 0; column < right.source_column_count; ++column) {
+        if (PreparedColumnIsHidden(right, column)) {
+          continue;
+        }
         const auto left = FindVisibleLeftColumn(PreparedColumnName(right, column), sources, index);
         if (left.has_value()) {
           right.using_columns.push_back(
@@ -555,7 +580,9 @@ BindExpected<void> StatementBinder::PrepareSelectCoreSources(
         (definition->kind == BoundSourceKind::kSubquery ||
          definition->kind == BoundSourceKind::kRecursiveWorkingTable)
             ? definition->subquery_columns.size()
-            : (table != nullptr ? table->columns.size() : kSchemaColumns.size());
+            : (definition->kind == BoundSourceKind::kVirtualTable
+                   ? definition->virtual_columns.size()
+                   : (table != nullptr ? table->columns.size() : kSchemaColumns.size()));
     prepared.sources.push_back(
         PreparedTableSource{.definition = std::move(*definition), .source_column_count = count});
   }
@@ -585,7 +612,8 @@ BindExpected<void> StatementBinder::PrepareSelectCoreSources(
     auto counted = VisitWildcardColumns(
         expansion.qualifier, sources,
         [sources](std::size_t owner, std::size_t column) {
-          return PreparedColumnIsMerged(sources[owner], column);
+          return PreparedColumnIsMerged(sources[owner], column) ||
+                 PreparedColumnIsHidden(sources[owner], column);
         },
         [&added](std::size_t, std::size_t) -> BindExpected<void> {
           ++added;
@@ -595,8 +623,7 @@ BindExpected<void> StatementBinder::PrepareSelectCoreSources(
       return counted;
     }
     if (added == 0U) {
-      if (wildcard->qualifier.has_value()) {
-        assert(expansion.qualifier.has_value());
+      if (wildcard->qualifier.has_value() && expansion.qualifier.has_value()) {
         const auto& parts = *expansion.qualifier;
         const std::string name = parts.empty() ? std::string{SpanText(wildcard->qualifier->span)}
                                                : std::string{parts.back()};
@@ -717,7 +744,8 @@ BindExpected<std::vector<std::string>> StatementBinder::PrepareDerivedTableColum
       auto visited = VisitWildcardColumns(
           expansion.qualifier, sub_sources,
           [sub_sources](std::size_t owner, std::size_t column) {
-            return PreparedColumnIsMerged(sub_sources[owner], column);
+            return PreparedColumnIsMerged(sub_sources[owner], column) ||
+                   PreparedColumnIsHidden(sub_sources[owner], column);
           },
           [&](std::size_t owner, std::size_t column) -> BindExpected<void> {
             names.emplace_back(PreparedColumnName(sub_sources[owner], column));
@@ -966,10 +994,21 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   }
 
   const std::string_view requested_name = parts->back();
+  const auto reject_unexpected_args = [&]() -> BindExpected<void> {
+    if (source.is_table_function) {
+      return std::unexpected(
+          BinderError(BindErrorCode::kUnsupportedFeature, source.name.span,
+                      "cannot pass arguments to table " + std::string{requested_name}));
+    }
+    return {};
+  };
   if (parts->size() == 1U) {
     const RecursiveWorkingTableState* active_rec = ActiveRecursiveTable();
     if (active_rec != nullptr && active_rec->direct_from_allowed &&
         NamesEqual(requested_name, CteEntry(active_rec->cte).name)) {
+      if (auto ok = reject_unexpected_args(); !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
       const ActiveCteEntry& rec_cte = CteEntry(active_rec->cte);
       return TableSourceDefinition{
           .kind = BoundSourceKind::kRecursiveWorkingTable,
@@ -982,6 +1021,9 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
       };
     }
     if (const auto cte_ref = LookupCte(requested_name); cte_ref.has_value()) {
+      if (auto ok = reject_unexpected_args(); !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
       const ActiveCteEntry& cte = CteEntry(*cte_ref);
       auto columns = PrepareDerivedTableColumns(cte.query);
       if (!columns.has_value()) {
@@ -1008,6 +1050,9 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     }
   }
   if (IsSchemaTableName(requested_name)) {
+    if (auto ok = reject_unexpected_args(); !ok.has_value()) {
+      return std::unexpected(std::move(ok.error()));
+    }
     return TableSourceDefinition{
         .kind = BoundSourceKind::kSchemaTable,
         .table = std::nullopt,
@@ -1018,6 +1063,9 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
 
   const std::optional<TableId> table_id = catalog_->FindTable(requested_name);
   if (table_id.has_value()) {
+    if (auto ok = reject_unexpected_args(); !ok.has_value()) {
+      return std::unexpected(std::move(ok.error()));
+    }
     return TableSourceDefinition{
         .kind = BoundSourceKind::kCatalogTable,
         .table = table_id,
@@ -1027,6 +1075,9 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   }
   const std::optional<ViewId> view_id = catalog_->FindView(requested_name);
   if (view_id.has_value()) {
+    if (auto ok = reject_unexpected_args(); !ok.has_value()) {
+      return std::unexpected(std::move(ok.error()));
+    }
     auto columns = PrepareViewColumns(*view_id, source.name.span);
     if (!columns.has_value()) {
       return std::unexpected(std::move(columns.error()));
@@ -1042,6 +1093,57 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .subquery_columns = std::move(*columns),
     };
   }
+
+  const VirtualTableRegistry* vtabs = environment_.virtual_tables() != nullptr
+                                          ? environment_.virtual_tables()
+                                          : &CoreVirtualTableRegistry();
+
+  const auto make_vtab_def = [&](std::optional<VirtualTableId> vtab_id, std::string_view vname,
+                                 std::string mod_name, bool eponymous,
+                                 const VirtualTable& inst) -> BindExpected<TableSourceDefinition> {
+    const VirtualTableSchema& vschema = inst.schema();
+    if (source.is_table_function) {
+      const auto hidden_count = static_cast<std::size_t>(std::ranges::count_if(
+          vschema.columns, [](const VirtualTableColumnSpec& c) { return c.hidden; }));
+      if (source.function_arguments.size() > hidden_count) {
+        return std::unexpected(BinderError(BindErrorCode::kWrongFunctionArity, source.name.span,
+                                           "too many arguments on " + std::string{vname} + "()"));
+      }
+    }
+    return TableSourceDefinition{
+        .kind = BoundSourceKind::kVirtualTable,
+        .table = std::nullopt,
+        .virtual_table = vtab_id,
+        .virtual_module_name = std::move(mod_name),
+        .virtual_eponymous = eponymous,
+        .virtual_without_rowid = vschema.without_rowid,
+        .virtual_columns = vschema.columns,
+        .name = InternSourceString(std::string{vname}),
+        .alias = std::move(alias),
+    };
+  };
+
+  if (!environment_.allow_virtual_tables()) {
+    if (catalog_->FindVirtualTable(requested_name).has_value() ||
+        vtabs->FindModule(requested_name) != nullptr) {
+      return std::unexpected(
+          BinderError(BindErrorCode::kUnsupportedFeature, source.name.span,
+                      "unsafe use of virtual table \"" + std::string{requested_name} + "\""));
+    }
+    return NoSuchTable(source.name.span);
+  }
+  if (const auto vtab_id = catalog_->FindVirtualTable(requested_name); vtab_id.has_value()) {
+    const CatalogVirtualTable& cvtab = catalog_->virtual_table(*vtab_id);
+    const auto inst = vtabs->FindConnectedTable(cvtab.name);
+    if (inst == nullptr) {
+      return std::unexpected(BinderError(BindErrorCode::kNoSuchTable, source.name.span,
+                                         "no such module: " + cvtab.module_name));
+    }
+    return make_vtab_def(vtab_id, cvtab.name, cvtab.module_name, false, *inst);
+  }
+  if (const auto epon = vtabs->FindEponymousTable(requested_name); epon != nullptr) {
+    return make_vtab_def(std::nullopt, requested_name, std::string{requested_name}, true, *epon);
+  }
   return NoSuchTable(source.name.span);
 }
 
@@ -1051,6 +1153,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
   const bool schema_table = definition.kind == BoundSourceKind::kSchemaTable;
   const bool subquery_source = definition.kind == BoundSourceKind::kSubquery;
   const bool recursive_source = definition.kind == BoundSourceKind::kRecursiveWorkingTable;
+  const bool vtab_source = definition.kind == BoundSourceKind::kVirtualTable;
   const bool virtual_source = subquery_source || recursive_source;
   const CatalogTable* table = SourceCatalogTable(definition);
   auto source_id = AllocateSourceId(source.span);
@@ -1058,8 +1161,10 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
     return std::unexpected(std::move(source_id.error()));
   }
   const std::size_t column_count =
-      virtual_source ? definition.subquery_columns.size()
-                     : (table != nullptr ? table->columns.size() : kSchemaColumns.size());
+      virtual_source
+          ? definition.subquery_columns.size()
+          : (vtab_source ? definition.virtual_columns.size()
+                         : (table != nullptr ? table->columns.size() : kSchemaColumns.size()));
   const std::size_t column_begin = impl_->source_columns.size();
   source_scope_.states.push_back(SourceState{
       .id = *source_id,
@@ -1068,6 +1173,8 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
       .table = definition.table,
       .schema_table = schema_table,
       .subquery = virtual_source,
+      .virtual_table = vtab_source,
+      .virtual_without_rowid = definition.virtual_without_rowid,
       .source_column_begin = column_begin,
       .source_column_count = column_count,
   });
@@ -1076,13 +1183,40 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
       .kind = definition.kind,
       .table = definition.table,
       .subquery = bound_subquery,
+      .virtual_table = definition.virtual_table,
+      .virtual_table_name = vtab_source ? definition.name : std::string_view{},
+      .virtual_module_name =
+          vtab_source ? InternSourceString(definition.virtual_module_name) : std::string_view{},
+      .virtual_eponymous = definition.virtual_eponymous,
+      .virtual_without_rowid = definition.virtual_without_rowid,
       .span = source.span,
       .join = source.join,
       .source_column_begin = column_begin,
       .source_column_count = column_count,
   });
   impl_->source_columns.reserve(column_begin + column_count);
-  if (recursive_source) {
+  if (vtab_source) {
+    for (const VirtualTableColumnSpec& col : definition.virtual_columns) {
+      const std::string_view col_name = InternSourceString(col.name);
+      std::optional<std::string_view> decl_type;
+      if (col.declared_type.has_value()) {
+        decl_type = InternSourceString(*col.declared_type);
+      }
+      const std::string_view coll_name = col.collation_name.empty()
+                                             ? std::string_view{"BINARY"}
+                                             : InternSourceString(col.collation_name);
+      impl_->source_columns.push_back(BoundSourceColumn{
+          .source = *source_id,
+          .rowid_alias = false,
+          .name = col_name,
+          .declared_type = decl_type,
+          .affinity = DetermineTypeAffinity(decl_type),
+          .collation_name = coll_name,
+          .catalog_column = std::nullopt,
+          .hidden = col.hidden,
+      });
+    }
+  } else if (recursive_source) {
     RecursiveWorkingTableState* active_rec = ActiveRecursiveTable();
     if (active_rec == nullptr || active_rec->column_names.size() != column_count) {
       return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, source.span,
@@ -1394,7 +1528,8 @@ BindExpected<void> StatementBinder::ExpandWildcard(const std::optional<DecodedNa
   return VisitWildcardColumns(
       qualifier, sources,
       [sources, columns](std::size_t owner, std::size_t column) {
-        return columns[sources[owner].source_column_begin + column].merged_into.has_value();
+        const BoundSourceColumn& col = columns[sources[owner].source_column_begin + column];
+        return col.merged_into.has_value() || col.hidden;
       },
       [&](std::size_t owner_index, std::size_t column_index) {
         return BindWildcardColumn(owner_index,

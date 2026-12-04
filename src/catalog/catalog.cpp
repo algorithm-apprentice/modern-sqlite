@@ -30,10 +30,12 @@ struct CatalogBuildData {
   std::vector<CatalogIndex> indexes;
   std::vector<CatalogView> views;
   std::vector<CatalogTrigger> triggers;
+  std::vector<CatalogVirtualTable> virtual_tables;
   std::vector<TableId> table_lookup;
   std::vector<IndexId> index_lookup;
   std::vector<ViewId> view_lookup;
   std::vector<TriggerId> trigger_lookup;
+  std::vector<VirtualTableId> virtual_table_lookup;
   std::vector<std::vector<ColumnId>> column_lookups;
   std::vector<std::vector<IndexId>> table_indexes;
   std::vector<std::optional<IndexId>> primary_key_indexes;
@@ -298,6 +300,9 @@ class CatalogBuilder final {
     if (auto status = BuildTriggers(); !status.has_value()) {
       return std::unexpected(std::move(status.error()));
     }
+    if (auto status = BuildVirtualTables(); !status.has_value()) {
+      return std::unexpected(std::move(status.error()));
+    }
     if (auto status = ValidateObjectNames(); !status.has_value()) {
       return std::unexpected(std::move(status.error()));
     }
@@ -319,10 +324,12 @@ class CatalogBuilder final {
         .indexes = std::move(indexes_),
         .views = std::move(views_),
         .triggers = std::move(triggers_),
+        .virtual_tables = std::move(virtual_tables_),
         .table_lookup = std::move(table_lookup_),
         .index_lookup = std::move(index_lookup_),
         .view_lookup = std::move(view_lookup_),
         .trigger_lookup = std::move(trigger_lookup_),
+        .virtual_table_lookup = std::move(virtual_table_lookup_),
         .column_lookups = std::move(column_lookups_),
         .table_indexes = std::move(table_indexes_),
         .primary_key_indexes = std::move(primary_key_indexes_),
@@ -947,6 +954,47 @@ class CatalogBuilder final {
     return Success();
   }
 
+  [[nodiscard]] ValidationStatus BuildVirtualTables() {
+    virtual_tables_.reserve(input_.virtual_tables.size());
+    for (std::size_t index = 0; index < input_.virtual_tables.size(); ++index) {
+      CatalogVirtualTableInput& input = input_.virtual_tables[index];
+      if (input.definition.value >= input_.definitions.size()) {
+        return Failure(
+            ValidationError(CatalogValidationCode::kInvalidReference, CatalogObjectKind::kTable,
+                            index, "virtual table schema definition reference is out of range"));
+      }
+      if (!std::holds_alternative<CreateVirtualTableStatement>(
+              input_.definitions[input.definition.value].statement())) {
+        return Failure(ValidationError(
+            CatalogValidationCode::kDefinitionMismatch, CatalogObjectKind::kTable, index,
+            "catalog virtual table requires a CREATE VIRTUAL TABLE definition"));
+      }
+      if (definition_owner_counts_[input.definition.value] != 0U) {
+        return Failure(
+            ValidationError(CatalogValidationCode::kDefinitionMismatch, CatalogObjectKind::kTable,
+                            index, "schema definition has more than one primary catalog owner"));
+      }
+      definition_owner_counts_[input.definition.value] = 1U;
+      if (input.name.empty() || ContainsNull(input.name)) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
+                                       CatalogObjectKind::kTable, index,
+                                       "virtual table name is invalid"));
+      }
+      if (input.module_name.empty() || ContainsNull(input.module_name)) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
+                                       CatalogObjectKind::kTable, index,
+                                       "virtual table module name is invalid"));
+      }
+      virtual_tables_.push_back(CatalogVirtualTable{
+          .definition = input.definition,
+          .name = std::move(input.name),
+          .module_name = std::move(input.module_name),
+          .module_arguments = std::move(input.module_arguments),
+      });
+    }
+    return Success();
+  }
+
   [[nodiscard]] ValidationStatus ValidateObjectNames() {
     table_lookup_ = CreateLookup<TableId>(tables_.size());
     for (std::size_t index = 0; index < tables_.size(); ++index) {
@@ -1000,6 +1048,30 @@ class CatalogBuilder final {
       }
     }
 
+    virtual_table_lookup_ = CreateLookup<VirtualTableId>(virtual_tables_.size());
+    for (std::size_t index = 0; index < virtual_tables_.size(); ++index) {
+      const std::string_view vname = virtual_tables_[index].name;
+      if (InsertLookup(virtual_table_lookup_, VirtualTableId{index}, vname,
+                       [this](VirtualTableId id) -> std::string_view {
+                         return virtual_tables_[id.value].name;
+                       })
+              .has_value()) {
+        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                       CatalogObjectKind::kTable, index,
+                                       "schema contains duplicate virtual table names"));
+      }
+      if (FindLookup(std::span<const TableId>{table_lookup_}, vname,
+                     [this](TableId id) -> std::string_view { return tables_[id.value].name; })
+              .has_value() ||
+          FindLookup(std::span<const ViewId>{view_lookup_}, vname,
+                     [this](ViewId id) -> std::string_view { return views_[id.value].name; })
+              .has_value()) {
+        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                       CatalogObjectKind::kTable, index,
+                                       "virtual table name conflicts with table or view"));
+      }
+    }
+
     for (std::size_t index = 0; index < indexes_.size(); ++index) {
       if (FindLookup(std::span<const TableId>{table_lookup_}, indexes_[index].name,
                      [this](TableId id) -> std::string_view { return tables_[id.value].name; })
@@ -1014,6 +1086,15 @@ class CatalogBuilder final {
         return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
                                        CatalogObjectKind::kIndex, index,
                                        "view and index names share the schema namespace"));
+      }
+      if (FindLookup(std::span<const VirtualTableId>{virtual_table_lookup_}, indexes_[index].name,
+                     [this](VirtualTableId id) -> std::string_view {
+                       return virtual_tables_[id.value].name;
+                     })
+              .has_value()) {
+        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                       CatalogObjectKind::kIndex, index,
+                                       "virtual table and index names share the schema namespace"));
       }
     }
     return Success();
@@ -1332,10 +1413,12 @@ class CatalogBuilder final {
   std::vector<CatalogIndex> indexes_;
   std::vector<CatalogView> views_;
   std::vector<CatalogTrigger> triggers_;
+  std::vector<CatalogVirtualTable> virtual_tables_;
   std::vector<TableId> table_lookup_;
   std::vector<IndexId> index_lookup_;
   std::vector<ViewId> view_lookup_;
   std::vector<TriggerId> trigger_lookup_;
+  std::vector<VirtualTableId> virtual_table_lookup_;
   std::vector<std::vector<ColumnId>> column_lookups_;
   std::vector<std::vector<IndexId>> table_indexes_;
   std::vector<std::optional<IndexId>> primary_key_indexes_;
@@ -1391,23 +1474,23 @@ CatalogSnapshotResult CatalogSnapshot::Create(CatalogInput input) {
   std::shared_ptr<CatalogSnapshot> snapshot{new CatalogSnapshot(
       std::move(data.schema_name), data.version, std::move(data.definitions),
       std::move(data.tables), std::move(data.indexes), std::move(data.views),
-      std::move(data.triggers), std::move(data.table_lookup), std::move(data.index_lookup),
-      std::move(data.view_lookup), std::move(data.trigger_lookup), std::move(data.column_lookups),
+      std::move(data.triggers), std::move(data.virtual_tables), std::move(data.table_lookup),
+      std::move(data.index_lookup), std::move(data.view_lookup), std::move(data.trigger_lookup),
+      std::move(data.virtual_table_lookup), std::move(data.column_lookups),
       std::move(data.table_indexes), std::move(data.primary_key_indexes))};
   return CatalogSnapshotPtr{std::move(snapshot)};
 }
 
-CatalogSnapshot::CatalogSnapshot(std::string schema_name, CatalogVersion version,
-                                 std::vector<SyntaxTree> definitions,
-                                 std::vector<CatalogTable> tables,
-                                 std::vector<CatalogIndex> indexes, std::vector<CatalogView> views,
-                                 std::vector<CatalogTrigger> triggers,
-                                 std::vector<TableId> table_lookup,
-                                 std::vector<IndexId> index_lookup, std::vector<ViewId> view_lookup,
-                                 std::vector<TriggerId> trigger_lookup,
-                                 std::vector<std::vector<ColumnId>> column_lookups,
-                                 std::vector<std::vector<IndexId>> table_indexes,
-                                 std::vector<std::optional<IndexId>> primary_key_indexes) noexcept
+CatalogSnapshot::CatalogSnapshot(
+    std::string schema_name, CatalogVersion version, std::vector<SyntaxTree> definitions,
+    std::vector<CatalogTable> tables, std::vector<CatalogIndex> indexes,
+    std::vector<CatalogView> views, std::vector<CatalogTrigger> triggers,
+    std::vector<CatalogVirtualTable> virtual_tables, std::vector<TableId> table_lookup,
+    std::vector<IndexId> index_lookup, std::vector<ViewId> view_lookup,
+    std::vector<TriggerId> trigger_lookup, std::vector<VirtualTableId> virtual_table_lookup,
+    std::vector<std::vector<ColumnId>> column_lookups,
+    std::vector<std::vector<IndexId>> table_indexes,
+    std::vector<std::optional<IndexId>> primary_key_indexes) noexcept
     : schema_name_(std::move(schema_name)),
       version_(version),
       definitions_(std::move(definitions)),
@@ -1415,10 +1498,12 @@ CatalogSnapshot::CatalogSnapshot(std::string schema_name, CatalogVersion version
       indexes_(std::move(indexes)),
       views_(std::move(views)),
       triggers_(std::move(triggers)),
+      virtual_tables_(std::move(virtual_tables)),
       table_lookup_(std::move(table_lookup)),
       index_lookup_(std::move(index_lookup)),
       view_lookup_(std::move(view_lookup)),
       trigger_lookup_(std::move(trigger_lookup)),
+      virtual_table_lookup_(std::move(virtual_table_lookup)),
       column_lookups_(std::move(column_lookups)),
       table_indexes_(std::move(table_indexes)),
       primary_key_indexes_(std::move(primary_key_indexes)) {}
@@ -1458,6 +1543,11 @@ const CatalogTrigger& CatalogSnapshot::trigger(TriggerId id) const noexcept {
   return triggers_[id.value];
 }
 
+const CatalogVirtualTable& CatalogSnapshot::virtual_table(VirtualTableId id) const noexcept {
+  assert(id.value < virtual_tables_.size());
+  return virtual_tables_[id.value];
+}
+
 std::span<const IndexId> CatalogSnapshot::table_indexes(TableId table_id) const noexcept {
   assert(table_id.value < table_indexes_.size());
   return table_indexes_[table_id.value];
@@ -1486,6 +1576,13 @@ std::optional<ViewId> CatalogSnapshot::FindView(std::string_view name) const noe
 std::optional<TriggerId> CatalogSnapshot::FindTrigger(std::string_view name) const noexcept {
   return FindLookup(std::span<const TriggerId>{trigger_lookup_}, name,
                     [this](TriggerId id) -> std::string_view { return triggers_[id.value].name; });
+}
+
+std::optional<VirtualTableId> CatalogSnapshot::FindVirtualTable(
+    std::string_view name) const noexcept {
+  return FindLookup(
+      std::span<const VirtualTableId>{virtual_table_lookup_}, name,
+      [this](VirtualTableId id) -> std::string_view { return virtual_tables_[id.value].name; });
 }
 
 std::optional<ColumnId> CatalogSnapshot::FindColumn(TableId table_id,

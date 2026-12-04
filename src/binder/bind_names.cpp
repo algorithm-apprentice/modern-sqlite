@@ -564,7 +564,9 @@ bool StatementBinder::QualifiedSourceMatches(
            NamesEqual(qualification.name, effective);
   }
   const std::string_view schema =
-      source.table.has_value() || source.schema_table ? catalog_->schema_name() : "*";
+      source.table.has_value() || source.schema_table || source.virtual_table
+          ? catalog_->schema_name()
+          : "*";
   if (qualification.schema.has_value() && !NamesEqual(*qualification.schema, schema)) {
     return false;
   }
@@ -601,7 +603,7 @@ std::optional<BoundSourceColumnId> StatementBinder::FindSourceColumn(
 }
 
 bool StatementBinder::RowIdAvailable(const SourceState& source) const noexcept {
-  return source.schema_table ||
+  return source.schema_table || (source.virtual_table && !source.virtual_without_rowid) ||
          (source.table.has_value() && !catalog_->table(*source.table).without_rowid);
 }
 

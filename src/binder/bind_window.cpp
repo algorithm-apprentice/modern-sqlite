@@ -778,6 +778,11 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
                   return r;
                 }
               }
+              for (const BoundVirtualArgument& arg : src.virtual_arguments) {
+                if (auto r = self(self, arg.expression); !r.has_value()) {
+                  return r;
+                }
+              }
               if (src.on.has_value()) {
                 if (auto r = self(self, *src.on); !r.has_value()) {
                   return r;
@@ -1054,6 +1059,12 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
     if (src.subquery.has_value() && Query(*src.subquery).parent == outer_query_id) {
       Query(*src.subquery).parent = input_query_id;
     }
+    for (const BoundVirtualArgument& arg : src.virtual_arguments) {
+      if (auto r = ReparentExpressionQueries(arg.expression, outer_query_id, input_query_id);
+          !r.has_value()) {
+        return r;
+      }
+    }
     if (src.on.has_value()) {
       if (auto r = ReparentExpressionQueries(*src.on, outer_query_id, input_query_id);
           !r.has_value()) {
@@ -1144,6 +1155,12 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
               return m;
             }
           }
+        }
+      }
+      for (const BoundVirtualArgument& arg : src.virtual_arguments) {
+        if (auto c = RecordQueryCaptures(arg.expression); !c.has_value()) {
+          restore();
+          return c;
         }
       }
       if (src.on.has_value()) {
@@ -1541,6 +1558,13 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
             if (auto r = self(self, *src.subquery); !r.has_value()) {
               return r;
             }
+          }
+          for (BoundVirtualArgument& arg : src.virtual_arguments) {
+            auto r = rewrite_expr(rewrite_expr, arg.expression);
+            if (!r.has_value()) {
+              return std::unexpected(std::move(r.error()));
+            }
+            arg.expression = *r;
           }
           if (src.on.has_value()) {
             auto r = rewrite_expr(rewrite_expr, *src.on);

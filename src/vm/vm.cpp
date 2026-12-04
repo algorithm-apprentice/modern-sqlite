@@ -30,6 +30,7 @@ Vm::Impl::Impl(const BytecodeProgram& program, VmEnvironment environment, VmLimi
     : program_(&program),
       functions_(environment.functions_),
       available_collations_(environment.collations_),
+      virtual_tables_(environment.virtual_tables_),
       limits_(limits),
       registers_(program.register_count()),
       parameters_(program.parameter_count()),
@@ -1308,7 +1309,7 @@ VmEnvironment VmEnvironment::Core() noexcept {
       &NoCaseCollation(),
       &RTrimCollation(),
   };
-  return {CoreFunctionRegistry(), collations};
+  return {CoreFunctionRegistry(), collations, &CoreVirtualTableRegistry()};
 }
 
 Result<Vm> Vm::Create(const BytecodeProgram& program, VmEnvironment environment, VmLimits limits) {

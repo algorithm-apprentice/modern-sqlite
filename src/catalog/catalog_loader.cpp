@@ -995,7 +995,60 @@ class CatalogLoader final {
       }
       return BuildTrigger(row, definition, stored_tree, *trigger);
     }
+    if (const auto* vtab = std::get_if<CreateVirtualTableStatement>(&stored_tree.statement());
+        vtab != nullptr) {
+      if (!EqualsAsciiCaseInsensitive(*row.type, "table")) {
+        return std::unexpected(Corruption("CREATE VIRTUAL TABLE row has a non-table object type"));
+      }
+      return BuildVirtualTable(row, definition, stored_tree, *vtab);
+    }
     return std::unexpected(Protocol("persistent schema definition is not supported"));
+  }
+
+  [[nodiscard]] Status BuildVirtualTable(const SchemaRow& row, SchemaDefinitionId definition,
+                                         const SyntaxTree& tree,
+                                         const CreateVirtualTableStatement& statement) {
+    if (row.root_page != 0U) {
+      return std::unexpected(Corruption("persistent virtual table must have rootpage 0"));
+    }
+    if (statement.name.parts.size() != 1U) {
+      return std::unexpected(
+          Corruption("persistent CREATE VIRTUAL TABLE must not be schema-qualified"));
+    }
+    auto table_name = DequoteSpan(tree, statement.name.parts.front());
+    if (!table_name.has_value()) {
+      return std::unexpected(std::move(table_name.error()));
+    }
+    if (!row.table_name.has_value() || !EqualsAsciiCaseInsensitive(*table_name, row.name) ||
+        !EqualsAsciiCaseInsensitive(*table_name, *row.table_name)) {
+      return std::unexpected(
+          Corruption("CREATE VIRTUAL TABLE identity disagrees with sqlite_schema"));
+    }
+    auto module_name = DequoteSpan(tree, statement.module_name);
+    if (!module_name.has_value()) {
+      return std::unexpected(std::move(module_name.error()));
+    }
+    auto consumed = ConsumeObject();
+    if (!consumed.has_value()) {
+      return consumed;
+    }
+    std::vector<std::string> module_arguments;
+    module_arguments.reserve(statement.module_arguments.size());
+    for (const SourceSpan arg_span : statement.module_arguments) {
+      if (arg_span.empty()) {
+        module_arguments.emplace_back();
+      } else {
+        module_arguments.emplace_back(
+            tree.source().bytes().substr(arg_span.begin().value(), arg_span.length().value()));
+      }
+    }
+    input_.virtual_tables.push_back(CatalogVirtualTableInput{
+        .definition = definition,
+        .name = std::move(*table_name),
+        .module_name = std::move(*module_name),
+        .module_arguments = std::move(module_arguments),
+    });
+    return {};
   }
 
   [[nodiscard]] Status BuildView(const SchemaRow& row, SchemaDefinitionId definition,

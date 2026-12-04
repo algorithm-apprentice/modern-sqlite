@@ -30,9 +30,11 @@
 #include "session_internal.hpp"
 #include "session_registrations.hpp"
 #include "write_session_alter.hpp"
+#include "write_session_ddl_steps.hpp"
 #include "write_session_drop_ctas.hpp"
 #include "write_session_pragma.hpp"
 #include "write_session_triggers.hpp"
+#include "write_session_vtab.hpp"
 
 namespace modern_sqlite {
 namespace {
@@ -128,10 +130,13 @@ struct CompiledStatement {
   std::unique_ptr<StatementExecution> execution;
   std::unique_ptr<session_detail::TriggeredMutation> triggered;
   std::vector<SqlValue> triggered_parameters;
+  std::unique_ptr<session_detail::PreparedVirtualTableMutation> vtab_mutation;
+  std::vector<SqlValue> vtab_parameters;
   std::vector<SqlValue> ctas_parameters;
   std::optional<BoundPragma> pragma;
   std::vector<ResultColumnMetadata> pragma_columns;
   std::optional<BoundAlterTable> alter;
+  std::optional<BoundCreateVirtualTable> create_vtab;
   std::optional<BoundDropObject> drop_object;
   std::optional<session_detail::CtasExecutionSpec> ctas;
   std::optional<TransactionCommand> transaction;
@@ -201,6 +206,7 @@ struct WriteSession::State final {
       coordinator.SetInterruptFlag(nullptr);
     }
     if (coordinator.valid() && (!coordinator.autocommit() || coordinator.statement_active())) {
+      session_detail::RollbackVirtualTableTransaction(vtab_tx, registrations);
       try {
         [[maybe_unused]] const Status rolled_back = coordinator.Rollback();
       } catch (const std::bad_alloc&) {
@@ -234,8 +240,17 @@ struct WriteSession::State final {
     if (!begun.has_value()) {
       return begun;
     }
-    return session_detail::RefreshCatalogSnapshot(*database, catalog, catalog_initialized,
-                                                  catalog_generation);
+    auto refreshed = session_detail::RefreshCatalogSnapshot(*database, catalog, catalog_initialized,
+                                                            catalog_generation);
+    if (!refreshed.has_value()) {
+      return refreshed;
+    }
+    if (catalog != nullptr) {
+      if (auto synced = registrations.SyncConnectedVirtualTables(*catalog); !synced.has_value()) {
+        return synced;
+      }
+    }
+    return {};
   }
 
   [[nodiscard]] Status RefreshCatalog() {
@@ -264,6 +279,12 @@ struct WriteSession::State final {
                                                         "catalog load rollback"))}
                  : Status{std::unexpected(std::move(refreshed.error()))};
     }
+    if (catalog != nullptr) {
+      if (auto synced = registrations.SyncConnectedVirtualTables(*catalog); !synced.has_value()) {
+        [[maybe_unused]] const Status rb = statement->Rollback(synced.error().code());
+        return synced;
+      }
+    }
     return statement->Succeed();
   }
 
@@ -274,7 +295,43 @@ struct WriteSession::State final {
     if (catalog == nullptr) {
       return std::unexpected(Internal("statement compilation requires a catalog"));
     }
+    if (!compile_allow_virtual_tables &&
+        std::holds_alternative<CreateVirtualTableStatement>(tree.statement())) {
+      return std::unexpected(SessionError(ErrorCode::kGeneric, "unsafe use of virtual table"));
+    }
+    if (auto synced = registrations.SyncConnectedVirtualTables(*catalog); !synced.has_value()) {
+      return std::unexpected(std::move(synced.error()));
+    }
     auto reg_snap = registrations.snapshot();
+    auto maybe_vtab_mut =
+        session_detail::MaybePrepareVirtualTableMutation(tree, catalog, reg_snap.get());
+    if (!maybe_vtab_mut.has_value()) {
+      return std::unexpected(std::move(maybe_vtab_mut.error()));
+    }
+    if (*maybe_vtab_mut != nullptr) {
+      if (!compile_allow_virtual_tables) {
+        return std::unexpected(SessionError(ErrorCode::kGeneric, "unsafe use of virtual table"));
+      }
+      std::vector<std::optional<std::string>> vparams = (*maybe_vtab_mut)->parameter_names;
+      std::vector<SqlValue> vvals(vparams.size());
+      return CompiledStatement{
+          .execution = nullptr,
+          .triggered = nullptr,
+          .triggered_parameters = {},
+          .vtab_mutation = std::move(*maybe_vtab_mut),
+          .vtab_parameters = std::move(vvals),
+          .ctas_parameters = {},
+          .pragma = std::nullopt,
+          .pragma_columns = {},
+          .alter = std::nullopt,
+          .create_vtab = std::nullopt,
+          .drop_object = std::nullopt,
+          .ctas = std::nullopt,
+          .transaction = std::nullopt,
+          .parameter_names = std::move(vparams),
+          .refreshes_catalog = false,
+      };
+    }
     auto maybe_triggered =
         session_detail::MaybePrepareTriggeredMutation(tree, catalog,
                                                       session_detail::TriggerPrepareOptions{
@@ -293,10 +350,13 @@ struct WriteSession::State final {
           .execution = nullptr,
           .triggered = std::move(*maybe_triggered),
           .triggered_parameters = std::move(trig_values),
+          .vtab_mutation = nullptr,
+          .vtab_parameters = {},
           .ctas_parameters = {},
           .pragma = std::nullopt,
           .pragma_columns = {},
           .alter = std::nullopt,
+          .create_vtab = std::nullopt,
           .drop_object = std::nullopt,
           .ctas = std::nullopt,
           .transaction = std::nullopt,
@@ -304,7 +364,9 @@ struct WriteSession::State final {
           .refreshes_catalog = false,
       };
     }
-    auto bound = BindStatement(std::move(tree), catalog, reg_snap->bind_environment());
+    auto bound = BindStatement(
+        std::move(tree), catalog,
+        reg_snap->bind_environment().WithAllowVirtualTables(compile_allow_virtual_tables));
     if (!bound.has_value()) {
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;
@@ -320,6 +382,7 @@ struct WriteSession::State final {
         std::move(*logical),
         OptimizerOptions{
             .allow_file_backed_automatic_indexes = temporary_storage.file_spill_enabled(),
+            .virtual_tables = reg_snap->virtual_table_registry(),
         });
     if (!physical.has_value()) {
       return std::unexpected(OptimizerFailure(physical.error()));
@@ -329,10 +392,13 @@ struct WriteSession::State final {
         .execution = nullptr,
         .triggered = nullptr,
         .triggered_parameters = {},
+        .vtab_mutation = nullptr,
+        .vtab_parameters = {},
         .ctas_parameters = {},
         .pragma = std::nullopt,
         .pragma_columns = {},
         .alter = std::nullopt,
+        .create_vtab = std::nullopt,
         .drop_object = std::nullopt,
         .ctas = std::nullopt,
         .transaction = std::nullopt,
@@ -391,6 +457,12 @@ struct WriteSession::State final {
       output.refreshes_catalog = true;
       return output;
     }
+    if (const auto* create_vtab_stmt = std::get_if<BoundCreateVirtualTable>(&*physical);
+        create_vtab_stmt != nullptr) {
+      output.create_vtab = *create_vtab_stmt;
+      output.refreshes_catalog = !create_vtab_stmt->no_op;
+      return output;
+    }
     if (const auto* drop_stmt = std::get_if<BoundDropObject>(&*physical); drop_stmt != nullptr) {
       output.drop_object = *drop_stmt;
       output.refreshes_catalog = !drop_stmt->no_op;
@@ -428,6 +500,7 @@ struct WriteSession::State final {
           if constexpr (!std::is_same_v<T, PhysicalPlan> &&
                         !std::is_same_v<T, PhysicalMutationPlan> &&
                         !std::is_same_v<T, PhysicalCreateTableAsSelectPlan> &&
+                        !std::is_same_v<T, BoundCreateVirtualTable> &&
                         !std::is_same_v<T, BoundDropObject> && !std::is_same_v<T, BoundPragma> &&
                         !std::is_same_v<T, BoundAlterTable>) {
             output.transaction.emplace(std::forward<decltype(command)>(command));
@@ -472,10 +545,12 @@ struct WriteSession::State final {
   bool read_only = false;
   std::string display_path{};
   session_detail::SessionRegistrationTable registrations{};
+  session_detail::VirtualTableTransactionState vtab_tx{};
   bool recursive_triggers = false;
   bool foreign_keys = false;
   bool defer_foreign_keys = false;
   bool explicit_transaction = false;
+  bool compile_allow_virtual_tables = true;
   std::int64_t deferred_fk_violations = 0;
   std::int64_t deferred_imm_fk_violations = 0;
   std::int64_t configured_cache_size = -2000;
@@ -486,31 +561,35 @@ struct WriteSession::State final {
 
 struct WriteStatement::Impl final {
   Impl(std::shared_ptr<WriteSession::State> shared_state, std::string retained_sql,
-       CompiledStatement compiled) noexcept
+       CompiledStatement compiled, bool allow_vtabs = true) noexcept
       : state(std::move(shared_state)),
         sql(std::move(retained_sql)),
         parameter_names(std::move(compiled.parameter_names)),
         triggered_parameters(std::move(compiled.triggered_parameters)),
+        vtab_parameters(std::move(compiled.vtab_parameters)),
         ctas_parameters(std::move(compiled.ctas_parameters)),
         execution(std::move(compiled.execution)),
         triggered(std::move(compiled.triggered)),
+        vtab_mutation(std::move(compiled.vtab_mutation)),
         pragma(std::move(compiled.pragma)),
         pragma_columns(std::move(compiled.pragma_columns)),
         alter(std::move(compiled.alter)),
+        create_vtab(std::move(compiled.create_vtab)),
         drop_object(std::move(compiled.drop_object)),
         ctas(std::move(compiled.ctas)),
         transaction(std::move(compiled.transaction)),
         compiled_fk_config_generation(state != nullptr ? state->fk_config_generation : 0U),
         compiled_registration_generation(state != nullptr ? state->registrations.generation() : 0U),
+        allow_virtual_tables(allow_vtabs),
         refreshes_catalog(compiled.refreshes_catalog) {}
 
   ~Impl() { FinalizeNoThrow(); }
 
   [[nodiscard]] bool valid() const noexcept {
     return lifecycle != StatementState::kFinalized &&
-           (execution != nullptr || triggered != nullptr || pragma.has_value() ||
-            alter.has_value() || drop_object.has_value() || ctas.has_value() ||
-            transaction.has_value());
+           (execution != nullptr || triggered != nullptr || vtab_mutation != nullptr ||
+            pragma.has_value() || alter.has_value() || create_vtab.has_value() ||
+            drop_object.has_value() || ctas.has_value() || transaction.has_value());
   }
 
   [[nodiscard]] Result<void> Recompile() {
@@ -521,6 +600,15 @@ struct WriteStatement::Impl final {
     if (!parsed->tree.has_value() || parsed->next_offset.value() != sql.size()) {
       return std::unexpected(Internal("retained writable statement did not reparse exactly"));
     }
+    struct CompileVtabScope final {
+      bool& flag;
+      bool prev;
+      CompileVtabScope(bool& target, bool value) noexcept : flag(target), prev(target) {
+        flag = value;
+      }
+      ~CompileVtabScope() { flag = prev; }
+    };
+    const CompileVtabScope vtab_scope{state->compile_allow_virtual_tables, allow_virtual_tables};
     auto compiled =
         session_detail::CompilePreparedStatement(*state, std::move(*parsed->tree), Utf8View{sql});
     if (!compiled.has_value()) {
@@ -529,8 +617,10 @@ struct WriteStatement::Impl final {
     if (compiled->parameter_names != parameter_names ||
         pragma.has_value() != compiled->pragma.has_value() ||
         alter.has_value() != compiled->alter.has_value() ||
+        create_vtab.has_value() != compiled->create_vtab.has_value() ||
         drop_object.has_value() != compiled->drop_object.has_value() ||
         ctas.has_value() != compiled->ctas.has_value() ||
+        (vtab_mutation != nullptr) != (compiled->vtab_mutation != nullptr) ||
         transaction.has_value() != compiled->transaction.has_value()) {
       return std::unexpected(Internal("automatic reprepare changed statement metadata"));
     }
@@ -570,9 +660,11 @@ struct WriteStatement::Impl final {
     }
     execution = std::move(compiled->execution);
     triggered = std::move(compiled->triggered);
+    vtab_mutation = std::move(compiled->vtab_mutation);
     pragma = std::move(compiled->pragma);
     pragma_columns = std::move(compiled->pragma_columns);
     alter = std::move(compiled->alter);
+    create_vtab = std::move(compiled->create_vtab);
     drop_object = std::move(compiled->drop_object);
     ctas = std::move(compiled->ctas);
     transaction = std::move(compiled->transaction);
@@ -622,6 +714,7 @@ struct WriteStatement::Impl final {
       }
       Status rolled = state->coordinator.Rollback();
       if (state->coordinator.autocommit()) {
+        session_detail::RollbackVirtualTableTransaction(state->vtab_tx, state->registrations);
         state->ResetTransactionForeignKeyState();
       }
       return rolled;
@@ -633,12 +726,16 @@ struct WriteStatement::Impl final {
       }
       DiscardPendingCompletion();
     }
+    if (state->coordinator.autocommit()) {
+      session_detail::RollbackVirtualTableTransaction(state->vtab_tx, state->registrations);
+    }
     if (state->coordinator.autocommit() &&
         (state->explicit_transaction || !state->savepoint_fk_stack.empty() ||
          state->deferred_fk_violations != 0 || state->deferred_imm_fk_violations != 0 ||
          mode_override == StatementRollbackMode::kTransaction ||
          (execution != nullptr && !execution->program->read_only()) || triggered != nullptr ||
-         alter.has_value() || drop_object.has_value() || ctas.has_value() ||
+         vtab_mutation != nullptr || alter.has_value() || create_vtab.has_value() ||
+         drop_object.has_value() || ctas.has_value() ||
          (pragma.has_value() && pragma->has_argument))) {
       state->ResetTransactionForeignKeyState();
     }
@@ -759,12 +856,21 @@ struct WriteStatement::Impl final {
               return std::unexpected(
                   SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
             }
+            if (auto synced = session_detail::SyncVirtualTableTransaction(state->vtab_tx);
+                !synced.has_value()) {
+              return synced;
+            }
             Status committed = state->coordinator.Commit();
-            if (committed.has_value() || state->coordinator.autocommit()) {
+            if (committed.has_value()) {
+              session_detail::CommitVirtualTableTransaction(state->vtab_tx, state->registrations);
+              state->ResetTransactionForeignKeyState();
+            } else if (state->coordinator.autocommit()) {
+              session_detail::RollbackVirtualTableTransaction(state->vtab_tx, state->registrations);
               state->ResetTransactionForeignKeyState();
             }
             return committed;
           } else if constexpr (std::is_same_v<T, BoundRollbackTransaction>) {
+            session_detail::RollbackVirtualTableTransaction(state->vtab_tx, state->registrations);
             Status rolled = state->coordinator.Rollback();
             if (rolled.has_value() || state->coordinator.autocommit()) {
               state->ResetTransactionForeignKeyState();
@@ -790,10 +896,18 @@ struct WriteStatement::Impl final {
                 break;
               }
             }
-            if (match_index.has_value() && *match_index == 0U && !state->explicit_transaction &&
+            const bool commits_outer =
+                match_index.has_value() && *match_index == 0U && !state->explicit_transaction;
+            if (commits_outer &&
                 (state->deferred_fk_violations + state->deferred_imm_fk_violations) != 0) {
               return std::unexpected(
                   SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
+            }
+            if (commits_outer) {
+              if (auto synced = session_detail::SyncVirtualTableTransaction(state->vtab_tx);
+                  !synced.has_value()) {
+                return synced;
+              }
             }
             Status released = state->coordinator.Release(Utf8View{command.name});
             if (released.has_value()) {
@@ -802,6 +916,12 @@ struct WriteStatement::Impl final {
               }
             }
             if (state->coordinator.autocommit()) {
+              if (released.has_value()) {
+                session_detail::CommitVirtualTableTransaction(state->vtab_tx, state->registrations);
+              } else {
+                session_detail::RollbackVirtualTableTransaction(state->vtab_tx,
+                                                                state->registrations);
+              }
               state->ResetTransactionForeignKeyState();
             }
             return released;
@@ -902,6 +1022,26 @@ struct WriteStatement::Impl final {
         if (alter.has_value() && !state->coordinator.pending_completion().has_value() &&
             (!state->catalog_initialized || state->catalog == nullptr ||
              alter->required_catalog_version != state->catalog->version() ||
+             compiled_registration_generation != state->registrations.generation())) {
+          auto recompiled = Recompile();
+          if (!recompiled.has_value()) {
+            return Fail(std::move(recompiled.error()));
+          }
+          prepared_before_entry = true;
+        }
+        if (create_vtab.has_value() && !state->coordinator.pending_completion().has_value() &&
+            (!state->catalog_initialized || state->catalog == nullptr ||
+             create_vtab->required_catalog_version != state->catalog->version() ||
+             compiled_registration_generation != state->registrations.generation())) {
+          auto recompiled = Recompile();
+          if (!recompiled.has_value()) {
+            return Fail(std::move(recompiled.error()));
+          }
+          prepared_before_entry = true;
+        }
+        if (vtab_mutation != nullptr && !state->coordinator.pending_completion().has_value() &&
+            (!state->catalog_initialized || state->catalog == nullptr ||
+             vtab_mutation->required_catalog_version != state->catalog->version() ||
              compiled_registration_generation != state->registrations.generation())) {
           auto recompiled = Recompile();
           if (!recompiled.has_value()) {
@@ -1032,6 +1172,12 @@ struct WriteStatement::Impl final {
     if (alter.has_value()) {
       return StepAlterTable(prepared_before_entry);
     }
+    if (create_vtab.has_value()) {
+      return StepCreateVirtualTable(prepared_before_entry);
+    }
+    if (vtab_mutation != nullptr) {
+      return StepVirtualTableMutation(prepared_before_entry);
+    }
     if (drop_object.has_value()) {
       return StepDropObject(prepared_before_entry);
     }
@@ -1105,330 +1251,20 @@ struct WriteStatement::Impl final {
     return std::unexpected(FailForOutOfMemory(true));
   }
 
-  [[nodiscard]] Result<WriteStep> StepAlterTable(bool already_recompiled = false) try {
-    if (!alter.has_value()) {
-      return Fail(Internal("ALTER TABLE execution missing bound command"));
-    }
-    if (!state->catalog_initialized || state->catalog == nullptr) {
-      auto refreshed = state->RefreshCatalog();
-      if (!refreshed.has_value()) {
-        return Fail(std::move(refreshed.error()));
-      }
-      if (alter->required_catalog_version != state->catalog->version()) {
-        auto recompiled = Recompile();
-        if (!recompiled.has_value()) {
-          return Fail(std::move(recompiled.error()));
-        }
-        if (!alter.has_value()) {
-          return Fail(Internal("ALTER TABLE recompile lost bound command"));
-        }
-        already_recompiled = true;
-      }
-    }
-    auto statement = state->coordinator.BeginStatement(TransactionStatementOptions{
-        .access = StatementAccess::kWrite,
-        .rollback = StatementRollbackMode::kStatement,
-        .uses_statement_journal = true,
-        .read_only = false,
-    });
-    if (!statement.has_value()) {
-      if (statement.error().code() == ErrorCode::kInterrupted) {
-        state->interrupted.store(false, std::memory_order_release);
-        return Fail(std::move(statement.error()));
-      }
-      return statement.error().code() == ErrorCode::kBusy
-                 ? Fail(std::move(statement.error()))
-                 : FailAndRollback(std::move(statement.error()));
-    }
-    active_statement.emplace(std::move(*statement));
-    TransactionWriter* const writer = active_statement->writer();
-    if (writer == nullptr) {
-      return FailAndRollback(Internal("ALTER TABLE execution requires a transaction writer"));
-    }
-    if (state->pager->header() != nullptr &&
-        state->pager->header()->schema_cookie() != alter->required_catalog_version.schema_cookie) {
-      auto rolled = RollbackActiveStatement();
-      if (!rolled.has_value()) {
-        return Fail(std::move(rolled.error()));
-      }
-      state->catalog_initialized = false;
-      if (already_recompiled) {
-        return Fail(SessionError(ErrorCode::kSchemaChanged, "database schema has changed"));
-      }
-      auto recompiled = Recompile();
-      if (!recompiled.has_value()) {
-        return Fail(std::move(recompiled.error()));
-      }
-      return StepAlterTable(true);
-    }
-    const std::uint32_t current_schema_format =
-        state->pager->header() != nullptr ? state->pager->header()->schema_format() : 4U;
-    const auto reg_snap = state->registrations.snapshot();
-    const session_detail::AlterTableExecutionContext alter_ctx{
-        .database = state->database,
-        .writer = writer,
-        .current_catalog = state->catalog,
-        .catalog_generation = state->catalog_generation,
-        .schema_format = current_schema_format,
-        .temporary_storage = &state->temporary_storage,
-        .interrupted = &state->interrupted,
-        .foreign_keys = state->foreign_keys,
-        .registrations = reg_snap.get(),
-    };
-    const Status executed = session_detail::ExecuteAlterTable(*alter, alter_ctx);
-    if (!executed.has_value()) {
-      const Status rolled = RollbackActiveStatement(executed.error().code());
-      if (!rolled.has_value()) {
-        return Fail(CombineErrors(executed.error(), rolled.error(), "ALTER TABLE rollback"));
-      }
-      return Fail(executed.error());
-    }
-    if (auto succeeded = active_statement->Succeed(); !succeeded.has_value()) {
-      if (!active_statement->valid()) {
-        DiscardPendingCompletion();
-      }
-      state->expired_catalog_generation = state->catalog_generation;
-      state->catalog_initialized = false;
-      return Fail(std::move(succeeded.error()));
-    }
-    active_statement.reset();
-    if (state->coordinator.autocommit()) {
-      state->ResetTransactionForeignKeyState();
-    }
-    state->expired_catalog_generation = state->catalog_generation;
-    state->catalog_initialized = false;
-    lifecycle = StatementState::kDone;
-    return WriteStep::kDone;
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(FailForOutOfMemory(true));
-  } catch (const std::length_error&) {
-    return std::unexpected(FailForOutOfMemory(true));
+  [[nodiscard]] Result<WriteStep> StepAlterTable(bool already_recompiled = false) {
+    return session_detail::StepAlterTableImpl(*this, already_recompiled);
   }
-
-  [[nodiscard]] Result<WriteStep> StepDropObject(bool already_recompiled = false) try {
-    if (!drop_object.has_value()) {
-      return Fail(Internal("DROP execution missing bound command"));
-    }
-    if (!state->catalog_initialized || state->catalog == nullptr) {
-      auto refreshed = state->RefreshCatalog();
-      if (!refreshed.has_value()) {
-        return Fail(std::move(refreshed.error()));
-      }
-    }
-    if (drop_object->required_catalog_version != state->catalog->version()) {
-      auto recompiled = Recompile();
-      if (!recompiled.has_value()) {
-        return Fail(std::move(recompiled.error()));
-      }
-      if (!drop_object.has_value()) {
-        return Fail(Internal("DROP recompile lost bound command"));
-      }
-      already_recompiled = true;
-    }
-    const bool no_op = drop_object->no_op;
-    auto statement = state->coordinator.BeginStatement(TransactionStatementOptions{
-        .access = no_op ? StatementAccess::kRead : StatementAccess::kWrite,
-        .rollback = StatementRollbackMode::kStatement,
-        .uses_statement_journal = !no_op,
-        .read_only = no_op,
-    });
-    if (!statement.has_value()) {
-      if (statement.error().code() == ErrorCode::kInterrupted) {
-        state->interrupted.store(false, std::memory_order_release);
-        return Fail(std::move(statement.error()));
-      }
-      return statement.error().code() == ErrorCode::kBusy
-                 ? Fail(std::move(statement.error()))
-                 : FailAndRollback(std::move(statement.error()));
-    }
-    active_statement.emplace(std::move(*statement));
-    TransactionWriter* const writer = active_statement->writer();
-    if (!no_op && writer == nullptr) {
-      return FailAndRollback(Internal("DROP execution requires a transaction writer"));
-    }
-    const std::uint32_t live_cookie =
-        state->pager->header() != nullptr ? state->pager->header()->schema_cookie() : 0U;
-    if (live_cookie != drop_object->required_catalog_version.schema_cookie) {
-      auto rolled = RollbackActiveStatement();
-      if (!rolled.has_value()) {
-        return Fail(std::move(rolled.error()));
-      }
-      state->catalog_initialized = false;
-      if (already_recompiled) {
-        return Fail(SessionError(ErrorCode::kSchemaChanged, "database schema has changed"));
-      }
-      auto recompiled = Recompile();
-      if (!recompiled.has_value()) {
-        return Fail(std::move(recompiled.error()));
-      }
-      return StepDropObject(true);
-    }
-    const std::uint32_t current_schema_format =
-        state->pager->header() != nullptr ? state->pager->header()->schema_format() : 4U;
-    const auto reg_snap = state->registrations.snapshot();
-    const session_detail::DropExecutionContext drop_ctx{
-        .database = state->database,
-        .writer = writer,
-        .current_catalog = state->catalog,
-        .catalog_generation = state->catalog_generation,
-        .schema_format = current_schema_format,
-        .temporary_storage = &state->temporary_storage,
-        .interrupted = &state->interrupted,
-        .recursive_triggers = state->recursive_triggers,
-        .foreign_keys = state->foreign_keys,
-        .defer_foreign_keys = state->defer_foreign_keys,
-        .deferred_fk_violations = state->deferred_fk_violations,
-        .deferred_imm_fk_violations = state->deferred_imm_fk_violations,
-        .registrations = reg_snap.get(),
-    };
-    auto executed = session_detail::ExecuteDropObject(*drop_object, drop_ctx);
-    if (!executed.has_value()) {
-      const bool was_drop_table =
-          drop_object.has_value() && drop_object->kind == BoundDropObjectKind::kTable;
-      const ErrorCode err_code = executed.error().code();
-      const Status rolled = RollbackActiveStatement(err_code);
-      if (was_drop_table && state->foreign_keys &&
-          (err_code == ErrorCode::kConstraint || err_code == ErrorCode::kInterrupted ||
-           err_code == ErrorCode::kOutOfMemory)) {
-        state->changes = 0;
-      }
-      if (!rolled.has_value()) {
-        return Fail(CombineErrors(executed.error(), rolled.error(), "DROP rollback"));
-      }
-      return Fail(std::move(executed.error()));
-    }
-    const std::int64_t next_deferred = state->deferred_fk_violations + executed->delta_deferred_fk;
-    const std::int64_t next_deferred_imm =
-        state->deferred_imm_fk_violations + executed->delta_deferred_imm_fk;
-    if (state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
-      auto rolled =
-          FailAndRollback(SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
-      state->ResetTransactionForeignKeyState();
-      state->changes = 0;
-      return rolled;
-    }
-    pending_changes = executed->fk_delete_changes;
-    if (!state->coordinator.autocommit()) {
-      pending_deferred_fk = next_deferred;
-      pending_deferred_imm_fk = next_deferred_imm;
-    }
-    success_pending = true;
-    auto completed = CompletePendingSuccess();
-    if (!completed.has_value()) {
-      if (!no_op) {
-        state->expired_catalog_generation = state->catalog_generation;
-        state->catalog_initialized = false;
-      }
-      return Fail(std::move(completed.error()));
-    }
-    if (!no_op) {
-      state->expired_catalog_generation = state->catalog_generation;
-      state->catalog_initialized = false;
-    }
-    lifecycle = StatementState::kDone;
-    return WriteStep::kDone;
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(FailForOutOfMemory(true));
-  } catch (const std::length_error&) {
-    return std::unexpected(FailForOutOfMemory(true));
+  [[nodiscard]] Result<WriteStep> StepDropObject(bool already_recompiled = false) {
+    return session_detail::StepDropObjectImpl(*this, already_recompiled);
   }
-
-  [[nodiscard]] Result<WriteStep> StepCreateTableAsSelect(bool already_recompiled = false) try {
-    if (!ctas.has_value()) {
-      return Fail(Internal("CREATE TABLE AS SELECT execution missing bound command"));
-    }
-    if (!state->catalog_initialized || state->catalog == nullptr) {
-      auto refreshed = state->RefreshCatalog();
-      if (!refreshed.has_value()) {
-        return Fail(std::move(refreshed.error()));
-      }
-    }
-    if (ctas->required_catalog_version != state->catalog->version()) {
-      auto recompiled = Recompile();
-      if (!recompiled.has_value()) {
-        return Fail(std::move(recompiled.error()));
-      }
-      if (!ctas.has_value()) {
-        return Fail(Internal("CREATE TABLE AS SELECT recompile lost bound command"));
-      }
-      already_recompiled = true;
-    }
-    const bool no_op = ctas->no_op;
-    auto statement = state->coordinator.BeginStatement(TransactionStatementOptions{
-        .access = no_op ? StatementAccess::kRead : StatementAccess::kWrite,
-        .rollback = StatementRollbackMode::kStatement,
-        .uses_statement_journal = !no_op,
-        .read_only = no_op,
-    });
-    if (!statement.has_value()) {
-      if (statement.error().code() == ErrorCode::kInterrupted) {
-        state->interrupted.store(false, std::memory_order_release);
-        return Fail(std::move(statement.error()));
-      }
-      return statement.error().code() == ErrorCode::kBusy
-                 ? Fail(std::move(statement.error()))
-                 : FailAndRollback(std::move(statement.error()));
-    }
-    active_statement.emplace(std::move(*statement));
-    TransactionWriter* const writer = active_statement->writer();
-    if (!no_op && writer == nullptr) {
-      return FailAndRollback(
-          Internal("CREATE TABLE AS SELECT execution requires a transaction writer"));
-    }
-    const std::uint32_t live_cookie =
-        state->pager->header() != nullptr ? state->pager->header()->schema_cookie() : 0U;
-    if (live_cookie != ctas->required_catalog_version.schema_cookie) {
-      auto rolled = RollbackActiveStatement();
-      if (!rolled.has_value()) {
-        return Fail(std::move(rolled.error()));
-      }
-      state->catalog_initialized = false;
-      if (already_recompiled) {
-        return Fail(SessionError(ErrorCode::kSchemaChanged, "database schema has changed"));
-      }
-      auto recompiled = Recompile();
-      if (!recompiled.has_value()) {
-        return Fail(std::move(recompiled.error()));
-      }
-      return StepCreateTableAsSelect(true);
-    }
-    const session_detail::CtasExecutionContext ctas_ctx{
-        .database = state->database,
-        .pager = state->pager,
-        .writer = writer,
-        .catalog_generation = state->catalog_generation,
-        .temporary_storage = &state->temporary_storage,
-        .interrupted = &state->interrupted,
-    };
-    const Status executed = session_detail::ExecuteCreateTableAsSelect(
-        *ctas, execution != nullptr ? &execution->vm : nullptr, ctas_ctx);
-    if (!executed.has_value()) {
-      const Status rolled = RollbackActiveStatement(executed.error().code());
-      if (!rolled.has_value()) {
-        return Fail(
-            CombineErrors(executed.error(), rolled.error(), "CREATE TABLE AS SELECT rollback"));
-      }
-      return Fail(executed.error());
-    }
-    success_pending = true;
-    auto completed = CompletePendingSuccess();
-    if (!completed.has_value()) {
-      if (!no_op) {
-        state->expired_catalog_generation = state->catalog_generation;
-        state->catalog_initialized = false;
-      }
-      return Fail(std::move(completed.error()));
-    }
-    if (!no_op) {
-      state->expired_catalog_generation = state->catalog_generation;
-      state->catalog_initialized = false;
-    }
-    lifecycle = StatementState::kDone;
-    return WriteStep::kDone;
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(FailForOutOfMemory(true));
-  } catch (const std::length_error&) {
-    return std::unexpected(FailForOutOfMemory(true));
+  [[nodiscard]] Result<WriteStep> StepCreateVirtualTable(bool already_recompiled = false) {
+    return session_detail::StepCreateVirtualTableImpl(*this, already_recompiled);
+  }
+  [[nodiscard]] Result<WriteStep> StepVirtualTableMutation(bool already_recompiled = false) {
+    return session_detail::StepVirtualTableMutationImpl(*this, already_recompiled);
+  }
+  [[nodiscard]] Result<WriteStep> StepCreateTableAsSelect(bool already_recompiled = false) {
+    return session_detail::StepCreateTableAsSelectImpl(*this, already_recompiled);
   }
 
   [[nodiscard]] Result<WriteStep> StepTriggered(bool already_recompiled = false) try {
@@ -1811,8 +1647,10 @@ struct WriteStatement::Impl final {
     }
     execution.reset();
     triggered.reset();
+    vtab_mutation.reset();
     pragma.reset();
     alter.reset();
+    create_vtab.reset();
     drop_object.reset();
     ctas.reset();
     pragma_columns.clear();
@@ -1823,6 +1661,7 @@ struct WriteStatement::Impl final {
     transaction.reset();
     parameter_names.clear();
     triggered_parameters.clear();
+    vtab_parameters.clear();
     ctas_parameters.clear();
     sql.clear();
     lifecycle = StatementState::kFinalized;
@@ -1894,8 +1733,10 @@ struct WriteStatement::Impl final {
     active_statement.reset();
     execution.reset();
     triggered.reset();
+    vtab_mutation.reset();
     pragma.reset();
     alter.reset();
+    create_vtab.reset();
     drop_object.reset();
     ctas.reset();
     pragma_columns.clear();
@@ -1906,6 +1747,7 @@ struct WriteStatement::Impl final {
     transaction.reset();
     parameter_names.clear();
     triggered_parameters.clear();
+    vtab_parameters.clear();
     ctas_parameters.clear();
     sql.clear();
     last_error.reset();
@@ -1917,12 +1759,15 @@ struct WriteStatement::Impl final {
   std::string sql;
   std::vector<std::optional<std::string>> parameter_names;
   std::vector<SqlValue> triggered_parameters;
+  std::vector<SqlValue> vtab_parameters;
   std::vector<SqlValue> ctas_parameters;
   std::unique_ptr<StatementExecution> execution;
   std::unique_ptr<session_detail::TriggeredMutation> triggered;
+  std::unique_ptr<session_detail::PreparedVirtualTableMutation> vtab_mutation;
   std::optional<BoundPragma> pragma;
   std::vector<ResultColumnMetadata> pragma_columns;
   std::optional<BoundAlterTable> alter;
+  std::optional<BoundCreateVirtualTable> create_vtab;
   std::optional<BoundDropObject> drop_object;
   std::optional<session_detail::CtasExecutionSpec> ctas;
   std::vector<std::vector<SqlValue>> pragma_rows{};
@@ -1939,6 +1784,7 @@ struct WriteStatement::Impl final {
   std::uint64_t compiled_fk_config_generation = 0;
   std::uint64_t compiled_registration_generation = 0;
   StatementState lifecycle = StatementState::kReady;
+  bool allow_virtual_tables = true;
   bool refreshes_catalog = false;
   bool success_pending = false;
 };
@@ -1958,8 +1804,8 @@ bool WriteStatement::read_only() const noexcept {
   if (!valid()) {
     return true;
   }
-  if (impl_->triggered != nullptr || impl_->alter.has_value() || impl_->drop_object.has_value() ||
-      impl_->ctas.has_value()) {
+  if (impl_->triggered != nullptr || impl_->vtab_mutation != nullptr || impl_->alter.has_value() ||
+      impl_->create_vtab.has_value() || impl_->drop_object.has_value() || impl_->ctas.has_value()) {
     return false;
   }
   if (impl_->execution != nullptr) {
@@ -2055,8 +1901,15 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
       return std::unexpected(
           SessionError(ErrorCode::kOutOfRange, "parameter index is out of range"));
     }
-    if (impl_->execution == nullptr && impl_->triggered == nullptr && !impl_->ctas.has_value()) {
+    if (impl_->execution == nullptr && impl_->triggered == nullptr &&
+        impl_->vtab_mutation == nullptr && !impl_->ctas.has_value()) {
       return std::unexpected(Misuse("statement does not accept parameter bindings"));
+    }
+    if (impl_->vtab_mutation != nullptr) {
+      if (parameter_index_value - 1U < impl_->vtab_parameters.size()) {
+        impl_->vtab_parameters[parameter_index_value - 1U] = value.Clone();
+      }
+      return {};
     }
     if (impl_->ctas.has_value()) {
       if (parameter_index_value - 1U < impl_->ctas_parameters.size()) {
@@ -2088,6 +1941,12 @@ Status WriteStatement::ClearBindings() {
     }
     if (impl_->lifecycle != StatementState::kReady) {
       return std::unexpected(Misuse("parameters can only be cleared while a statement is ready"));
+    }
+    if (impl_->vtab_mutation != nullptr) {
+      for (SqlValue& val : impl_->vtab_parameters) {
+        val = SqlValue{};
+      }
+      return {};
     }
     if (impl_->ctas.has_value()) {
       for (SqlValue& val : impl_->ctas_parameters) {
@@ -2243,7 +2102,7 @@ std::string_view WriteSession::path() const noexcept {
   return valid() ? std::string_view{state_->display_path} : std::string_view{};
 }
 
-Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source) {
+Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOptions options) {
   try {
     if (!valid()) {
       return std::unexpected(Misuse("cannot prepare on a moved-from write session"));
@@ -2275,6 +2134,16 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source) {
         std::holds_alternative<ReleaseSavepointStatement>(parsed->tree->statement()) ||
         (pending == TransactionCompletionKind::Commit &&
          std::holds_alternative<RollbackToSavepointStatement>(parsed->tree->statement()));
+    struct CompileVtabScope final {
+      bool& flag;
+      bool prev;
+      CompileVtabScope(bool& target, bool value) noexcept : flag(target), prev(target) {
+        flag = value;
+      }
+      ~CompileVtabScope() { flag = prev; }
+    };
+    const CompileVtabScope vtab_scope{state_->compile_allow_virtual_tables,
+                                      options.allow_virtual_tables};
     auto compiled = completes_transaction && pending.has_value() && state_->catalog != nullptr
                         ? state_->Compile(std::move(*parsed->tree))
                         : session_detail::CompilePreparedStatement(
@@ -2286,8 +2155,8 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source) {
       }
       return std::unexpected(std::move(compiled.error()));
     }
-    auto impl = std::make_unique<WriteStatement::Impl>(state_, std::move(retained_sql),
-                                                       std::move(*compiled));
+    auto impl = std::make_unique<WriteStatement::Impl>(
+        state_, std::move(retained_sql), std::move(*compiled), options.allow_virtual_tables);
     WritePrepareOutput output{
         .statement = std::nullopt,
         .next_offset = parsed->next_offset,
@@ -2485,6 +2354,30 @@ Status WriteSession::RemoveCollation(std::string_view name) {
     return std::unexpected(Misuse("cannot remove collation on a moved-from write session"));
   }
   return state_->registrations.RemoveCollation(name);
+}
+
+Status WriteSession::RegisterVirtualTableModule(std::shared_ptr<VirtualTableModule> module) {
+  if (!valid()) {
+    return std::unexpected(
+        Misuse("cannot register virtual table module on a moved-from write session"));
+  }
+  return state_->registrations.RegisterModule(std::move(module));
+}
+
+Status WriteSession::RemoveVirtualTableModule(std::string_view name) {
+  if (!valid()) {
+    return std::unexpected(
+        Misuse("cannot remove virtual table module on a moved-from write session"));
+  }
+  return state_->registrations.RemoveModule(name);
+}
+
+Status WriteSession::DropVirtualTableModules(std::span<const std::string_view> keep_names) {
+  if (!valid()) {
+    return std::unexpected(
+        Misuse("cannot drop virtual table modules on a moved-from write session"));
+  }
+  return state_->registrations.DropModules(keep_names);
 }
 
 }  // namespace modern_sqlite

@@ -11,8 +11,10 @@
 
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/binder/bound_select.hpp"
+#include "modern_sqlite/optimizer/physical_plan.hpp"
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/function_registry.hpp"
+#include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/vm/vm.hpp"
 
 namespace modern_sqlite::session_detail {
@@ -30,6 +32,7 @@ struct SessionRegistrationSnapshot final {
   std::vector<std::shared_ptr<Collation>> owned_collations;
   std::vector<const Collation*> collations;
   std::vector<std::shared_ptr<void>> user_data_keepers;
+  std::shared_ptr<const VirtualTableRegistry> virtual_tables;
 
   [[nodiscard]] const FunctionRegistry& function_registry() const noexcept {
     return registry.has_value() ? *registry : CoreFunctionRegistry();
@@ -37,11 +40,17 @@ struct SessionRegistrationSnapshot final {
   [[nodiscard]] std::span<const Collation* const> collation_span() const noexcept {
     return collations;
   }
+  [[nodiscard]] const VirtualTableRegistry* virtual_table_registry() const noexcept {
+    return virtual_tables != nullptr ? virtual_tables.get() : &CoreVirtualTableRegistry();
+  }
   [[nodiscard]] BindEnvironment bind_environment() const noexcept {
-    return BindEnvironment{function_registry(), collations, generation};
+    return BindEnvironment{function_registry(), collations, generation, virtual_table_registry()};
   }
   [[nodiscard]] VmEnvironment vm_environment() const noexcept {
-    return VmEnvironment{function_registry(), collations};
+    return VmEnvironment{function_registry(), collations, virtual_table_registry()};
+  }
+  [[nodiscard]] OptimizerOptions optimizer_options() const noexcept {
+    return OptimizerOptions{.virtual_tables = virtual_table_registry()};
   }
 };
 
@@ -65,6 +74,17 @@ class SessionRegistrationTable final {
   [[nodiscard]] Status RemoveFunction(std::string_view name, std::optional<FunctionArity> arity);
   [[nodiscard]] Status RegisterCollation(std::shared_ptr<Collation> collation);
   [[nodiscard]] Status RemoveCollation(std::string_view name);
+  [[nodiscard]] Status RegisterModule(std::shared_ptr<VirtualTableModule> module);
+  [[nodiscard]] Status RemoveModule(std::string_view name);
+  [[nodiscard]] Status DropModules(std::span<const std::string_view> keep_names);
+  [[nodiscard]] Status SetConnectedVirtualTable(std::string table_name, std::string module_name,
+                                                std::vector<std::string> module_arguments,
+                                                std::shared_ptr<VirtualTable> instance);
+  [[nodiscard]] Status RemoveConnectedVirtualTable(std::string_view table_name);
+  [[nodiscard]] std::shared_ptr<VirtualTableModule> FindModule(std::string_view name) const;
+  [[nodiscard]] std::shared_ptr<VirtualTable> FindConnectedVirtualTable(
+      std::string_view table_name) const;
+  [[nodiscard]] Status SyncConnectedVirtualTables(const CatalogSnapshot& catalog);
 
  private:
   struct CustomScalarEntry {
@@ -95,6 +115,10 @@ class SessionRegistrationTable final {
   std::vector<CustomAggregateEntry> custom_aggregates_;
   std::vector<DeletedBuiltinEntry> deleted_builtins_;
   std::vector<std::shared_ptr<Collation>> custom_collations_;
+  std::vector<std::shared_ptr<VirtualTableModule>> custom_modules_;
+  std::vector<std::string> removed_core_modules_;
+  std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> eponymous_tables_;
+  std::vector<ConnectedVirtualTableEntry> connected_tables_;
   std::shared_ptr<const SessionRegistrationSnapshot> snapshot_;
 };
 
@@ -109,6 +133,12 @@ class SessionRegistrationTable final {
 [[nodiscard]] inline VmEnvironment VmEnvOrCore(
     const SessionRegistrationSnapshot* registrations) noexcept {
   return registrations != nullptr ? registrations->vm_environment() : VmEnvironment::Core();
+}
+
+[[nodiscard]] inline OptimizerOptions OptimizerOptionsOrCore(
+    const SessionRegistrationSnapshot* registrations) noexcept {
+  return registrations != nullptr ? registrations->optimizer_options()
+                                  : OptimizerOptions{.virtual_tables = &CoreVirtualTableRegistry()};
 }
 
 [[nodiscard]] inline std::span<const Collation* const> CollationsOrEmpty(

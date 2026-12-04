@@ -903,7 +903,8 @@ int sqlite3_prepare_v2(sqlite3* db, const char* zSql, int nByte, sqlite3_stmt** 
   return sqlite3_prepare_v3(db, zSql, nByte, 0U, ppStmt, pzTail);
 }
 
-int sqlite3_prepare_v3(sqlite3* db, const char* zSql, int nByte, unsigned int /*prepFlags*/,
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+int sqlite3_prepare_v3(sqlite3* db, const char* zSql, int nByte, unsigned int prepFlags,
                        sqlite3_stmt** ppStmt, const char** pzTail) {
   if (ppStmt != nullptr) {
     *ppStmt = nullptr;
@@ -925,7 +926,10 @@ int sqlite3_prepare_v3(sqlite3* db, const char* zSql, int nByte, unsigned int /*
 
   const std::size_t sql_len = ComputeSqlLength(zSql, nByte);
   const std::string_view sql_slice{zSql, sql_len};
-  auto prepared = session->Prepare(Utf8View{sql_slice});
+  const WritePrepareOptions prep_options{
+      .allow_virtual_tables = (prepFlags & static_cast<unsigned int>(SQLITE_PREPARE_NO_VTAB)) == 0U,
+  };
+  auto prepared = session->Prepare(Utf8View{sql_slice}, prep_options);
   if (!prepared.has_value()) {
     const int rc = MapErrorCode(prepared.error().code());
     db->SetError(rc, prepared.error().message());

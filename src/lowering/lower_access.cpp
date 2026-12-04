@@ -882,6 +882,46 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
   return {};
 }
 
+LoweringResult<void> PlanLowerer::EmitVirtualTableFilter(CursorId cursor,
+                                                         const PhysicalVirtualTablePlan& plan,
+                                                         Label empty_target) {
+  std::optional<SymbolId> idx_sym;
+  if (!plan.idx_str.empty()) {
+    auto sym = SymbolForName(plan.idx_str);
+    if (!sym.has_value()) {
+      return std::unexpected(std::move(sym.error()));
+    }
+    idx_sym = *sym;
+  }
+  if (plan.filter_arguments.size() > std::numeric_limits<std::uint16_t>::max()) {
+    return std::unexpected(
+        InternalFailure("virtual table filter argument count exceeds 16-bit limit"));
+  }
+  RegisterId first_arg{0};
+  const auto arg_count = static_cast<std::uint16_t>(plan.filter_arguments.size());
+  if (arg_count > 0U) {
+    auto regs = AllocateExpressionRegisters(arg_count);
+    if (!regs.has_value()) {
+      return std::unexpected(std::move(regs.error()));
+    }
+    first_arg = *regs;
+    for (std::size_t i = 0U; i < plan.filter_arguments.size(); ++i) {
+      const RegisterId dst{first_arg.value() + static_cast<std::uint32_t>(i)};
+      if (auto emitted = EmitExpression(plan.filter_arguments[i], dst); !emitted.has_value()) {
+        return emitted;
+      }
+    }
+  }
+  auto filtered =
+      ConvertProgramResult(AssumeValue(builder_).EmitFilterVirtualCursor(
+                               cursor, plan.idx_num, idx_sym, first_arg, arg_count, empty_target),
+                           "unable to emit virtual table filter");
+  if (!filtered.has_value()) {
+    return std::unexpected(std::move(filtered.error()));
+  }
+  return {};
+}
+
 LoweringResult<void> PlanLowerer::EmitTableScan() {
   if (!read_registers_->cursor.has_value()) {
     return std::unexpected(InternalFailure("table scan has no cursor"));
@@ -918,15 +958,26 @@ LoweringResult<void> PlanLowerer::EmitTableScan() {
   if (!advance.has_value()) {
     return std::unexpected(std::move(advance.error()));
   }
-  const ProgramResult<InstructionAddress> positioned =
-      table_scan_->direction == PhysicalScanDirection::kForward
-          ? AssumeValue(builder_).EmitRewind(AssumeValue(read_registers_->cursor),
-                                             AssumeValue(empty))
-          : AssumeValue(builder_).EmitLast(AssumeValue(read_registers_->cursor),
-                                           AssumeValue(empty));
-  auto rewound = ConvertProgramResult(positioned, "unable to emit table positioning");
-  if (!rewound.has_value()) {
-    return std::unexpected(std::move(rewound.error()));
+  if (table_scan_->source_kind == BoundSourceKind::kVirtualTable) {
+    if (!table_scan_->virtual_table.has_value()) {
+      return std::unexpected(InternalFailure("virtual table scan missing BestIndex plan"));
+    }
+    if (auto filtered = EmitVirtualTableFilter(AssumeValue(read_registers_->cursor),
+                                               *table_scan_->virtual_table, AssumeValue(empty));
+        !filtered.has_value()) {
+      return filtered;
+    }
+  } else {
+    const ProgramResult<InstructionAddress> positioned =
+        table_scan_->direction == PhysicalScanDirection::kForward
+            ? AssumeValue(builder_).EmitRewind(AssumeValue(read_registers_->cursor),
+                                               AssumeValue(empty))
+            : AssumeValue(builder_).EmitLast(AssumeValue(read_registers_->cursor),
+                                             AssumeValue(empty));
+    auto rewound = ConvertProgramResult(positioned, "unable to emit table positioning");
+    if (!rewound.has_value()) {
+      return std::unexpected(std::move(rewound.error()));
+    }
   }
   if (auto bound = BindLabel(*row_loop); !bound.has_value()) {
     return bound;
@@ -978,7 +1029,8 @@ LoweringResult<void> PlanLowerer::EmitTableScan() {
     return bound;
   }
   const ProgramResult<InstructionAddress> advanced =
-      table_scan_->direction == PhysicalScanDirection::kForward
+      (table_scan_->source_kind == BoundSourceKind::kVirtualTable ||
+       table_scan_->direction == PhysicalScanDirection::kForward)
           ? AssumeValue(builder_).EmitNext(AssumeValue(read_registers_->cursor),
                                            AssumeValue(row_loop))
           : AssumeValue(builder_).EmitPrevious(AssumeValue(read_registers_->cursor),

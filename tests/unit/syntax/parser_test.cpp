@@ -1749,7 +1749,6 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
   constexpr std::array cases{
       Case{.sql = "SELECT * FROM a JOIN b INDEXED BY idx",
            .first_unsupported = TokenKind::kIndexed},
-      Case{.sql = "SELECT * FROM f(1)", .first_unsupported = TokenKind::kLeftParenthesis},
       Case{
           .sql = "SELECT * FROM (t JOIN u)",
           .first_unsupported = TokenKind::kLeftParenthesis,

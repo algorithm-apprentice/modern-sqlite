@@ -231,8 +231,12 @@ std::optional<ExpressionId> StatementBinder::SourceCoreChild(const SelectCore& c
     }
     --index;
   }
-  for (std::size_t source = 1; source < core.from.size(); ++source) {
-    if (core.from[source].on.has_value()) {
+  for (std::size_t source = 0; source < core.from.size(); ++source) {
+    if (index < core.from[source].function_arguments.size()) {
+      return core.from[source].function_arguments[index];
+    }
+    index -= core.from[source].function_arguments.size();
+    if (source > 0U && core.from[source].on.has_value()) {
       if (index == 0U) {
         return core.from[source].on;
       }

@@ -19,6 +19,8 @@
 
 namespace modern_sqlite {
 
+class VirtualTableRegistry;
+
 namespace optimizer_detail {
 class PhysicalPlanBuilder;
 class PhysicalStatementPlanBuilder;
@@ -48,6 +50,7 @@ enum class PhysicalAccessKind : std::uint8_t {
 
 struct OptimizerOptions {
   bool allow_file_backed_automatic_indexes = false;
+  const VirtualTableRegistry* virtual_tables = nullptr;
 
   constexpr auto operator<=>(const OptimizerOptions&) const noexcept = default;
 };
@@ -103,6 +106,20 @@ struct PhysicalEmptyNode {
   constexpr bool operator==(const PhysicalEmptyNode&) const noexcept = default;
 };
 
+struct PhysicalVirtualTablePlan {
+  std::string table_name{};
+  std::string module_name{};
+  bool eponymous = false;
+  int idx_num = 0;
+  std::string idx_str{};
+  std::vector<BoundExpressionId> filter_arguments{};
+  bool order_by_consumed = false;
+  double estimated_cost = 1'000'000.0;
+  std::int64_t estimated_rows = 1'000'000;
+
+  bool operator==(const PhysicalVirtualTablePlan&) const noexcept = default;
+};
+
 struct PhysicalTableScanNode {
   std::size_t core_index = 0;
   BoundSourceId source{0};
@@ -111,8 +128,9 @@ struct PhysicalTableScanNode {
   std::optional<BoundQueryId> subquery{};
   RootPageId root_page{};
   PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  std::optional<PhysicalVirtualTablePlan> virtual_table{};
 
-  constexpr bool operator==(const PhysicalTableScanNode&) const noexcept = default;
+  bool operator==(const PhysicalTableScanNode&) const noexcept = default;
 };
 
 struct PhysicalRowIdLookupNode {
@@ -689,9 +707,9 @@ struct PhysicalCreateTableAsSelectPlan {
 
 using PhysicalStatementPlan =
     std::variant<PhysicalPlan, PhysicalMutationPlan, PhysicalCreateTableAsSelectPlan,
-                 BoundDropObject, BoundPragma, BoundAlterTable, BoundBeginTransaction,
-                 BoundCommitTransaction, BoundRollbackTransaction, BoundSavepoint,
-                 BoundReleaseSavepoint, BoundRollbackToSavepoint>;
+                 BoundCreateVirtualTable, BoundDropObject, BoundPragma, BoundAlterTable,
+                 BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
+                 BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
 using OptimizeLogicalStatementPlanResult = std::expected<PhysicalStatementPlan, OptimizerError>;
 

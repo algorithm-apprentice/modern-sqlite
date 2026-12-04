@@ -52,6 +52,7 @@ add_executable(
   unit/session/drop_table_ctas_test.cpp
   unit/session/core_pragmas_test.cpp
   unit/session/in_memory_and_extensions_test.cpp
+  unit/session/virtual_table_test.cpp
   unit/session/window_function_test.cpp
   unit/session/read_session_test.cpp
   unit/session/write_session_test.cpp

@@ -88,6 +88,13 @@ BindStatementResult StatementBinder::RunStatement() {
     }
     return BoundStatement{std::in_place_type<BoundSchemaDdl>, std::move(*trigger)};
   }
+  if (std::holds_alternative<CreateVirtualTableStatement>(tree_.statement())) {
+    BindExpected<BoundCreateVirtualTable> vtab = RunCreateVirtualTable();
+    if (!vtab.has_value()) {
+      return std::unexpected(std::move(vtab.error()));
+    }
+    return BoundStatement{std::in_place_type<BoundCreateVirtualTable>, std::move(*vtab)};
+  }
   if (const auto* drop = std::get_if<DropStatement>(&tree_.statement()); drop != nullptr) {
     if (drop->kind == DropObjectKind::kTable || drop->kind == DropObjectKind::kIndex) {
       BindExpected<BoundDropObject> dropped =
@@ -569,7 +576,8 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   output->catalog = catalog_;
   output->table_name = std::string{table_name};
   output->if_not_exists = table.if_not_exists;
-  if (catalog_->FindTable(table_name).has_value() || catalog_->FindView(table_name).has_value()) {
+  if (catalog_->FindTable(table_name).has_value() || catalog_->FindView(table_name).has_value() ||
+      catalog_->FindVirtualTable(table_name).has_value()) {
     if (!table.if_not_exists) {
       return std::unexpected(
           SchemaLookupError(BindErrorCode::kTableAlreadyExists, table.name.span,
@@ -1217,7 +1225,8 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
         BinderError(BindErrorCode::kObjectNameReserved, index.name.span,
                     "object name reserved for internal use: " + std::string{index_name}));
   }
-  if (catalog_->FindTable(index_name).has_value() || catalog_->FindView(index_name).has_value()) {
+  if (catalog_->FindTable(index_name).has_value() || catalog_->FindView(index_name).has_value() ||
+      catalog_->FindVirtualTable(index_name).has_value()) {
     return std::unexpected(
         BinderError(BindErrorCode::kTableAlreadyExists, index.name.span,
                     "there is already a table or view named " + std::string{index_name}));

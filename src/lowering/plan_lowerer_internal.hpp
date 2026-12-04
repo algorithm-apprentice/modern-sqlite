@@ -1401,6 +1401,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> EmitNoncoveringIndexScan(const PhysicalIndexScanNode& index);
 
+  [[nodiscard]] LoweringResult<void> EmitVirtualTableFilter(CursorId cursor,
+                                                            const PhysicalVirtualTablePlan& plan,
+                                                            Label empty_target) override;
   [[nodiscard]] LoweringResult<void> EmitTableScan();
 
   [[nodiscard]] LoweringResult<RegisterId> EmitRowIdLookupKey(
@@ -2009,13 +2012,26 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       if (core.table_scan == nullptr) {
         return std::unexpected(InternalFailure("streaming cursor access kind is unsupported"));
       }
-      reverse = core.table_scan->direction == PhysicalScanDirection::kReverse;
-      const ProgramResult<InstructionAddress> positioned =
-          reverse ? AssumeValue(builder_).EmitLast(cursor, unpositioned_completion)
-                  : AssumeValue(builder_).EmitRewind(cursor, unpositioned_completion);
-      auto rewound = ConvertProgramResult(positioned, "unable to emit streaming table positioning");
-      if (!rewound.has_value()) {
-        return std::unexpected(std::move(rewound.error()));
+      if (core.table_scan->source_kind == BoundSourceKind::kVirtualTable) {
+        if (!core.table_scan->virtual_table.has_value()) {
+          return std::unexpected(InternalFailure("virtual table scan missing BestIndex plan"));
+        }
+        reverse = false;
+        if (auto filtered = EmitVirtualTableFilter(cursor, *core.table_scan->virtual_table,
+                                                   unpositioned_completion);
+            !filtered.has_value()) {
+          return filtered;
+        }
+      } else {
+        reverse = core.table_scan->direction == PhysicalScanDirection::kReverse;
+        const ProgramResult<InstructionAddress> positioned =
+            reverse ? AssumeValue(builder_).EmitLast(cursor, unpositioned_completion)
+                    : AssumeValue(builder_).EmitRewind(cursor, unpositioned_completion);
+        auto rewound =
+            ConvertProgramResult(positioned, "unable to emit streaming table positioning");
+        if (!rewound.has_value()) {
+          return std::unexpected(std::move(rewound.error()));
+        }
       }
     }
 

@@ -41,6 +41,28 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
       return std::unexpected(std::move(relation.error()));
     }
     runtime.storage = relation_id;
+  } else if (descriptor.storage == CursorStorageKind::kVirtualTable) {
+    if (!descriptor.virtual_table.has_value()) {
+      return std::unexpected(
+          VmError(ErrorCode::kInternal, "virtual table cursor missing descriptor metadata"));
+    }
+    const VirtualTableRegistry* reg =
+        virtual_tables_ != nullptr ? virtual_tables_ : &CoreVirtualTableRegistry();
+    const auto& vinfo = *descriptor.virtual_table;
+    const std::shared_ptr<VirtualTable> vtab =
+        vinfo.eponymous ? reg->FindEponymousTable(program_->symbol(vinfo.module_name))
+                        : reg->FindConnectedTable(program_->symbol(vinfo.table_name));
+    if (vtab == nullptr) {
+      return std::unexpected(
+          VmError(ErrorCode::kGeneric,
+                  "no such module: " + std::string{program_->symbol(vinfo.module_name)}));
+    }
+    auto vcursor = vtab->OpenCursor();
+    if (!vcursor.has_value()) {
+      return std::unexpected(std::move(vcursor.error()));
+    }
+    runtime.storage = std::move(*vcursor);
+    return std::nullopt;
   } else {
     auto info = RuntimeIndexInfo(descriptor.index_columns, descriptor.index_key_field_count);
     if (!info.has_value()) {
@@ -111,6 +133,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const NullRowInstruction& operat
         using T = std::remove_cvref_t<decltype(cursor)>;
         if constexpr (std::is_same_v<T, TableBtreeCursor> || std::is_same_v<T, IndexBtreeCursor>) {
           return cursor.ClearPosition();
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<VirtualTableCursor>>) {
+          return {};
         } else if constexpr (std::is_same_v<T, RelationId>) {
           auto relation = Relation(cursor);
           if (!relation.has_value()) {
@@ -1188,6 +1212,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindInstruction& operati
         using T = std::remove_cvref_t<decltype(cursor)>;
         if constexpr (std::is_same_v<T, std::monostate>) {
           return std::unexpected(VmError(ErrorCode::kInternal, "rewind used a closed cursor"));
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<VirtualTableCursor>>) {
+          return std::unexpected(
+              VmError(ErrorCode::kInternal, "rewind used a virtual table cursor"));
         } else if constexpr (std::is_same_v<T, RelationId>) {
           auto relation = Relation(cursor);
           if (!relation.has_value()) {
@@ -1203,6 +1230,30 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RewindInstruction& operati
     return std::unexpected(std::move(has_entry.error()));
   }
   if (!*has_entry) {
+    program_counter_ = operation.empty_target.value();
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const FilterVirtualCursorInstruction& operation) {
+  RuntimeCursor& runtime = Cursor(operation.cursor);
+  runtime.ClearRecordCache();
+  auto* vcursor = std::get_if<std::unique_ptr<VirtualTableCursor>>(&runtime.storage);
+  if (vcursor == nullptr || *vcursor == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::kInternal, "virtual filter used a non-virtual or closed cursor"));
+  }
+  const std::span<const SqlValue> args =
+      operation.argument_count > 0U
+          ? std::span<const SqlValue>{registers_}.subspan(operation.first_argument.value(),
+                                                          operation.argument_count)
+          : std::span<const SqlValue>{};
+  const std::string_view idx_str =
+      operation.has_idx_str ? program_->symbol(operation.idx_str) : std::string_view{};
+  auto st = (*vcursor)->Filter(operation.idx_num, idx_str, args);
+  if (!st.has_value()) {
+    return std::unexpected(std::move(st.error()));
+  }
+  if ((*vcursor)->Eof()) {
     program_counter_ = operation.empty_target.value();
   }
   return std::nullopt;
@@ -1223,6 +1274,15 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const NextInstruction& operation
         using T = std::remove_cvref_t<decltype(cursor)>;
         if constexpr (std::is_same_v<T, std::monostate>) {
           return std::unexpected(VmError(ErrorCode::kInternal, "next used a closed cursor"));
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<VirtualTableCursor>>) {
+          if (cursor == nullptr) {
+            return std::unexpected(
+                VmError(ErrorCode::kInternal, "next used a null virtual cursor"));
+          }
+          if (auto st = cursor->Next(); !st.has_value()) {
+            return std::unexpected(std::move(st.error()));
+          }
+          return !cursor->Eof();
         } else if constexpr (std::is_same_v<T, RelationId>) {
           auto relation = Relation(cursor);
           if (!relation.has_value()) {
@@ -1250,6 +1310,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const LastInstruction& operation
         using T = std::remove_cvref_t<decltype(cursor)>;
         if constexpr (std::is_same_v<T, std::monostate>) {
           return std::unexpected(VmError(ErrorCode::kInternal, "last used a closed cursor"));
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<VirtualTableCursor>>) {
+          return std::unexpected(VmError(ErrorCode::kInternal, "last used a virtual table cursor"));
         } else if constexpr (std::is_same_v<T, TableBtreeMutationCursor>) {
           return std::unexpected(VmError(ErrorCode::kInternal, "last used a mutation cursor"));
         } else if constexpr (std::is_same_v<T, RelationId>) {
@@ -1287,6 +1349,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const PreviousInstruction& opera
         using T = std::remove_cvref_t<decltype(cursor)>;
         if constexpr (std::is_same_v<T, std::monostate>) {
           return std::unexpected(VmError(ErrorCode::kInternal, "previous used a closed cursor"));
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<VirtualTableCursor>>) {
+          return std::unexpected(
+              VmError(ErrorCode::kInternal, "previous used a virtual table cursor"));
         } else if constexpr (std::is_same_v<T, TableBtreeMutationCursor>) {
           return std::unexpected(VmError(ErrorCode::kInternal, "previous used a mutation cursor"));
         } else if constexpr (std::is_same_v<T, RelationId>) {
@@ -1526,6 +1591,17 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadFieldInstruction& oper
           VmError(ErrorCode::kInternal, "rowid field used an invalid table cursor"));
     }
   }
+  if (auto* vcursor = std::get_if<std::unique_ptr<VirtualTableCursor>>(&runtime.storage);
+      vcursor != nullptr) {
+    if (*vcursor == nullptr) {
+      return std::unexpected(VmError(ErrorCode::kInternal, "virtual table cursor is null"));
+    }
+    auto val = (*vcursor)->Column(source.record_field);
+    if (!val.has_value()) {
+      return std::unexpected(std::move(val.error()));
+    }
+    return SetRegister(operation.output, std::move(*val));
+  }
   auto field = ReadRecordField(runtime, source.record_field, operation.output, consumer);
   if (!field.has_value()) {
     return std::unexpected(std::move(field.error()));
@@ -1578,6 +1654,17 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ReadRowIdInstruction& oper
   if (auto* mutation_cursor = std::get_if<TableBtreeMutationCursor>(&runtime.storage);
       mutation_cursor != nullptr && mutation_cursor->valid()) {
     auto rowid = mutation_cursor->rowid();
+    if (!rowid.has_value()) {
+      return std::unexpected(std::move(rowid.error()));
+    }
+    return SetRegister(operation.output, *rowid);
+  }
+  if (auto* vcursor = std::get_if<std::unique_ptr<VirtualTableCursor>>(&runtime.storage);
+      vcursor != nullptr) {
+    if (*vcursor == nullptr) {
+      return std::unexpected(VmError(ErrorCode::kInternal, "virtual table cursor is null"));
+    }
+    auto rowid = (*vcursor)->Rowid();
     if (!rowid.has_value()) {
       return std::unexpected(std::move(rowid.error()));
     }

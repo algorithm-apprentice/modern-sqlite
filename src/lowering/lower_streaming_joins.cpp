@@ -463,7 +463,8 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
   const bool reverse =
       (index_scan != nullptr && index_scan->direction == PhysicalScanDirection::kReverse) ||
       (rowid_range != nullptr && rowid_range->direction == PhysicalScanDirection::kReverse) ||
-      (table_scan != nullptr && table_scan->direction == PhysicalScanDirection::kReverse);
+      (table_scan != nullptr && table_scan->source_kind != BoundSourceKind::kVirtualTable &&
+       table_scan->direction == PhysicalScanDirection::kReverse);
   const bool has_inner = depth + 1U < core.joined_sources.size();
   const bool left = source.join != nullptr && SourceJoinPreservesLeft(source.join->join);
   const bool right = source.join != nullptr && SourceJoinPreservesRight(source.join->join);
@@ -718,6 +719,15 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
       end_key_count = *count;
     } else {
       end_key_count = static_cast<std::uint32_t>(index_scan->equalities.size());
+    }
+  } else if (const auto* joined_scan = std::get_if<PhysicalTableScanNode>(&source.access->payload);
+             joined_scan != nullptr && joined_scan->source_kind == BoundSourceKind::kVirtualTable) {
+    if (!joined_scan->virtual_table.has_value()) {
+      return std::unexpected(InternalFailure("joined virtual table scan missing BestIndex plan"));
+    }
+    if (auto filtered = EmitVirtualTableFilter(cursor, *joined_scan->virtual_table, *done);
+        !filtered.has_value()) {
+      return filtered;
     }
   } else {
     auto rewound = ConvertProgramResult(reverse ? AssumeValue(builder_).EmitLast(cursor, *done)
@@ -1050,10 +1060,21 @@ LoweringResult<void> PlanLowerer::EmitRightJoinReplay(const StreamingCorePlan& c
   }
   const CursorId cursor = source.table_cursor.value_or(AssumeValue(source.cursor));
   const Label exhausted = replay.replay_exhausted.value_or(replay.replay_done);
-  auto rewound = ConvertProgramResult(AssumeValue(builder_).EmitRewind(cursor, exhausted),
-                                      "unable to position RIGHT replay");
-  if (!rewound.has_value()) {
-    return std::unexpected(std::move(rewound.error()));
+  if (const auto* joined_scan = std::get_if<PhysicalTableScanNode>(&source.access->payload);
+      joined_scan != nullptr && joined_scan->source_kind == BoundSourceKind::kVirtualTable) {
+    if (!joined_scan->virtual_table.has_value()) {
+      return std::unexpected(InternalFailure("RIGHT replay virtual table missing BestIndex plan"));
+    }
+    if (auto filtered = EmitVirtualTableFilter(cursor, *joined_scan->virtual_table, exhausted);
+        !filtered.has_value()) {
+      return filtered;
+    }
+  } else {
+    auto rewound = ConvertProgramResult(AssumeValue(builder_).EmitRewind(cursor, exhausted),
+                                        "unable to position RIGHT replay");
+    if (!rewound.has_value()) {
+      return std::unexpected(std::move(rewound.error()));
+    }
   }
   if (auto bound = BindLabel(replay.replay_candidate); !bound.has_value()) {
     return bound;
