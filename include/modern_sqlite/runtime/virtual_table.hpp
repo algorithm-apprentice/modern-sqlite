@@ -208,6 +208,7 @@ class VirtualTableRegistry final {
 };
 
 // Built-in core virtual table modules (e.g., generate_series).
+[[nodiscard]] bool IsCoreVirtualTableModuleName(std::string_view name) noexcept;
 [[nodiscard]] const VirtualTableRegistry& CoreVirtualTableRegistry();
 
 // Creates the built-in generate_series eponymous virtual table module.

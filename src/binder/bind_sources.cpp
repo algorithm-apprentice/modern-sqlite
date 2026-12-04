@@ -1094,11 +1094,16 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     };
   }
 
+  const auto vtab_id = catalog_->FindVirtualTable(requested_name);
+  if (environment_.virtual_tables() == nullptr && !vtab_id.has_value() &&
+      !IsCoreVirtualTableModuleName(requested_name)) {
+    return NoSuchTable(source.name.span);
+  }
   const VirtualTableRegistry* vtabs = environment_.virtual_tables() != nullptr
                                           ? environment_.virtual_tables()
                                           : &CoreVirtualTableRegistry();
 
-  const auto make_vtab_def = [&](std::optional<VirtualTableId> vtab_id, std::string_view vname,
+  const auto make_vtab_def = [&](std::optional<VirtualTableId> id, std::string_view vname,
                                  std::string mod_name, bool eponymous,
                                  const VirtualTable& inst) -> BindExpected<TableSourceDefinition> {
     const VirtualTableSchema& vschema = inst.schema();
@@ -1113,7 +1118,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     return TableSourceDefinition{
         .kind = BoundSourceKind::kVirtualTable,
         .table = std::nullopt,
-        .virtual_table = vtab_id,
+        .virtual_table = id,
         .virtual_module_name = std::move(mod_name),
         .virtual_eponymous = eponymous,
         .virtual_without_rowid = vschema.without_rowid,
@@ -1124,15 +1129,14 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   };
 
   if (!environment_.allow_virtual_tables()) {
-    if (catalog_->FindVirtualTable(requested_name).has_value() ||
-        vtabs->FindModule(requested_name) != nullptr) {
+    if (vtab_id.has_value() || vtabs->FindModule(requested_name) != nullptr) {
       return std::unexpected(
           BinderError(BindErrorCode::kUnsupportedFeature, source.name.span,
                       "unsafe use of virtual table \"" + std::string{requested_name} + "\""));
     }
     return NoSuchTable(source.name.span);
   }
-  if (const auto vtab_id = catalog_->FindVirtualTable(requested_name); vtab_id.has_value()) {
+  if (vtab_id.has_value()) {
     const CatalogVirtualTable& cvtab = catalog_->virtual_table(*vtab_id);
     const auto inst = vtabs->FindConnectedTable(cvtab.name);
     if (inst == nullptr) {

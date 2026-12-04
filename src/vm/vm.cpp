@@ -1309,7 +1309,7 @@ VmEnvironment VmEnvironment::Core() noexcept {
       &NoCaseCollation(),
       &RTrimCollation(),
   };
-  return {CoreFunctionRegistry(), collations, &CoreVirtualTableRegistry()};
+  return {CoreFunctionRegistry(), collations, nullptr};
 }
 
 Result<Vm> Vm::Create(const BytecodeProgram& program, VmEnvironment environment, VmLimits limits) {

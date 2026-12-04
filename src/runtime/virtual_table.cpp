@@ -963,6 +963,10 @@ std::shared_ptr<VirtualTableModule> CreateGenerateSeriesModule() {
   return std::make_shared<GenerateSeriesModule>();
 }
 
+bool IsCoreVirtualTableModuleName(std::string_view name) noexcept {
+  return AsciiEqualNoCase(name, "generate_series");
+}
+
 const VirtualTableRegistry& CoreVirtualTableRegistry() {
   static const VirtualTableRegistry kCore = [] {
     const auto gs_mod = CreateGenerateSeriesModule();

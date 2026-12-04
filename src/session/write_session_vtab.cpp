@@ -51,7 +51,10 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
 }
 
 [[nodiscard]] std::string_view SliceSpan(const SyntaxTree& tree, SourceSpan span) noexcept {
-  return tree.source().bytes().substr(span.begin().value(), span.length().value());
+  const std::string_view bytes = tree.source().bytes();
+  const std::size_t begin = std::min(span.begin().value(), bytes.size());
+  const std::size_t length = std::min(span.length().value(), bytes.size() - begin);
+  return std::string_view{bytes.data() + begin, length};
 }
 
 [[nodiscard]] Result<std::string> DequoteIdent(const SyntaxTree& tree, SourceSpan span) {

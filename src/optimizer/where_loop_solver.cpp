@@ -1483,8 +1483,11 @@ class WhereLoopBuilder final {
         filter_args[slot] = *bound_expr;
         assigned[slot] = true;
       }
-      if (usage.omit && info.constraints[i].usable && bindings[i].term_index.has_value()) {
-        selected_terms[*bindings[i].term_index] = true;
+      if (usage.omit && info.constraints[i].usable) {
+        if (const std::optional<std::size_t> term_index = bindings[i].term_index;
+            term_index.has_value()) {
+          selected_terms[*term_index] = true;
+        }
       }
     }
     for (const bool ok : assigned) {

@@ -44,13 +44,13 @@ struct SessionRegistrationSnapshot final {
     return virtual_tables != nullptr ? virtual_tables.get() : &CoreVirtualTableRegistry();
   }
   [[nodiscard]] BindEnvironment bind_environment() const noexcept {
-    return BindEnvironment{function_registry(), collations, generation, virtual_table_registry()};
+    return BindEnvironment{function_registry(), collations, generation, virtual_tables.get()};
   }
   [[nodiscard]] VmEnvironment vm_environment() const noexcept {
-    return VmEnvironment{function_registry(), collations, virtual_table_registry()};
+    return VmEnvironment{function_registry(), collations, virtual_tables.get()};
   }
   [[nodiscard]] OptimizerOptions optimizer_options() const noexcept {
-    return OptimizerOptions{.virtual_tables = virtual_table_registry()};
+    return OptimizerOptions{.virtual_tables = virtual_tables.get()};
   }
 };
 
@@ -137,8 +137,7 @@ class SessionRegistrationTable final {
 
 [[nodiscard]] inline OptimizerOptions OptimizerOptionsOrCore(
     const SessionRegistrationSnapshot* registrations) noexcept {
-  return registrations != nullptr ? registrations->optimizer_options()
-                                  : OptimizerOptions{.virtual_tables = &CoreVirtualTableRegistry()};
+  return registrations != nullptr ? registrations->optimizer_options() : OptimizerOptions{};
 }
 
 [[nodiscard]] inline std::span<const Collation* const> CollationsOrEmpty(

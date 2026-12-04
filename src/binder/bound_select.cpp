@@ -476,7 +476,7 @@ BindEnvironment BindEnvironment::Core() noexcept {
       &NoCaseCollation(),
       &RTrimCollation(),
   };
-  return BindEnvironment{CoreFunctionRegistry(), collations, 0, &CoreVirtualTableRegistry()};
+  return BindEnvironment{CoreFunctionRegistry(), collations, 0, nullptr};
 }
 
 BoundSelect::BoundSelect(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
