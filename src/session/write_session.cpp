@@ -119,6 +119,7 @@ struct CompiledStatement {
   std::unique_ptr<StatementExecution> execution;
   std::unique_ptr<session_detail::TriggeredMutation> triggered;
   std::vector<SqlValue> triggered_parameters;
+  std::vector<SqlValue> ctas_parameters;
   std::optional<BoundPragma> pragma;
   std::vector<ResultColumnMetadata> pragma_columns;
   std::optional<BoundAlterTable> alter;
@@ -281,6 +282,7 @@ struct WriteSession::State final {
           .execution = nullptr,
           .triggered = std::move(*maybe_triggered),
           .triggered_parameters = std::move(trig_values),
+          .ctas_parameters = {},
           .pragma = std::nullopt,
           .pragma_columns = {},
           .alter = std::nullopt,
@@ -316,6 +318,7 @@ struct WriteSession::State final {
         .execution = nullptr,
         .triggered = nullptr,
         .triggered_parameters = {},
+        .ctas_parameters = {},
         .pragma = std::nullopt,
         .pragma_columns = {},
         .alter = std::nullopt,
@@ -414,6 +417,7 @@ struct WriteSession::State final {
         }
         output.execution = std::make_unique<StatementExecution>(std::move(program), std::move(*vm));
       }
+      output.ctas_parameters.resize(output.parameter_names.size());
       output.ctas = session_detail::CtasExecutionSpec{
           .required_catalog_version = ctas_plan->required_catalog_version,
           .table_name = std::move(ctas_plan->table_name),
@@ -486,7 +490,7 @@ struct WriteStatement::Impl final {
         sql(std::move(retained_sql)),
         parameter_names(std::move(compiled.parameter_names)),
         triggered_parameters(std::move(compiled.triggered_parameters)),
-        ctas_parameters(compiled.ctas.has_value() ? parameter_names.size() : 0U),
+        ctas_parameters(std::move(compiled.ctas_parameters)),
         execution(std::move(compiled.execution)),
         triggered(std::move(compiled.triggered)),
         pragma(std::move(compiled.pragma)),
