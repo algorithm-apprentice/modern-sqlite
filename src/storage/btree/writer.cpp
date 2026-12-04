@@ -301,6 +301,35 @@ class BtreeWriterCore final {
     return ClearBtree(owner, geometry, root_page);
   }
 
+  [[nodiscard]] Status DropAnyRoot(PageNumber root_page) {
+    auto page_geometry = geometry();
+    if (!page_geometry.has_value()) {
+      return std::unexpected(std::move(page_geometry.error()));
+    }
+    if (root_page.value() < 2U || root_page.value() > pager_->page_count() ||
+        root_page == page_geometry->locking_page()) {
+      return std::unexpected(Corruption("B-tree root page is invalid"));
+    }
+    auto free = RootOnFreelist(root_page, *page_geometry);
+    if (!free.has_value()) {
+      return std::unexpected(std::move(free.error()));
+    }
+    if (*free) {
+      return std::unexpected(Corruption("B-tree root page is on the freelist"));
+    }
+    {
+      auto pin = pager_->ReadPage(root_page);
+      if (!pin.has_value()) {
+        return std::unexpected(std::move(pin.error()));
+      }
+      auto page = BtreePageView::Parse(pin->frame().bytes(), root_page, *page_geometry);
+      if (!page.has_value()) {
+        return std::unexpected(std::move(page.error()));
+      }
+    }
+    return DropRoot(root_page, *page_geometry);
+  }
+
   [[nodiscard]] Status DropRoot(PageNumber root_page, BtreePageGeometry geometry) {
     if (root_page.value() >= 2U && database_->HasCursors(root_page)) {
       return std::unexpected(MakeError(ErrorCode::kBusy, "B-tree root has open cursors"));
@@ -688,6 +717,13 @@ Result<IndexBtreeWriter> BtreeWriteSession::OpenIndexBtree(PageNumber root_page,
   }
   return IndexBtreeWriter{core_, root_page, *incarnation, core_->statement_epoch(),
                           std::move(comparison_info)};
+}
+
+Status BtreeWriteSession::DropBtree(PageNumber root_page) {
+  if (core_ == nullptr) {
+    return std::unexpected(Misuse("B-tree write session is moved from"));
+  }
+  return core_->DropAnyRoot(root_page);
 }
 
 bool TableBtreeWriter::requires_rollback() const noexcept {

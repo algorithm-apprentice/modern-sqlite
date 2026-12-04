@@ -418,6 +418,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::ValidateForeignK
     }
     auto resolved = ResolveForeignKeyParent(*ctx_.catalog, table, fk);
     if (!resolved.has_value()) {
+      if (ctx_.suppress_top_level_triggers && depth_ == 0U) {
+        continue;
+      }
       return std::unexpected(MakeFailure(std::move(resolved.error())));
     }
   }
@@ -441,6 +444,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::ValidateForeignK
       }
       auto resolved = ResolveForeignKeyParent(*ctx_.catalog, child, fk);
       if (!resolved.has_value()) {
+        if (ctx_.suppress_top_level_triggers && depth_ == 0U) {
+          continue;
+        }
         return std::unexpected(MakeFailure(std::move(resolved.error())));
       }
     }
@@ -608,6 +614,15 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
     }
     auto resolved = ResolveForeignKeyParent(*ctx_.catalog, table, fk);
     if (!resolved.has_value()) {
+      if (ctx_.suppress_top_level_triggers && depth_ == 0U) {
+        const bool is_deferred =
+            fk.deferrable == ForeignKeyDeferrable::kDeferrableInitiallyDeferred;
+        if (!ctx_.catalog->FindTable(fk.parent_table).has_value() && old_vals != nullptr &&
+            !IsFkCounterZero(is_deferred) && !KeyContainsNull(*old_vals, fk.child_columns)) {
+          AdjustFkCounter(is_deferred, -1);
+        }
+        continue;
+      }
       return std::unexpected(MakeFailure(std::move(resolved.error())));
     }
     const CatalogTable& parent = ctx_.catalog->table(resolved->parent_table_id);
@@ -655,6 +670,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
       }
       auto resolved = ResolveForeignKeyParent(*ctx_.catalog, child, fk);
       if (!resolved.has_value()) {
+        if (ctx_.suppress_top_level_triggers && depth_ == 0U) {
+          continue;
+        }
         return std::unexpected(MakeFailure(std::move(resolved.error())));
       }
       const bool is_self_ref = (child_idx == table_id.value);
@@ -763,6 +781,10 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
     }
     auto resolved = ResolveForeignKeyParent(*ctx_.catalog, child, fk);
     if (!resolved.has_value()) {
+      const std::size_t frame_depth = f.depth_entered ? depth_ - 1U : depth_;
+      if (ctx_.suppress_top_level_triggers && frame_depth == 0U) {
+        continue;
+      }
       return std::unexpected(MakeFailure(std::move(resolved.error())));
     }
     if (!f.old_row.has_value() || KeyContainsNull(f.old_row->values, resolved->parent_columns)) {

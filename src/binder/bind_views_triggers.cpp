@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <functional>
+
+#include "modern_sqlite/syntax/lexer.hpp"
 #include "statement_binder_internal.hpp"
 
 namespace modern_sqlite::binder_detail {
@@ -886,6 +890,728 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
       .drop_column_name = target_col.name,
       .drop_is_virtual = target_col.is_virtual(),
       .drop_storage_index = target_col.storage_index,
+  };
+}
+
+namespace {
+
+[[nodiscard]] bool HasSqliteStatPrefix(std::string_view text) noexcept {
+  constexpr std::string_view kPrefix = "sqlite_stat";
+  if (text.size() < kPrefix.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < kPrefix.size(); ++i) {
+    char a = text[i];
+    if (a >= 'A' && a <= 'Z') {
+      a = static_cast<char>(a - 'A' + 'a');
+    }
+    if (a != kPrefix[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool HasSqliteParametersPrefix(std::string_view text) noexcept {
+  constexpr std::string_view kPrefix = "sqlite_parameters";
+  if (text.size() < kPrefix.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < kPrefix.size(); ++i) {
+    char a = text[i];
+    if (a >= 'A' && a <= 'Z') {
+      a = static_cast<char>(a - 'A' + 'a');
+    }
+    if (a != kPrefix[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] TypeAffinity CastTargetToAffinity(CastTarget target) noexcept {
+  switch (target) {
+    case CastTarget::kInteger:
+      return TypeAffinity::kInteger;
+    case CastTarget::kReal:
+      return TypeAffinity::kReal;
+    case CastTarget::kNumeric:
+      return TypeAffinity::kNumeric;
+    case CastTarget::kText:
+      return TypeAffinity::kText;
+    case CastTarget::kBlob:
+      return TypeAffinity::kBlob;
+  }
+  return TypeAffinity::kBlob;
+}
+
+[[nodiscard]] bool IsNumericAffinity(TypeAffinity affinity) noexcept {
+  return affinity == TypeAffinity::kNumeric || affinity == TypeAffinity::kInteger ||
+         affinity == TypeAffinity::kReal;
+}
+
+struct CtasAffinityView {
+  std::span<const BoundExpression> expressions{};
+  std::span<const BoundSourceColumn> source_columns{};
+  std::span<const BoundQuery> nested_queries{};
+  std::span<const BoundQueryCore> query_cores{};
+};
+
+struct UnwrapCtasOptions {
+  bool unwrap_likelihood = true;
+  bool unwrap_uplus = false;
+};
+
+[[nodiscard]] BoundExpressionId UnwrapCtasExpr(const CtasAffinityView& view, BoundExpressionId id,
+                                               UnwrapCtasOptions opts = {}) noexcept {
+  for (std::size_t hops = 0U; hops < 64U && id.value() < view.expressions.size(); ++hops) {
+    const auto& payload = view.expressions[id.value()].payload;
+    if (const auto* alias = std::get_if<BoundAliasReferenceExpression>(&payload);
+        alias != nullptr) {
+      id = alias->target;
+    } else if (const auto* coll = std::get_if<BoundCollateExpression>(&payload); coll != nullptr) {
+      id = coll->operand;
+    } else if (const auto* like = std::get_if<BoundLikelihoodExpression>(&payload);
+               opts.unwrap_likelihood && like != nullptr) {
+      id = like->operand;
+    } else if (opts.unwrap_uplus) {
+      if (const auto* unary = std::get_if<BoundUnaryExpression>(&payload);
+          unary != nullptr && unary->operation == BoundUnaryOperation::kPositive) {
+        id = unary->operand;
+      } else {
+        break;
+      }
+    } else {
+      break;
+    }
+  }
+  return id;
+}
+
+[[nodiscard]] std::optional<BoundExpressionId> ScalarSubqueryResultExpr(
+    const CtasAffinityView& view, BoundQueryId query_id) noexcept {
+  // BoundQueryId 0 is root_query; nested_queries uses 1-based indexing (id.value() - 1U).
+  if (query_id.value() == 0U || query_id.value() > view.nested_queries.size()) {
+    return std::nullopt;
+  }
+  const BoundQuery& q = view.nested_queries[query_id.value() - 1U];
+  if (q.destination != BoundQueryDestination::kScalar || q.core_count == 0U) {
+    return std::nullopt;
+  }
+  const std::size_t rightmost_idx = q.core_begin + q.core_count - 1U;
+  if (rightmost_idx >= view.query_cores.size()) {
+    return std::nullopt;
+  }
+  const BoundQueryCore& last_core = view.query_cores[rightmost_idx];
+  if (const auto* vals = std::get_if<BoundValuesCore>(&last_core); vals != nullptr) {
+    if (!vals->rows.empty() && !vals->rows.back().empty()) {
+      return vals->rows.back().front();
+    }
+    return std::nullopt;
+  }
+  const auto cols = BoundCoreResultColumns(last_core);
+  if (!cols.empty()) {
+    return cols.front().expression;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] TypeAffinity ComputeExprAffinity(const CtasAffinityView& view, BoundExpressionId id,
+                                               std::size_t depth = 0U) noexcept {
+  if (depth > 32U || id.value() >= view.expressions.size()) {
+    return TypeAffinity::kNone;
+  }
+  id = UnwrapCtasExpr(view, id, {.unwrap_likelihood = true, .unwrap_uplus = false});
+  if (id.value() >= view.expressions.size()) {
+    return TypeAffinity::kNone;
+  }
+  const auto& payload = view.expressions[id.value()].payload;
+  if (const auto* col = std::get_if<BoundColumnExpression>(&payload); col != nullptr) {
+    if (col->column.value() < view.source_columns.size()) {
+      return view.source_columns[col->column.value()].affinity;
+    }
+    return TypeAffinity::kNone;
+  }
+  if (std::holds_alternative<BoundRowIdExpression>(payload)) {
+    return TypeAffinity::kInteger;
+  }
+  if (const auto* cast = std::get_if<BoundCastExpression>(&payload); cast != nullptr) {
+    return CastTargetToAffinity(cast->target);
+  }
+  if (const auto* aff = std::get_if<BoundAffinityExpression>(&payload); aff != nullptr) {
+    return aff->affinity;
+  }
+  if (const auto* sub = std::get_if<BoundSubqueryExpression>(&payload); sub != nullptr) {
+    if (const auto expr = ScalarSubqueryResultExpr(view, sub->query); expr.has_value()) {
+      return ComputeExprAffinity(view, *expr, depth + 1U);
+    }
+    return TypeAffinity::kNone;
+  }
+  return TypeAffinity::kNone;
+}
+
+// Matches SQLite ExprDataType bitmask: 0x01=Numeric, 0x02=Text, 0x04=Blob, 0x00=NULL.
+// Note: SQLite's ExprDataType treats likely/unlikely/likelihood as general TK_FUNCTION (0x07),
+// unlike ExprAffinity which unwraps them.
+[[nodiscard]] unsigned ComputeExprDataTypeMask(const CtasAffinityView& view, BoundExpressionId id,
+                                               std::size_t depth = 0U) noexcept {
+  if (depth > 32U || id.value() >= view.expressions.size()) {
+    return 0x07U;
+  }
+  id = UnwrapCtasExpr(view, id, {.unwrap_likelihood = false, .unwrap_uplus = true});
+  if (id.value() >= view.expressions.size()) {
+    return 0x07U;
+  }
+  const auto& payload = view.expressions[id.value()].payload;
+  if (const auto* lit = std::get_if<BoundLiteralExpression>(&payload); lit != nullptr) {
+    switch (lit->value.type()) {
+      case SqlValueType::kNull:
+        return 0x00U;
+      case SqlValueType::kText:
+        return 0x02U;
+      case SqlValueType::kBlob:
+        return 0x04U;
+      case SqlValueType::kInteger:
+      case SqlValueType::kReal:
+        return 0x01U;
+    }
+    return 0x01U;
+  }
+  if (const auto* tok = std::get_if<BoundLiteralTokenExpression>(&payload); tok != nullptr) {
+    switch (tok->kind) {
+      case LiteralKind::kNull:
+        return 0x00U;
+      case LiteralKind::kString:
+        return 0x02U;
+      case LiteralKind::kBlob:
+        return 0x04U;
+      default:
+        return 0x01U;
+    }
+  }
+  if (const auto* bin = std::get_if<BoundBinaryExpression>(&payload); bin != nullptr) {
+    if (bin->operation == BoundBinaryOperation::kConcatenate) {
+      return 0x06U;
+    }
+    return 0x01U;
+  }
+  if (std::holds_alternative<BoundParameterExpression>(payload) ||
+      std::holds_alternative<BoundScalarCallExpression>(payload) ||
+      std::holds_alternative<BoundLikelihoodExpression>(payload) ||
+      std::holds_alternative<BoundAggregateCallExpression>(payload) ||
+      std::holds_alternative<BoundWindowCallExpression>(payload) ||
+      std::holds_alternative<BoundCoalesceExpression>(payload) ||
+      std::holds_alternative<BoundConditionalExpression>(payload) ||
+      std::holds_alternative<BoundCurrentTimeExpression>(payload)) {
+    return 0x07U;
+  }
+  if (const auto* sub = std::get_if<BoundSubqueryExpression>(&payload); sub != nullptr) {
+    if (!ScalarSubqueryResultExpr(view, sub->query).has_value()) {
+      return 0x01U;  // EXISTS subquery produces integer 0/1.
+    }
+    const TypeAffinity aff = ComputeExprAffinity(view, id, depth + 1U);
+    if (IsNumericAffinity(aff)) {
+      return 0x05U;
+    }
+    if (aff == TypeAffinity::kText) {
+      return 0x06U;
+    }
+    return 0x07U;
+  }
+  if (std::holds_alternative<BoundColumnExpression>(payload) ||
+      std::holds_alternative<BoundRowIdExpression>(payload) ||
+      std::holds_alternative<BoundCastExpression>(payload) ||
+      std::holds_alternative<BoundAffinityExpression>(payload)) {
+    const TypeAffinity aff = ComputeExprAffinity(view, id, depth + 1U);
+    if (IsNumericAffinity(aff)) {
+      return 0x05U;
+    }
+    if (aff == TypeAffinity::kText) {
+      return 0x06U;
+    }
+    return 0x07U;
+  }
+  if (const auto* cexpr = std::get_if<BoundCaseExpression>(&payload); cexpr != nullptr) {
+    unsigned mask = 0U;
+    for (const BoundCaseBranch& br : cexpr->branches) {
+      mask |= ComputeExprDataTypeMask(view, br.then, depth + 1U);
+    }
+    if (cexpr->else_expression.has_value()) {
+      mask |= ComputeExprDataTypeMask(view, *cexpr->else_expression, depth + 1U);
+    }
+    return mask;
+  }
+  return 0x01U;
+}
+
+[[nodiscard]] BoundCreateTableAsSelectColumn ComputeCtasColumnSpec(
+    const CtasAffinityView& view, std::span<const BoundQueryCore> root_cores,
+    std::size_t col_index) {
+  // Flatten compound arms (including every row of multi-row VALUES clauses, which SQLite models
+  // as individual compound SELECT branches).
+  std::vector<BoundExpressionId> branch_exprs;
+  for (const BoundQueryCore& core : root_cores) {
+    if (const auto* vals = std::get_if<BoundValuesCore>(&core); vals != nullptr) {
+      bool row0_has_affinity = false;
+      if (!vals->rows.empty()) {
+        for (const BoundExpressionId expr_id : vals->rows.front()) {
+          if (ComputeExprAffinity(view, expr_id) != TypeAffinity::kNone) {
+            row0_has_affinity = true;
+            break;
+          }
+        }
+      }
+      if (row0_has_affinity) {
+        for (const auto& row : vals->rows) {
+          if (col_index < row.size()) {
+            branch_exprs.push_back(row[col_index]);
+          }
+        }
+      } else if (!vals->chunks.empty()) {
+        for (const BoundValuesChunk& chunk : vals->chunks) {
+          if (chunk.schedule == BoundValuesEvaluationSchedule::kProducerEager) {
+            if (chunk.row_begin < vals->rows.size() &&
+                col_index < vals->rows[chunk.row_begin].size()) {
+              branch_exprs.push_back(vals->rows[chunk.row_begin][col_index]);
+            }
+          } else {
+            for (std::size_t r = chunk.row_begin;
+                 r < chunk.row_begin + chunk.row_count && r < vals->rows.size(); ++r) {
+              if (col_index < vals->rows[r].size()) {
+                branch_exprs.push_back(vals->rows[r][col_index]);
+              }
+            }
+          }
+        }
+      } else if (vals->schedule == BoundValuesEvaluationSchedule::kProducerEager) {
+        if (!vals->rows.empty() && col_index < vals->rows.front().size()) {
+          branch_exprs.push_back(vals->rows.front()[col_index]);
+        }
+      } else {
+        for (const auto& row : vals->rows) {
+          if (col_index < row.size()) {
+            branch_exprs.push_back(row[col_index]);
+          }
+        }
+      }
+    } else {
+      const auto cols = BoundCoreResultColumns(core);
+      if (col_index < cols.size()) {
+        branch_exprs.push_back(cols[col_index].expression);
+      }
+    }
+  }
+  if (branch_exprs.empty()) {
+    return BoundCreateTableAsSelectColumn{.affinity = TypeAffinity::kBlob, .flex_numeric = false};
+  }
+  const BoundExpressionId first_expr = branch_exprs.front();
+  TypeAffinity aff = ComputeExprAffinity(view, first_expr);
+  unsigned m = 0U;
+  std::size_t s2 = 0U;
+  while (aff == TypeAffinity::kNone && s2 + 1U < branch_exprs.size()) {
+    m |= ComputeExprDataTypeMask(view, branch_exprs[s2]);
+    ++s2;
+    aff = ComputeExprAffinity(view, branch_exprs[s2]);
+  }
+  if (aff == TypeAffinity::kNone) {
+    aff = TypeAffinity::kBlob;
+  }
+  bool flex_num = false;
+  if (aff != TypeAffinity::kBlob && (s2 + 1U < branch_exprs.size() || s2 > 0U)) {
+    for (std::size_t j = s2 + 1U; j < branch_exprs.size(); ++j) {
+      m |= ComputeExprDataTypeMask(view, branch_exprs[j]);
+    }
+    if ((aff == TypeAffinity::kText && (m & 0x01U) != 0U) ||
+        (IsNumericAffinity(aff) && (m & 0x02U) != 0U)) {
+      aff = TypeAffinity::kBlob;
+    }
+    if (IsNumericAffinity(aff) && first_expr.value() < view.expressions.size() &&
+        std::holds_alternative<BoundCastExpression>(view.expressions[first_expr.value()].payload)) {
+      aff = TypeAffinity::kNumeric;
+      flex_num = true;
+    }
+  }
+  return BoundCreateTableAsSelectColumn{.affinity = aff, .flex_numeric = flex_num};
+}
+
+[[nodiscard]] std::size_t CtasIdentLength(std::string_view ident) noexcept {
+  std::size_t n = 2U;
+  for (const char ch : ident) {
+    ++n;
+    if (ch == '"') {
+      ++n;
+    }
+  }
+  return n;
+}
+
+[[nodiscard]] bool CtasIdentNeedsQuote(std::string_view ident) {
+  if (ident.empty()) {
+    return true;
+  }
+  const auto first_ch = static_cast<unsigned char>(ident.front());
+  if (first_ch >= '0' && first_ch <= '9') {
+    return true;
+  }
+  for (const char raw : ident) {
+    const auto c = static_cast<unsigned char>(raw);
+    const bool ok =
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    if (!ok) {
+      return true;
+    }
+  }
+  Lexer lexer(Utf8View{ident});
+  const Token tok1 = lexer.Next();
+  const Token tok2 = lexer.Next();
+  return !(tok1.kind == TokenKind::kIdentifier && tok1.span.begin().value() == 0U &&
+           tok1.span.end().value() == ident.size() && tok2.kind == TokenKind::kEndOfInput);
+}
+
+void AppendCtasIdent(std::string& out, std::string_view ident) {
+  const bool quote = CtasIdentNeedsQuote(ident);
+  if (quote) {
+    out.push_back('"');
+  }
+  for (const char ch : ident) {
+    out.push_back(ch);
+    if (ch == '"') {
+      out.push_back('"');
+    }
+  }
+  if (quote) {
+    out.push_back('"');
+  }
+}
+
+[[nodiscard]] std::string FormatCtasCreateTableSql(
+    std::string_view table_name, std::span<const std::string> col_names,
+    std::span<const BoundCreateTableAsSelectColumn> columns) {
+  std::size_t approx = CtasIdentLength(table_name);
+  for (const std::string& col : col_names) {
+    approx += CtasIdentLength(col) + 5U;
+  }
+  const bool multiline = approx >= 50U;
+  std::string_view sep = multiline ? "\n  " : "";
+  const std::string_view sep2 = multiline ? ",\n  " : ",";
+  const std::string_view tail = multiline ? "\n)" : ")";
+
+  std::string sql = "CREATE TABLE ";
+  AppendCtasIdent(sql, table_name);
+  sql.push_back('(');
+  for (std::size_t i = 0U; i < col_names.size(); ++i) {
+    sql.append(sep);
+    sep = sep2;
+    AppendCtasIdent(sql, col_names[i]);
+    if (columns[i].flex_numeric) {
+      sql.append(" NUM");
+      continue;
+    }
+    switch (columns[i].affinity) {
+      case TypeAffinity::kText:
+        sql.append(" TEXT");
+        break;
+      case TypeAffinity::kNumeric:
+        sql.append(" NUM");
+        break;
+      case TypeAffinity::kInteger:
+        sql.append(" INT");
+        break;
+      case TypeAffinity::kReal:
+        sql.append(" REAL");
+        break;
+      case TypeAffinity::kNone:
+      case TypeAffinity::kBlob:
+        break;
+    }
+  }
+  sql.append(tail);
+  return sql;
+}
+
+}  // namespace
+
+BindExpected<BoundDropObject> StatementBinder::RunDropTable() {
+  const auto& drop = std::get<DropStatement>(tree_.statement());
+  if (auto env = ValidateEnvironment(); !env.has_value()) {
+    return std::unexpected(std::move(env.error()));
+  }
+  BindExpected<DecodedNameParts> parts = NameParts(drop.name);
+  if (!parts.has_value()) {
+    return std::unexpected(std::move(parts.error()));
+  }
+  if (parts->empty() || parts->size() > 2U ||
+      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
+    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, drop.name.span,
+                                       "only the main schema is writable"));
+  }
+  const std::string_view table_name = parts->back();
+  if (IsSchemaTableName(table_name)) {
+    return std::unexpected(BinderError(BindErrorCode::kObjectNameReserved, drop.name.span,
+                                       "table " + std::string{table_name} + " may not be dropped"));
+  }
+  if (catalog_->FindView(table_name).has_value()) {
+    return std::unexpected(
+        SchemaLookupError(BindErrorCode::kNoSuchTable, drop.name.span,
+                          "use DROP VIEW to delete view " + std::string{table_name}));
+  }
+  const std::optional<TableId> existing = catalog_->FindTable(table_name);
+  if (!existing.has_value()) {
+    if (!drop.if_exists) {
+      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, drop.name.span,
+                                               "no such table: " + std::string{table_name}));
+    }
+    return BoundDropObject{
+        .catalog = catalog_,
+        .required_catalog_version = catalog_->version(),
+        .object_name = std::string{table_name},
+        .kind = BoundDropObjectKind::kTable,
+        .no_op = true,
+    };
+  }
+  const CatalogTable& table = catalog_->table(*existing);
+  const bool is_stat_table = HasSqliteStatPrefix(table.name);
+  const bool is_parameters_table = HasSqliteParametersPrefix(table.name);
+  if (HasSqlitePrefix(table.name) && !is_stat_table && !is_parameters_table) {
+    return std::unexpected(BinderError(BindErrorCode::kObjectNameReserved, drop.name.span,
+                                       "table " + table.name + " may not be dropped"));
+  }
+  std::vector<RootPageId> roots;
+  if (table.root_page.value >= 2U) {
+    roots.push_back(table.root_page);
+  }
+  for (const IndexId idx_id : catalog_->table_indexes(*existing)) {
+    const CatalogIndex& idx = catalog_->index(idx_id);
+    if (idx.root_page.value >= 2U) {
+      roots.push_back(idx.root_page);
+    }
+  }
+  std::ranges::sort(roots, std::greater<>{});
+  const auto duplicates = std::ranges::unique(roots);
+  roots.erase(duplicates.begin(), duplicates.end());
+  return BoundDropObject{
+      .catalog = catalog_,
+      .required_catalog_version = catalog_->version(),
+      .object_name = table.name,
+      .root_pages_to_drop = std::move(roots),
+      .table_id = existing,
+      .kind = BoundDropObjectKind::kTable,
+      .no_op = false,
+      .clear_sqlite_sequence = table.autoincrement,
+      .is_sqlite_stat_table = is_stat_table,
+  };
+}
+
+BindExpected<BoundDropObject> StatementBinder::RunDropIndex() {
+  const auto& drop = std::get<DropStatement>(tree_.statement());
+  if (auto env = ValidateEnvironment(); !env.has_value()) {
+    return std::unexpected(std::move(env.error()));
+  }
+  BindExpected<DecodedNameParts> parts = NameParts(drop.name);
+  if (!parts.has_value()) {
+    return std::unexpected(std::move(parts.error()));
+  }
+  if (parts->empty() || parts->size() > 2U ||
+      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
+    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, drop.name.span,
+                                       "only the main schema is writable"));
+  }
+  const std::string_view index_name = parts->back();
+  const std::optional<IndexId> existing = catalog_->FindIndex(index_name);
+  if (!existing.has_value()) {
+    if (!drop.if_exists) {
+      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchIndex, drop.name.span,
+                                               "no such index: " + std::string{index_name}));
+    }
+    return BoundDropObject{
+        .catalog = catalog_,
+        .required_catalog_version = catalog_->version(),
+        .object_name = std::string{index_name},
+        .kind = BoundDropObjectKind::kIndex,
+        .no_op = true,
+    };
+  }
+  const CatalogIndex& idx = catalog_->index(*existing);
+  if (idx.origin != IndexOrigin::kCreateIndex) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kObjectNameReserved, drop.name.span,
+                    "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"));
+  }
+  std::vector<RootPageId> roots;
+  if (idx.root_page.value >= 2U) {
+    roots.push_back(idx.root_page);
+  }
+  return BoundDropObject{
+      .catalog = catalog_,
+      .required_catalog_version = catalog_->version(),
+      .object_name = idx.name,
+      .root_pages_to_drop = std::move(roots),
+      .kind = BoundDropObjectKind::kIndex,
+      .no_op = false,
+  };
+}
+
+BindExpected<BoundCreateTableAsSelect> StatementBinder::RunCreateTableAsSelect() {
+  const auto& table = std::get<CreateTableStatement>(tree_.statement());
+  BindExpected<void> initialized = InitializeCommon();
+  if (!initialized.has_value()) {
+    return std::unexpected(std::move(initialized.error()));
+  }
+  if (table.temporary) {
+    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, table.span,
+                                       "TEMPORARY tables are not supported"));
+  }
+  BindExpected<DecodedNameParts> parts = NameParts(table.name);
+  if (!parts.has_value()) {
+    return std::unexpected(std::move(parts.error()));
+  }
+  if (parts->empty() || parts->size() > 2U ||
+      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
+    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, table.name.span,
+                                       "only the main schema is writable"));
+  }
+  const std::string_view table_name = parts->back();
+  if (HasSqlitePrefix(table_name)) {
+    return std::unexpected(
+        SchemaLookupError(BindErrorCode::kObjectNameReserved, table.name.span,
+                          "object name reserved for internal use: " + std::string{table_name}));
+  }
+  std::vector<std::optional<std::string>> param_names;
+  param_names.reserve(impl_->parameters.size());
+  for (const BoundParameter& param : impl_->parameters) {
+    param_names.push_back(param.name);
+  }
+  if (catalog_->FindTable(table_name).has_value() || catalog_->FindView(table_name).has_value()) {
+    if (!table.if_not_exists) {
+      const char* kind_label = catalog_->FindView(table_name).has_value() ? "view" : "table";
+      return std::unexpected(SchemaLookupError(
+          BindErrorCode::kTableAlreadyExists, table.name.span,
+          std::string{kind_label} + " " + std::string{table_name} + " already exists"));
+    }
+    return BoundCreateTableAsSelect{
+        .catalog = catalog_,
+        .required_catalog_version = catalog_->version(),
+        .table_name = std::string{table_name},
+        .parameter_names = std::move(param_names),
+        .no_op = true,
+    };
+  }
+  if (catalog_->FindIndex(table_name).has_value()) {
+    return std::unexpected(
+        SchemaLookupError(BindErrorCode::kTableAlreadyExists, table.name.span,
+                          "there is already an index named " + std::string{table_name}));
+  }
+  if (!table.as_query.has_value() || table.as_query->value >= tree_.select_queries().size()) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kInvalidInput, table.span, "CTAS query is missing"));
+  }
+  const SelectStatement& select = tree_.select_query(*table.as_query);
+  if (!ValidateTree(select)) {
+    return std::unexpected(BinderError(BindErrorCode::kInvalidInput, select.span,
+                                       "syntax tree contains an invalid reference"));
+  }
+  if (auto bound = BindQueryWithSourceTypeInfo(select, true); !bound.has_value()) {
+    return std::unexpected(std::move(bound.error()));
+  }
+
+  const CtasAffinityView aff_view{
+      .expressions = impl_->expressions,
+      .source_columns = impl_->source_columns,
+      .nested_queries = impl_->nested_queries,
+      .query_cores = impl_->query_cores,
+  };
+  const std::span<const BoundQueryCore> root_cores{
+      impl_->query_cores.data() + impl_->root_query.core_begin, impl_->root_query.core_count};
+  const std::span<const BoundResultColumn> out_cols{impl_->root_query.output_columns};
+  if (out_cols.empty()) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kInvalidInput, select.span, "CTAS query has no result columns"));
+  }
+  const std::span<const ResultDefinition> first_defs =
+      impl_->root_query.core_begin < core_metadata_.size()
+          ? std::span<const ResultDefinition>{core_metadata_[impl_->root_query.core_begin]
+                                                  .result_definitions}
+          : std::span<const ResultDefinition>{};
+
+  std::vector<std::string> col_names;
+  col_names.reserve(out_cols.size());
+  for (std::size_t i = 0U; i < out_cols.size(); ++i) {
+    std::string col_name = out_cols[i].name;
+    const bool has_explicit_or_wildcard_name =
+        i < first_defs.size() && first_defs[i].has_native_name;
+    // Unwrap COLLATE/likely/unlikely/generated-column wrappers when no explicit AS alias was
+    // provided (including parenthesized expressions such as `(a COLLATE NOCASE)`).
+    if (!has_explicit_or_wildcard_name) {
+      const BoundExpressionId expr_id = out_cols[i].expression;
+      if (expr_id.value() < impl_->expressions.size()) {
+        const BoundExpressionId inner =
+            UnwrapCtasExpr(aff_view, expr_id, {.unwrap_likelihood = true, .unwrap_uplus = false});
+        if (inner.value() < impl_->expressions.size()) {
+          const auto& inner_payload = impl_->expressions[inner.value()].payload;
+          if (const auto* col = std::get_if<BoundColumnExpression>(&inner_payload);
+              col != nullptr && col->column.value() < impl_->source_columns.size()) {
+            col_name = impl_->source_columns[col->column.value()].name;
+          } else if (const auto* aff = std::get_if<BoundAffinityExpression>(&inner_payload);
+                     aff != nullptr && aff->source_column.has_value() &&
+                     aff->source_column->value() < impl_->source_columns.size()) {
+            col_name = impl_->source_columns[aff->source_column->value()].name;
+          } else if (const auto* rid = std::get_if<BoundRowIdExpression>(&inner_payload);
+                     rid != nullptr) {
+            std::string rid_name = "rowid";
+            if (!root_cores.empty()) {
+              if (const auto* sc = std::get_if<BoundSelectCore>(&root_cores.front());
+                  sc != nullptr) {
+                for (const BoundTableSource& ts : sc->table_sources) {
+                  if (ts.id == rid->source && ts.table.has_value()) {
+                    const CatalogTable& src_tbl = catalog_->table(*ts.table);
+                    if (src_tbl.rowid_alias.has_value() &&
+                        src_tbl.rowid_alias->value < src_tbl.columns.size()) {
+                      rid_name = src_tbl.columns[src_tbl.rowid_alias->value].name;
+                    }
+                    break;
+                  }
+                }
+              }
+            }
+            col_name = std::move(rid_name);
+          }
+        }
+      }
+    }
+    if ((!has_explicit_or_wildcard_name && col_name.empty()) || NamesEqual(col_name, "true") ||
+        NamesEqual(col_name, "false")) {
+      col_name = "column" + std::to_string(i + 1U);
+    }
+    col_names.push_back(std::move(col_name));
+  }
+  DeduplicateDerivedColumnNames(col_names);
+
+  std::vector<BoundCreateTableAsSelectColumn> col_specs;
+  col_specs.reserve(out_cols.size());
+  for (std::size_t i = 0U; i < out_cols.size(); ++i) {
+    col_specs.push_back(ComputeCtasColumnSpec(aff_view, root_cores, i));
+  }
+  std::string canonical_sql = FormatCtasCreateTableSql(table_name, col_names, col_specs);
+
+  // Sync parameter_names from final impl_->parameters (in case normalization touched anything).
+  param_names.clear();
+  param_names.reserve(impl_->parameters.size());
+  for (const BoundParameter& param : impl_->parameters) {
+    param_names.push_back(param.name);
+  }
+
+  std::vector<BoundTableSource>{}.swap(source_scope_.table_sources);
+  BoundSelect bound_select(std::move(owned_impl_));
+
+  return BoundCreateTableAsSelect{
+      .catalog = catalog_,
+      .required_catalog_version = catalog_->version(),
+      .table_name = std::string{table_name},
+      .canonical_sql = std::move(canonical_sql),
+      .columns = std::move(col_specs),
+      .parameter_names = std::move(param_names),
+      .query = std::move(bound_select),
+      .no_op = false,
   };
 }
 

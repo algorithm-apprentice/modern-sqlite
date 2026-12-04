@@ -265,8 +265,7 @@ template <typename Id, typename NameAt>
   });
 }
 
-[[nodiscard]] bool TermsMatch(const CatalogIndexTerm& actual,
-                              const CatalogIndexTerm& expected) noexcept {
+[[nodiscard]] bool TermsMatch(const CatalogIndexTerm& actual, const CatalogIndexTerm& expected) {
   return actual.target == expected.target &&
          CatalogNamesEqual(actual.collation_name, expected.collation_name) &&
          actual.order == expected.order;
@@ -340,8 +339,10 @@ class CatalogBuilder final {
                                      owner_index, "schema definition reference is out of range"));
     }
     const Statement& statement = input_.definitions[definition.value].statement();
-    const bool matches = expect_table ? std::holds_alternative<CreateTableStatement>(statement)
-                                      : std::holds_alternative<CreateIndexStatement>(statement);
+    const bool matches = expect_table
+                             ? (std::holds_alternative<CreateTableStatement>(statement) &&
+                                !std::get<CreateTableStatement>(statement).as_query.has_value())
+                             : std::holds_alternative<CreateIndexStatement>(statement);
     if (!matches) {
       return Failure(ValidationError(
           CatalogValidationCode::kDefinitionMismatch, owner_kind, owner_index,
@@ -1203,7 +1204,11 @@ class CatalogBuilder final {
       }
     } else {
       const std::optional<IndexId> primary = primary_key_indexes_[catalog_index.table.value];
-      assert(primary.has_value());
+      if (!primary.has_value()) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidIndexShape,
+                                       CatalogObjectKind::kIndex, index,
+                                       "WITHOUT ROWID table is missing a primary-key index"));
+      }
       const CatalogIndex& primary_index = indexes_[primary->value];
       std::vector<CatalogIndexTerm> expected_auxiliary;
 

@@ -1967,8 +1967,25 @@ StatementResult Parser::ParseCreateTable(Token create_keyword, bool temporary) {
   if (!name.has_value()) {
     return std::unexpected(name.error());
   }
-  if (Peek().kind == TokenKind::kAs) {
-    return std::unexpected(Unsupported(Peek()));
+  if (ConsumeIf(TokenKind::kAs)) {
+    auto select = ParseSelectQuery(true);
+    if (!select.has_value()) {
+      return std::unexpected(select.error());
+    }
+    const ByteOffset end = select->span.end();
+    const SelectQueryId query_id{select_queries_.size()};
+    select_queries_.push_back(std::move(*select));
+    return CreateTableStatement{
+        .span = MakeSpan(create_keyword.span.begin(), end),
+        .temporary = temporary,
+        .if_not_exists = *if_not_exists,
+        .name = std::move(*name),
+        .columns = {},
+        .constraints = {},
+        .without_rowid = false,
+        .strict = false,
+        .as_query = query_id,
+    };
   }
   TokenResult left_parenthesis =
       Expect(TokenKind::kLeftParenthesis, ParseExpectation::kColumnDefinition);

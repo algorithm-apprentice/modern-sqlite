@@ -184,6 +184,7 @@ set(
     src/session/write_session.cpp
     src/session/write_session_alter.cpp
     src/session/write_session_alter_rewrite.cpp
+    src/session/write_session_drop_ctas.cpp
     src/session/write_session_triggers.cpp
     src/session/write_session_triggers_steps.cpp
     src/session/write_session_fk.cpp
@@ -999,6 +1000,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter_rewrite.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_drop_ctas.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_drop_ctas.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_fk.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.hpp"

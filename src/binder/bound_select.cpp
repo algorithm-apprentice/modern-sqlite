@@ -401,6 +401,8 @@ std::string_view BindErrorCodeName(BindErrorCode code) noexcept {
       return "view_already_exists";
     case BindErrorCode::kTriggerAlreadyExists:
       return "trigger_already_exists";
+    case BindErrorCode::kNoSuchIndex:
+      return "no_such_index";
     case BindErrorCode::kNoSuchView:
       return "no_such_view";
     case BindErrorCode::kNoSuchTrigger:
@@ -459,6 +461,7 @@ ErrorCode BindError::base_error_code() const noexcept {
     case BindErrorCode::kIndexAlreadyExists:
     case BindErrorCode::kViewAlreadyExists:
     case BindErrorCode::kTriggerAlreadyExists:
+    case BindErrorCode::kNoSuchIndex:
     case BindErrorCode::kNoSuchView:
     case BindErrorCode::kNoSuchTrigger:
     case BindErrorCode::kObjectNameReserved:
@@ -1064,6 +1067,10 @@ const BoundSelect* BoundStatementQueryOwner(const BoundStatement& statement) noe
   }
   if (const auto* deletion = std::get_if<BoundDelete>(&statement); deletion != nullptr) {
     return deletion->query_owner();
+  }
+  if (const auto* ctas = std::get_if<BoundCreateTableAsSelect>(&statement);
+      ctas != nullptr && ctas->query.has_value()) {
+    return &*ctas->query;
   }
   return nullptr;
 }

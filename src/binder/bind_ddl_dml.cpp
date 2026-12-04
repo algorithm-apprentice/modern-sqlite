@@ -52,7 +52,15 @@ BindStatementResult StatementBinder::RunStatement() {
     }
     return BoundStatement{std::in_place_type<BoundDelete>, std::move(*delete_statement)};
   }
-  if (std::holds_alternative<CreateTableStatement>(tree_.statement())) {
+  if (const auto* create_table = std::get_if<CreateTableStatement>(&tree_.statement());
+      create_table != nullptr) {
+    if (create_table->as_query.has_value()) {
+      BindExpected<BoundCreateTableAsSelect> ctas = RunCreateTableAsSelect();
+      if (!ctas.has_value()) {
+        return std::unexpected(std::move(ctas.error()));
+      }
+      return BoundStatement{std::in_place_type<BoundCreateTableAsSelect>, std::move(*ctas)};
+    }
     BindExpected<BoundCreateTable> create = RunCreateTable();
     if (!create.has_value()) {
       return std::unexpected(std::move(create.error()));
@@ -81,9 +89,13 @@ BindStatementResult StatementBinder::RunStatement() {
     return BoundStatement{std::in_place_type<BoundSchemaDdl>, std::move(*trigger)};
   }
   if (const auto* drop = std::get_if<DropStatement>(&tree_.statement()); drop != nullptr) {
-    if (drop->kind != DropObjectKind::kView && drop->kind != DropObjectKind::kTrigger) {
-      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, drop->span,
-                                         "DROP statement target is not supported"));
+    if (drop->kind == DropObjectKind::kTable || drop->kind == DropObjectKind::kIndex) {
+      BindExpected<BoundDropObject> dropped =
+          drop->kind == DropObjectKind::kTable ? RunDropTable() : RunDropIndex();
+      if (!dropped.has_value()) {
+        return std::unexpected(std::move(dropped.error()));
+      }
+      return BoundStatement{std::in_place_type<BoundDropObject>, std::move(*dropped)};
     }
     BindExpected<BoundSchemaDdl> ddl =
         drop->kind == DropObjectKind::kView ? RunDropView() : RunDropTrigger();

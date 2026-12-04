@@ -429,6 +429,46 @@ struct BoundAlterTable {
   std::optional<std::uint32_t> drop_storage_index{};
 };
 
+enum class BoundDropObjectKind : std::uint8_t {
+  kTable,
+  kIndex,
+};
+
+struct BoundDropObject {
+  CatalogSnapshotPtr catalog{};
+  CatalogVersion required_catalog_version{};
+  std::string object_name{};
+  std::vector<RootPageId> root_pages_to_drop{};
+  std::optional<TableId> table_id{};
+  BoundDropObjectKind kind = BoundDropObjectKind::kTable;
+  bool no_op = false;
+  bool clear_sqlite_sequence = false;
+  bool is_sqlite_stat_table = false;
+
+  [[nodiscard]] bool valid() const noexcept { return catalog != nullptr && !object_name.empty(); }
+};
+
+struct BoundCreateTableAsSelectColumn {
+  TypeAffinity affinity = TypeAffinity::kBlob;
+  bool flex_numeric = false;
+};
+
+struct BoundCreateTableAsSelect {
+  CatalogSnapshotPtr catalog{};
+  CatalogVersion required_catalog_version{};
+  std::string table_name{};
+  std::string canonical_sql{};
+  std::vector<BoundCreateTableAsSelectColumn> columns{};
+  std::vector<std::optional<std::string>> parameter_names{};
+  std::optional<BoundSelect> query{};
+  bool no_op = false;
+
+  [[nodiscard]] bool valid() const noexcept {
+    return catalog != nullptr && !table_name.empty() &&
+           (no_op || (query.has_value() && query->valid()));
+  }
+};
+
 struct TriggerRowValues {
   std::vector<std::string> column_names{};
   std::vector<TypeAffinity> column_affinities{};
@@ -472,9 +512,10 @@ struct BoundRollbackToSavepoint {
 
 using BoundStatement =
     std::variant<BoundSelect, BoundInsert, BoundUpdate, BoundDelete, BoundCreateTable,
-                 BoundCreateIndex, BoundSchemaDdl, BoundPragma, BoundAlterTable, BoundAnalyze,
-                 BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
-                 BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
+                 BoundCreateTableAsSelect, BoundCreateIndex, BoundSchemaDdl, BoundDropObject,
+                 BoundPragma, BoundAlterTable, BoundAnalyze, BoundBeginTransaction,
+                 BoundCommitTransaction, BoundRollbackTransaction, BoundSavepoint,
+                 BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
 using BindStatementResult = std::expected<BoundStatement, BindError>;
 

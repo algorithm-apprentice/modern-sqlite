@@ -220,14 +220,18 @@ StatementResult Parser::ParseDrop() {
   const Token drop_keyword = Consume();
   const Token kind_token = Peek();
   DropObjectKind kind = DropObjectKind::kView;
-  if (kind_token.kind == TokenKind::kView) {
+  if (kind_token.kind == TokenKind::kTable) {
+    static_cast<void>(Consume());
+    kind = DropObjectKind::kTable;
+  } else if (kind_token.kind == TokenKind::kIndex) {
+    static_cast<void>(Consume());
+    kind = DropObjectKind::kIndex;
+  } else if (kind_token.kind == TokenKind::kView) {
     static_cast<void>(Consume());
     kind = DropObjectKind::kView;
   } else if (kind_token.kind == TokenKind::kTrigger) {
     static_cast<void>(Consume());
     kind = DropObjectKind::kTrigger;
-  } else if (kind_token.kind == TokenKind::kTable || kind_token.kind == TokenKind::kIndex) {
-    return std::unexpected(Unsupported(kind_token));
   } else {
     return std::unexpected(Unexpected(kind_token, ParseExpectation::kStatement));
   }

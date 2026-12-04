@@ -1512,6 +1512,10 @@ class CatalogLoader final {
     if (statement.temporary) {
       return std::unexpected(Protocol("temporary tables are not persistent schema objects"));
     }
+    if (statement.as_query.has_value()) {
+      return std::unexpected(
+          Corruption("stored sqlite_schema CREATE TABLE cannot use AS SELECT form"));
+    }
     auto table_name = UnqualifiedName(tree, statement.name);
     if (!table_name.has_value()) {
       return std::unexpected(std::move(table_name.error()));

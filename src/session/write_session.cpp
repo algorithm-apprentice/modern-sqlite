@@ -28,6 +28,7 @@
 #include "modern_sqlite/vm/vm.hpp"
 #include "session_internal.hpp"
 #include "write_session_alter.hpp"
+#include "write_session_drop_ctas.hpp"
 #include "write_session_triggers.hpp"
 
 namespace modern_sqlite {
@@ -118,9 +119,12 @@ struct CompiledStatement {
   std::unique_ptr<StatementExecution> execution;
   std::unique_ptr<session_detail::TriggeredMutation> triggered;
   std::vector<SqlValue> triggered_parameters;
+  std::vector<SqlValue> ctas_parameters;
   std::optional<BoundPragma> pragma;
   std::vector<ResultColumnMetadata> pragma_columns;
   std::optional<BoundAlterTable> alter;
+  std::optional<BoundDropObject> drop_object;
+  std::optional<session_detail::CtasExecutionSpec> ctas;
   std::optional<TransactionCommand> transaction;
   std::vector<std::optional<std::string>> parameter_names;
   bool refreshes_catalog = false;
@@ -144,6 +148,8 @@ void CopyParameterNames(const Statement& statement,
         if constexpr (std::is_same_v<T, BoundSelect> || std::is_same_v<T, BoundInsert> ||
                       std::is_same_v<T, BoundUpdate> || std::is_same_v<T, BoundDelete>) {
           CopyParameterNames(value, result);
+        } else if constexpr (std::is_same_v<T, BoundCreateTableAsSelect>) {
+          result = value.parameter_names;
         }
       },
       statement);
@@ -276,9 +282,12 @@ struct WriteSession::State final {
           .execution = nullptr,
           .triggered = std::move(*maybe_triggered),
           .triggered_parameters = std::move(trig_values),
+          .ctas_parameters = {},
           .pragma = std::nullopt,
           .pragma_columns = {},
           .alter = std::nullopt,
+          .drop_object = std::nullopt,
+          .ctas = std::nullopt,
           .transaction = std::nullopt,
           .parameter_names = std::move(trig_params),
           .refreshes_catalog = false,
@@ -309,9 +318,12 @@ struct WriteSession::State final {
         .execution = nullptr,
         .triggered = nullptr,
         .triggered_parameters = {},
+        .ctas_parameters = {},
         .pragma = std::nullopt,
         .pragma_columns = {},
         .alter = std::nullopt,
+        .drop_object = std::nullopt,
+        .ctas = std::nullopt,
         .transaction = std::nullopt,
         .parameter_names = std::move(parameter_names),
         .refreshes_catalog = false,
@@ -386,12 +398,44 @@ struct WriteSession::State final {
       output.refreshes_catalog = true;
       return output;
     }
+    if (const auto* drop_stmt = std::get_if<BoundDropObject>(&*physical); drop_stmt != nullptr) {
+      output.drop_object = *drop_stmt;
+      output.refreshes_catalog = !drop_stmt->no_op;
+      return output;
+    }
+    if (auto* ctas_plan = std::get_if<PhysicalCreateTableAsSelectPlan>(&*physical);
+        ctas_plan != nullptr) {
+      if (ctas_plan->query_plan.has_value()) {
+        auto lowered = LowerPlan(*ctas_plan->query_plan);
+        if (!lowered.has_value()) {
+          return std::unexpected(LoweringFailure(lowered.error()));
+        }
+        auto program = std::make_unique<BytecodeProgram>(std::move(*lowered));
+        auto vm = Vm::Create(*program, VmEnvironment::Core());
+        if (!vm.has_value()) {
+          return std::unexpected(std::move(vm.error()));
+        }
+        output.execution = std::make_unique<StatementExecution>(std::move(program), std::move(*vm));
+      }
+      output.ctas_parameters.resize(output.parameter_names.size());
+      output.ctas = session_detail::CtasExecutionSpec{
+          .required_catalog_version = ctas_plan->required_catalog_version,
+          .table_name = std::move(ctas_plan->table_name),
+          .canonical_sql = std::move(ctas_plan->canonical_sql),
+          .columns = std::move(ctas_plan->columns),
+          .no_op = ctas_plan->no_op,
+      };
+      output.refreshes_catalog = !output.ctas->no_op;
+      return output;
+    }
     std::visit(
         [&](auto&& command) {
           using T = std::decay_t<decltype(command)>;
           if constexpr (!std::is_same_v<T, PhysicalPlan> &&
                         !std::is_same_v<T, PhysicalMutationPlan> &&
-                        !std::is_same_v<T, BoundPragma> && !std::is_same_v<T, BoundAlterTable>) {
+                        !std::is_same_v<T, PhysicalCreateTableAsSelectPlan> &&
+                        !std::is_same_v<T, BoundDropObject> && !std::is_same_v<T, BoundPragma> &&
+                        !std::is_same_v<T, BoundAlterTable>) {
             output.transaction.emplace(std::forward<decltype(command)>(command));
           }
         },
@@ -446,11 +490,14 @@ struct WriteStatement::Impl final {
         sql(std::move(retained_sql)),
         parameter_names(std::move(compiled.parameter_names)),
         triggered_parameters(std::move(compiled.triggered_parameters)),
+        ctas_parameters(std::move(compiled.ctas_parameters)),
         execution(std::move(compiled.execution)),
         triggered(std::move(compiled.triggered)),
         pragma(std::move(compiled.pragma)),
         pragma_columns(std::move(compiled.pragma_columns)),
         alter(std::move(compiled.alter)),
+        drop_object(std::move(compiled.drop_object)),
+        ctas(std::move(compiled.ctas)),
         transaction(std::move(compiled.transaction)),
         compiled_fk_config_generation(state != nullptr ? state->fk_config_generation : 0U),
         refreshes_catalog(compiled.refreshes_catalog) {}
@@ -460,7 +507,8 @@ struct WriteStatement::Impl final {
   [[nodiscard]] bool valid() const noexcept {
     return lifecycle != StatementState::kFinalized &&
            (execution != nullptr || triggered != nullptr || pragma.has_value() ||
-            alter.has_value() || transaction.has_value());
+            alter.has_value() || drop_object.has_value() || ctas.has_value() ||
+            transaction.has_value());
   }
 
   [[nodiscard]] Result<void> Recompile() {
@@ -479,10 +527,22 @@ struct WriteStatement::Impl final {
     if (compiled->parameter_names != parameter_names ||
         pragma.has_value() != compiled->pragma.has_value() ||
         alter.has_value() != compiled->alter.has_value() ||
+        drop_object.has_value() != compiled->drop_object.has_value() ||
+        ctas.has_value() != compiled->ctas.has_value() ||
         transaction.has_value() != compiled->transaction.has_value()) {
       return std::unexpected(Internal("automatic reprepare changed statement metadata"));
     }
-    if (execution != nullptr && compiled->execution != nullptr) {
+    if (ctas.has_value()) {
+      if (compiled->execution != nullptr) {
+        for (std::size_t idx = 0; idx < ctas_parameters.size(); ++idx) {
+          auto bound = compiled->execution->vm.Bind(ParameterId{static_cast<std::uint32_t>(idx)},
+                                                    ctas_parameters[idx]);
+          if (!bound.has_value()) {
+            return std::unexpected(std::move(bound.error()));
+          }
+        }
+      }
+    } else if (execution != nullptr && compiled->execution != nullptr) {
       auto transferred = compiled->execution->vm.TransferBindingsFrom(execution->vm);
       if (!transferred.has_value()) {
         return std::unexpected(std::move(transferred.error()));
@@ -511,6 +571,8 @@ struct WriteStatement::Impl final {
     pragma = std::move(compiled->pragma);
     pragma_columns = std::move(compiled->pragma_columns);
     alter = std::move(compiled->alter);
+    drop_object = std::move(compiled->drop_object);
+    ctas = std::move(compiled->ctas);
     transaction = std::move(compiled->transaction);
     compiled_fk_config_generation = state->fk_config_generation;
     refreshes_catalog = compiled->refreshes_catalog;
@@ -573,7 +635,7 @@ struct WriteStatement::Impl final {
          state->deferred_fk_violations != 0 || state->deferred_imm_fk_violations != 0 ||
          mode_override == StatementRollbackMode::kTransaction ||
          (execution != nullptr && !execution->program->read_only()) || triggered != nullptr ||
-         alter.has_value())) {
+         alter.has_value() || drop_object.has_value() || ctas.has_value())) {
       state->ResetTransactionForeignKeyState();
     }
     return rolled_back;
@@ -838,6 +900,24 @@ struct WriteStatement::Impl final {
           }
           prepared_before_entry = true;
         }
+        if (drop_object.has_value() && !state->coordinator.pending_completion().has_value() &&
+            (!state->catalog_initialized || state->catalog == nullptr ||
+             drop_object->required_catalog_version != state->catalog->version())) {
+          auto recompiled = Recompile();
+          if (!recompiled.has_value()) {
+            return Fail(std::move(recompiled.error()));
+          }
+          prepared_before_entry = true;
+        }
+        if (ctas.has_value() && !state->coordinator.pending_completion().has_value() &&
+            (!state->catalog_initialized || state->catalog == nullptr ||
+             ctas->required_catalog_version != state->catalog->version())) {
+          auto recompiled = Recompile();
+          if (!recompiled.has_value()) {
+            return Fail(std::move(recompiled.error()));
+          }
+          prepared_before_entry = true;
+        }
         const auto pending = state->coordinator.pending_completion();
         const bool completes_transaction =
             transaction.has_value() &&
@@ -982,6 +1062,12 @@ struct WriteStatement::Impl final {
     if (alter.has_value()) {
       return StepAlterTable(prepared_before_entry);
     }
+    if (drop_object.has_value()) {
+      return StepDropObject(prepared_before_entry);
+    }
+    if (ctas.has_value()) {
+      return StepCreateTableAsSelect(prepared_before_entry);
+    }
 
     return session_detail::StepDataStatement(*this, prepared_before_entry);
   }
@@ -1076,6 +1162,230 @@ struct WriteStatement::Impl final {
     }
     state->expired_catalog_generation = state->catalog_generation;
     state->catalog_initialized = false;
+    lifecycle = StatementState::kDone;
+    return WriteStep::kDone;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(FailForOutOfMemory(true));
+  } catch (const std::length_error&) {
+    return std::unexpected(FailForOutOfMemory(true));
+  }
+
+  [[nodiscard]] Result<WriteStep> StepDropObject(bool already_recompiled = false) try {
+    if (!drop_object.has_value()) {
+      return Fail(Internal("DROP execution missing bound command"));
+    }
+    if (!state->catalog_initialized || state->catalog == nullptr) {
+      auto refreshed = state->RefreshCatalog();
+      if (!refreshed.has_value()) {
+        return Fail(std::move(refreshed.error()));
+      }
+    }
+    if (drop_object->required_catalog_version != state->catalog->version()) {
+      auto recompiled = Recompile();
+      if (!recompiled.has_value()) {
+        return Fail(std::move(recompiled.error()));
+      }
+      if (!drop_object.has_value()) {
+        return Fail(Internal("DROP recompile lost bound command"));
+      }
+      already_recompiled = true;
+    }
+    const bool no_op = drop_object->no_op;
+    auto statement = state->coordinator.BeginStatement(TransactionStatementOptions{
+        .access = no_op ? StatementAccess::kRead : StatementAccess::kWrite,
+        .rollback = StatementRollbackMode::kStatement,
+        .uses_statement_journal = !no_op,
+        .read_only = no_op,
+    });
+    if (!statement.has_value()) {
+      if (statement.error().code() == ErrorCode::kInterrupted) {
+        state->interrupted.store(false, std::memory_order_release);
+        return Fail(std::move(statement.error()));
+      }
+      return statement.error().code() == ErrorCode::kBusy
+                 ? Fail(std::move(statement.error()))
+                 : FailAndRollback(std::move(statement.error()));
+    }
+    active_statement.emplace(std::move(*statement));
+    TransactionWriter* const writer = active_statement->writer();
+    if (!no_op && writer == nullptr) {
+      return FailAndRollback(Internal("DROP execution requires a transaction writer"));
+    }
+    const std::uint32_t live_cookie =
+        state->pager->header() != nullptr ? state->pager->header()->schema_cookie() : 0U;
+    if (live_cookie != drop_object->required_catalog_version.schema_cookie) {
+      auto rolled = RollbackActiveStatement();
+      if (!rolled.has_value()) {
+        return Fail(std::move(rolled.error()));
+      }
+      state->catalog_initialized = false;
+      if (already_recompiled) {
+        return Fail(SessionError(ErrorCode::kSchemaChanged, "database schema has changed"));
+      }
+      auto recompiled = Recompile();
+      if (!recompiled.has_value()) {
+        return Fail(std::move(recompiled.error()));
+      }
+      return StepDropObject(true);
+    }
+    const std::uint32_t current_schema_format =
+        state->pager->header() != nullptr ? state->pager->header()->schema_format() : 4U;
+    const session_detail::DropExecutionContext drop_ctx{
+        .database = state->database,
+        .writer = writer,
+        .current_catalog = state->catalog,
+        .catalog_generation = state->catalog_generation,
+        .schema_format = current_schema_format,
+        .temporary_storage = &state->temporary_storage,
+        .interrupted = &state->interrupted,
+        .recursive_triggers = state->recursive_triggers,
+        .foreign_keys = state->foreign_keys,
+        .defer_foreign_keys = state->defer_foreign_keys,
+        .deferred_fk_violations = state->deferred_fk_violations,
+        .deferred_imm_fk_violations = state->deferred_imm_fk_violations,
+    };
+    auto executed = session_detail::ExecuteDropObject(*drop_object, drop_ctx);
+    if (!executed.has_value()) {
+      const bool was_drop_table =
+          drop_object.has_value() && drop_object->kind == BoundDropObjectKind::kTable;
+      const ErrorCode err_code = executed.error().code();
+      const Status rolled = RollbackActiveStatement(err_code);
+      if (was_drop_table && state->foreign_keys &&
+          (err_code == ErrorCode::kConstraint || err_code == ErrorCode::kInterrupted ||
+           err_code == ErrorCode::kOutOfMemory)) {
+        state->changes = 0;
+      }
+      if (!rolled.has_value()) {
+        return Fail(CombineErrors(executed.error(), rolled.error(), "DROP rollback"));
+      }
+      return Fail(std::move(executed.error()));
+    }
+    const std::int64_t next_deferred = state->deferred_fk_violations + executed->delta_deferred_fk;
+    const std::int64_t next_deferred_imm =
+        state->deferred_imm_fk_violations + executed->delta_deferred_imm_fk;
+    if (state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
+      auto rolled =
+          FailAndRollback(SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
+      state->ResetTransactionForeignKeyState();
+      state->changes = 0;
+      return rolled;
+    }
+    pending_changes = executed->fk_delete_changes;
+    if (!state->coordinator.autocommit()) {
+      pending_deferred_fk = next_deferred;
+      pending_deferred_imm_fk = next_deferred_imm;
+    }
+    success_pending = true;
+    auto completed = CompletePendingSuccess();
+    if (!completed.has_value()) {
+      if (!no_op) {
+        state->expired_catalog_generation = state->catalog_generation;
+        state->catalog_initialized = false;
+      }
+      return Fail(std::move(completed.error()));
+    }
+    if (!no_op) {
+      state->expired_catalog_generation = state->catalog_generation;
+      state->catalog_initialized = false;
+    }
+    lifecycle = StatementState::kDone;
+    return WriteStep::kDone;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(FailForOutOfMemory(true));
+  } catch (const std::length_error&) {
+    return std::unexpected(FailForOutOfMemory(true));
+  }
+
+  [[nodiscard]] Result<WriteStep> StepCreateTableAsSelect(bool already_recompiled = false) try {
+    if (!ctas.has_value()) {
+      return Fail(Internal("CREATE TABLE AS SELECT execution missing bound command"));
+    }
+    if (!state->catalog_initialized || state->catalog == nullptr) {
+      auto refreshed = state->RefreshCatalog();
+      if (!refreshed.has_value()) {
+        return Fail(std::move(refreshed.error()));
+      }
+    }
+    if (ctas->required_catalog_version != state->catalog->version()) {
+      auto recompiled = Recompile();
+      if (!recompiled.has_value()) {
+        return Fail(std::move(recompiled.error()));
+      }
+      if (!ctas.has_value()) {
+        return Fail(Internal("CREATE TABLE AS SELECT recompile lost bound command"));
+      }
+      already_recompiled = true;
+    }
+    const bool no_op = ctas->no_op;
+    auto statement = state->coordinator.BeginStatement(TransactionStatementOptions{
+        .access = no_op ? StatementAccess::kRead : StatementAccess::kWrite,
+        .rollback = StatementRollbackMode::kStatement,
+        .uses_statement_journal = !no_op,
+        .read_only = no_op,
+    });
+    if (!statement.has_value()) {
+      if (statement.error().code() == ErrorCode::kInterrupted) {
+        state->interrupted.store(false, std::memory_order_release);
+        return Fail(std::move(statement.error()));
+      }
+      return statement.error().code() == ErrorCode::kBusy
+                 ? Fail(std::move(statement.error()))
+                 : FailAndRollback(std::move(statement.error()));
+    }
+    active_statement.emplace(std::move(*statement));
+    TransactionWriter* const writer = active_statement->writer();
+    if (!no_op && writer == nullptr) {
+      return FailAndRollback(
+          Internal("CREATE TABLE AS SELECT execution requires a transaction writer"));
+    }
+    const std::uint32_t live_cookie =
+        state->pager->header() != nullptr ? state->pager->header()->schema_cookie() : 0U;
+    if (live_cookie != ctas->required_catalog_version.schema_cookie) {
+      auto rolled = RollbackActiveStatement();
+      if (!rolled.has_value()) {
+        return Fail(std::move(rolled.error()));
+      }
+      state->catalog_initialized = false;
+      if (already_recompiled) {
+        return Fail(SessionError(ErrorCode::kSchemaChanged, "database schema has changed"));
+      }
+      auto recompiled = Recompile();
+      if (!recompiled.has_value()) {
+        return Fail(std::move(recompiled.error()));
+      }
+      return StepCreateTableAsSelect(true);
+    }
+    const session_detail::CtasExecutionContext ctas_ctx{
+        .database = state->database,
+        .pager = state->pager,
+        .writer = writer,
+        .catalog_generation = state->catalog_generation,
+        .temporary_storage = &state->temporary_storage,
+        .interrupted = &state->interrupted,
+    };
+    const Status executed = session_detail::ExecuteCreateTableAsSelect(
+        *ctas, execution != nullptr ? &execution->vm : nullptr, ctas_ctx);
+    if (!executed.has_value()) {
+      const Status rolled = RollbackActiveStatement(executed.error().code());
+      if (!rolled.has_value()) {
+        return Fail(
+            CombineErrors(executed.error(), rolled.error(), "CREATE TABLE AS SELECT rollback"));
+      }
+      return Fail(executed.error());
+    }
+    success_pending = true;
+    auto completed = CompletePendingSuccess();
+    if (!completed.has_value()) {
+      if (!no_op) {
+        state->expired_catalog_generation = state->catalog_generation;
+        state->catalog_initialized = false;
+      }
+      return Fail(std::move(completed.error()));
+    }
+    if (!no_op) {
+      state->expired_catalog_generation = state->catalog_generation;
+      state->catalog_initialized = false;
+    }
     lifecycle = StatementState::kDone;
     return WriteStep::kDone;
   } catch (const std::bad_alloc&) {
@@ -1464,6 +1774,8 @@ struct WriteStatement::Impl final {
     triggered.reset();
     pragma.reset();
     alter.reset();
+    drop_object.reset();
+    ctas.reset();
     pragma_columns.clear();
     pragma_rows.clear();
     pragma_row_index = 0U;
@@ -1472,6 +1784,7 @@ struct WriteStatement::Impl final {
     transaction.reset();
     parameter_names.clear();
     triggered_parameters.clear();
+    ctas_parameters.clear();
     sql.clear();
     lifecycle = StatementState::kFinalized;
     state.reset();
@@ -1544,6 +1857,8 @@ struct WriteStatement::Impl final {
     triggered.reset();
     pragma.reset();
     alter.reset();
+    drop_object.reset();
+    ctas.reset();
     pragma_columns.clear();
     pragma_rows.clear();
     pragma_row_index = 0U;
@@ -1552,6 +1867,7 @@ struct WriteStatement::Impl final {
     transaction.reset();
     parameter_names.clear();
     triggered_parameters.clear();
+    ctas_parameters.clear();
     sql.clear();
     last_error.reset();
     lifecycle = StatementState::kFinalized;
@@ -1562,11 +1878,14 @@ struct WriteStatement::Impl final {
   std::string sql;
   std::vector<std::optional<std::string>> parameter_names;
   std::vector<SqlValue> triggered_parameters;
+  std::vector<SqlValue> ctas_parameters;
   std::unique_ptr<StatementExecution> execution;
   std::unique_ptr<session_detail::TriggeredMutation> triggered;
   std::optional<BoundPragma> pragma;
   std::vector<ResultColumnMetadata> pragma_columns;
   std::optional<BoundAlterTable> alter;
+  std::optional<BoundDropObject> drop_object;
+  std::optional<session_detail::CtasExecutionSpec> ctas;
   std::vector<std::vector<SqlValue>> pragma_rows{};
   std::size_t pragma_row_index = 0U;
   std::vector<std::vector<SqlValue>> returning_rows{};
@@ -1618,7 +1937,7 @@ std::size_t WriteStatement::parameter_index(std::string_view name) const noexcep
 }
 
 std::span<const ResultColumnMetadata> WriteStatement::result_columns() const noexcept {
-  if (!valid()) {
+  if (!valid() || impl_->ctas.has_value()) {
     return {};
   }
   if (impl_->execution != nullptr) {
@@ -1634,7 +1953,7 @@ std::span<const ResultColumnMetadata> WriteStatement::result_columns() const noe
 }
 
 std::span<const SqlValue> WriteStatement::row() const noexcept {
-  if (!valid()) {
+  if (!valid() || impl_->ctas.has_value()) {
     return {};
   }
   if (impl_->execution != nullptr) {
@@ -1656,13 +1975,23 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
     if (!valid()) {
       return std::unexpected(Misuse("cannot bind a finalized writable statement"));
     }
-    if ((impl_->execution == nullptr && impl_->triggered == nullptr) ||
+    if ((impl_->execution == nullptr && impl_->triggered == nullptr && !impl_->ctas.has_value()) ||
         impl_->lifecycle != StatementState::kReady) {
       return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
           SessionError(ErrorCode::kOutOfRange, "parameter index is out of range"));
+    }
+    if (impl_->ctas.has_value()) {
+      if (parameter_index_value - 1U < impl_->ctas_parameters.size()) {
+        impl_->ctas_parameters[parameter_index_value - 1U] = value.Clone();
+      }
+      if (impl_->execution != nullptr) {
+        return impl_->execution->vm.Bind(
+            ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
+      }
+      return {};
     }
     if (impl_->execution != nullptr) {
       return impl_->execution->vm.Bind(

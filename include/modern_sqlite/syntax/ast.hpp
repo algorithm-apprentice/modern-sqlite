@@ -676,6 +676,7 @@ struct CreateTableStatement {
   std::vector<TableConstraint> constraints{};
   bool without_rowid = false;
   bool strict = false;
+  std::optional<SelectQueryId> as_query{};
 };
 
 struct CreateIndexStatement {

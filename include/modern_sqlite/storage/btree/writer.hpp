@@ -67,6 +67,7 @@ class BtreeWriteSession final {
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(PageNumber root_page);
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);
+  [[nodiscard]] Status DropBtree(PageNumber root_page);
 
  private:
   friend class transaction_detail::CoordinatorState;

@@ -1648,6 +1648,28 @@ class Validator final {
     if (!name_status.has_value()) {
       return name_status;
     }
+    if (table.as_query.has_value()) {
+      if (!table.columns.empty() || !table.constraints.empty() || table.without_rowid ||
+          table.strict) {
+        return Misuse("CREATE TABLE AS SELECT cannot include columns, constraints, or options");
+      }
+      if (table.as_query->value >= select_queries_.size()) {
+        return Misuse("CREATE TABLE AS SELECT query reference is out of range");
+      }
+      if (query_reference_counts_[table.as_query->value] != 0U) {
+        return Misuse("nested query must not have multiple owners");
+      }
+      const SelectStatement& query = select_queries_[table.as_query->value];
+      if (!Contains(table.span, query.span) || query.span.begin() < table.name.span.end() ||
+          query.span.end() != table.span.end()) {
+        return Misuse("CREATE TABLE AS SELECT query must follow table name and end the statement");
+      }
+      query_reference_counts_[table.as_query->value] = 1U;
+      ++nested_query_depth_;
+      const Status status = ValidateSelect(query);
+      --nested_query_depth_;
+      return status;
+    }
     if (table.columns.empty()) {
       return Misuse("create-table statement requires at least one column");
     }

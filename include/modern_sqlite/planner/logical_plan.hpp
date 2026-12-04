@@ -376,10 +376,27 @@ class LogicalMutationPlan final {
   std::unique_ptr<Impl> impl_;
 };
 
+struct LogicalCreateTableAsSelectPlan {
+  CatalogSnapshotPtr catalog{};
+  CatalogVersion required_catalog_version{};
+  std::string table_name{};
+  std::string canonical_sql{};
+  std::vector<BoundCreateTableAsSelectColumn> columns{};
+  std::vector<std::optional<std::string>> parameter_names{};
+  std::optional<LogicalPlan> query_plan{};
+  bool no_op = false;
+
+  [[nodiscard]] bool valid() const noexcept {
+    return catalog != nullptr && !table_name.empty() &&
+           (no_op || (query_plan.has_value() && query_plan->valid()));
+  }
+};
+
 using LogicalStatementPlan =
-    std::variant<LogicalPlan, LogicalMutationPlan, BoundPragma, BoundAlterTable,
-                 BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
-                 BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
+    std::variant<LogicalPlan, LogicalMutationPlan, LogicalCreateTableAsSelectPlan, BoundDropObject,
+                 BoundPragma, BoundAlterTable, BoundBeginTransaction, BoundCommitTransaction,
+                 BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint,
+                 BoundRollbackToSavepoint>;
 
 using BuildLogicalStatementPlanResult = std::expected<LogicalStatementPlan, LogicalPlanError>;
 

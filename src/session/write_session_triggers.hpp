@@ -50,6 +50,7 @@ struct TriggeredExecutionContext {
   bool defer_foreign_keys = false;
   std::int64_t initial_deferred_fk = 0;
   std::int64_t initial_deferred_imm_fk = 0;
+  bool suppress_top_level_triggers = false;
 };
 
 struct TriggeredExecutionOutcome {
