@@ -53,6 +53,7 @@ enum class WalCheckpointMode : std::uint8_t {
   kFull = 1,
   kRestart = 2,
   kTruncate = 3,
+  kNoOp = 4,
 };
 
 struct WalCheckpointResult {

@@ -534,18 +534,16 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
     return JournalMode::kWal;
   }
 
-  // Switching kWal -> kDelete. If WAL has not been probed yet on a freshly opened pager,
-  // inspect page 1 first so an existing WAL database is detected and switched cleanly.
+  // Switching kWal -> kDelete. Always probe disk when wal_ is null so a WAL switch performed by
+  // another connection is detected and switched cleanly back to rollback-journal mode.
   if (wal_ == nullptr) {
-    if (!has_seen_snapshot_) {
-      auto begun = BeginRead();
-      if (!begun.has_value()) {
-        return std::unexpected(std::move(begun.error()));
-      }
-      auto ended = EndRead();
-      if (!ended.has_value()) {
-        return std::unexpected(std::move(ended.error()));
-      }
+    auto begun = BeginRead();
+    if (!begun.has_value()) {
+      return std::unexpected(std::move(begun.error()));
+    }
+    auto ended = EndRead();
+    if (!ended.has_value()) {
+      return std::unexpected(std::move(ended.error()));
     }
     if (wal_ == nullptr) {
       return JournalMode::kDelete;

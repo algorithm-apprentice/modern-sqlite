@@ -341,6 +341,11 @@ std::size_t PageCache::ReclaimClean() noexcept {
   return reclaimed;
 }
 
+void PageCache::SetCapacityPages(std::size_t capacity_pages) noexcept {
+  capacity_pages_ = capacity_pages == 0U ? 1U : capacity_pages;
+  EnforceCapacity();
+}
+
 void PageCache::ClearSyncFlags() noexcept {
   for (Entry* entry = dirty_oldest_; entry != nullptr; entry = entry->dirty_next) {
     entry->needs_sync = false;
@@ -722,9 +727,12 @@ void PageCache::LinkHash(Entry& entry) noexcept {
 void PageCache::UnlinkHash(Entry& entry) noexcept {
   assert(entry.active);
   Entry** link = &buckets_[HashIndex(entry.frame.page_number_)];
-  while (*link != &entry) {
-    assert(*link != nullptr);
+  while (*link != nullptr && *link != &entry) {
     link = &(*link)->hash_next;
+  }
+  assert(*link == &entry);
+  if (*link == nullptr) {
+    return;
   }
   *link = entry.hash_next;
   entry.hash_next = nullptr;

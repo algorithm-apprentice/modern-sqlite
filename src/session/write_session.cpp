@@ -29,6 +29,7 @@
 #include "session_internal.hpp"
 #include "write_session_alter.hpp"
 #include "write_session_drop_ctas.hpp"
+#include "write_session_pragma.hpp"
 #include "write_session_triggers.hpp"
 
 namespace modern_sqlite {
@@ -370,27 +371,7 @@ struct WriteSession::State final {
     }
     if (const auto* pragma = std::get_if<BoundPragma>(&*physical); pragma != nullptr) {
       output.pragma = *pragma;
-      if (pragma->kind == BoundPragmaKind::kForeignKeyCheck) {
-        for (const char* col_name : {"table", "rowid", "parent", "fkid"}) {
-          output.pragma_columns.push_back(ResultColumnMetadata{
-              .name = col_name,
-              .declared_type = std::nullopt,
-              .affinity = TypeAffinity::kNone,
-          });
-        }
-      } else if (!pragma->bool_value.has_value()) {
-        const char* col_name = "recursive_triggers";
-        if (pragma->kind == BoundPragmaKind::kForeignKeys) {
-          col_name = "foreign_keys";
-        } else if (pragma->kind == BoundPragmaKind::kDeferForeignKeys) {
-          col_name = "defer_foreign_keys";
-        }
-        output.pragma_columns.push_back(ResultColumnMetadata{
-            .name = col_name,
-            .declared_type = std::nullopt,
-            .affinity = TypeAffinity::kNone,
-        });
-      }
+      output.pragma_columns = session_detail::PragmaResultColumns(*pragma);
       return output;
     }
     if (const auto* alter_stmt = std::get_if<BoundAlterTable>(&*physical); alter_stmt != nullptr) {
@@ -479,6 +460,8 @@ struct WriteSession::State final {
   bool explicit_transaction = false;
   std::int64_t deferred_fk_violations = 0;
   std::int64_t deferred_imm_fk_violations = 0;
+  std::int64_t configured_cache_size = -2000;
+  std::int64_t busy_timeout_ms = 0;
   std::vector<SavepointFkSnapshot> savepoint_fk_stack{};
   std::atomic<bool> interrupted{false};
 };
@@ -635,7 +618,8 @@ struct WriteStatement::Impl final {
          state->deferred_fk_violations != 0 || state->deferred_imm_fk_violations != 0 ||
          mode_override == StatementRollbackMode::kTransaction ||
          (execution != nullptr && !execution->program->read_only()) || triggered != nullptr ||
-         alter.has_value() || drop_object.has_value() || ctas.has_value())) {
+         alter.has_value() || drop_object.has_value() || ctas.has_value() ||
+         (pragma.has_value() && pragma->has_argument))) {
       state->ResetTransactionForeignKeyState();
     }
     return rolled_back;
@@ -706,6 +690,7 @@ struct WriteStatement::Impl final {
     }
     const bool is_write_commit = pending_changes.has_value() || refreshes_catalog ||
                                  triggered != nullptr ||
+                                 (pragma.has_value() && pragma->has_argument) ||
                                  (execution != nullptr && !execution->program->read_only());
     if (pending_changes.has_value()) {
       state->changes = *pending_changes;
@@ -936,84 +921,39 @@ struct WriteStatement::Impl final {
       if (pragma.has_value()) {
         pragma_rows.clear();
         pragma_row_index = 0U;
-        if (pragma->kind == BoundPragmaKind::kForeignKeyCheck) {
-          auto read_stmt = state->coordinator.BeginStatement(
-              TransactionStatementOptions{.access = StatementAccess::kRead});
-          if (!read_stmt.has_value()) {
-            return Fail(std::move(read_stmt.error()));
-          }
-          auto refreshed = session_detail::RefreshCatalogSnapshot(*state->database, state->catalog,
-                                                                  state->catalog_initialized,
-                                                                  state->catalog_generation);
-          if (!refreshed.has_value()) {
-            auto rolled_back = read_stmt->Rollback(refreshed.error().code());
-            return Fail(!rolled_back.has_value()
-                            ? CombineErrors(refreshed.error(), rolled_back.error(),
-                                            "foreign_key_check catalog refresh rollback")
-                            : std::move(refreshed.error()));
-          }
-          auto checked = session_detail::ExecuteForeignKeyCheck(
-              state->catalog, state->catalog_generation, *state->database,
-              &state->temporary_storage, &state->interrupted, pragma->target_name);
-          if (!checked.has_value()) {
-            auto rolled_back = read_stmt->Rollback(checked.error().code());
-            return Fail(!rolled_back.has_value()
-                            ? CombineErrors(checked.error(), rolled_back.error(),
-                                            "foreign_key_check rollback")
-                            : std::move(checked.error()));
-          }
-          if (auto closed = read_stmt->Succeed(); !closed.has_value()) {
-            return Fail(std::move(closed.error()));
-          }
-          pragma_rows.reserve(checked->size());
-          for (const auto& v : *checked) {
-            std::vector<SqlValue> row_vals;
-            row_vals.reserve(4U);
-            row_vals.push_back(SqlValue::Text(v.table));
-            if (v.rowid.has_value()) {
-              row_vals.push_back(SqlValue::Integer(*v.rowid));
-            } else {
-              row_vals.emplace_back();
-            }
-            row_vals.push_back(SqlValue::Text(v.parent));
-            row_vals.push_back(SqlValue::Integer(v.fkid));
-            pragma_rows.push_back(std::move(row_vals));
-          }
-          if (pragma_rows.empty()) {
-            lifecycle = StatementState::kDone;
-            return WriteStep::kDone;
-          }
-          lifecycle = StatementState::kRow;
-          return WriteStep::kRow;
+        if (pragma->has_argument && (pragma->kind == BoundPragmaKind::kUserVersion ||
+                                     pragma->kind == BoundPragmaKind::kSchemaVersion ||
+                                     pragma->kind == BoundPragmaKind::kApplicationId)) {
+          return StepPragmaHeaderWrite();
         }
-        if (pragma->bool_value.has_value()) {
-          if (pragma->kind == BoundPragmaKind::kRecursiveTriggers) {
-            state->recursive_triggers = *pragma->bool_value;
-          } else if (pragma->kind == BoundPragmaKind::kForeignKeys) {
-            // SQLite rule: toggling PRAGMA foreign_keys inside an active transaction is a no-op.
-            if (state->coordinator.autocommit() && state->foreign_keys != *pragma->bool_value) {
-              state->foreign_keys = *pragma->bool_value;
-              ++state->fk_config_generation;
-            }
-          } else if (pragma->kind == BoundPragmaKind::kDeferForeignKeys) {
-            state->defer_foreign_keys = *pragma->bool_value;
-            if (!*pragma->bool_value) {
-              state->deferred_fk_violations = 0;
-              state->deferred_imm_fk_violations = 0;
-            }
-            ++state->fk_config_generation;
-          }
+        const session_detail::PragmaExecutionContext pragma_ctx{
+            .database = state->database,
+            .pager = state->pager,
+            .coordinator = &state->coordinator,
+            .temporary_storage = &state->temporary_storage,
+            .catalog = &state->catalog,
+            .catalog_initialized = &state->catalog_initialized,
+            .catalog_generation = &state->catalog_generation,
+            .expired_catalog_generation = &state->expired_catalog_generation,
+            .fk_config_generation = &state->fk_config_generation,
+            .recursive_triggers = &state->recursive_triggers,
+            .foreign_keys = &state->foreign_keys,
+            .defer_foreign_keys = &state->defer_foreign_keys,
+            .deferred_fk_violations = &state->deferred_fk_violations,
+            .deferred_imm_fk_violations = &state->deferred_imm_fk_violations,
+            .configured_cache_size = &state->configured_cache_size,
+            .busy_timeout_ms = &state->busy_timeout_ms,
+            .interrupted = &state->interrupted,
+        };
+        auto executed = session_detail::ExecutePragma(*pragma, pragma_ctx);
+        if (!executed.has_value()) {
+          return Fail(std::move(executed.error()));
+        }
+        pragma_rows = std::move(*executed);
+        if (pragma_rows.empty()) {
           lifecycle = StatementState::kDone;
           return WriteStep::kDone;
         }
-        bool flag_value = state->recursive_triggers;
-        if (pragma->kind == BoundPragmaKind::kForeignKeys) {
-          flag_value = state->foreign_keys;
-        } else if (pragma->kind == BoundPragmaKind::kDeferForeignKeys) {
-          flag_value = state->defer_foreign_keys;
-        }
-        pragma_rows.emplace_back();
-        pragma_rows.back().push_back(SqlValue::Integer(flag_value ? 1 : 0));
         lifecycle = StatementState::kRow;
         return WriteStep::kRow;
       }
@@ -1070,6 +1010,69 @@ struct WriteStatement::Impl final {
     }
 
     return session_detail::StepDataStatement(*this, prepared_before_entry);
+  }
+
+  [[nodiscard]] Result<WriteStep> StepPragmaHeaderWrite() try {
+    if (!pragma.has_value()) {
+      return Fail(Internal("PRAGMA header write missing bound command"));
+    }
+    if (state->interrupted.load(std::memory_order_acquire)) {
+      state->interrupted.store(false, std::memory_order_release);
+      return Fail(SessionError(ErrorCode::kInterrupted, "PRAGMA execution was interrupted"));
+    }
+    auto statement = state->coordinator.BeginStatement(TransactionStatementOptions{
+        .access = StatementAccess::kWrite,
+        .rollback = StatementRollbackMode::kStatement,
+        .uses_statement_journal = true,
+        .read_only = false,
+    });
+    if (!statement.has_value()) {
+      if (statement.error().code() == ErrorCode::kInterrupted) {
+        state->interrupted.store(false, std::memory_order_release);
+        return Fail(std::move(statement.error()));
+      }
+      return statement.error().code() == ErrorCode::kBusy
+                 ? Fail(std::move(statement.error()))
+                 : FailAndRollback(std::move(statement.error()));
+    }
+    active_statement.emplace(std::move(*statement));
+    TransactionWriter* const writer = active_statement->writer();
+    if (writer == nullptr) {
+      return FailAndRollback(Internal("PRAGMA header write requires a transaction writer"));
+    }
+    if (state->pager->page_count() == 0U) {
+      if (auto init = writer->InitializeDatabase(); !init.has_value()) {
+        return FailAndRollback(std::move(init.error()));
+      }
+    }
+    const auto raw_val = static_cast<std::uint32_t>(pragma->int_value.value_or(0));
+    const bool updates_schema = pragma->kind == BoundPragmaKind::kSchemaVersion;
+    Status updated;
+    if (pragma->kind == BoundPragmaKind::kUserVersion) {
+      updated = writer->SetUserVersion(raw_val);
+    } else if (updates_schema) {
+      updated = writer->SetSchemaCookie(raw_val);
+    } else {
+      updated = writer->SetApplicationId(raw_val);
+    }
+    if (!updated.has_value()) {
+      return FailAndRollback(std::move(updated.error()));
+    }
+    success_pending = true;
+    auto completed = CompletePendingSuccess();
+    if (updates_schema) {
+      state->expired_catalog_generation = state->catalog_generation;
+      state->catalog_initialized = false;
+    }
+    if (!completed.has_value()) {
+      return Fail(std::move(completed.error()));
+    }
+    lifecycle = StatementState::kDone;
+    return WriteStep::kDone;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(FailForOutOfMemory(true));
+  } catch (const std::length_error&) {
+    return std::unexpected(FailForOutOfMemory(true));
   }
 
   [[nodiscard]] Result<WriteStep> StepAlterTable(bool already_recompiled = false) try {
@@ -2169,13 +2172,16 @@ bool WriteSession::autocommit() const noexcept {
 
 void WriteSession::SetBusyHandler(BusyHandler handler) {
   if (valid()) {
+    state_->busy_timeout_ms = 0;
     state_->coordinator.SetBusyHandler(std::move(handler));
   }
 }
 
 void WriteSession::SetBusyTimeout(std::chrono::milliseconds timeout) {
   if (valid()) {
-    state_->coordinator.SetBusyTimeout(timeout);
+    const std::int64_t ms = timeout.count() < 0 ? 0 : timeout.count();
+    state_->busy_timeout_ms = ms;
+    state_->coordinator.SetBusyTimeout(std::chrono::milliseconds{ms});
   }
 }
 

@@ -85,6 +85,9 @@ class TransactionWriter final {
   [[nodiscard]] Result<TableBtreeWriter> CreateTableBtree();
   [[nodiscard]] Result<IndexBtreeWriter> CreateIndexBtree(IndexComparisonInfo comparison_info);
   [[nodiscard]] Result<std::uint32_t> IncrementSchemaCookie();
+  [[nodiscard]] Status SetSchemaCookie(std::uint32_t cookie);
+  [[nodiscard]] Status SetUserVersion(std::uint32_t user_version);
+  [[nodiscard]] Status SetApplicationId(std::uint32_t application_id);
   [[nodiscard]] Status EnsureMinimumSchemaFormat(DatabaseSchemaFormat minimum_format);
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(PageNumber root_page);
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
@@ -158,6 +161,12 @@ class TransactionCoordinator final {
       WalCheckpointMode mode = WalCheckpointMode::kPassive);
   void SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept;
   [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept;
+  [[nodiscard]] Status SetEmptyDatabasePageSize(ByteCount page_size);
+  void SetCacheCapacityPages(std::size_t capacity_pages) noexcept;
+  void SetSynchronousMode(SynchronousMode mode) noexcept;
+  void SetSynchronousLevel(std::uint8_t level) noexcept;
+  [[nodiscard]] SynchronousMode synchronous_mode() const noexcept;
+  [[nodiscard]] std::uint8_t synchronous_level() const noexcept;
   [[nodiscard]] TransactionWorkCounters work_counters() const noexcept;
   [[nodiscard]] bool TakeSchemaResetRequest() noexcept;
   void SetBusyHandler(BusyHandler handler);

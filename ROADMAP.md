@@ -36,11 +36,11 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
   - [x] `FROM (SELECT ...)` derived tables (materialized)
   - [x] `WITH` non-recursive & `WITH RECURSIVE` CTEs
   - [x] `CREATE VIEW` / `DROP VIEW` with lazy expansion and cycle detection
-- [ ] **2.3 Practical DML, DDL, PRAGMA & Constraints** (`implement-dml-ddl-pragma-constraints`)
+- [x] **2.3 Practical DML, DDL, PRAGMA & Constraints** (`implement-dml-ddl-pragma-constraints`)
   - [x] Multi-row `INSERT VALUES (...), (...)`, `INSERT INTO ... SELECT ...`, `CREATE TABLE AS SELECT`
   - [x] `DROP TABLE` / `DROP INDEX` with freelist reclamation
   - [x] Basic `ALTER TABLE` (`RENAME TO`, `ADD COLUMN`, `RENAME COLUMN`, `DROP COLUMN`)
-  - [ ] Core `PRAGMA` statements (`table_info`, `index_list`, `index_info`, `integrity_check`, `journal_mode`, `synchronous`, `page_size`, `cache_size`, `foreign_keys`, `user_version`, `schema_version`)
+  - [x] Core `PRAGMA` statements (`table_info`, `table_xinfo`, `index_list`, `index_info`, `index_xinfo`, `foreign_key_list`, `table_list`, `database_list`, `integrity_check`, `quick_check`, `journal_mode`, `wal_checkpoint`, `wal_autocheckpoint`, `synchronous`, `page_size`, `cache_size`, `page_count`, `freelist_count`, `foreign_keys`, `defer_foreign_keys`, `foreign_key_check`, `recursive_triggers`, `user_version`, `schema_version`, `application_id`, `encoding`, `busy_timeout`)
   - [x] Complete `NOT NULL`, `CHECK`, `UNIQUE`, non-rowid `PRIMARY KEY`, `ON CONFLICT` (`ABORT`/`FAIL`/`IGNORE`/`REPLACE`/`ROLLBACK`), `AUTOINCREMENT` (`sqlite_sequence`), non-literal defaults (`CURRENT_TIMESTAMP`, etc.)
 
 ### Phase 3: Storage & Concurrency Graduation

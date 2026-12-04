@@ -1268,22 +1268,27 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
     };
   };
 
-  // SQLite never invokes the busy handler on WAL_CKPT_LOCK.
-  auto ckpt_locked = LockSlots(kWalCkptLock, 1U, SharedMemoryLockMode::kExclusive);
-  if (!ckpt_locked.has_value()) {
-    if (ckpt_locked.error().code() == ErrorCode::kBusy) {
-      return make_busy_result();
+  // SQLite never invokes the busy handler on WAL_CKPT_LOCK, and NOOP skips locking altogether.
+  std::optional<ShmLockGuard> ckpt_guard;
+  if (mode != WalCheckpointMode::kNoOp) {
+    auto ckpt_locked = LockSlots(kWalCkptLock, 1U, SharedMemoryLockMode::kExclusive);
+    if (!ckpt_locked.has_value()) {
+      if (ckpt_locked.error().code() == ErrorCode::kBusy) {
+        return make_busy_result();
+      }
+      return std::unexpected(std::move(ckpt_locked.error()));
     }
-    return std::unexpected(std::move(ckpt_locked.error()));
+    ckpt_guard.emplace(*this, kWalCkptLock, std::uint8_t{1U}, SharedMemoryLockMode::kExclusive);
   }
-  const ShmLockGuard ckpt_guard{*this, kWalCkptLock, 1U, SharedMemoryLockMode::kExclusive};
 
-  const BusyHandler* active_busy = mode == WalCheckpointMode::kPassive ? nullptr : busy_handler;
+  const BusyHandler* active_busy =
+      (mode == WalCheckpointMode::kPassive || mode == WalCheckpointMode::kNoOp) ? nullptr
+                                                                                : busy_handler;
   std::uint32_t busy_attempts = 0U;
   std::optional<ShmLockGuard> write_guard;
   bool checkpoint_busy = false;
 
-  if (mode != WalCheckpointMode::kPassive) {
+  if (mode != WalCheckpointMode::kPassive && mode != WalCheckpointMode::kNoOp) {
     auto wlock = BusyLockSlots(kWalWriteLock, 1U, active_busy, interrupt_flag, busy_attempts);
     if (wlock.has_value()) {
       write_guard.emplace(*this, kWalWriteLock, std::uint8_t{1U}, SharedMemoryLockMode::kExclusive);
@@ -1340,6 +1345,14 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
       return std::unexpected(std::move(recovered.error()));
     }
     header_changed = true;
+  }
+
+  if (mode == WalCheckpointMode::kNoOp) {
+    return WalCheckpointResult{
+        .busy = false,
+        .log_frames = hdr_.max_frame,
+        .checkpointed_frames = LoadBackfill(),
+    };
   }
 
   std::uint32_t mx_safe_frame = hdr_.max_frame;

@@ -885,6 +885,58 @@ Status Pager::SetPageSize(ByteCount page_size) try {
   return std::unexpected(Error::OutOfMemory());
 }
 
+Status Pager::SetEmptyDatabasePageSize(ByteCount page_size) {
+  if (!IsValidPageSize(page_size)) {
+    return {};
+  }
+  if (state_ == PagerState::kError) {
+    return StoredError();
+  }
+  if (current_page_count_ != 0U || current_header_.has_value() || in_read_transaction() ||
+      in_write_transaction() || state_ != PagerState::kOpen) {
+    return {};
+  }
+  if (memory_ephemeral()) {
+    if (cache_ != nullptr && cache_->page_count() != 0U) {
+      return {};
+    }
+    options_.empty_database_page_size = page_size;
+    return SetPageSize(page_size);
+  }
+  // Probe disk + any WAL sidecar under a brief read snapshot so we never overwrite page size
+  // when a WAL sidecar or another connection has already initialized the database.
+  auto begun = BeginRead();
+  if (!begun.has_value()) {
+    return begun;
+  }
+  const bool is_empty = current_page_count_ == 0U && !current_header_.has_value();
+  auto ended = EndRead();
+  if (!ended.has_value()) {
+    return ended;
+  }
+  if (!is_empty) {
+    return {};
+  }
+  options_.empty_database_page_size = page_size;
+  if (wal_ != nullptr) {
+    wal_->SetPageSizeIfEmpty(page_size);
+  }
+  return SetPageSize(page_size);
+}
+
+void Pager::SetCacheCapacityPages(std::size_t capacity_pages) noexcept {
+  const auto max_pages = static_cast<std::size_t>((std::numeric_limits<std::uint32_t>::max)());
+  std::size_t min_pages = 1U;
+  if (memory_ephemeral() && cache_ != nullptr) {
+    min_pages = std::max<std::size_t>(1U, cache_->page_count());
+  }
+  const std::size_t clamped = std::clamp<std::size_t>(capacity_pages, min_pages, max_pages);
+  options_.cache_capacity_pages = clamped;
+  if (cache_ != nullptr) {
+    cache_->SetCapacityPages(clamped);
+  }
+}
+
 Status Pager::ApplySnapshot(Snapshot snapshot) {
   const bool page_size_changed = cache_ != nullptr && cache_->page_size() != snapshot.page_size;
   const bool identity_changed = has_seen_snapshot_ && last_change_token_ != snapshot.change_token;
