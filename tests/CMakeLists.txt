@@ -2583,9 +2583,13 @@ endif()
 
 set(_modern_sqlite_read_compatibility_parallel_options)
 set(_modern_sqlite_read_compatibility_parallel_properties)
+set(_modern_sqlite_read_compatibility_timeout 60)
 if(MODERN_SQLITE_ENABLE_ASAN OR (APPLE AND CMAKE_BUILD_TYPE STREQUAL "Debug"))
   set(_modern_sqlite_read_compatibility_parallel_options --jobs 2)
   set(_modern_sqlite_read_compatibility_parallel_properties PROCESSORS 2)
+endif()
+if(MODERN_SQLITE_ENABLE_ASAN)
+  set(_modern_sqlite_read_compatibility_timeout 120)
 endif()
 
 add_test(
@@ -2606,7 +2610,7 @@ set_tests_properties(
   differential.read_compatibility
   PROPERTIES
     LABELS differential
-    TIMEOUT 60
+    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
     ${_modern_sqlite_sanitizer_serial_properties}
 )
@@ -2629,7 +2633,7 @@ set_tests_properties(
   differential.subquery_compatibility
   PROPERTIES
     LABELS differential
-    TIMEOUT 60
+    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
     ${_modern_sqlite_sanitizer_serial_properties}
 )
@@ -2652,7 +2656,7 @@ set_tests_properties(
   differential.index_range_compatibility
   PROPERTIES
     LABELS differential
-    TIMEOUT 60
+    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
     ${_modern_sqlite_sanitizer_serial_properties}
 )
@@ -2675,7 +2679,7 @@ set_tests_properties(
   differential.namespace_compatibility
   PROPERTIES
     LABELS differential
-    TIMEOUT 60
+    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
     ${_modern_sqlite_sanitizer_serial_properties}
 )
@@ -2698,7 +2702,7 @@ set_tests_properties(
   differential.numeric_type_compatibility
   PROPERTIES
     LABELS differential
-    TIMEOUT 60
+    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
     ${_modern_sqlite_sanitizer_serial_properties}
 )
@@ -2721,7 +2725,7 @@ set_tests_properties(
   differential.conditional_predicate_compatibility
   PROPERTIES
     LABELS differential
-    TIMEOUT 60
+    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
     ${_modern_sqlite_sanitizer_serial_properties}
 )
@@ -2744,7 +2748,7 @@ set_tests_properties(
   differential.in_list_compatibility
   PROPERTIES
     LABELS differential
-    TIMEOUT 60
+    TIMEOUT ${_modern_sqlite_read_compatibility_timeout}
     ${_modern_sqlite_read_compatibility_parallel_properties}
     ${_modern_sqlite_sanitizer_serial_properties}
 )
