@@ -187,7 +187,7 @@ Result<std::unique_ptr<Pager>> Pager::OpenWritable(Vfs& vfs, std::string_view pa
     auto opened = vfs.Open(*full_path, FileOpenOptions{
                                            .kind = FileKind::kMainDatabase,
                                            .access = FileAccessMode::kReadWrite,
-                                           .create = true,
+                                           .create = options.create_if_missing,
                                        });
     if (!opened.has_value()) {
       return std::unexpected(std::move(opened.error()));

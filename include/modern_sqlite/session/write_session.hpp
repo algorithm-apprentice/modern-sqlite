@@ -13,6 +13,8 @@
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/bytecode/program.hpp"
 #include "modern_sqlite/platform/vfs.hpp"
+#include "modern_sqlite/runtime/collation.hpp"
+#include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/text/text.hpp"
@@ -35,6 +37,9 @@ class WriteStatement final {
   ~WriteStatement();
 
   [[nodiscard]] bool valid() const noexcept;
+  [[nodiscard]] Utf8View sql() const noexcept;
+  [[nodiscard]] bool read_only() const noexcept;
+  [[nodiscard]] bool busy() const noexcept;
 
   [[nodiscard]] std::size_t parameter_count() const noexcept;
   [[nodiscard]] std::optional<std::string_view> parameter_name(
@@ -45,6 +50,7 @@ class WriteStatement final {
   [[nodiscard]] std::span<const SqlValue> row() const noexcept;
 
   [[nodiscard]] Status Bind(std::size_t parameter_index, const SqlValue& value);
+  [[nodiscard]] Status ClearBindings();
   [[nodiscard]] Result<WriteStep> Step();
   [[nodiscard]] Status Reset();
   [[nodiscard]] Status Finalize();
@@ -66,6 +72,8 @@ struct WritePrepareOutput {
 
 struct WriteSessionOptions {
   TemporaryStorageOptions temporary_storage{};
+  bool read_only = false;
+  bool create_if_missing = true;
 };
 
 class WriteSession final {
@@ -75,6 +83,7 @@ class WriteSession final {
     kFull = 1,
     kRestart = 2,
     kTruncate = 3,
+    kNoOp = 4,
   };
 
   struct CheckpointResult {
@@ -97,8 +106,12 @@ class WriteSession final {
   ~WriteSession();
 
   [[nodiscard]] bool valid() const noexcept;
+  [[nodiscard]] bool read_only() const noexcept;
+  [[nodiscard]] bool in_memory() const noexcept;
+  [[nodiscard]] std::string_view path() const noexcept;
   [[nodiscard]] Result<WritePrepareOutput> Prepare(Utf8View source);
   [[nodiscard]] std::uint64_t changes() const noexcept;
+  [[nodiscard]] std::uint64_t total_changes() const noexcept;
   [[nodiscard]] std::int64_t last_insert_rowid() const noexcept;
   [[nodiscard]] bool autocommit() const noexcept;
   void SetBusyHandler(BusyHandler handler);
@@ -114,6 +127,19 @@ class WriteSession final {
   [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept;
   void SetRecursiveTriggers(bool enabled) noexcept;
   [[nodiscard]] bool recursive_triggers() const noexcept;
+
+  [[nodiscard]] Status RegisterScalarFunction(std::string name, FunctionArity arity,
+                                              FunctionDeterminism determinism,
+                                              CustomScalarFunctionCallback callback,
+                                              std::shared_ptr<void> user_data = {});
+  [[nodiscard]] Status RegisterAggregateFunction(std::string name, FunctionArity arity,
+                                                 FunctionDeterminism determinism,
+                                                 CustomAggregateHooks hooks,
+                                                 std::shared_ptr<void> user_data = {});
+  [[nodiscard]] Status RemoveFunction(std::string_view name,
+                                      std::optional<FunctionArity> arity = std::nullopt);
+  [[nodiscard]] Status RegisterCollation(std::shared_ptr<Collation> collation);
+  [[nodiscard]] Status RemoveCollation(std::string_view name);
 
  private:
   friend class WriteStatement;

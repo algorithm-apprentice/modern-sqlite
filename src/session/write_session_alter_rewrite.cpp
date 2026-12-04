@@ -386,8 +386,9 @@ void ForEachDirectExpressionChild(const Expression& expr, Fn&& fn) {
          CatalogNamesEqual(name, "oid");
 }
 
-[[nodiscard]] Status FixSchemaDoubleQuotedStringsImpl(std::vector<SchemaRow>& rows,
-                                                      const CatalogSnapshotPtr& catalog) {
+[[nodiscard]] Status FixSchemaDoubleQuotedStringsImpl(
+    std::vector<SchemaRow>& rows, const CatalogSnapshotPtr& catalog,
+    const SessionRegistrationSnapshot* registrations) {
   const BindOptions strict_opts{.enable_double_quoted_strings = false};
   const BindOptions dqs_opts{.enable_double_quoted_strings = true};
 
@@ -491,10 +492,10 @@ void ForEachDirectExpressionChild(const Expression& expr, Fn&& fn) {
       auto p1 = ParseAlterSql(Utf8View{probe_sql}, "view probe");
       auto p2 = ParseAlterSql(Utf8View{probe_sql}, "view probe");
       if (p1.has_value() && p2.has_value()) {
-        const auto strict_b =
-            BindStatement(std::move(*p1), catalog, BindEnvironment::Core(), strict_opts, nullptr);
+        const auto strict_b = BindStatement(std::move(*p1), catalog, BindEnvOrCore(registrations),
+                                            strict_opts, nullptr);
         const auto dqs_b =
-            BindStatement(std::move(*p2), catalog, BindEnvironment::Core(), dqs_opts, nullptr);
+            BindStatement(std::move(*p2), catalog, BindEnvOrCore(registrations), dqs_opts, nullptr);
         if (!strict_b.has_value() && dqs_b.has_value()) {
           auto walk_view_select = [&](auto&& self, const SelectStatement& sel,
                                       std::vector<std::string> cte_names) -> void {
@@ -1668,9 +1669,9 @@ class RenameColumnRewriter {
 
 }  // namespace
 
-Status FixSchemaDoubleQuotedStrings(std::vector<SchemaRow>& rows,
-                                    const CatalogSnapshotPtr& catalog) {
-  return FixSchemaDoubleQuotedStringsImpl(rows, catalog);
+Status FixSchemaDoubleQuotedStrings(std::vector<SchemaRow>& rows, const CatalogSnapshotPtr& catalog,
+                                    const SessionRegistrationSnapshot* registrations) {
+  return FixSchemaDoubleQuotedStringsImpl(rows, catalog, registrations);
 }
 
 Result<std::optional<std::string>> RewriteSqlForRenameTable(const SchemaRow& row,

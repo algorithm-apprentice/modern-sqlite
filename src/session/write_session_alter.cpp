@@ -62,22 +62,13 @@ using trigger_internal::SliceSpan;
   return options;
 }
 
-[[nodiscard]] const Collation& ResolveAlterCollation(std::string_view name) noexcept {
-  if (CatalogNamesEqual(name, "NOCASE")) {
-    return NoCaseCollation();
-  }
-  if (CatalogNamesEqual(name, "RTRIM")) {
-    return RTrimCollation();
-  }
-  return BinaryCollation();
-}
-
 [[nodiscard]] Result<IndexComparisonInfo> BuildWithoutRowIdComparisonInfo(
-    const CatalogIndex& pk_idx) {
+    const CatalogIndex& pk_idx, const SessionRegistrationSnapshot* registrations) {
   std::vector<IndexColumnOrder> orders;
   orders.reserve(pk_idx.key_term_count);
   for (std::size_t t = 0U; t < pk_idx.key_term_count; ++t) {
-    const Collation& coll = ResolveAlterCollation(pk_idx.terms[t].collation_name);
+    const Collation& coll =
+        ResolveSessionCollation(CollationsOrEmpty(registrations), pk_idx.terms[t].collation_name);
     const bool desc = pk_idx.terms[t].order == SortOrder::kDescending;
     orders.emplace_back(coll,
                         desc ? IndexSortDirection::kDescending : IndexSortDirection::kAscending,
@@ -199,13 +190,14 @@ using trigger_internal::SliceSpan;
 
 [[nodiscard]] Status BindProbeSql(std::string_view sql, const CatalogSnapshotPtr& reloaded,
                                   const BindOptions& bind_opts, const TriggerBindContext* trig_ctx,
-                                  std::string_view err_prefix) {
+                                  std::string_view err_prefix,
+                                  const SessionRegistrationSnapshot* registrations) {
   auto parsed = ParseAlterSql(Utf8View{sql}, err_prefix);
   if (!parsed.has_value()) {
     return std::unexpected(std::move(parsed.error()));
   }
-  auto bound =
-      BindStatement(std::move(*parsed), reloaded, BindEnvironment::Core(), bind_opts, trig_ctx);
+  auto bound = BindStatement(std::move(*parsed), reloaded, BindEnvOrCore(registrations), bind_opts,
+                             trig_ctx);
   if (!bound.has_value()) {
     return std::unexpected(
         AlterError(ErrorCode::kGeneric, std::string{err_prefix} + ": " + bound.error().detail));
@@ -215,17 +207,16 @@ using trigger_internal::SliceSpan;
 
 // Validates a trigger body DML statement targeting a view, WITHOUT ROWID table, or UPSERT clause
 // where raw BindStatement rejects session-executed features.
-[[nodiscard]] Status ValidateTriggerBodyStatement(const SyntaxTree& trig_tree,
-                                                  const TriggerBodyStatement& body_stmt,
-                                                  const CatalogSnapshotPtr& reloaded,
-                                                  const BindOptions& bind_opts,
-                                                  const TriggerBindContext& trig_ctx,
-                                                  std::string_view err_prefix) {
+[[nodiscard]] Status ValidateTriggerBodyStatement(
+    const SyntaxTree& trig_tree, const TriggerBodyStatement& body_stmt,
+    const CatalogSnapshotPtr& reloaded, const BindOptions& bind_opts,
+    const TriggerBindContext& trig_ctx, std::string_view err_prefix,
+    const SessionRegistrationSnapshot* registrations) {
   SourceSpan stmt_span{};
   if (const auto* qid = std::get_if<SelectQueryId>(&body_stmt); qid != nullptr) {
     stmt_span = trig_tree.select_query(*qid).span;
-    return BindProbeSql(SliceSpan(trig_tree, stmt_span), reloaded, bind_opts, &trig_ctx,
-                        err_prefix);
+    return BindProbeSql(SliceSpan(trig_tree, stmt_span), reloaded, bind_opts, &trig_ctx, err_prefix,
+                        registrations);
   }
 
   const auto get_target_columns = [&](const QualifiedName& qname, bool& is_view_or_without_rowid)
@@ -257,7 +248,7 @@ using trigger_internal::SliceSpan;
         return std::unexpected(std::move(pv.error()));
       }
       auto bv =
-          BindStatement(std::move(*pv), reloaded, BindEnvironment::Core(), bind_opts, nullptr);
+          BindStatement(std::move(*pv), reloaded, BindEnvOrCore(registrations), bind_opts, nullptr);
       if (!bv.has_value()) {
         return std::unexpected(
             AlterError(ErrorCode::kGeneric, std::string{err_prefix} + ": " + bv.error().detail));
@@ -295,14 +286,15 @@ using trigger_internal::SliceSpan;
     }
     const std::string stmt_sql{SliceSpan(trig_tree, ins->span)};
     if (!special_target && ins->upserts.empty()) {
-      return BindProbeSql(stmt_sql, reloaded, bind_opts, &trig_ctx, err_prefix);
+      return BindProbeSql(stmt_sql, reloaded, bind_opts, &trig_ctx, err_prefix, registrations);
     }
     if (!special_target && !ins->upserts.empty()) {
       // Validate base INSERT (without ON CONFLICT) + UPSERT clauses via session validator.
       const std::size_t base_end = ins->upserts.front().span.begin().value();
       const std::string_view base_sql = trig_tree.source().bytes().substr(
           ins->span.begin().value(), base_end - ins->span.begin().value());
-      if (auto base_ok = BindProbeSql(base_sql, reloaded, bind_opts, &trig_ctx, err_prefix);
+      if (auto base_ok =
+              BindProbeSql(base_sql, reloaded, bind_opts, &trig_ctx, err_prefix, registrations);
           !base_ok.has_value()) {
         return base_ok;
       }
@@ -343,12 +335,12 @@ using trigger_internal::SliceSpan;
         }
         probe.append(SliceSpan(trig_tree, trig_tree.expression(vals->values[i]).span));
       }
-      return BindProbeSql(probe, reloaded, bind_opts, &trig_ctx, err_prefix);
+      return BindProbeSql(probe, reloaded, bind_opts, &trig_ctx, err_prefix, registrations);
     }
     if (const auto* sel = std::get_if<InsertSelectSource>(&ins->source); sel != nullptr) {
       const std::string probe =
           with_prefix + std::string{SliceSpan(trig_tree, trig_tree.select_query(sel->query).span)};
-      return BindProbeSql(probe, reloaded, bind_opts, &trig_ctx, err_prefix);
+      return BindProbeSql(probe, reloaded, bind_opts, &trig_ctx, err_prefix, registrations);
     }
     return {};
   }
@@ -361,7 +353,7 @@ using trigger_internal::SliceSpan;
     }
     if (!special_target) {
       return BindProbeSql(SliceSpan(trig_tree, upd->span), reloaded, bind_opts, &trig_ctx,
-                          err_prefix);
+                          err_prefix, registrations);
     }
     std::string with_prefix;
     if (upd->with_clause.has_value()) {
@@ -383,7 +375,7 @@ using trigger_internal::SliceSpan;
       probe.append(" WHERE ");
       probe.append(SliceSpan(trig_tree, trig_tree.expression(*upd->where).span));
     }
-    return BindProbeSql(probe, reloaded, bind_opts, &trig_ctx, err_prefix);
+    return BindProbeSql(probe, reloaded, bind_opts, &trig_ctx, err_prefix, registrations);
   }
 
   if (const auto* del = std::get_if<DeleteStatement>(&body_stmt); del != nullptr) {
@@ -394,7 +386,7 @@ using trigger_internal::SliceSpan;
     }
     if (!special_target) {
       return BindProbeSql(SliceSpan(trig_tree, del->span), reloaded, bind_opts, &trig_ctx,
-                          err_prefix);
+                          err_prefix, registrations);
     }
     std::string with_prefix;
     if (del->with_clause.has_value()) {
@@ -406,14 +398,15 @@ using trigger_internal::SliceSpan;
       probe.append(" WHERE ");
       probe.append(SliceSpan(trig_tree, trig_tree.expression(*del->where).span));
     }
-    return BindProbeSql(probe, reloaded, bind_opts, &trig_ctx, err_prefix);
+    return BindProbeSql(probe, reloaded, bind_opts, &trig_ctx, err_prefix, registrations);
   }
 
   return {};
 }
 
 [[nodiscard]] Status ValidateReloadedSchema(BtreeDatabase& database, std::uint64_t next_generation,
-                                            std::string_view context_label, bool disable_dqs) {
+                                            std::string_view context_label, bool disable_dqs,
+                                            const SessionRegistrationSnapshot* registrations) {
   auto loaded = LoadCatalog(database, CatalogLoadOptions{.generation = next_generation});
   if (!loaded.has_value()) {
     return std::unexpected(
@@ -433,7 +426,8 @@ using trigger_internal::SliceSpan;
     }
     const std::string tbl_err = "error in table " + tbl.name + " " + std::string{context_label};
     const std::string from_tbl = " FROM " + QualifiedTargetSql(*reloaded, tbl.name) + " LIMIT 0";
-    if (auto ok = BindProbeSql("SELECT *" + from_tbl, reloaded, bind_opts, nullptr, tbl_err);
+    if (auto ok = BindProbeSql("SELECT *" + from_tbl, reloaded, bind_opts, nullptr, tbl_err,
+                               registrations);
         !ok.has_value()) {
       return ok;
     }
@@ -443,7 +437,7 @@ using trigger_internal::SliceSpan;
         const std::string_view expr_sql =
             SliceSpan(def_tree, def_tree.expression(col.generated_expression->expression).span);
         if (auto ok = BindProbeSql("SELECT (" + std::string{expr_sql} + ")" + from_tbl, reloaded,
-                                   bind_opts, nullptr, tbl_err);
+                                   bind_opts, nullptr, tbl_err, registrations);
             !ok.has_value()) {
           return ok;
         }
@@ -454,7 +448,7 @@ using trigger_internal::SliceSpan;
       const std::string_view expr_sql =
           SliceSpan(def_tree, def_tree.expression(ck.expression).span);
       if (auto ok = BindProbeSql("SELECT (" + std::string{expr_sql} + ")" + from_tbl, reloaded,
-                                 bind_opts, nullptr, tbl_err);
+                                 bind_opts, nullptr, tbl_err, registrations);
           !ok.has_value()) {
         return ok;
       }
@@ -469,7 +463,7 @@ using trigger_internal::SliceSpan;
           const std::string_view expr_sql =
               SliceSpan(def_tree, def_tree.expression(expr_ref->expression).span);
           if (auto ok = BindProbeSql("SELECT (" + std::string{expr_sql} + ")" + from_tbl, reloaded,
-                                     bind_opts, nullptr, idx_err);
+                                     bind_opts, nullptr, idx_err, registrations);
               !ok.has_value()) {
             return ok;
           }
@@ -480,7 +474,7 @@ using trigger_internal::SliceSpan;
         const std::string_view expr_sql =
             SliceSpan(def_tree, def_tree.expression(idx.partial_predicate->expression).span);
         if (auto ok = BindProbeSql("SELECT (" + std::string{expr_sql} + ")" + from_tbl, reloaded,
-                                   bind_opts, nullptr, idx_err);
+                                   bind_opts, nullptr, idx_err, registrations);
             !ok.has_value()) {
           return ok;
         }
@@ -493,7 +487,7 @@ using trigger_internal::SliceSpan;
     const std::string err_prefix = "error in view " + view.name + " " + std::string{context_label};
     const std::string probe_sql =
         "SELECT * FROM " + QualifiedTargetSql(*reloaded, view.name) + " LIMIT 0";
-    if (auto ok = BindProbeSql(probe_sql, reloaded, bind_opts, nullptr, err_prefix);
+    if (auto ok = BindProbeSql(probe_sql, reloaded, bind_opts, nullptr, err_prefix, registrations);
         !ok.has_value()) {
       return ok;
     }
@@ -521,8 +515,8 @@ using trigger_internal::SliceSpan;
       if (!parsed_view.has_value()) {
         return std::unexpected(std::move(parsed_view.error()));
       }
-      auto bound_view = BindStatement(std::move(*parsed_view), reloaded, BindEnvironment::Core(),
-                                      bind_opts, nullptr);
+      auto bound_view = BindStatement(std::move(*parsed_view), reloaded,
+                                      BindEnvOrCore(registrations), bind_opts, nullptr);
       if (!bound_view.has_value()) {
         return std::unexpected(
             AlterError(ErrorCode::kGeneric, trig_err + ": " + bound_view.error().detail));
@@ -568,7 +562,7 @@ using trigger_internal::SliceSpan;
       const std::string when_sql =
           "SELECT 1 WHERE " +
           std::string{SliceSpan(trig_tree, trig_tree.expression(*create_trig->when).span)};
-      if (auto ok = BindProbeSql(when_sql, reloaded, bind_opts, &trig_ctx, trig_err);
+      if (auto ok = BindProbeSql(when_sql, reloaded, bind_opts, &trig_ctx, trig_err, registrations);
           !ok.has_value()) {
         return ok;
       }
@@ -576,7 +570,7 @@ using trigger_internal::SliceSpan;
 
     for (const TriggerBodyStatement& body_stmt : create_trig->body) {
       if (auto ok = ValidateTriggerBodyStatement(trig_tree, body_stmt, reloaded, bind_opts,
-                                                 trig_ctx, trig_err);
+                                                 trig_ctx, trig_err, registrations);
           !ok.has_value()) {
         return ok;
       }
@@ -587,7 +581,8 @@ using trigger_internal::SliceSpan;
 }
 
 [[nodiscard]] Result<bool> IsTableEmpty(BtreeDatabase& database, const CatalogSnapshot& catalog,
-                                        TableId table_id) {
+                                        TableId table_id,
+                                        const SessionRegistrationSnapshot* registrations) {
   const CatalogTable& table = catalog.table(table_id);
   if (!table.without_rowid) {
     auto cursor = TableBtreeCursor::Open(database, PageNumber{table.root_page.value});
@@ -606,7 +601,7 @@ using trigger_internal::SliceSpan;
         AlterError(ErrorCode::kCorruption, "WITHOUT ROWID table missing primary key index"));
   }
   const CatalogIndex& pk_idx = catalog.index(*pk_id);
-  auto comp_info = BuildWithoutRowIdComparisonInfo(pk_idx);
+  auto comp_info = BuildWithoutRowIdComparisonInfo(pk_idx, registrations);
   if (!comp_info.has_value()) {
     return std::unexpected(std::move(comp_info.error()));
   }
@@ -770,7 +765,8 @@ using trigger_internal::SliceSpan;
     return std::unexpected(std::move(cookie.error()));
   }
   // SQLite RENAME TO validates schema with DQS allowed (bNoDQS = 0).
-  return ValidateReloadedSchema(*ctx.database, next_generation, "after rename", false);
+  return ValidateReloadedSchema(*ctx.database, next_generation, "after rename", false,
+                                ctx.registrations);
 }
 
 [[nodiscard]] Status ExecuteAlterRenameColumn(const BoundAlterTable& alter,
@@ -784,7 +780,8 @@ using trigger_internal::SliceSpan;
   if (!rows.has_value()) {
     return std::unexpected(std::move(rows.error()));
   }
-  if (auto fixed = FixSchemaDoubleQuotedStrings(*rows, ctx.current_catalog); !fixed.has_value()) {
+  if (auto fixed = FixSchemaDoubleQuotedStrings(*rows, ctx.current_catalog, ctx.registrations);
+      !fixed.has_value()) {
     return std::unexpected(std::move(fixed.error()));
   }
   const RenameColumnSpec spec{
@@ -822,7 +819,8 @@ using trigger_internal::SliceSpan;
   if (auto cookie = ctx.writer->IncrementSchemaCookie(); !cookie.has_value()) {
     return std::unexpected(std::move(cookie.error()));
   }
-  return ValidateReloadedSchema(*ctx.database, next_generation, "after rename", true);
+  return ValidateReloadedSchema(*ctx.database, next_generation, "after rename", true,
+                                ctx.registrations);
 }
 
 [[nodiscard]] Status ExecuteAlterAddColumn(const BoundAlterTable& alter,
@@ -831,7 +829,8 @@ using trigger_internal::SliceSpan;
   if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
     return ok;
   }
-  auto is_empty = IsTableEmpty(*ctx.database, *ctx.current_catalog, alter.table_id);
+  auto is_empty =
+      IsTableEmpty(*ctx.database, *ctx.current_catalog, alter.table_id, ctx.registrations);
   if (!is_empty.has_value()) {
     return std::unexpected(std::move(is_empty.error()));
   }
@@ -973,12 +972,10 @@ using trigger_internal::SliceSpan;
   return {};
 }
 
-[[nodiscard]] Status RewriteTableRowsForDropColumn(const BoundAlterTable& alter,
-                                                   BtreeDatabase& database,
-                                                   TransactionWriter& writer,
-                                                   const CatalogSnapshot& old_catalog,
-                                                   const RecordCodecOptions& record_options,
-                                                   const std::atomic<bool>* interrupted) {
+[[nodiscard]] Status RewriteTableRowsForDropColumn(
+    const BoundAlterTable& alter, BtreeDatabase& database, TransactionWriter& writer,
+    const CatalogSnapshot& old_catalog, const RecordCodecOptions& record_options,
+    const std::atomic<bool>* interrupted, const SessionRegistrationSnapshot* registrations) {
   if (alter.drop_is_virtual) {
     return {};
   }
@@ -1078,7 +1075,7 @@ using trigger_internal::SliceSpan;
     return {};
   }
 
-  auto cursor_comp_info = BuildWithoutRowIdComparisonInfo(pk_idx);
+  auto cursor_comp_info = BuildWithoutRowIdComparisonInfo(pk_idx, registrations);
   if (!cursor_comp_info.has_value()) {
     return std::unexpected(std::move(cursor_comp_info.error()));
   }
@@ -1134,7 +1131,7 @@ using trigger_internal::SliceSpan;
   if (updates.empty()) {
     return {};
   }
-  auto comp_info = BuildWithoutRowIdComparisonInfo(pk_idx);
+  auto comp_info = BuildWithoutRowIdComparisonInfo(pk_idx, registrations);
   if (!comp_info.has_value()) {
     return std::unexpected(std::move(comp_info.error()));
   }
@@ -1159,7 +1156,8 @@ using trigger_internal::SliceSpan;
                                             const CatalogSnapshotPtr& old_catalog,
                                             std::uint64_t next_generation,
                                             const RecordCodecOptions& record_options,
-                                            const std::atomic<bool>* interrupted) {
+                                            const std::atomic<bool>* interrupted,
+                                            const SessionRegistrationSnapshot* registrations) {
   if (auto ok = CheckInterrupted(interrupted); !ok.has_value()) {
     return ok;
   }
@@ -1167,7 +1165,8 @@ using trigger_internal::SliceSpan;
   if (!rows.has_value()) {
     return std::unexpected(std::move(rows.error()));
   }
-  if (auto fixed = FixSchemaDoubleQuotedStrings(*rows, old_catalog); !fixed.has_value()) {
+  if (auto fixed = FixSchemaDoubleQuotedStrings(*rows, old_catalog, registrations);
+      !fixed.has_value()) {
     return std::unexpected(std::move(fixed.error()));
   }
   bool found = false;
@@ -1235,12 +1234,13 @@ using trigger_internal::SliceSpan;
   if (auto cookie = writer.IncrementSchemaCookie(); !cookie.has_value()) {
     return std::unexpected(std::move(cookie.error()));
   }
-  if (auto valid = ValidateReloadedSchema(database, next_generation, "after drop column", true);
+  if (auto valid = ValidateReloadedSchema(database, next_generation, "after drop column", true,
+                                          registrations);
       !valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
   return RewriteTableRowsForDropColumn(alter, database, writer, *old_catalog, record_options,
-                                       interrupted);
+                                       interrupted, registrations);
 }
 
 }  // namespace
@@ -1268,7 +1268,8 @@ Status ExecuteAlterTable(const BoundAlterTable& alter, const AlterTableExecution
       return ExecuteAlterRenameColumn(alter, ctx, next_generation, *record_options);
     case BoundAlterTableKind::kDropColumn:
       return ExecuteAlterDropColumn(alter, *ctx.database, *ctx.writer, ctx.current_catalog,
-                                    next_generation, *record_options, ctx.interrupted);
+                                    next_generation, *record_options, ctx.interrupted,
+                                    ctx.registrations);
     case BoundAlterTableKind::kAddColumn:
       break;
   }

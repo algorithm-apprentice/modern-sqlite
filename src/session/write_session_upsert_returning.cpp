@@ -218,7 +218,8 @@ struct NormalizedToken {
 
 [[nodiscard]] Status ValidateUpsertTargetWhere(const SyntaxTree& tree,
                                                const CatalogSnapshotPtr& catalog, TableId table_id,
-                                               ExpressionId target_where, bool* schema_check) {
+                                               ExpressionId target_where, bool* schema_check,
+                                               const SessionRegistrationSnapshot* registrations) {
   const CatalogTable& table = catalog->table(table_id);
   const std::string_view pred_sql = SliceSpan(tree, tree.expression(target_where).span);
   const std::string probe_sql = "SELECT 1 FROM " + QualifiedTargetSql(*catalog, table.name) +
@@ -228,7 +229,7 @@ struct NormalizedToken {
     return std::unexpected(
         TriggerError(ErrorCode::kGeneric, "invalid ON CONFLICT target WHERE clause"));
   }
-  auto bound = BindStatement(std::move(*parsed->tree), catalog);
+  auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
   if (!bound.has_value()) {
     if (schema_check != nullptr) {
       *schema_check = bound.error().requires_schema_check;
@@ -251,7 +252,8 @@ struct NormalizedToken {
     std::string_view full_sql, const SyntaxTree& tree, const CatalogSnapshotPtr& catalog,
     TableId table_id, const InsertStatement& ins, const UpsertClause& clause,
     std::span<const TriggeredParameterOccurrence> param_occurrences,
-    const TriggerBindContext* outer_trigger_ctx, bool* schema_check) {
+    const TriggerBindContext* outer_trigger_ctx, bool* schema_check,
+    const SessionRegistrationSnapshot* registrations = nullptr) {
   const CatalogTable& table = catalog->table(table_id);
   std::string alias_sql;
   if (ins.alias.has_value()) {
@@ -320,7 +322,7 @@ struct NormalizedToken {
   if (!parsed.has_value() || !parsed->tree.has_value()) {
     return std::unexpected(TriggerError(ErrorCode::kGeneric, "invalid UPSERT DO UPDATE clause"));
   }
-  auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvironment::Core(),
+  auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations),
                              BindOptions{}, &excl_ctx);
   if (!bound.has_value()) {
     if (schema_check != nullptr) {
@@ -336,16 +338,16 @@ struct ResolvedUpsertTarget {
   std::optional<IndexId> index_id{};
 };
 
-[[nodiscard]] Result<ResolvedUpsertTarget> ResolveUpsertTarget(const SyntaxTree& tree,
-                                                               const CatalogSnapshotPtr& catalog,
-                                                               TableId table_id,
-                                                               const UpsertClause& clause,
-                                                               bool* schema_check = nullptr) {
+[[nodiscard]] Result<ResolvedUpsertTarget> ResolveUpsertTarget(
+    const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, TableId table_id,
+    const UpsertClause& clause, bool* schema_check = nullptr,
+    const SessionRegistrationSnapshot* registrations = nullptr) {
   if (clause.conflict_target.empty()) {
     return ResolvedUpsertTarget{.kind = UpsertTargetKind::kCatchAll, .index_id = std::nullopt};
   }
   if (const auto where_id = clause.target_where; where_id.has_value()) {
-    if (auto ok = ValidateUpsertTargetWhere(tree, catalog, table_id, *where_id, schema_check);
+    if (auto ok = ValidateUpsertTargetWhere(tree, catalog, table_id, *where_id, schema_check,
+                                            registrations);
         !ok.has_value()) {
       return std::unexpected(std::move(ok.error()));
     }
@@ -563,7 +565,7 @@ Status CheckStrictRowTypes(const CatalogTable& table, std::vector<SqlValue>& val
 Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, std::optional<TableId> table_id,
     std::optional<ViewId> view_id, std::span<const TriggeredParameterOccurrence> param_occurrences,
-    bool* schema_check) {
+    bool* schema_check, const SessionRegistrationSnapshot* registrations) {
   const std::string_view full_sql = tree.source().bytes();
   std::vector<ResultColumnMetadata> returning_cols;
 
@@ -580,13 +582,14 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
             TriggerError(ErrorCode::kGeneric, "table shape is not supported for mutation"));
       }
       for (const UpsertClause& clause : ins->upserts) {
-        auto resolved = ResolveUpsertTarget(tree, catalog, *table_id, clause, schema_check);
+        auto resolved =
+            ResolveUpsertTarget(tree, catalog, *table_id, clause, schema_check, registrations);
         if (!resolved.has_value()) {
           return std::unexpected(std::move(resolved.error()));
         }
         if (clause.is_do_update) {
           auto ok = ValidateDoUpdateClause(full_sql, tree, catalog, *table_id, *ins, clause,
-                                           param_occurrences, nullptr, schema_check);
+                                           param_occurrences, nullptr, schema_check, registrations);
           if (!ok.has_value()) {
             return std::unexpected(std::move(ok.error()));
           }
@@ -634,7 +637,7 @@ Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     if (!parsed.has_value() || !parsed->tree.has_value()) {
       return std::unexpected(TriggerError(ErrorCode::kGeneric, "invalid RETURNING clause"));
     }
-    auto bound = BindStatement(std::move(*parsed->tree), catalog);
+    auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
     if (!bound.has_value()) {
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;

@@ -48,7 +48,7 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
 - [x] **3.2 WAL mode** (`implement-wal`): WAL frames/checksums, `-shm` wal-index, read-marks/snapshots, checkpoints, crash recovery, bidirectional SQLite WAL interop
 
 ### Phase 4: Ecosystem Integration & Battle Testing
-- [ ] **4.1 SQLite3 C API compatibility layer** (`implement-c-api-compatibility`): `sqlite3_open_v2`, `prepare_v2`, `bind_*`, `step`, `column_*`, `reset`, `finalize`, `exec`, `changes`, `last_insert_rowid`, `busy_timeout`, `create_function_v2`, `create_collation_v2`, `:memory:` databases
+- [x] **4.1 SQLite3 C API compatibility layer** (`implement-c-api-compatibility`): `sqlite3_open_v2`, `prepare_v2`, `bind_*`, `step`, `column_*`, `reset`, `finalize`, `exec`, `changes`, `last_insert_rowid`, `busy_timeout`, `create_function_v2`, `create_collation_v2`, `:memory:` databases
 - [ ] **4.2 `sqllogictest` integration**: run large real-world SQL suites against pinned SQLite to surface genuine P0 semantic bugs quickly
 
 ### Phase 5: Remaining Advanced SQL, Performance & V1.0 Hardening

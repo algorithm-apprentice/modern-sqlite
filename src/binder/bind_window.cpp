@@ -277,6 +277,10 @@ BindExpected<BoundExpressionId> StatementBinder::BindWindowFunctionCall(
     kind = *builtin;
   } else if (const AggregateFunction* resolved_agg = FindRegisteredAggregate(name, argument_count);
              resolved_agg != nullptr) {
+    if (!resolved_agg->supports_window()) {
+      return RejectExpression(BindErrorCode::kAggregateMisuse, span,
+                              std::string{name} + "() may not be used as a window function");
+    }
     aggregate_fn = resolved_agg;
   } else if (FindRegisteredScalar(name, argument_count) != nullptr ||
              SpecialScalarAcceptsArgumentCount(SelectSpecialScalar(name), name, argument_count)) {

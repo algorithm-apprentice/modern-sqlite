@@ -142,9 +142,9 @@ struct StatTableClearFilter {
   return {};
 }
 
-[[nodiscard]] Result<bool> IsWithoutRowIdTableEmpty(BtreeDatabase& database,
-                                                    const CatalogSnapshot& catalog,
-                                                    TableId table_id) {
+[[nodiscard]] Result<bool> IsWithoutRowIdTableEmpty(
+    BtreeDatabase& database, const CatalogSnapshot& catalog, TableId table_id,
+    const SessionRegistrationSnapshot* registrations) {
   const auto pk_id = catalog.primary_key_index(table_id);
   if (!pk_id.has_value()) {
     return std::unexpected(
@@ -155,9 +155,7 @@ struct StatTableClearFilter {
   orders.reserve(pk_idx.key_term_count);
   for (std::size_t t = 0U; t < pk_idx.key_term_count; ++t) {
     const std::string_view cname = pk_idx.terms[t].collation_name;
-    const Collation& coll = CatalogNamesEqual(cname, "NOCASE")  ? NoCaseCollation()
-                            : CatalogNamesEqual(cname, "RTRIM") ? RTrimCollation()
-                                                                : BinaryCollation();
+    const Collation& coll = ResolveSessionCollation(CollationsOrEmpty(registrations), cname);
     const bool desc = pk_idx.terms[t].order == SortOrder::kDescending;
     orders.emplace_back(coll,
                         desc ? IndexSortDirection::kDescending : IndexSortDirection::kAscending,
@@ -184,13 +182,14 @@ struct StatTableClearFilter {
 }
 
 [[nodiscard]] Result<bool> IsTableEmptyForDrop(BtreeDatabase& database,
-                                               const CatalogSnapshot& catalog, TableId table_id) {
+                                               const CatalogSnapshot& catalog, TableId table_id,
+                                               const SessionRegistrationSnapshot* registrations) {
   const CatalogTable& tbl = catalog.table(table_id);
   if (tbl.root_page.value < 2U) {
     return true;
   }
   if (tbl.without_rowid) {
-    return IsWithoutRowIdTableEmpty(database, catalog, table_id);
+    return IsWithoutRowIdTableEmpty(database, catalog, table_id, registrations);
   }
   auto cursor = TableBtreeCursor::Open(database, PageNumber{tbl.root_page.value});
   if (!cursor.has_value()) {
@@ -245,7 +244,8 @@ struct StatTableClearFilter {
   }
 
   if (tbl.without_rowid) {
-    auto empty = IsTableEmptyForDrop(*ctx.database, *ctx.current_catalog, *drop.table_id);
+    auto empty =
+        IsTableEmptyForDrop(*ctx.database, *ctx.current_catalog, *drop.table_id, ctx.registrations);
     if (!empty.has_value()) {
       return std::unexpected(std::move(empty.error()));
     }
@@ -270,7 +270,8 @@ struct StatTableClearFilter {
         if (!references_tbl) {
           continue;
         }
-        auto child_empty = IsTableEmptyForDrop(*ctx.database, *ctx.current_catalog, TableId{idx});
+        auto child_empty = IsTableEmptyForDrop(*ctx.database, *ctx.current_catalog, TableId{idx},
+                                               ctx.registrations);
         if (!child_empty.has_value()) {
           return std::unexpected(std::move(child_empty.error()));
         }
@@ -315,6 +316,7 @@ struct StatTableClearFilter {
       .initial_deferred_fk = ctx.deferred_fk_violations,
       .initial_deferred_imm_fk = ctx.deferred_imm_fk_violations,
       .suppress_top_level_triggers = true,
+      .registrations = ctx.registrations,
   };
   auto deleted = ExecuteTriggeredMutation(trig_ctx, synthetic_mutation, {});
   if (!deleted.has_value()) {

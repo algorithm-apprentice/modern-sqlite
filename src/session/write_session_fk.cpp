@@ -33,16 +33,6 @@ struct ResolvedForeignKey {
   bool is_parent_ipk = false;
 };
 
-[[nodiscard]] const Collation& ResolveCollation(std::string_view name) noexcept {
-  if (CatalogNamesEqual(name, "NOCASE")) {
-    return NoCaseCollation();
-  }
-  if (CatalogNamesEqual(name, "RTRIM")) {
-    return RTrimCollation();
-  }
-  return BinaryCollation();
-}
-
 [[nodiscard]] Result<ResolvedForeignKey> ResolveForeignKeyParent(const CatalogSnapshot& catalog,
                                                                  const CatalogTable& child,
                                                                  const CatalogForeignKey& fk) {
@@ -234,7 +224,8 @@ struct ResolvedForeignKey {
 
 [[nodiscard]] bool ParentKeyUnchanged(const ResolvedForeignKey& resolved,
                                       const TriggerRowValues& old_row,
-                                      const TriggerRowValues& new_row) noexcept {
+                                      const TriggerRowValues& new_row,
+                                      const SessionRegistrationSnapshot* registrations) noexcept {
   for (std::size_t i = 0; i < resolved.parent_columns.size(); ++i) {
     const ColumnId col = resolved.parent_columns[i];
     const SqlValue& old_v = old_row.values[col.value];
@@ -245,7 +236,8 @@ struct ResolvedForeignKey {
     if (old_v.type() == SqlValueType::kNull || new_v.type() == SqlValueType::kNull) {
       return false;
     }
-    const Collation& coll = ResolveCollation(resolved.parent_collations[i]);
+    const Collation& coll =
+        ResolveSessionCollation(CollationsOrEmpty(registrations), resolved.parent_collations[i]);
     if (CompareSqlValues(old_v, new_v, coll) != std::weak_ordering::equivalent) {
       return false;
     }
@@ -293,13 +285,14 @@ struct ResolvedForeignKey {
 [[nodiscard]] Result<SubQueryResult> RunReadOnlyQuery(
     const CatalogSnapshotPtr& catalog, std::uint64_t catalog_generation, BtreeDatabase& database,
     const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
-    std::string_view sql, std::span<const SqlValue> params) {
+    std::string_view sql, std::span<const SqlValue> params,
+    const SessionRegistrationSnapshot* registrations) {
   auto parsed = ParseOne(Utf8View{sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
     return std::unexpected(
         TriggerError(ErrorCode::kGeneric, "unable to parse foreign_key_check query"));
   }
-  auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvironment::Core());
+  auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
   if (!bound.has_value()) {
     return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
   }
@@ -325,7 +318,7 @@ struct ResolvedForeignKey {
   if (!lowered.has_value()) {
     return std::unexpected(TriggerError(lowered.error().base_error_code(), lowered.error().detail));
   }
-  auto vm = Vm::Create(*lowered, VmEnvironment::Core());
+  auto vm = Vm::Create(*lowered, VmEnvOrCore(registrations));
   if (!vm.has_value()) {
     return std::unexpected(std::move(vm.error()));
   }
@@ -587,7 +580,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::CheckForeignKeys
             break;
           }
           const SqlValue coerced = ApplyAffinity(cv.Clone(), pcol.affinity);
-          const Collation& coll = ResolveCollation(resolved.parent_collations[i]);
+          const Collation& coll = ResolveSessionCollation(CollationsOrEmpty(ctx_.registrations),
+                                                          resolved.parent_collations[i]);
           if (CompareSqlValues(pv, coerced, coll) != std::weak_ordering::equivalent) {
             match = false;
             break;
@@ -791,7 +785,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
       continue;
     }
     if (f.event == TriggerEvent::kUpdate) {
-      if (!f.new_row.has_value() || ParentKeyUnchanged(*resolved, *f.old_row, *f.new_row)) {
+      if (!f.new_row.has_value() ||
+          ParentKeyUnchanged(*resolved, *f.old_row, *f.new_row, ctx_.registrations)) {
         continue;
       }
     }
@@ -939,7 +934,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFkActions(Fk
 Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
     const CatalogSnapshotPtr& catalog, std::uint64_t catalog_generation, BtreeDatabase& database,
     const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
-    const std::optional<std::string>& target_table) {
+    const std::optional<std::string>& target_table,
+    const SessionRegistrationSnapshot* registrations) {
   using namespace trigger_internal;
   std::vector<ForeignKeyCheckViolation> violations;
   if (catalog == nullptr) {
@@ -1007,7 +1003,7 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
       }
       scan_sql.append(" FROM " + QualifiedTargetSql(*catalog, child.name));
       auto scanned = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
-                                      interrupted, scan_sql, {});
+                                      interrupted, scan_sql, {}, registrations);
       if (!scanned.has_value()) {
         return std::unexpected(std::move(scanned.error()));
       }
@@ -1082,7 +1078,7 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
       }
       scan_sql.append(" FROM " + QualifiedTargetSql(*catalog, child.name));
       auto scanned = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
-                                      interrupted, scan_sql, {});
+                                      interrupted, scan_sql, {}, registrations);
       if (!scanned.has_value()) {
         return std::unexpected(std::move(scanned.error()));
       }
@@ -1118,7 +1114,7 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
                 QuoteIdent(parent.columns[resolved.parent_columns[0].value].name) + " = " +
                 std::to_string(*coerced) + " LIMIT 1";
             auto found = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
-                                          interrupted, sql, {});
+                                          interrupted, sql, {}, registrations);
             if (!found.has_value()) {
               return std::unexpected(std::move(found.error()));
             }
@@ -1144,7 +1140,7 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
           }
           sql.append(" LIMIT 1");
           auto found = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
-                                        interrupted, sql, params);
+                                        interrupted, sql, params, registrations);
           if (!found.has_value()) {
             return std::unexpected(std::move(found.error()));
           }

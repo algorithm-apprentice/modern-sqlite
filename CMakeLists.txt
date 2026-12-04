@@ -175,12 +175,14 @@ set(
     src/pager/write_pager.cpp
     src/planner/logical_plan.cpp
     ${MODERN_SQLITE_PLATFORM_SOURCE}
+    src/platform/memory_vfs.cpp
     src/platform/vfs.cpp
     src/runtime/collation.cpp
     src/runtime/function_registry.cpp
     src/runtime/sqlite_float.cpp
     src/runtime/sql_value.cpp
     src/session/read_session.cpp
+    src/session/session_registrations.cpp
     src/session/write_session.cpp
     src/session/write_session_alter.cpp
     src/session/write_session_alter_rewrite.cpp
@@ -860,6 +862,32 @@ endif()
 modern_sqlite_set_project_warnings(modern_sqlite_read_trace PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_read_trace)
 
+add_library(
+  modern_sqlite_c_api
+  STATIC
+    src/api/sqlite3_c_api.cpp
+    src/api/sqlite3_c_api_util.cpp
+)
+add_library(modern_sqlite::c_api ALIAS modern_sqlite_c_api)
+target_include_directories(
+  modern_sqlite_c_api
+  PUBLIC
+    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/modern_sqlite/api>"
+    "$<INSTALL_INTERFACE:include>"
+    "$<INSTALL_INTERFACE:include/modern_sqlite/api>"
+)
+target_link_libraries(
+  modern_sqlite_c_api
+  PUBLIC
+    modern_sqlite_project_options
+  PRIVATE
+    modern_sqlite::modern_sqlite
+    modern_sqlite_project_warnings
+)
+modern_sqlite_enable_sanitizers(modern_sqlite_c_api)
+modern_sqlite_enable_clang_tidy(modern_sqlite_c_api)
+
 if(MODERN_SQLITE_ENABLE_INSTRUMENTATION)
   target_compile_definitions(
     modern_sqlite
@@ -881,6 +909,7 @@ if(MODERN_SQLITE_BUILD_TESTS)
 endif()
 
 modern_sqlite_add_format_targets(
+  "${PROJECT_SOURCE_DIR}/include/modern_sqlite/api/sqlite3.h"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/base/bytes.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/base/coding.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/base/result.hpp"
@@ -896,6 +925,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/optimizer/physical_plan.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/pager/pager.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/planner/logical_plan.hpp"
+  "${PROJECT_SOURCE_DIR}/include/modern_sqlite/platform/memory_vfs.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/platform/posix_vfs.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/platform/native_vfs.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/platform/windows_vfs.hpp"
@@ -924,6 +954,9 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/text/text.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/transaction/transaction_coordinator.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/vm/vm.hpp"
+  "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api.cpp"
+  "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_util.cpp"
   "${PROJECT_SOURCE_DIR}/src/base/bytes.cpp"
   "${PROJECT_SOURCE_DIR}/src/base/coding.cpp"
   "${PROJECT_SOURCE_DIR}/src/base/result.cpp"
@@ -985,6 +1018,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/pager/wal_pager.cpp"
   "${PROJECT_SOURCE_DIR}/src/pager/write_pager.cpp"
   "${PROJECT_SOURCE_DIR}/src/planner/logical_plan.cpp"
+  "${PROJECT_SOURCE_DIR}/src/platform/memory_vfs.cpp"
   "${PROJECT_SOURCE_DIR}/src/platform/posix_vfs.cpp"
   "${PROJECT_SOURCE_DIR}/src/platform/windows_vfs.cpp"
   "${PROJECT_SOURCE_DIR}/src/platform/vfs.cpp"
@@ -996,6 +1030,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/runtime/sql_value_access.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/read_session.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/session_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/session_registrations.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/session_registrations.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter.hpp"
@@ -1164,6 +1200,9 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/vm/vm_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/vm/vm_allocation_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/vm/vm_oom_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_smoke_test.c"
+  "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/in_memory_and_extensions_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/format/record_codec_golden_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/compatibility/rollback_journal_fixture.cpp"
   "${PROJECT_SOURCE_DIR}/tests/compatibility/btree_writer_crash_compatibility.cpp"

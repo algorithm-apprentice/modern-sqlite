@@ -140,6 +140,8 @@ class TransactionStatement final {
 class TransactionCoordinator final {
  public:
   [[nodiscard]] static Result<TransactionCoordinator> Open(std::unique_ptr<BtreeDatabase> database);
+  [[nodiscard]] static Result<TransactionCoordinator> OpenReadOnly(
+      std::unique_ptr<BtreeDatabase> database);
 
   TransactionCoordinator(const TransactionCoordinator&) = delete;
   TransactionCoordinator& operator=(const TransactionCoordinator&) = delete;

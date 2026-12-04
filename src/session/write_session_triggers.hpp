@@ -18,6 +18,7 @@
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "modern_sqlite/vm/vm.hpp"
+#include "session_registrations.hpp"
 
 namespace modern_sqlite::session_detail {
 
@@ -51,6 +52,7 @@ struct TriggeredExecutionContext {
   std::int64_t initial_deferred_fk = 0;
   std::int64_t initial_deferred_imm_fk = 0;
   bool suppress_top_level_triggers = false;
+  const SessionRegistrationSnapshot* registrations = nullptr;
 };
 
 struct TriggeredExecutionOutcome {
@@ -73,6 +75,7 @@ struct TriggeredExecutionFailure {
 struct TriggerPrepareOptions {
   bool recursive_triggers = false;
   bool foreign_keys = false;
+  const SessionRegistrationSnapshot* registrations = nullptr;
 };
 
 struct ForeignKeyCheckViolation {
@@ -99,7 +102,8 @@ ExecuteTriggeredMutation(const TriggeredExecutionContext& context,
 [[nodiscard]] Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
     const CatalogSnapshotPtr& catalog, std::uint64_t catalog_generation, BtreeDatabase& database,
     const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
-    const std::optional<std::string>& target_table);
+    const std::optional<std::string>& target_table,
+    const SessionRegistrationSnapshot* registrations = nullptr);
 
 }  // namespace modern_sqlite::session_detail
 

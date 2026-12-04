@@ -81,6 +81,9 @@ class ScalarFunctionContext final {
 
 using ScalarFunctionCallback = Result<SqlValue> (*)(const ScalarFunctionContext&,
                                                     std::span<const SqlValue>);
+using CustomScalarFunctionCallback = Result<SqlValue> (*)(const ScalarFunctionContext&,
+                                                          std::span<const SqlValue>,
+                                                          void* user_data);
 
 class ScalarFunction final {
  public:
@@ -92,6 +95,16 @@ class ScalarFunction final {
         determinism_(determinism),
         collation_use_(collation_use),
         callback_(callback) {}
+
+  constexpr ScalarFunction(std::string_view name, FunctionArity arity,
+                           FunctionDeterminism determinism, FunctionCollationUse collation_use,
+                           CustomScalarFunctionCallback custom_callback, void* user_data) noexcept
+      : name_(name),
+        arity_(arity),
+        determinism_(determinism),
+        collation_use_(collation_use),
+        custom_callback_(custom_callback),
+        user_data_(user_data) {}
 
   [[nodiscard]] constexpr std::string_view name() const noexcept { return name_; }
   [[nodiscard]] constexpr FunctionArity arity() const noexcept { return arity_; }
@@ -113,7 +126,9 @@ class ScalarFunction final {
   FunctionArity arity_;
   FunctionDeterminism determinism_;
   FunctionCollationUse collation_use_;
-  ScalarFunctionCallback callback_;
+  ScalarFunctionCallback callback_ = nullptr;
+  CustomScalarFunctionCallback custom_callback_ = nullptr;
+  void* user_data_ = nullptr;
 };
 
 enum class AggregateExtremumKind : std::uint8_t {
@@ -169,8 +184,20 @@ class AggregateState final {
   bool finalized_ = false;
 };
 
+struct CustomAggregateHooks {
+  Status (*step)(std::optional<ByteBuffer>& storage, const AggregateFunctionContext& context,
+                 std::span<const SqlValue> arguments, void* user_data) = nullptr;
+  Result<SqlValue> (*finalize)(std::optional<ByteBuffer>& storage, void* user_data) = nullptr;
+  Result<SqlValue> (*value)(const std::optional<ByteBuffer>& storage, void* user_data) = nullptr;
+  void* user_data = nullptr;
+};
+
 class AggregateFunction final {
  public:
+  [[nodiscard]] static std::unique_ptr<AggregateFunction> CreateCustom(
+      std::string_view name, FunctionArity arity, FunctionDeterminism determinism,
+      CustomAggregateHooks hooks);
+
   AggregateFunction(const AggregateFunction&) = delete;
   AggregateFunction& operator=(const AggregateFunction&) = delete;
   AggregateFunction(AggregateFunction&&) = delete;
@@ -186,6 +213,9 @@ class AggregateFunction final {
   }
   [[nodiscard]] constexpr AggregateExtremumKind extremum_kind() const noexcept {
     return extremum_kind_;
+  }
+  [[nodiscard]] constexpr bool supports_window() const noexcept {
+    return kind_ != Kind::kCustom || custom_hooks_.value != nullptr;
   }
 
   [[nodiscard]] AggregateState CreateState() const noexcept;
@@ -206,6 +236,7 @@ class AggregateFunction final {
     kMinimum,
     kMaximum,
     kGroupConcat,
+    kCustom,
   };
 
   constexpr AggregateFunction(std::string_view name, FunctionArity arity,
@@ -218,12 +249,23 @@ class AggregateFunction final {
         extremum_kind_(extremum_kind),
         kind_(kind) {}
 
+  constexpr AggregateFunction(std::string_view name, FunctionArity arity,
+                              FunctionDeterminism determinism, CustomAggregateHooks hooks) noexcept
+      : name_(name),
+        arity_(arity),
+        determinism_(determinism),
+        collation_use_(FunctionCollationUse::kNone),
+        extremum_kind_(AggregateExtremumKind::kNone),
+        kind_(Kind::kCustom),
+        custom_hooks_(hooks) {}
+
   std::string_view name_;
   FunctionArity arity_;
   FunctionDeterminism determinism_;
   FunctionCollationUse collation_use_;
   AggregateExtremumKind extremum_kind_;
   Kind kind_;
+  CustomAggregateHooks custom_hooks_{};
 };
 
 class FunctionRegistry final {
@@ -232,6 +274,10 @@ class FunctionRegistry final {
       std::span<const ScalarFunction> functions,
       std::span<const AggregateFunction> aggregate_functions = {}) noexcept
       : functions_(functions), aggregate_functions_(aggregate_functions) {}
+
+  constexpr FunctionRegistry(std::span<const ScalarFunction> functions,
+                             std::span<const AggregateFunction* const> aggregate_pointers) noexcept
+      : functions_(functions), aggregate_pointers_(aggregate_pointers) {}
 
   [[nodiscard]] Result<const ScalarFunction*> Resolve(std::string_view name,
                                                       std::size_t argument_count) const;
@@ -243,10 +289,15 @@ class FunctionRegistry final {
   [[nodiscard]] constexpr std::span<const AggregateFunction> aggregate_functions() const noexcept {
     return aggregate_functions_;
   }
+  [[nodiscard]] constexpr std::span<const AggregateFunction* const> aggregate_pointers()
+      const noexcept {
+    return aggregate_pointers_;
+  }
 
  private:
   std::span<const ScalarFunction> functions_;
   std::span<const AggregateFunction> aggregate_functions_;
+  std::span<const AggregateFunction* const> aggregate_pointers_;
 };
 
 [[nodiscard]] const FunctionRegistry& CoreFunctionRegistry() noexcept;

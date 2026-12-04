@@ -39,23 +39,34 @@ class VerificationLayeringTest(unittest.TestCase):
         self.assertFalse(self.quoted_includes(self.root / "tools/console_io.hpp"))
 
     def test_production_sources_do_not_depend_on_verification_tools(self) -> None:
-        forbidden = (
-            "sqlite3",
+        forbidden_everywhere = (
             "read_compatibility",
             "libFuzzer",
             "LLVMFuzzer",
             "tests/fuzz",
+            "MODERN_SQLITE_PINNED_SQLITE",
+            "sqlite3.c",
+        )
+        api_roots = (
+            (self.root / "include/modern_sqlite/api").resolve(),
+            (self.root / "src/api").resolve(),
         )
         for source_root in (
             self.root / "include/modern_sqlite",
             self.root / "src",
         ):
             for path in source_root.rglob("*"):
-                if path.suffix not in {".hpp", ".cpp"}:
+                if path.suffix not in {".h", ".hpp", ".cpp"}:
                     continue
+                resolved = path.resolve()
+                in_api_layer = any(
+                    resolved.is_relative_to(api_root) for api_root in api_roots
+                )
                 text = path.read_text(encoding="utf-8")
-                for token in forbidden:
+                for token in forbidden_everywhere:
                     self.assertNotIn(token, text, f"{path}: {token}")
+                if not in_api_layer:
+                    self.assertNotIn("sqlite3", text, f"{path}: sqlite3")
 
     def test_oracle_tool_uses_only_the_python_standard_library(self) -> None:
         tool = self.root / "tools/read_compatibility.py"

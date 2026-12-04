@@ -202,8 +202,13 @@ struct GroupConcatAggregateState {
   bool has_value = false;
 };
 
-using AggregatePayload = std::variant<std::monostate, CountAggregateState, NumericAggregateState,
-                                      MinMaxAggregateState, GroupConcatAggregateState>;
+struct CustomAggregateState {
+  std::optional<ByteBuffer> storage;
+};
+
+using AggregatePayload =
+    std::variant<std::monostate, CountAggregateState, NumericAggregateState, MinMaxAggregateState,
+                 GroupConcatAggregateState, CustomAggregateState>;
 
 [[nodiscard]] bool AddInt64(std::int64_t left, std::int64_t right, std::int64_t& result) noexcept {
   if ((right > 0 && left > std::numeric_limits<std::int64_t>::max() - right) ||
@@ -1378,6 +1383,13 @@ void AggregateState::Reset() noexcept {
   finalized_ = false;
 }
 
+std::unique_ptr<AggregateFunction> AggregateFunction::CreateCustom(std::string_view name,
+                                                                   FunctionArity arity,
+                                                                   FunctionDeterminism determinism,
+                                                                   CustomAggregateHooks hooks) {
+  return std::unique_ptr<AggregateFunction>{new AggregateFunction{name, arity, determinism, hooks}};
+}
+
 AggregateState AggregateFunction::CreateState() const noexcept { return AggregateState{*this}; }
 
 Result<AggregateStepEffect> AggregateFunction::Step(AggregateState& state,
@@ -1450,6 +1462,22 @@ Result<AggregateStepEffect> AggregateFunction::Step(AggregateState& state,
         }
         return StepGroupConcat(**payload, context, arguments);
       }
+      case Kind::kCustom: {
+        if (custom_hooks_.step == nullptr) {
+          return std::unexpected(
+              Error::Create(ErrorCode::kInternal, "custom aggregate has no step callback"));
+        }
+        auto payload = ensure_state.template operator()<CustomAggregateState>();
+        if (!payload.has_value()) {
+          return std::unexpected(std::move(payload.error()));
+        }
+        if (auto st = custom_hooks_.step((*payload)->storage, context, arguments,
+                                         custom_hooks_.user_data);
+            !st.has_value()) {
+          return std::unexpected(std::move(st.error()));
+        }
+        return AggregateStepEffect::kNoRepresentativePreference;
+      }
     }
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
@@ -1484,6 +1512,9 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
         result = SqlValue::Integer(0);
       } else if (kind_ == Kind::kTotal) {
         result = SqlValue::Real(0.0);
+      } else if (kind_ == Kind::kCustom && custom_hooks_.finalize != nullptr) {
+        std::optional<ByteBuffer> empty_storage;
+        result = custom_hooks_.finalize(empty_storage, custom_hooks_.user_data);
       }
     } else {
       switch (kind_) {
@@ -1544,6 +1575,16 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
           }
           break;
         }
+        case Kind::kCustom: {
+          auto* payload = std::get_if<CustomAggregateState>(&state.impl_->payload);
+          if (payload == nullptr) {
+            result = std::unexpected(
+                Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+          } else if (custom_hooks_.finalize != nullptr) {
+            result = custom_hooks_.finalize(payload->storage, custom_hooks_.user_data);
+          }
+          break;
+        }
       }
     }
     state.impl_.reset();
@@ -1578,6 +1619,10 @@ Result<SqlValue> AggregateFunction::CurrentValue(const AggregateState& state) co
       }
       if (kind_ == Kind::kTotal) {
         return SqlValue::Real(0.0);
+      }
+      if (kind_ == Kind::kCustom && custom_hooks_.value != nullptr) {
+        const std::optional<ByteBuffer> empty_storage;
+        return custom_hooks_.value(empty_storage, custom_hooks_.user_data);
       }
       return SqlValue{};
     }
@@ -1639,6 +1684,17 @@ Result<SqlValue> AggregateFunction::CurrentValue(const AggregateState& state) co
         }
         return SqlValue{};
       }
+      case Kind::kCustom: {
+        const auto* payload = std::get_if<CustomAggregateState>(&state.impl_->payload);
+        if (payload == nullptr) {
+          return std::unexpected(
+              Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+        }
+        if (custom_hooks_.value != nullptr) {
+          return custom_hooks_.value(payload->storage, custom_hooks_.user_data);
+        }
+        return SqlValue{};
+      }
     }
     return SqlValue{};
   } catch (const std::bad_alloc&) {
@@ -1691,6 +1747,9 @@ Result<SqlValue> ScalarFunction::Invoke(const ScalarFunctionContext& context,
           ErrorCode::kGeneric,
           FunctionErrorMessage("wrong number of arguments to function ", name_, "()")));
     }
+    if (custom_callback_ != nullptr) {
+      return custom_callback_(context, arguments, user_data_);
+    }
     if (callback_ == nullptr) {
       return std::unexpected(
           Error::Create(ErrorCode::kInternal,
@@ -1737,16 +1796,24 @@ Result<const AggregateFunction*> FunctionRegistry::ResolveAggregate(
     std::string_view name, std::size_t argument_count) const {
   const AggregateFunction* best = nullptr;
   bool name_found = false;
-  for (const AggregateFunction& function : aggregate_functions_) {
+  const auto consider = [&](const AggregateFunction& function) {
     if (!FunctionNamesEqual(function.name(), name)) {
-      continue;
+      return;
     }
     name_found = true;
     if (!function.arity().Accepts(argument_count)) {
-      continue;
+      return;
     }
     if (best == nullptr || (!best->arity().is_exact() && function.arity().is_exact())) {
       best = &function;
+    }
+  };
+  for (const AggregateFunction& function : aggregate_functions_) {
+    consider(function);
+  }
+  for (const AggregateFunction* function : aggregate_pointers_) {
+    if (function != nullptr) {
+      consider(*function);
     }
   }
 
