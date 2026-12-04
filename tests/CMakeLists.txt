@@ -586,7 +586,7 @@ set_tests_properties(
   fuzz.read_smoke
   PROPERTIES
     LABELS fuzz
-    TIMEOUT 10
+    TIMEOUT ${_modern_sqlite_unit_timeout}
 )
 
 add_executable(
@@ -797,7 +797,7 @@ set_tests_properties(
   binder.bound_select_oom
   PROPERTIES
     LABELS unit
-    TIMEOUT 10
+    TIMEOUT ${_modern_sqlite_unit_timeout}
 )
 
 add_executable(

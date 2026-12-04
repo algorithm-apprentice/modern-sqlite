@@ -574,11 +574,12 @@ class CVtabModuleAdapter final : public VirtualTableModule {
     raw_vtab->nRef = 0;
     raw_vtab->zErrMsg = nullptr;
 
-    if (!owner_->db->pending_vtab_schema.has_value()) {
+    std::optional<VirtualTableSchema> pending = std::move(owner_->db->pending_vtab_schema);
+    if (!pending.has_value()) {
       return std::unexpected(
           Error::Create(ErrorCode::kGeneric, "virtual table constructor did not declare schema"));
     }
-    VirtualTableSchema declared = std::move(*owner_->db->pending_vtab_schema);
+    VirtualTableSchema declared = std::move(*pending);
     auto instance = std::make_shared<CVtabInstance>(owner_, raw_vtab, std::move(declared));
     vtab_guard.vtab = nullptr;
     return instance;
