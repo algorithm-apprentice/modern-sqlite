@@ -784,6 +784,14 @@ class CoordinatorState final {
     return (*writer)->OpenIndexBtree(root_page, std::move(comparison_info));
   }
 
+  [[nodiscard]] Status DropBtree(std::uint64_t token, PageNumber root_page) {
+    auto writer = WriterFor(token);
+    if (!writer.has_value()) {
+      return std::unexpected(std::move(writer.error()));
+    }
+    return (*writer)->DropBtree(root_page);
+  }
+
  private:
   [[nodiscard]] BtreeCursorTripMode CursorAbortMode() const noexcept {
     return schema_changed_ ? BtreeCursorTripMode::All : BtreeCursorTripMode::WriteOnly;
@@ -1130,6 +1138,10 @@ Result<TableBtreeWriter> TransactionWriter::OpenTableBtree(PageNumber root_page)
 Result<IndexBtreeWriter> TransactionWriter::OpenIndexBtree(PageNumber root_page,
                                                            IndexComparisonInfo comparison_info) {
   return state_->OpenIndexBtree(token_, root_page, std::move(comparison_info));
+}
+
+Status TransactionWriter::DropBtree(PageNumber root_page) {
+  return state_->DropBtree(token_, root_page);
 }
 
 BtreeDatabase& TransactionWriter::database() noexcept { return state_->WriterDatabase(token_); }

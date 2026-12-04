@@ -37,8 +37,8 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
   - [x] `WITH` non-recursive & `WITH RECURSIVE` CTEs
   - [x] `CREATE VIEW` / `DROP VIEW` with lazy expansion and cycle detection
 - [ ] **2.3 Practical DML, DDL, PRAGMA & Constraints** (`implement-dml-ddl-pragma-constraints`)
-  - [ ] ~~Multi-row `INSERT VALUES (...), (...)`, `INSERT INTO ... SELECT ...`~~ [x], `CREATE TABLE AS SELECT`
-  - [ ] `DROP TABLE` / `DROP INDEX` with freelist reclamation
+  - [x] Multi-row `INSERT VALUES (...), (...)`, `INSERT INTO ... SELECT ...`, `CREATE TABLE AS SELECT`
+  - [x] `DROP TABLE` / `DROP INDEX` with freelist reclamation
   - [x] Basic `ALTER TABLE` (`RENAME TO`, `ADD COLUMN`, `RENAME COLUMN`, `DROP COLUMN`)
   - [ ] Core `PRAGMA` statements (`table_info`, `index_list`, `index_info`, `integrity_check`, `journal_mode`, `synchronous`, `page_size`, `cache_size`, `foreign_keys`, `user_version`, `schema_version`)
   - [x] Complete `NOT NULL`, `CHECK`, `UNIQUE`, non-rowid `PRIMARY KEY`, `ON CONFLICT` (`ABORT`/`FAIL`/`IGNORE`/`REPLACE`/`ROLLBACK`), `AUTOINCREMENT` (`sqlite_sequence`), non-literal defaults (`CURRENT_TIMESTAMP`, etc.)

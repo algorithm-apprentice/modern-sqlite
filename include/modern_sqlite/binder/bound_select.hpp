@@ -947,6 +947,7 @@ enum class BindErrorCode : std::uint8_t {
   kIndexAlreadyExists,
   kViewAlreadyExists,
   kTriggerAlreadyExists,
+  kNoSuchIndex,
   kNoSuchView,
   kNoSuchTrigger,
   kObjectNameReserved,

@@ -4292,6 +4292,458 @@ void VerifyAlterTableDifferential(const std::filesystem::path& modern_path,
   }
 }
 
+void VerifyDropTableAndCtasDifferential(const std::filesystem::path& modern_path,
+                                        const std::filesystem::path& sqlite_path,
+                                        const std::filesystem::path& sqlite_created_path) {
+  const std::vector<std::string> statements = {
+      // 1. Setup tables, indexes, views, triggers, AUTOINCREMENT, ANALYZE.
+      "CREATE TABLE t1(id INTEGER PRIMARY KEY AUTOINCREMENT, a INT UNIQUE, b TEXT, c REAL)",
+      "CREATE INDEX idx_t1_b ON t1(b)",
+      "CREATE INDEX idx_t1_c ON t1(c DESC, a)",
+      "CREATE VIEW v1 AS SELECT id, b FROM t1",
+      "CREATE TABLE log(msg TEXT)",
+      "CREATE TRIGGER tr_t1 AFTER INSERT ON t1 BEGIN INSERT INTO log VALUES('ins:'||NEW.id); END",
+      "INSERT INTO t1(a, b, c) VALUES (10, 'alpha', 1.5), (20, 'beta', 2.5)",
+      "CREATE TABLE t2(id INTEGER PRIMARY KEY, x INT)",
+      "INSERT INTO t2 VALUES (1, 100), (2, 200)",
+      "INSERT INTO sqlite_sequence VALUES ('t2', 55)",
+      "ANALYZE",
+      // 2. DROP TABLE / DROP INDEX error boundaries.
+      "DROP TABLE no_such_tbl",
+      "DROP TABLE IF EXISTS no_such_tbl",
+      "DROP INDEX no_such_idx",
+      "DROP INDEX IF EXISTS no_such_idx",
+      "DROP TABLE v1",
+      "DROP TABLE IF EXISTS v1",
+      "DROP TABLE sqlite_sequence",
+      "DROP TABLE sqlite_schema",
+      "DROP TABLE IF EXISTS sqlite_schema",
+      "DROP TABLE IF EXISTS sqlite_master",
+      "DROP INDEX sqlite_autoindex_t1_1",
+      "DROP INDEX IF EXISTS sqlite_autoindex_t1_1",
+      // 3. DROP INDEX + sqlite_stat1 cleanup + rollback.
+      "BEGIN",
+      "DROP INDEX idx_t1_b",
+      "SELECT name FROM sqlite_schema WHERE name='idx_t1_b'",
+      "ROLLBACK",
+      "SELECT name FROM sqlite_schema WHERE name='idx_t1_b'",
+      "DROP INDEX idx_t1_b",
+      "SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='t1' ORDER BY name",
+      "SELECT tbl, idx FROM sqlite_stat1 WHERE tbl='t1' ORDER BY idx",
+      // 4. DROP TABLE + savepoint rollback + dependent triggers/indexes/sequence/stat1 cleanup.
+      "BEGIN",
+      "SAVEPOINT sp_drop",
+      "DROP TABLE t1",
+      "SELECT * FROM t1",
+      "ROLLBACK TO sp_drop",
+      "RELEASE sp_drop",
+      "COMMIT",
+      "SELECT id, b FROM t1 ORDER BY id",
+      "DROP TABLE t1",
+      "SELECT type, name FROM sqlite_schema WHERE tbl_name='t1' ORDER BY name",
+      "SELECT tbl, idx FROM sqlite_stat1 WHERE tbl='t1' ORDER BY idx",
+      "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+      // Non-AUTOINCREMENT table leaves manual sqlite_sequence entry intact.
+      "DROP TABLE t2",
+      "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+      // Dropping sqlite_stat1 itself is allowed.
+      "DROP TABLE sqlite_stat1",
+      "SELECT name FROM sqlite_schema WHERE name='sqlite_stat1'",
+      // 5. Foreign keys with DROP TABLE.
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE p_res(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE c_res(id INT, pid INT REFERENCES p_res(id) ON DELETE RESTRICT)",
+      "INSERT INTO p_res VALUES (1), (2)",
+      "INSERT INTO c_res VALUES (10, 1)",
+      "DROP TABLE p_res",
+      "SELECT id FROM p_res ORDER BY id",
+      "CREATE TABLE p_cas(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE c_cas(id INTEGER PRIMARY KEY, pid INT REFERENCES p_cas(id) ON DELETE CASCADE)",
+      "CREATE TRIGGER p_cas_del BEFORE DELETE ON p_cas BEGIN INSERT INTO log "
+      "VALUES('p_cas:'||OLD.id); END",
+      "CREATE TRIGGER c_cas_del AFTER DELETE ON c_cas BEGIN INSERT INTO log "
+      "VALUES('c_cas:'||OLD.id); END",
+      "INSERT INTO p_cas VALUES (1), (2)",
+      "INSERT INTO c_cas VALUES (11, 1), (22, 2)",
+      "DROP TABLE p_cas",
+      "SELECT msg FROM log ORDER BY rowid",
+      "SELECT * FROM c_cas",
+      "CREATE TABLE p_sn(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE c_sn(id INT, pid INT DEFAULT 99 REFERENCES p_sn(id) ON DELETE SET NULL)",
+      "INSERT INTO p_sn VALUES (5)",
+      "INSERT INTO c_sn VALUES (1, 5)",
+      "DROP TABLE p_sn",
+      "SELECT id, pid FROM c_sn",
+      "CREATE TABLE p_sd(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE c_sd(id INT, pid INT DEFAULT 0 REFERENCES p_sd(id) ON DELETE SET DEFAULT)",
+      "INSERT INTO p_sd VALUES (0), (5)",
+      "INSERT INTO c_sd VALUES (1, 5)",
+      "DROP TABLE p_sd",
+      "BEGIN",
+      "PRAGMA defer_foreign_keys = ON",
+      "DROP TABLE p_res",
+      "COMMIT",
+      "ROLLBACK",
+      "SELECT id FROM p_res ORDER BY id",
+      "CREATE TABLE def_p(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE def_c(pid INT REFERENCES def_p(id) DEFERRABLE INITIALLY DEFERRED)",
+      "BEGIN",
+      "INSERT INTO def_c VALUES (999)",
+      "DROP TABLE def_c",
+      "COMMIT",
+      // C4: Drop parent then drop child inside transaction clears deferred violations.
+      "CREATE TABLE c4_p(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE c4_c(pid INT REFERENCES c4_p(id) DEFERRABLE INITIALLY DEFERRED)",
+      "INSERT INTO c4_p VALUES (1)",
+      "INSERT INTO c4_c VALUES (1)",
+      "BEGIN",
+      "DROP TABLE c4_p",
+      "DROP TABLE c4_c",
+      "COMMIT",
+      // M1: Drop table with deferred child FK when no pending deferred violations sets changes=0.
+      "CREATE TABLE m1_p(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE m1_c(pid INT REFERENCES m1_p(id) DEFERRABLE INITIALLY DEFERRED)",
+      "INSERT INTO m1_p VALUES (1), (2), (3)",
+      "DROP TABLE m1_c",
+      // H6: First FK cascades, second FK is broken -> must still succeed!
+      "CREATE TABLE h6_p(id INTEGER PRIMARY KEY, nonuniq INT)",
+      "CREATE TABLE h6_c1(pid INT REFERENCES h6_p(id) ON DELETE CASCADE)",
+      "CREATE TABLE h6_c2(pid INT REFERENCES h6_p(nonuniq))",
+      "INSERT INTO h6_p VALUES (1, 10)",
+      "INSERT INTO h6_c1 VALUES (1)",
+      "DROP TABLE h6_p",
+      "SELECT * FROM h6_c1",
+      "CREATE TABLE def_p2(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE def_c2(pid INT REFERENCES def_p2(id) DEFERRABLE INITIALLY DEFERRED)",
+      "INSERT INTO def_p2 VALUES (1)",
+      "INSERT INTO def_c2 VALUES (1)",
+      "DROP TABLE def_p2",
+      "SELECT id FROM def_p2",
+      "CREATE TABLE bad_p(id INT)",
+      "CREATE TABLE bad_c(pid INT REFERENCES bad_p(id))",
+      "INSERT INTO bad_p VALUES (1)",
+      "DROP TABLE bad_p",
+      "PRAGMA foreign_keys = OFF",
+      // 6. CREATE TABLE AS SELECT: naming, affinities, compounds, CAST, VALUES, CTEs, subqueries,
+      // views, generated columns, IF NOT EXISTS, errors, and atomicity.
+      "CREATE TABLE src(a INT, b VARCHAR(20), c REAL, d NUMERIC, e BLOB, f, "
+      "g INTEGER PRIMARY KEY, vg INT GENERATED ALWAYS AS (a * 3) VIRTUAL)",
+      "INSERT INTO src(a, b, c, d, e, f, g) VALUES (1, 'hi', 2.5, '3', X'AA', 'raw', 7)",
+      "INSERT INTO src(a, b, c, d, e, f, g) VALUES (2, 'yo', 4.25, '42', X'BB', 'txt', 9)",
+      "CREATE TABLE c_lit AS SELECT 1, 'abc', 3.5, X'0102', NULL, true, false",
+      "CREATE TABLE c_src AS SELECT a, b, c, d, e, f, g, rowid, vg FROM src ORDER BY g",
+      "CREATE TABLE c_dup AS SELECT a, a, a FROM src ORDER BY g",
+      "CREATE TABLE c_true AS SELECT 1 AS true, 2 AS false",
+      "CREATE TABLE c_cast AS SELECT CAST('42' AS INT) AS x, CAST(123 AS TEXT) AS y, "
+      "CAST('3.5' AS REAL) AS z, CAST('99' AS NUMERIC) AS w",
+      "CREATE TABLE c_cmp_mix AS SELECT a FROM src UNION ALL SELECT b FROM src",
+      "CREATE TABLE c_cmp_cast_txt AS SELECT CAST('42' AS INT) AS x UNION ALL SELECT '50'",
+      "CREATE TABLE c_cmp_cast_num AS SELECT CAST('42' AS INT) AS x UNION ALL SELECT 50",
+      "CREATE TABLE c_vals AS VALUES (1, 'x'), (2, 'y')",
+      "CREATE TABLE c_cte AS WITH r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 4) "
+      "SELECT n, n * 10 AS ten FROM r",
+      "CREATE TABLE c_sub AS SELECT (SELECT max(a) FROM src) AS ma, (SELECT min(b) FROM src) AS mb",
+      "CREATE TABLE c_sub_col AS SELECT (SELECT a FROM src) AS sa, (SELECT b FROM src) AS sb, "
+      "EXISTS(SELECT a FROM src) AS ex",
+      "CREATE TABLE c_val_aff1 AS VALUES (CAST('42' AS INT)), ('abc')",
+      "CREATE TABLE c_val_aff2 AS VALUES (CAST('42' AS INT)), (50)",
+      "CREATE TABLE c_val_aff3 AS VALUES (NULL), (CAST('42' AS INT))",
+      "CREATE TABLE c_val_aff4 AS VALUES (NULL), ((SELECT a FROM src))",
+      "CREATE TABLE c_flex AS SELECT CAST('42' AS INT) AS x UNION ALL SELECT 50.0",
+      "CREATE TABLE c_like AS SELECT a FROM src UNION ALL SELECT likely(1)",
+      "CREATE TABLE c_empty_alias AS SELECT 1 AS \"\"",
+      "CREATE TABLE c_paren AS SELECT (a COLLATE NOCASE), (src.vg), "
+      "a COLLATE NOCASE AS \"a COLLATE NOCASE\" FROM src",
+      "CREATE TABLE c_expr AS SELECT a + 1, b || '!', a COLLATE NOCASE FROM src ORDER BY g",
+      "CREATE TABLE c_empty AS SELECT a, b FROM src WHERE 0",
+      "CREATE TABLE c_win AS SELECT a, sum(a) OVER (ORDER BY a) AS run_sum FROM src",
+      "CREATE TABLE c_schema AS SELECT type, name FROM sqlite_schema ORDER BY rowid",
+      "CREATE TABLE IF NOT EXISTS c_lit AS SELECT * FROM nonexistent_table",
+      "CREATE INDEX idx_c_src ON c_src(b)",
+      "CREATE TABLE IF NOT EXISTS idx_c_src AS SELECT 1",
+      "CREATE TABLE IF NOT EXISTS v1 AS SELECT 1",
+      "CREATE TABLE v1 AS SELECT 1",
+      "CREATE TABLE c_src AS SELECT 1",
+      "CREATE TABLE sqlite_bad AS SELECT 1",
+      // Compare exact synthesized CREATE TABLE SQL and stored data/types!
+      "SELECT name, sql FROM sqlite_schema WHERE name LIKE 'c_%' ORDER BY name",
+      "SELECT a, b, c, d, typeof(d), g, \"g:1\", vg FROM c_src ORDER BY g",
+      "SELECT * FROM c_dup ORDER BY a",
+      "SELECT typeof(x), x, typeof(y), y, typeof(z), z, typeof(w), w FROM c_cast",
+      "SELECT typeof(x), x FROM c_cmp_cast_num ORDER BY x",
+      "SELECT typeof(x), x FROM c_flex ORDER BY rowid",
+      "SELECT * FROM c_vals ORDER BY column1",
+      "SELECT * FROM c_cte ORDER BY n",
+      "SELECT * FROM c_sub",
+      "SELECT * FROM c_expr ORDER BY a",
+      "SELECT * FROM c_empty",
+      "SELECT * FROM c_win ORDER BY a",
+      "SELECT * FROM c_schema",
+      // CTAS does not mutate changes() or last_insert_rowid().
+      "INSERT INTO p_res VALUES (50)",
+      "CREATE TABLE c_keep_meta AS SELECT 1 AS k UNION ALL SELECT 2",
+      "SELECT count(*) FROM c_keep_meta",
+      // Mid-query error atomically rolls back CTAS.
+      "CREATE TABLE bad_ovf(n INT)",
+      "INSERT INTO bad_ovf VALUES (1), (-9223372036854775808)",
+      "CREATE TABLE c_abort AS SELECT abs(n) AS a FROM bad_ovf",
+      "SELECT name FROM sqlite_schema WHERE name='c_abort'",
+      // Rollback CTAS inside transaction.
+      "BEGIN",
+      "CREATE TABLE c_rb AS SELECT a FROM src",
+      "SELECT count(*) FROM c_rb",
+      "ROLLBACK",
+      "SELECT name FROM sqlite_schema WHERE name='c_rb'",
+  };
+
+  {
+    const Database sqlite{sqlite_path, kCreateFlags};
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(modern_path.string()));
+
+    struct StepOutcome {
+      bool ok = false;
+      bool autocommit = true;
+      std::uint64_t changes = 0;
+      std::int64_t last_insert_rowid = 0;
+      std::vector<std::string> rows{};
+      std::string error{};
+    };
+
+    const auto run_sqlite = [&](const std::string& sql) -> StepOutcome {
+      StepOutcome out;
+      sqlite3_stmt* stmt = nullptr;
+      const int prep = sqlite3_prepare_v2(sqlite.get(), sql.c_str(), static_cast<int>(sql.size()),
+                                          &stmt, nullptr);
+      if (prep != SQLITE_OK) {
+        out.ok = false;
+        out.error = sqlite3_errmsg(sqlite.get());
+        out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+        return out;
+      }
+      int rc = SQLITE_OK;
+      while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        std::string line;
+        const int cols = sqlite3_column_count(stmt);
+        for (int c = 0; c < cols; ++c) {
+          if (c > 0) {
+            line.push_back('|');
+          }
+          const int t = sqlite3_column_type(stmt, c);
+          if (t == SQLITE_NULL) {
+            line.append("NULL");
+          } else if (t == SQLITE_INTEGER) {
+            line.append("I:" + std::to_string(sqlite3_column_int64(stmt, c)));
+          } else if (t == SQLITE_FLOAT) {
+            line.append("R:" + std::to_string(sqlite3_column_double(stmt, c)));
+          } else if (t == SQLITE_TEXT) {
+            const auto* txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, c));
+            const int len = sqlite3_column_bytes(stmt, c);
+            line.append("T:");
+            line.append(txt != nullptr ? std::string_view{txt, static_cast<std::size_t>(len)}
+                                       : std::string_view{});
+          } else if (t == SQLITE_BLOB) {
+            line.append("B:" + std::to_string(sqlite3_column_bytes(stmt, c)));
+          }
+        }
+        out.rows.push_back(std::move(line));
+      }
+      if (rc == SQLITE_DONE) {
+        out.ok = true;
+      } else {
+        out.ok = false;
+        out.error = sqlite3_errmsg(sqlite.get());
+      }
+      sqlite3_finalize(stmt);
+      out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+      out.changes = static_cast<std::uint64_t>(sqlite3_changes(sqlite.get()));
+      out.last_insert_rowid = sqlite3_last_insert_rowid(sqlite.get());
+      return out;
+    };
+
+    const auto run_modern = [&](const std::string& sql) -> StepOutcome {
+      StepOutcome out;
+      auto prepared = modern.Prepare(modern_sqlite::Utf8View{sql});
+      if (!prepared.has_value()) {
+        out.ok = false;
+        out.error = prepared.error().ToString();
+        out.autocommit = modern.autocommit();
+        return out;
+      }
+      if (!prepared->statement.has_value()) {
+        out.ok = true;
+        out.autocommit = modern.autocommit();
+        return out;
+      }
+      bool ok = true;
+      while (true) {
+        auto step = prepared->statement->Step();
+        if (!step.has_value()) {
+          ok = false;
+          out.error = step.error().ToString();
+          break;
+        }
+        if (*step == modern_sqlite::WriteStep::kDone) {
+          break;
+        }
+        std::string line;
+        const auto row = prepared->statement->row();
+        for (std::size_t c = 0; c < row.size(); ++c) {
+          if (c > 0U) {
+            line.push_back('|');
+          }
+          switch (row[c].type()) {
+            case modern_sqlite::SqlValueType::kNull:
+              line.append("NULL");
+              break;
+            case modern_sqlite::SqlValueType::kInteger:
+              line.append("I:" + std::to_string(*row[c].integer_value()));
+              break;
+            case modern_sqlite::SqlValueType::kReal:
+              line.append("R:" + std::to_string(*row[c].real_value()));
+              break;
+            case modern_sqlite::SqlValueType::kText:
+              line.append("T:");
+              line.append(row[c].text_value()->bytes());
+              break;
+            case modern_sqlite::SqlValueType::kBlob:
+              line.append("B:" + std::to_string(row[c].blob_value()->size()));
+              break;
+          }
+        }
+        out.rows.push_back(std::move(line));
+      }
+      const auto fin = prepared->statement->Finalize();
+      out.ok = ok && fin.has_value();
+      out.autocommit = modern.autocommit();
+      out.changes = modern.changes();
+      out.last_insert_rowid = modern.last_insert_rowid();
+      return out;
+    };
+
+    for (std::size_t idx = 0; idx < statements.size(); ++idx) {
+      const std::string& sql = statements[idx];
+      const StepOutcome modern_outcome = run_modern(sql);
+      const StepOutcome sqlite_outcome = run_sqlite(sql);
+      if (modern_outcome.ok != sqlite_outcome.ok) {
+        throw std::runtime_error{
+            "drop-table-ctas differential ok mismatch at #" + std::to_string(idx) + " (" + sql +
+            "): modern=" + (modern_outcome.ok ? "ok" : ("err:" + modern_outcome.error)) +
+            " sqlite=" + (sqlite_outcome.ok ? "ok" : ("err:" + sqlite_outcome.error))};
+      }
+      if (modern_outcome.autocommit != sqlite_outcome.autocommit) {
+        throw std::runtime_error{"drop-table-ctas differential autocommit mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + ")"};
+      }
+      if (modern_outcome.ok && modern_outcome.rows != sqlite_outcome.rows) {
+        std::string mrows;
+        for (const auto& r : modern_outcome.rows) {
+          mrows += "[" + r + "]";
+        }
+        std::string srows;
+        for (const auto& r : sqlite_outcome.rows) {
+          srows += "[" + r + "]";
+        }
+        throw std::runtime_error{"drop-table-ctas differential rows mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + "): modern=" + mrows +
+                                 " sqlite=" + srows};
+      }
+      if (modern_outcome.ok &&
+          (modern_outcome.changes != sqlite_outcome.changes ||
+           modern_outcome.last_insert_rowid != sqlite_outcome.last_insert_rowid)) {
+        throw std::runtime_error{"drop-table-ctas differential changes/lid mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + "): modern=(" +
+                                 std::to_string(modern_outcome.changes) + "," +
+                                 std::to_string(modern_outcome.last_insert_rowid) + ") sqlite=(" +
+                                 std::to_string(sqlite_outcome.changes) + "," +
+                                 std::to_string(sqlite_outcome.last_insert_rowid) + ")"};
+      }
+    }
+  }
+
+  // Forward interop: Modern creates big table with overflow blobs + indexes, drops index & table
+  // to populate freelist, then creates CTAS table reusing freelist; pinned SQLite verifies
+  // PRAGMA integrity_check and freelist_count!
+  {
+    const Database sqlite{modern_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(), "SELECT count(*) FROM c_cte") != "4") {
+      throw std::runtime_error{"drop-table-ctas forward interop c_cte mismatch"};
+    }
+  }
+  const std::filesystem::path freelist_path =
+      modern_path.parent_path() / "drop-freelist-forward.db";
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(freelist_path.string()));
+    ExecuteModern(modern, "CREATE TABLE big(id INTEGER PRIMARY KEY, body TEXT, k INT UNIQUE)");
+    ExecuteModern(modern, "CREATE INDEX idx_big ON big(body)");
+    ExecuteModern(modern, "BEGIN");
+    const std::string body(6000U, 'Z');
+    for (int i = 1; i <= 25; ++i) {
+      ExecuteModern(modern, "INSERT INTO big VALUES (" + std::to_string(i) + ", '" + body + "', " +
+                                std::to_string(i) + ")");
+    }
+    ExecuteModern(modern, "COMMIT");
+    ExecuteModern(modern, "DROP INDEX idx_big");
+    ExecuteModern(modern, "CREATE TABLE summary AS SELECT count(*) AS cnt, sum(k) AS tot FROM big");
+    ExecuteModern(modern, "DROP TABLE big");
+  }
+  {
+    const Database sqlite{freelist_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(), "SELECT cnt||':'||tot FROM summary") != "25:325") {
+      throw std::runtime_error{"drop-table-ctas forward freelist summary mismatch"};
+    }
+    const std::int64_t freelist = std::stoll(QueryText(sqlite.get(), "PRAGMA freelist_count"));
+    if (freelist < 25) {
+      throw std::runtime_error{"drop-table-ctas expected reclaimed freelist pages >= 25, got " +
+                               std::to_string(freelist)};
+    }
+  }
+
+  // Reverse interop: SQLite creates rowid + WITHOUT ROWID tables with overflow blobs, partial &
+  // expression indexes, triggers, ANALYZE; Modern drops them and runs CTAS; SQLite verifies
+  // PRAGMA integrity_check and freelist reclamation!
+  {
+    const Database sqlite{sqlite_created_path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(),
+                  "CREATE TABLE rt(id INTEGER PRIMARY KEY, payload TEXT, v INT);"
+                  "CREATE INDEX idx_rt_v ON rt(v) WHERE v > 0;"
+                  "CREATE TRIGGER tr_rt AFTER INSERT ON rt BEGIN SELECT 1; END;"
+                  "INSERT INTO rt VALUES (1, zeroblob(5000), 10), (2, zeroblob(5000), 20);"
+                  "CREATE TABLE wr(k TEXT PRIMARY KEY, val INT, extra TEXT) WITHOUT ROWID;"
+                  "CREATE INDEX idx_wr_val ON wr(val);"
+                  "INSERT INTO wr VALUES ('a', 1, hex(zeroblob(3000))), "
+                  "('b', 2, hex(zeroblob(3000)));"
+                  "ANALYZE;");
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(sqlite_created_path.string()));
+    ExecuteModern(modern, "CREATE TABLE wr_copy AS SELECT k, val FROM wr ORDER BY k");
+    ExecuteModern(modern, "DROP INDEX idx_wr_val");
+    ExecuteModern(modern, "DROP TABLE wr");
+    ExecuteModern(modern, "DROP INDEX idx_rt_v");
+    ExecuteModern(modern, "DROP TABLE rt");
+  }
+  {
+    const Database sqlite{sqlite_created_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(
+            sqlite.get(),
+            "SELECT group_concat(k||':'||val,',') FROM (SELECT k, val FROM wr_copy ORDER BY k)") !=
+        "a:1,b:2") {
+      throw std::runtime_error{"drop-table-ctas reverse interop wr_copy mismatch"};
+    }
+    const std::int64_t freelist = std::stoll(QueryText(sqlite.get(), "PRAGMA freelist_count"));
+    if (freelist < 5) {
+      throw std::runtime_error{"drop-table-ctas reverse interop expected reclaimed pages, got " +
+                               std::to_string(freelist)};
+    }
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -4315,12 +4767,13 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 16> kNonPageCaseIds{
+constexpr std::array<std::string_view, 17> kNonPageCaseIds{
     "alter-table",
     "analyze-stored-indexes",
     "concurrent-locking",
     "constraints-and-insert-select",
     "differential-trace",
+    "drop-table-ctas",
     "foreign-keys",
     "generated-columns",
     "modern-created",
@@ -4334,7 +4787,7 @@ constexpr std::array<std::string_view, 16> kNonPageCaseIds{
     "window-functions",
 };
 
-constexpr std::array<std::string_view, 40> kAllCaseIds{
+constexpr std::array<std::string_view, 41> kAllCaseIds{
     "alter-table",
     "alternating-ownership",
     "analyze-existing-stat1",
@@ -4345,6 +4798,7 @@ constexpr std::array<std::string_view, 40> kAllCaseIds{
     "create-full-rollback",
     "create-rollback-to",
     "differential-trace",
+    "drop-table-ctas",
     "exact-rowid-move",
     "explicit-commit",
     "foreign-keys",
@@ -4526,6 +4980,10 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
     VerifyAlterTableDifferential(directory.DatabasePath("alter-modern"),
                                  directory.DatabasePath("alter-sqlite"),
                                  directory.DatabasePath("alter-reverse"));
+  } else if (case_id == "drop-table-ctas") {
+    VerifyDropTableAndCtasDifferential(directory.DatabasePath("drop-ctas-modern"),
+                                       directory.DatabasePath("drop-ctas-sqlite"),
+                                       directory.DatabasePath("drop-ctas-reverse"));
   } else if (case_id == "generated-columns") {
     VerifyGeneratedColumnsDifferential(directory.DatabasePath("gencol-modern"),
                                        directory.DatabasePath("gencol-sqlite"),

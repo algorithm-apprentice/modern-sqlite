@@ -871,7 +871,13 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<BoundCreateTable> RunCreateTable();
 
+  [[nodiscard]] BindExpected<BoundCreateTableAsSelect> RunCreateTableAsSelect();
+
   [[nodiscard]] BindExpected<BoundCreateIndex> RunCreateIndex();
+
+  [[nodiscard]] BindExpected<BoundDropObject> RunDropTable();
+
+  [[nodiscard]] BindExpected<BoundDropObject> RunDropIndex();
 
   [[nodiscard]] BindExpected<BoundSchemaDdl> RunCreateView();
 

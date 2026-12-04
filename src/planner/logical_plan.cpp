@@ -1170,6 +1170,36 @@ class LogicalStatementPlanBuilder final {
       };
       return Mutation(std::move(bound_statement), mutation);
     }
+    if (std::holds_alternative<BoundCreateTableAsSelect>(bound_statement)) {
+      auto ctas = std::get<BoundCreateTableAsSelect>(std::move(bound_statement));
+      std::optional<LogicalPlan> query_plan;
+      if (ctas.query.has_value()) {
+        BuildLogicalPlanResult built = BuildLogicalPlan(std::move(*ctas.query));
+        if (!built.has_value()) {
+          return std::unexpected{std::move(built.error())};
+        }
+        query_plan.emplace(std::move(*built));
+      }
+      return LogicalStatementPlan{
+          std::in_place_type<LogicalCreateTableAsSelectPlan>,
+          LogicalCreateTableAsSelectPlan{
+              .catalog = std::move(ctas.catalog),
+              .required_catalog_version = ctas.required_catalog_version,
+              .table_name = std::move(ctas.table_name),
+              .canonical_sql = std::move(ctas.canonical_sql),
+              .columns = std::move(ctas.columns),
+              .parameter_names = std::move(ctas.parameter_names),
+              .query_plan = std::move(query_plan),
+              .no_op = ctas.no_op,
+          },
+      };
+    }
+    if (std::holds_alternative<BoundDropObject>(bound_statement)) {
+      return LogicalStatementPlan{
+          std::in_place_type<BoundDropObject>,
+          std::get<BoundDropObject>(std::move(bound_statement)),
+      };
+    }
     if (const auto* create = std::get_if<BoundCreateIndex>(&bound_statement); create != nullptr) {
       const LogicalCreateIndexMutation mutation{
           .no_op = create->no_op(),

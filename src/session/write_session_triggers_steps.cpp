@@ -1755,6 +1755,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableDelete(
       .rowid = rid,
       .outer_conflict = ConflictAction::kDefault,
       .is_top_level = f.is_top_level,
+      .fire_delete_triggers = !(f.is_top_level && ctx_.suppress_top_level_triggers),
       .returning = std::move(row_ret),
   }));
   return {};

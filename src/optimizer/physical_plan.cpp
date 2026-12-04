@@ -883,6 +883,37 @@ class PhysicalStatementPlanBuilder final {
     if (std::holds_alternative<LogicalMutationPlan>(logical_plan)) {
       return BuildMutation(std::get<LogicalMutationPlan>(std::move(logical_plan)), options);
     }
+    if (std::holds_alternative<LogicalCreateTableAsSelectPlan>(logical_plan)) {
+      auto ctas = std::get<LogicalCreateTableAsSelectPlan>(std::move(logical_plan));
+      std::optional<PhysicalPlan> query_plan;
+      if (ctas.query_plan.has_value()) {
+        OptimizeLogicalPlanResult optimized =
+            OptimizeLogicalPlan(std::move(*ctas.query_plan), options);
+        if (!optimized.has_value()) {
+          return std::unexpected{std::move(optimized.error())};
+        }
+        query_plan.emplace(std::move(*optimized));
+      }
+      return PhysicalStatementPlan{
+          std::in_place_type<PhysicalCreateTableAsSelectPlan>,
+          PhysicalCreateTableAsSelectPlan{
+              .catalog = std::move(ctas.catalog),
+              .required_catalog_version = ctas.required_catalog_version,
+              .table_name = std::move(ctas.table_name),
+              .canonical_sql = std::move(ctas.canonical_sql),
+              .columns = std::move(ctas.columns),
+              .parameter_names = std::move(ctas.parameter_names),
+              .query_plan = std::move(query_plan),
+              .no_op = ctas.no_op,
+          },
+      };
+    }
+    if (std::holds_alternative<BoundDropObject>(logical_plan)) {
+      return PhysicalStatementPlan{
+          std::in_place_type<BoundDropObject>,
+          std::get<BoundDropObject>(std::move(logical_plan)),
+      };
+    }
     if (std::holds_alternative<BoundPragma>(logical_plan)) {
       return PhysicalStatementPlan{
           std::in_place_type<BoundPragma>,

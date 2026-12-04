@@ -1758,7 +1758,6 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
           .sql = "SELECT * FROM t INDEXED BY idx",
           .first_unsupported = TokenKind::kIndexed,
       },
-      Case{.sql = "CREATE TABLE t AS SELECT 1", .first_unsupported = TokenKind::kAs},
   };
 
   for (const Case& test_case : cases) {
@@ -1955,6 +1954,74 @@ TEST(ParserTest, ParsesAlterTableStatements) {
            "ALTER TABLE t RENAME",
            "ALTER TABLE t ADD COLUMN",
            "ALTER TABLE t DROP",
+       }) {
+    SCOPED_TRACE(invalid);
+    EXPECT_FALSE(ParseOne(Utf8View{invalid}).has_value());
+  }
+}
+
+TEST(Parser, ParsesDropTableIndexAndCreateTableAsSelect) {
+  {
+    auto parsed = ParseOne(Utf8View{"DROP TABLE t"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* drop = std::get_if<DropStatement>(&parsed->tree->statement());
+    ASSERT_NE(drop, nullptr);
+    EXPECT_EQ(drop->kind, DropObjectKind::kTable);
+    EXPECT_FALSE(drop->if_exists);
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"DROP TABLE IF EXISTS main.t"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* drop = std::get_if<DropStatement>(&parsed->tree->statement());
+    ASSERT_NE(drop, nullptr);
+    EXPECT_EQ(drop->kind, DropObjectKind::kTable);
+    EXPECT_TRUE(drop->if_exists);
+    EXPECT_EQ(drop->name.parts.size(), 2U);
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"DROP INDEX idx"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* drop = std::get_if<DropStatement>(&parsed->tree->statement());
+    ASSERT_NE(drop, nullptr);
+    EXPECT_EQ(drop->kind, DropObjectKind::kIndex);
+    EXPECT_FALSE(drop->if_exists);
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"DROP INDEX IF EXISTS main.idx"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* drop = std::get_if<DropStatement>(&parsed->tree->statement());
+    ASSERT_NE(drop, nullptr);
+    EXPECT_EQ(drop->kind, DropObjectKind::kIndex);
+    EXPECT_TRUE(drop->if_exists);
+    EXPECT_EQ(drop->name.parts.size(), 2U);
+  }
+  {
+    auto parsed = ParseOne(Utf8View{"CREATE TABLE t AS SELECT 1, 2"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* create = std::get_if<CreateTableStatement>(&parsed->tree->statement());
+    ASSERT_NE(create, nullptr);
+    EXPECT_FALSE(create->if_not_exists);
+    EXPECT_TRUE(create->columns.empty());
+    EXPECT_TRUE(create->as_query.has_value());
+  }
+  {
+    auto parsed = ParseOne(Utf8View{
+        "CREATE TABLE IF NOT EXISTS main.t AS WITH c(x) AS (VALUES(1),(2)) SELECT * FROM c"});
+    ASSERT_TRUE(parsed.has_value());
+    const auto* create = std::get_if<CreateTableStatement>(&parsed->tree->statement());
+    ASSERT_NE(create, nullptr);
+    EXPECT_TRUE(create->if_not_exists);
+    EXPECT_TRUE(create->as_query.has_value());
+  }
+  for (const std::string_view invalid : {
+           "DROP TABLE",
+           "DROP INDEX",
+           "DROP TABLE IF t",
+           "DROP INDEX IF idx",
+           "CREATE TABLE t(a INT) AS SELECT 1",
+           "CREATE TABLE t AS SELECT 1 WITHOUT ROWID",
+           "CREATE TABLE t AS SELECT 1 WHERE 1 STRICT",
+           "CREATE TABLE t AS",
        }) {
     SCOPED_TRACE(invalid);
     EXPECT_FALSE(ParseOne(Utf8View{invalid}).has_value());
