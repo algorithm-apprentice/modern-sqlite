@@ -23,6 +23,10 @@ LowerPlanResult PlanLowerer::RunMutation() {
   if (create_index != nullptr) {
     return RunCreateIndex(*create_index);
   }
+  const auto* schema_ddl = std::get_if<PhysicalSchemaDdlMutation>(&mutation_plan_->payload());
+  if (schema_ddl != nullptr) {
+    return RunSchemaDdl(*schema_ddl);
+  }
   const auto* analyze = std::get_if<PhysicalAnalyzeMutation>(&mutation_plan_->payload());
   if (analyze != nullptr) {
     return RunAnalyze(*analyze);
@@ -506,6 +510,300 @@ LowerPlanResult PlanLowerer::RunCreateIndex(const PhysicalCreateIndexMutation& c
 
   auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build({}),
                                     "lowered CREATE INDEX bytecode failed verification");
+  if (!built.has_value()) {
+    return std::unexpected(std::move(built.error()));
+  }
+  return std::move(*built);
+}
+
+LowerPlanResult PlanLowerer::RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl_plan) {
+  if (bound_schema_ddl_ == nullptr ||
+      !std::holds_alternative<LogicalSchemaDdlMutation>(mutation_plan_->logical_plan().payload())) {
+    return std::unexpected(InternalFailure("physical schema DDL plan has inconsistent ownership"));
+  }
+  const BoundSchemaDdl& ddl = *bound_schema_ddl_;
+  if (ddl.catalog == nullptr) {
+    return std::unexpected(InternalFailure("bound schema DDL does not retain a catalog"));
+  }
+  const CatalogVersion version = ddl.required_catalog_version;
+  const std::uint32_t register_count = ddl_plan.no_op ? 0U : 10U;
+  auto created = ConvertProgramResult(ProgramBuilder::Create(
+                                          SchemaVersionRequirement{
+                                              .schema_cookie = version.schema_cookie,
+                                              .generation = version.generation,
+                                          },
+                                          ProgramResourceCounts{
+                                              .registers = register_count,
+                                              .parameters = 0,
+                                          },
+                                          limits_),
+                                      "unable to create schema DDL bytecode builder");
+  if (!created.has_value()) {
+    return std::unexpected(std::move(created.error()));
+  }
+  builder_.emplace(std::move(*created));
+
+  const ProgramRollbackMode rollback_mode = ddl_plan.atomicity == MutationAtomicity::kStatement
+                                                ? ProgramRollbackMode::kStatement
+                                                : ProgramRollbackMode::kTransaction;
+  auto metadata = ConvertProgramResult(
+      AssumeValue(builder_).SetExecutionMetadata(
+          ProgramStatementKind::kSchemaDdl,
+          ddl_plan.no_op ? ProgramTransactionAccess::kRead : ProgramTransactionAccess::kWrite,
+          rollback_mode, {},
+          ProgramWriteEffects{
+              .multi_write = !ddl_plan.no_op,
+              .may_abort = !ddl_plan.no_op,
+          }),
+      "unable to set schema DDL execution metadata");
+  if (!metadata.has_value()) {
+    return std::unexpected(std::move(metadata.error()));
+  }
+  auto snapshot = ConvertProgramResult(AssumeValue(builder_).RequireDatabaseSnapshot(),
+                                       "unable to require a database snapshot");
+  if (!snapshot.has_value()) {
+    return std::unexpected(std::move(snapshot.error()));
+  }
+  if (ddl_plan.no_op) {
+    if (auto halted = Append(HaltInstruction{}); !halted.has_value()) {
+      return std::unexpected(std::move(halted.error()));
+    }
+    auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build({}),
+                                      "lowered schema DDL bytecode failed verification");
+    if (!built.has_value()) {
+      return std::unexpected(std::move(built.error()));
+    }
+    return std::move(*built);
+  }
+
+  if (ddl.kind == BoundSchemaDdlKind::kCreateView ||
+      ddl.kind == BoundSchemaDdlKind::kCreateTrigger) {
+    auto schema_cursor = AddSchemaWriteCursorDescriptor();
+    if (!schema_cursor.has_value()) {
+      return std::unexpected(std::move(schema_cursor.error()));
+    }
+    schema_write_cursor_ = *schema_cursor;
+    if (auto initialized = Append(EnsureDatabaseInitializedInstruction{});
+        !initialized.has_value()) {
+      return std::unexpected(std::move(initialized.error()));
+    }
+    auto zero_const = AddConstant(SqlValue::Integer(0));
+    if (!zero_const.has_value()) {
+      return std::unexpected(std::move(zero_const.error()));
+    }
+    if (auto loaded =
+            Append(LoadConstantInstruction{.constant = *zero_const, .output = RegisterId{3}});
+        !loaded.has_value()) {
+      return std::unexpected(std::move(loaded.error()));
+    }
+    if (auto emitted =
+            EmitSchemaRecord(ddl.object_type, ddl.object_name, ddl.target_name, ddl.canonical_sql);
+        !emitted.has_value()) {
+      return std::unexpected(std::move(emitted.error()));
+    }
+    if (auto incremented = Append(IncrementSchemaCookieInstruction{.output = RegisterId{7}});
+        !incremented.has_value()) {
+      return std::unexpected(std::move(incremented.error()));
+    }
+    if (auto halted = Append(HaltInstruction{}); !halted.has_value()) {
+      return std::unexpected(std::move(halted.error()));
+    }
+  } else {
+    auto nocase_sym = ConvertProgramResult(AssumeValue(builder_).AddSymbol("NOCASE"),
+                                           "unable to add NOCASE symbol for DROP DDL");
+    if (!nocase_sym.has_value()) {
+      return std::unexpected(std::move(nocase_sym.error()));
+    }
+    auto cursor_id = ConvertProgramResult(
+        AssumeValue(builder_).AddCursor(ReadCursorDescriptor{
+            .root_page = RootPageNumber{1U},
+            .storage = CursorStorageKind::kRowIdTable,
+            .record_field_count = 5U,
+            .fields =
+                {
+                    CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+                                      .record_field = 0},
+                    CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+                                      .record_field = 1},
+                    CursorFieldSource{.kind = CursorFieldSourceKind::kRecordField,
+                                      .record_field = 2},
+                },
+            .index_columns = {},
+        }),
+        "unable to add sqlite_schema cursor for DROP DDL");
+    if (!cursor_id.has_value()) {
+      return std::unexpected(std::move(cursor_id.error()));
+    }
+    auto obj_type_const = AddConstant(SqlValue::Text(ddl.object_type));
+    auto obj_name_const = AddConstant(SqlValue::Text(ddl.object_name));
+    auto trig_type_const = AddConstant(SqlValue::Text("trigger"));
+    if (!obj_type_const.has_value() || !obj_name_const.has_value() ||
+        !trig_type_const.has_value()) {
+      return std::unexpected(InternalFailure("unable to add DROP DDL constants"));
+    }
+    // Load target constants into regs 3, 4, 5.
+    if (auto r =
+            Append(LoadConstantInstruction{.constant = *obj_type_const, .output = RegisterId{3}});
+        !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r =
+            Append(LoadConstantInstruction{.constant = *obj_name_const, .output = RegisterId{4}});
+        !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r =
+            Append(LoadConstantInstruction{.constant = *trig_type_const, .output = RegisterId{5}});
+        !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    auto candidate = CreateLabel();
+    auto do_delete = CreateLabel();
+    auto advance = CreateLabel();
+    auto exhausted = CreateLabel();
+    if (!candidate.has_value() || !do_delete.has_value() || !advance.has_value() ||
+        !exhausted.has_value()) {
+      return std::unexpected(InternalFailure("unable to allocate DROP DDL labels"));
+    }
+    if (auto r = Append(OpenMutationCursorInstruction{.cursor = *cursor_id}); !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = ConvertProgramResult(AssumeValue(builder_).EmitRewind(*cursor_id, *exhausted),
+                                      "unable to emit DROP DDL rewind");
+        !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = BindLabel(*candidate); !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    // Read type -> reg 0, name -> reg 1, tbl_name -> reg 2.
+    for (std::uint32_t f = 0; f < 3U; ++f) {
+      if (auto r = Append(ReadFieldInstruction{
+              .cursor = *cursor_id, .field = CursorFieldId{f}, .output = RegisterId{f}});
+          !r.has_value()) {
+        return std::unexpected(std::move(r.error()));
+      }
+    }
+    // Match 1: type == object_type AND name == object_name (NOCASE).
+    auto check_second = ddl.kind == BoundSchemaDdlKind::kDropView ? CreateLabel() : advance;
+    if (!check_second.has_value()) {
+      return std::unexpected(std::move(check_second.error()));
+    }
+    if (auto r = Append(CompareInstruction{
+            .comparison = SqlComparison::kEqual,
+            .affinity = TypeAffinity::kText,
+            .collation = *nocase_sym,
+            .left = RegisterId{0},
+            .right = RegisterId{3},
+            .output = RegisterId{6},
+        });
+        !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r =
+            ConvertProgramResult(AssumeValue(builder_).EmitJumpIf(
+                                     RegisterId{6}, JumpCondition::kIfFalseOrNull, *check_second),
+                                 "unable to emit DROP type jump");
+        !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = Append(CompareInstruction{
+            .comparison = SqlComparison::kEqual,
+            .affinity = TypeAffinity::kText,
+            .collation = *nocase_sym,
+            .left = RegisterId{1},
+            .right = RegisterId{4},
+            .output = RegisterId{6},
+        });
+        !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = ConvertProgramResult(
+            AssumeValue(builder_).EmitJumpIf(RegisterId{6}, JumpCondition::kIfTrue, *do_delete),
+            "unable to emit DROP name jump");
+        !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (ddl.kind == BoundSchemaDdlKind::kDropView) {
+      // Match 2: type == 'trigger' AND tbl_name == view_name (auto-drop view triggers).
+      if (auto r = BindLabel(*check_second); !r.has_value()) {
+        return std::unexpected(std::move(r.error()));
+      }
+      if (auto r = Append(CompareInstruction{
+              .comparison = SqlComparison::kEqual,
+              .affinity = TypeAffinity::kText,
+              .collation = *nocase_sym,
+              .left = RegisterId{0},
+              .right = RegisterId{5},
+              .output = RegisterId{6},
+          });
+          !r.has_value()) {
+        return std::unexpected(std::move(r.error()));
+      }
+      if (auto r = ConvertProgramResult(AssumeValue(builder_).EmitJumpIf(
+                                            RegisterId{6}, JumpCondition::kIfFalseOrNull, *advance),
+                                        "unable to emit DROP VIEW trigger type jump");
+          !r.has_value()) {
+        return std::unexpected(std::move(r.error()));
+      }
+      if (auto r = Append(CompareInstruction{
+              .comparison = SqlComparison::kEqual,
+              .affinity = TypeAffinity::kText,
+              .collation = *nocase_sym,
+              .left = RegisterId{2},
+              .right = RegisterId{4},
+              .output = RegisterId{6},
+          });
+          !r.has_value()) {
+        return std::unexpected(std::move(r.error()));
+      }
+      if (auto r = ConvertProgramResult(AssumeValue(builder_).EmitJumpIf(
+                                            RegisterId{6}, JumpCondition::kIfFalseOrNull, *advance),
+                                        "unable to emit DROP VIEW trigger target jump");
+          !r.has_value()) {
+        return std::unexpected(std::move(r.error()));
+      }
+    } else {
+      if (auto r = EmitJump(*advance); !r.has_value()) {
+        return std::unexpected(std::move(r.error()));
+      }
+    }
+    if (auto r = BindLabel(*do_delete); !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = ConvertProgramResult(
+            AssumeValue(builder_).EmitDeleteCurrentTable(*cursor_id, *exhausted),
+            "unable to emit DROP schema row delete");
+        !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = EmitJump(*candidate); !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = BindLabel(*advance); !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = ConvertProgramResult(AssumeValue(builder_).EmitNext(*cursor_id, *candidate),
+                                      "unable to emit DROP schema advance");
+        !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = BindLabel(*exhausted); !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = Append(CloseCursorInstruction{.cursor = *cursor_id}); !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = Append(IncrementSchemaCookieInstruction{.output = RegisterId{7}});
+        !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+    if (auto r = Append(HaltInstruction{}); !r.has_value()) {
+      return std::unexpected(std::move(r.error()));
+    }
+  }
+  auto built = ConvertProgramResult(std::move(AssumeValue(builder_)).Build({}),
+                                    "lowered schema DDL bytecode failed verification");
   if (!built.has_value()) {
     return std::unexpected(std::move(built.error()));
   }

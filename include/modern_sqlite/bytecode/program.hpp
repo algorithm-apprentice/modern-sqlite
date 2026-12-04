@@ -118,6 +118,7 @@ enum class ProgramStatementKind : std::uint8_t {
   kDelete,
   kCreateTable,
   kCreateIndex,
+  kSchemaDdl,
   kAnalyze,
 };
 
@@ -339,6 +340,7 @@ enum class BytecodeConflictAction : std::uint8_t {
   kAbort,
   kRollback,
   kFail,
+  kIgnore,
 };
 
 enum class CurrentTimeKind : std::uint8_t {
@@ -665,6 +667,12 @@ struct CurrentTimeInstruction {
 struct HaltConstraintInstruction {
   BytecodeConflictAction action = BytecodeConflictAction::kAbort;
   ConstantId message;
+};
+
+struct RaiseInstruction {
+  BytecodeConflictAction action = BytecodeConflictAction::kIgnore;
+  RegisterId output;
+  std::optional<RegisterId> message{};
 };
 
 struct CheckRowIdExistsInstruction {
@@ -1109,9 +1117,10 @@ using Instruction = std::variant<
     PopRelationInstruction, EvaluateWindowInstruction, CurrentTimeInstruction,
     HaltConstraintInstruction, CheckRowIdExistsInstruction, FindUniqueIndexConflictInstruction,
     DeleteConflictingRowInstruction, LoadAutoIncrementInstruction,
-    UpdateAutoIncrementMaxInstruction, StoreAutoIncrementInstruction>;
+    UpdateAutoIncrementMaxInstruction, StoreAutoIncrementInstruction, RaiseInstruction>;
 
 static_assert(sizeof(FindUniqueIndexConflictInstruction) <= 24);
+static_assert(sizeof(RaiseInstruction) <= 24);
 static_assert(sizeof(Instruction) <= 32);
 
 enum class InstructionKind : std::uint8_t {
@@ -1230,6 +1239,7 @@ enum class InstructionKind : std::uint8_t {
   kLoadAutoIncrement,
   kUpdateAutoIncrementMax,
   kStoreAutoIncrement,
+  kRaise,
 };
 
 [[nodiscard]] InstructionKind InstructionKindOf(const Instruction& instruction) noexcept;

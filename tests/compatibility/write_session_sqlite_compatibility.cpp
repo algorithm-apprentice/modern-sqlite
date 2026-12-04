@@ -2507,6 +2507,364 @@ void VerifyConstraintsAndInsertSelectDifferential(
   }
 }
 
+void VerifyViewsAndTriggersDifferential(const std::filesystem::path& modern_path,
+                                        const std::filesystem::path& sqlite_path,
+                                        const std::filesystem::path& sqlite_created_path) {
+  const std::vector<std::string_view> script{
+      // 1. Views: lazy creation, explicit column names, nested views, self-join, CTEs, windows.
+      "CREATE VIEW v_lazy AS SELECT x * 10 AS scaled FROM lazy_src",
+      "SELECT * FROM v_lazy",
+      "CREATE TABLE lazy_src(x INT)",
+      "INSERT INTO lazy_src VALUES (2), (5)",
+      "SELECT scaled FROM v_lazy ORDER BY scaled",
+      "CREATE VIEW v_cols(a, b) AS SELECT x, x + 1 FROM lazy_src",
+      "CREATE VIEW IF NOT EXISTS v_cols AS SELECT 999",
+      "SELECT a, b FROM v_cols ORDER BY a",
+      "SELECT l.a, r.b FROM v_cols l JOIN v_cols r ON l.a = r.a ORDER BY l.a",
+      "CREATE VIEW v_win AS "
+      "SELECT a, sum(b) OVER (ORDER BY a) AS run_sum FROM v_cols",
+      "SELECT a, run_sum FROM v_win ORDER BY a",
+      "CREATE VIEW v_bad(p, q) AS SELECT 1",
+      "SELECT * FROM v_bad",
+      "CREATE VIEW v_circ1 AS SELECT * FROM v_circ2",
+      "CREATE VIEW v_circ2 AS SELECT * FROM v_circ1",
+      "SELECT * FROM v_circ1",
+      "CREATE VIEW v_param AS SELECT ?1",
+      "SELECT rowid FROM v_cols",
+      "INSERT INTO v_cols VALUES (1, 2)",
+      "DROP VIEW lazy_src",
+      "DROP VIEW v_bad",
+      "DROP VIEW IF EXISTS v_bad",
+      "DROP VIEW v_circ1",
+      "DROP VIEW v_circ2",
+
+      // 2. BEFORE / AFTER INSERT triggers, LIFO firing order, defaults, affinity, changes/lid.
+      "CREATE TABLE items(id INTEGER PRIMARY KEY, x INT DEFAULT 99, name TEXT)",
+      "CREATE TABLE ilog(msg TEXT)",
+      "CREATE TRIGGER items AFTER INSERT ON items "
+      "BEGIN INSERT INTO ilog VALUES ('A:'||NEW.id||':'||NEW.rowid||':'||NEW.x); END",
+      "CREATE TRIGGER tr1 BEFORE INSERT ON items "
+      "BEGIN INSERT INTO ilog VALUES "
+      "('B1:'||NEW.id||':'||NEW.rowid||':'||typeof(NEW.x)||':'||NEW.x); END",
+      "CREATE TRIGGER tr2 BEFORE INSERT ON items "
+      "BEGIN INSERT INTO ilog VALUES ('B2:'||NEW.id||':'||NEW.rowid||':'||NEW.x); END",
+      "INSERT INTO items(name) VALUES ('a')",
+      "INSERT INTO items(id, x, name) VALUES (10, '42', 'b')",
+      "SELECT msg FROM ilog ORDER BY rowid",
+
+      // 3. UPDATE OF filtering, BEFORE UPDATE deleting target row, DELETE triggers.
+      "CREATE TABLE u(id INTEGER PRIMARY KEY, a INT, b INT)",
+      "CREATE TABLE ulog(msg TEXT)",
+      "INSERT INTO u VALUES (1, 10, 100), (2, 20, 200)",
+      "CREATE TRIGGER u_a AFTER UPDATE OF a ON u "
+      "BEGIN INSERT INTO ulog VALUES ('ua:'||OLD.a||'->'||NEW.a); END",
+      "CREATE TRIGGER u_del AFTER DELETE ON u "
+      "BEGIN INSERT INTO ulog VALUES ('ud:'||OLD.id); END",
+      "UPDATE u SET b = 101 WHERE id = 1",
+      "UPDATE u SET a = 11 WHERE id = 1",
+      "SELECT msg FROM ulog ORDER BY rowid",
+      "CREATE TRIGGER u_bu BEFORE UPDATE ON u WHEN OLD.id = 2 "
+      "BEGIN INSERT INTO ulog VALUES ('bu:'||OLD.id); DELETE FROM u WHERE id = OLD.id; END",
+      "UPDATE u SET a = a + 1",
+      "SELECT id, a, b FROM u ORDER BY id",
+      "SELECT msg FROM ulog ORDER BY rowid",
+
+      // 4. INSTEAD OF triggers on views + DROP VIEW auto-drops triggers.
+      "CREATE TABLE base(id INT, label TEXT)",
+      "CREATE VIEW v_base AS SELECT id, label FROM base",
+      "CREATE TRIGGER tv_i INSTEAD OF INSERT ON v_base "
+      "BEGIN INSERT INTO base VALUES (NEW.id, NEW.label); END",
+      "CREATE TRIGGER tv_u INSTEAD OF UPDATE ON v_base "
+      "BEGIN UPDATE base SET label = NEW.label WHERE id = OLD.id; END",
+      "CREATE TRIGGER tv_d INSTEAD OF DELETE ON v_base "
+      "BEGIN DELETE FROM base WHERE id = OLD.id; END",
+      "INSERT INTO v_base VALUES (1, 'one'), (2, 'two')",
+      "UPDATE v_base SET label = 'TWO' WHERE id = 2",
+      "DELETE FROM v_base WHERE id = 1",
+      "SELECT id, label FROM base ORDER BY id",
+      "DROP VIEW v_base",
+      "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='v_base'",
+
+      // 5. RAISE(IGNORE), RAISE(ABORT), RAISE(FAIL), RAISE(ROLLBACK), dynamic message.
+      "SELECT RAISE(ABORT, 'bad')",
+      "CREATE TABLE rt(id INT, v INT)",
+      "CREATE TABLE rlog(msg TEXT)",
+      "CREATE TRIGGER rt_b BEFORE INSERT ON rt BEGIN "
+      "INSERT INTO rlog VALUES ('b:'||NEW.id); "
+      "SELECT CASE WHEN NEW.v < 0 THEN RAISE(IGNORE) END; "
+      "INSERT INTO rlog VALUES ('ok:'||NEW.id); END",
+      "CREATE TRIGGER rt_a AFTER INSERT ON rt "
+      "BEGIN INSERT INTO rlog VALUES ('a:'||NEW.id); END",
+      "INSERT INTO rt VALUES (1, 10), (2, -5), (3, 30)",
+      "SELECT id, v FROM rt ORDER BY id",
+      "SELECT msg FROM rlog ORDER BY rowid",
+
+      "CREATE TABLE rm(x INT)",
+      "CREATE TRIGGER rm_ab BEFORE INSERT ON rm WHEN NEW.x = 1 "
+      "BEGIN SELECT RAISE(ABORT, 'abort_msg'); END",
+      "CREATE TRIGGER rm_fa BEFORE INSERT ON rm WHEN NEW.x = 2 "
+      "BEGIN SELECT RAISE(FAIL, 'fail_msg'); END",
+      "CREATE TRIGGER rm_rb BEFORE INSERT ON rm WHEN NEW.x = 3 "
+      "BEGIN SELECT RAISE(ROLLBACK, 'rb_msg'); END",
+      "BEGIN",
+      "INSERT INTO rm VALUES (10)",
+      "INSERT INTO rm VALUES (20), (1)",
+      "SELECT x FROM rm ORDER BY x",
+      "INSERT INTO rm VALUES (30), (2)",
+      "SELECT x FROM rm ORDER BY x",
+      "INSERT INTO rm VALUES (40), (3)",
+      "SELECT x FROM rm ORDER BY x",
+
+      // 6. Recursive triggers (OFF vs ON) + REPLACE DELETE trigger + conflict propagation.
+      "PRAGMA recursive_triggers",
+      "CREATE TABLE rec1(x INT UNIQUE)",
+      "CREATE TABLE rec2(x INT)",
+      "CREATE TABLE reclog(msg TEXT)",
+      "CREATE TRIGGER rec_tr1 AFTER INSERT ON rec1 WHEN NEW.x < 3 "
+      "BEGIN INSERT INTO reclog VALUES ('r1:'||NEW.x); INSERT INTO rec2 VALUES (NEW.x + 1); END",
+      "CREATE TRIGGER rec_tr2 AFTER INSERT ON rec2 "
+      "BEGIN INSERT INTO reclog VALUES ('r2:'||NEW.x); INSERT INTO rec1 VALUES (NEW.x); END",
+      "INSERT INTO rec1 VALUES (1)",
+      "SELECT msg FROM reclog ORDER BY rowid",
+      "DELETE FROM reclog",
+      "DELETE FROM rec1",
+      "DELETE FROM rec2",
+      "PRAGMA recursive_triggers = ON",
+      "PRAGMA recursive_triggers",
+      "INSERT INTO rec1 VALUES (1)",
+      "SELECT msg FROM reclog ORDER BY rowid",
+
+      "CREATE TABLE rep(id INTEGER PRIMARY KEY, v INT)",
+      "CREATE TABLE replog(id INT)",
+      "CREATE TRIGGER rep_del AFTER DELETE ON rep BEGIN INSERT INTO replog VALUES (OLD.id); END",
+      "PRAGMA recursive_triggers = OFF",
+      "INSERT INTO rep VALUES (1, 10)",
+      "INSERT OR REPLACE INTO rep VALUES (1, 20)",
+      "SELECT count(*) FROM replog",
+      "PRAGMA recursive_triggers = ON",
+      "INSERT OR REPLACE INTO rep VALUES (1, 30)",
+      "SELECT id FROM replog",
+
+      "CREATE TABLE c1(id INT)",
+      "CREATE TABLE c2(id INT UNIQUE)",
+      "INSERT INTO c2 VALUES (1)",
+      "CREATE TRIGGER c_tr AFTER INSERT ON c1 BEGIN INSERT INTO c2 VALUES (NEW.id); END",
+      "INSERT OR IGNORE INTO c1 VALUES (1), (2)",
+      "SELECT id FROM c1 ORDER BY id",
+      "SELECT id FROM c2 ORDER BY id",
+      "DROP TRIGGER c_tr",
+      "DROP TRIGGER IF EXISTS c_tr",
+      "DROP TRIGGER c_tr",
+
+      // 7. Adversarial review P0 regressions verified against pinned SQLite 3.54.0.
+      "CREATE TABLE adv_t(id INTEGER PRIMARY KEY, a INT, b INT)",
+      "INSERT INTO adv_t VALUES (1, 5, 0)",
+      "CREATE TRIGGER adv_bu BEFORE UPDATE ON adv_t BEGIN SELECT 1; END",
+      "UPDATE adv_t SET id = 'not_an_int' WHERE id = 1",
+      "UPDATE adv_t SET id = NULL WHERE id = 1",
+      "CREATE TABLE adv_rep(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, u INT UNIQUE ON CONFLICT "
+      "IGNORE)",
+      "CREATE TRIGGER adv_rep_d AFTER DELETE ON adv_rep BEGIN SELECT 1; END",
+      "INSERT INTO adv_rep VALUES (1, 10), (2, 20)",
+      "INSERT INTO adv_rep VALUES (1, 20)",
+      "SELECT id, u FROM adv_rep ORDER BY id",
+      "CREATE TABLE adv_bd(id INTEGER PRIMARY KEY, v INT)",
+      "CREATE TRIGGER adv_bd_tr BEFORE DELETE ON adv_bd BEGIN SELECT RAISE(IGNORE); END",
+      "INSERT INTO adv_bd VALUES (1, 10)",
+      "INSERT OR REPLACE INTO adv_bd VALUES (1, 20)",
+      "SELECT id, v FROM adv_bd ORDER BY id",
+      "CREATE TABLE adv_sub(x INT)",
+      "CREATE TRIGGER adv_sub_tr BEFORE INSERT ON adv_sub BEGIN SELECT (SELECT RAISE(ABORT, "
+      "'sub_err')); END",
+      "INSERT INTO adv_sub VALUES (1)",
+      "CREATE TABLE adv_cte(id INTEGER PRIMARY KEY, x INT)",
+      "INSERT INTO adv_cte VALUES (1, 10), (2, 20)",
+      "CREATE TRIGGER adv_cte_d AFTER DELETE ON adv_cte BEGIN SELECT 1; END",
+      "WITH adv_cte AS (SELECT 999 AS id, 999 AS x) DELETE FROM adv_cte WHERE id = 1",
+      "SELECT id, x FROM adv_cte ORDER BY id",
+      "CREATE TABLE adv_def(a TEXT DEFAULT foo, b INT)",
+      "CREATE TRIGGER adv_def_tr BEFORE INSERT ON adv_def BEGIN SELECT 1; END",
+      "INSERT INTO adv_def(b) VALUES (7)",
+      "SELECT a, b FROM adv_def",
+      "CREATE TABLE adv_aff(a INT)",
+      "INSERT INTO adv_aff VALUES (1)",
+      "CREATE VIEW adv_aff_v AS SELECT a FROM adv_aff UNION ALL SELECT '2'",
+      "SELECT a, a = 2 FROM adv_aff_v ORDER BY a",
+      "PRAGMA recursive_triggers = +1",
+      "PRAGMA recursive_triggers",
+  };
+
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(modern_path.string()));
+    const Database sqlite{sqlite_path, kCreateFlags};
+
+    struct StepOutcome {
+      bool ok = false;
+      std::vector<std::string> rows{};
+      std::uint64_t changes = 0;
+      std::int64_t last_insert_rowid = 0;
+      bool autocommit = true;
+    };
+
+    const auto run_sqlite = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      sqlite3_stmt* stmt = nullptr;
+      const int prep_rc = sqlite3_prepare_v2(sqlite.get(), sql.data(), static_cast<int>(sql.size()),
+                                             &stmt, nullptr);
+      if (prep_rc != SQLITE_OK || stmt == nullptr) {
+        if (stmt != nullptr) {
+          sqlite3_finalize(stmt);
+        }
+        out.ok = false;
+        out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+        out.last_insert_rowid = sqlite3_last_insert_rowid(sqlite.get());
+        out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+        return out;
+      }
+      const int cols = sqlite3_column_count(stmt);
+      int step_rc = SQLITE_ROW;
+      while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        std::string line;
+        for (int c = 0; c < cols; ++c) {
+          if (c > 0) {
+            line.push_back('|');
+          }
+          line.append(FormatSqliteCell(stmt, c));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      const int fin_rc = sqlite3_finalize(stmt);
+      out.ok = (step_rc == SQLITE_DONE && fin_rc == SQLITE_OK);
+      out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+      out.last_insert_rowid = sqlite3_last_insert_rowid(sqlite.get());
+      out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+      return out;
+    };
+
+    const auto run_modern = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      auto prepared = modern.Prepare(modern_sqlite::Utf8View{sql});
+      if (!prepared.has_value() || !prepared->statement.has_value()) {
+        out.ok = false;
+        out.changes = modern.changes();
+        out.last_insert_rowid = modern.last_insert_rowid();
+        out.autocommit = modern.autocommit();
+        return out;
+      }
+      bool ok = true;
+      while (true) {
+        auto step = prepared->statement->Step();
+        if (!step.has_value()) {
+          ok = false;
+          break;
+        }
+        if (*step != modern_sqlite::WriteStep::kRow) {
+          break;
+        }
+        std::string line;
+        const auto row = prepared->statement->row();
+        for (std::size_t c = 0; c < row.size(); ++c) {
+          if (c > 0U) {
+            line.push_back('|');
+          }
+          line.append(FormatModernCell(row[c]));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      const auto fin = prepared->statement->Finalize();
+      out.ok = ok && fin.has_value();
+      out.changes = modern.changes();
+      out.last_insert_rowid = modern.last_insert_rowid();
+      out.autocommit = modern.autocommit();
+      return out;
+    };
+
+    for (std::size_t index = 0; index < script.size(); ++index) {
+      const std::string_view sql = script[index];
+      const StepOutcome expected = run_sqlite(sql);
+      const StepOutcome actual = run_modern(sql);
+      if (expected.ok != actual.ok) {
+        throw std::runtime_error{"views-and-triggers differential ok mismatch at #" +
+                                 std::to_string(index) + " (" + std::string{sql} +
+                                 "): sqlite=" + (expected.ok ? "ok" : "err") +
+                                 " modern=" + (actual.ok ? "ok" : "err")};
+      }
+      if (expected.autocommit != actual.autocommit) {
+        throw std::runtime_error{"views-and-triggers differential autocommit mismatch at #" +
+                                 std::to_string(index) + " (" + std::string{sql} + ")"};
+      }
+      if (expected.ok && expected.rows != actual.rows) {
+        throw std::runtime_error{"views-and-triggers differential rows mismatch at #" +
+                                 std::to_string(index) + " (" + std::string{sql} + ")"};
+      }
+      const bool is_dml = sql.starts_with("INSERT") || sql.starts_with("REPLACE") ||
+                          sql.starts_with("UPDATE") || sql.starts_with("DELETE");
+      if (is_dml && expected.ok && expected.changes != actual.changes) {
+        throw std::runtime_error{"views-and-triggers differential changes mismatch at #" +
+                                 std::to_string(index) + " (" + std::string{sql} +
+                                 "): sqlite=" + std::to_string(expected.changes) +
+                                 " modern=" + std::to_string(actual.changes)};
+      }
+      if (sql.starts_with("INSERT") && expected.ok && expected.changes > 0U &&
+          expected.last_insert_rowid != actual.last_insert_rowid) {
+        throw std::runtime_error{"views-and-triggers differential last_insert_rowid mismatch at #" +
+                                 std::to_string(index) + " (" + std::string{sql} +
+                                 "): sqlite=" + std::to_string(expected.last_insert_rowid) +
+                                 " modern=" + std::to_string(actual.last_insert_rowid)};
+      }
+    }
+  }
+
+  // Forward interoperability: pinned SQLite validates Modern's DB with PRAGMA integrity_check.
+  {
+    const Database sqlite{modern_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(a||':'||run_sum,',') FROM (SELECT a, run_sum FROM v_win "
+                  "ORDER BY a)") != "2:3,5:9") {
+      throw std::runtime_error{"views forward interop mismatch when read by SQLite"};
+    }
+  }
+
+  // Reverse interoperability: SQLite creates views + triggers, Modern mutates & queries them,
+  // then SQLite verifies PRAGMA integrity_check and final state.
+  {
+    const Database sqlite{sqlite_created_path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(),
+                  "CREATE TABLE rev(id INTEGER PRIMARY KEY, v INT);"
+                  "CREATE TABLE rev_log(msg TEXT);"
+                  "CREATE VIEW rev_v(k, val) AS SELECT id, v * 2 FROM rev;"
+                  "CREATE TRIGGER rev_tr AFTER INSERT ON rev "
+                  "BEGIN INSERT INTO rev_log VALUES ('ins:'||NEW.id||':'||NEW.v); END;"
+                  "CREATE TRIGGER rev_io INSTEAD OF INSERT ON rev_v "
+                  "BEGIN INSERT INTO rev(id, v) VALUES (NEW.k, NEW.val); END;"
+                  "INSERT INTO rev VALUES (1, 10);");
+    VerifyIntegrity(sqlite.get());
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(sqlite_created_path.string()));
+    ExecuteModern(modern, "INSERT INTO rev_v VALUES (2, 25)");
+    ExecuteModern(modern, "INSERT INTO rev(id, v) VALUES (3, 30)");
+  }
+  {
+    const Database sqlite{sqlite_created_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(
+            sqlite.get(),
+            "SELECT group_concat(k||':'||val,',') FROM (SELECT k, val FROM rev_v ORDER BY k)") !=
+        "1:20,2:50,3:60") {
+      throw std::runtime_error{"views-and-triggers reverse interop view rows mismatch"};
+    }
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(msg,',') FROM (SELECT msg FROM rev_log ORDER BY rowid)") !=
+        "ins:1:10,ins:2:25,ins:3:30") {
+      throw std::runtime_error{"views-and-triggers reverse interop trigger log mismatch"};
+    }
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -2530,21 +2888,14 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 11> kNonPageCaseIds{
-    "analyze-stored-indexes",
-    "concurrent-locking",
-    "constraints-and-insert-select",
-    "differential-trace",
-    "modern-created",
-    "real-affinity-rounding",
-    "sqlite-created",
-    "alternating-ownership",
-    "unsupported-boundaries",
-    "wal-interop",
-    "window-functions",
+constexpr std::array<std::string_view, 12> kNonPageCaseIds{
+    "analyze-stored-indexes", "concurrent-locking",    "constraints-and-insert-select",
+    "differential-trace",     "modern-created",        "real-affinity-rounding",
+    "sqlite-created",         "alternating-ownership", "unsupported-boundaries",
+    "views-and-triggers",     "wal-interop",           "window-functions",
 };
 
-constexpr std::array<std::string_view, 35> kAllCaseIds{
+constexpr std::array<std::string_view, 36> kAllCaseIds{
     "alternating-ownership",
     "analyze-existing-stat1",
     "analyze-stored-indexes",
@@ -2578,6 +2929,7 @@ constexpr std::array<std::string_view, 35> kAllCaseIds{
     "sqlite-created",
     "transaction-savepoint-release",
     "unsupported-boundaries",
+    "views-and-triggers",
     "wal-interop",
     "window-functions",
 };
@@ -2715,6 +3067,10 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
     VerifyConstraintsAndInsertSelectDifferential(directory.DatabasePath("constraints-modern"),
                                                  directory.DatabasePath("constraints-sqlite"),
                                                  directory.DatabasePath("constraints-reverse"));
+  } else if (case_id == "views-and-triggers") {
+    VerifyViewsAndTriggersDifferential(directory.DatabasePath("vt-modern"),
+                                       directory.DatabasePath("vt-sqlite"),
+                                       directory.DatabasePath("vt-reverse"));
   } else if (case_id == "unsupported-boundaries") {
     VerifyUnsupportedMutationBoundaries(directory.DatabasePath("unsupported-boundaries"));
   } else if (case_id == "analyze-stored-indexes") {

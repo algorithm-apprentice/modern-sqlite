@@ -36,6 +36,18 @@ struct IndexId {
   constexpr auto operator<=>(const IndexId&) const noexcept = default;
 };
 
+struct ViewId {
+  std::size_t value = 0;
+
+  constexpr auto operator<=>(const ViewId&) const noexcept = default;
+};
+
+struct TriggerId {
+  std::size_t value = 0;
+
+  constexpr auto operator<=>(const TriggerId&) const noexcept = default;
+};
+
 struct SchemaDefinitionId {
   std::size_t value = 0;
 
@@ -72,6 +84,8 @@ enum class CatalogObjectKind : std::uint8_t {
   kDefinition,
   kTable,
   kIndex,
+  kView,
+  kTrigger,
 };
 
 enum class CatalogMemberKind : std::uint8_t {
@@ -217,6 +231,38 @@ struct CatalogIndex {
   IndexStatistics statistics{};
 };
 
+struct CatalogViewInput {
+  SchemaDefinitionId definition{};
+  std::string name{};
+  std::vector<std::string> column_names{};
+};
+
+struct CatalogTriggerInput {
+  SchemaDefinitionId definition{};
+  std::string name{};
+  std::string target_name{};
+  TriggerTiming timing = TriggerTiming::kBefore;
+  TriggerEvent event = TriggerEvent::kInsert;
+  std::vector<std::string> update_columns{};
+  std::optional<SchemaExpression> when_expression{};
+};
+
+struct CatalogView {
+  SchemaDefinitionId definition{};
+  std::string name{};
+  std::vector<std::string> column_names{};
+};
+
+struct CatalogTrigger {
+  SchemaDefinitionId definition{};
+  std::string name{};
+  std::string target_name{};
+  TriggerTiming timing = TriggerTiming::kBefore;
+  TriggerEvent event = TriggerEvent::kInsert;
+  std::vector<std::string> update_columns{};
+  std::optional<SchemaExpression> when_expression{};
+};
+
 // Canonical records derived by the catalog loader. Create() validates model
 // invariants but does not replay identifier dequoting or constraint positions.
 struct CatalogInput {
@@ -225,6 +271,8 @@ struct CatalogInput {
   std::vector<SyntaxTree> definitions{};
   std::vector<CatalogTableInput> tables{};
   std::vector<CatalogIndexInput> indexes{};
+  std::vector<CatalogViewInput> views{};
+  std::vector<CatalogTriggerInput> triggers{};
 };
 
 class CatalogSnapshot;
@@ -251,25 +299,33 @@ class CatalogSnapshot final {
   [[nodiscard]] std::span<const SyntaxTree> definitions() const noexcept { return definitions_; }
   [[nodiscard]] std::span<const CatalogTable> tables() const noexcept { return tables_; }
   [[nodiscard]] std::span<const CatalogIndex> indexes() const noexcept { return indexes_; }
+  [[nodiscard]] std::span<const CatalogView> views() const noexcept { return views_; }
+  [[nodiscard]] std::span<const CatalogTrigger> triggers() const noexcept { return triggers_; }
 
   [[nodiscard]] const SyntaxTree& definition(SchemaDefinitionId id) const noexcept;
   [[nodiscard]] const Expression& expression(SchemaExpression expression) const noexcept;
   [[nodiscard]] const CatalogTable& table(TableId id) const noexcept;
   [[nodiscard]] const CatalogColumn& column(TableId table, ColumnId column) const noexcept;
   [[nodiscard]] const CatalogIndex& index(IndexId id) const noexcept;
+  [[nodiscard]] const CatalogView& view(ViewId id) const noexcept;
+  [[nodiscard]] const CatalogTrigger& trigger(TriggerId id) const noexcept;
   [[nodiscard]] std::span<const IndexId> table_indexes(TableId table) const noexcept;
   [[nodiscard]] std::optional<IndexId> primary_key_index(TableId table) const noexcept;
 
   [[nodiscard]] std::optional<TableId> FindTable(std::string_view name) const noexcept;
   [[nodiscard]] std::optional<IndexId> FindIndex(std::string_view name) const noexcept;
+  [[nodiscard]] std::optional<ViewId> FindView(std::string_view name) const noexcept;
+  [[nodiscard]] std::optional<TriggerId> FindTrigger(std::string_view name) const noexcept;
   [[nodiscard]] std::optional<ColumnId> FindColumn(TableId table,
                                                    std::string_view name) const noexcept;
 
  private:
   CatalogSnapshot(std::string schema_name, CatalogVersion version,
                   std::vector<SyntaxTree> definitions, std::vector<CatalogTable> tables,
-                  std::vector<CatalogIndex> indexes, std::vector<TableId> table_lookup,
-                  std::vector<IndexId> index_lookup,
+                  std::vector<CatalogIndex> indexes, std::vector<CatalogView> views,
+                  std::vector<CatalogTrigger> triggers, std::vector<TableId> table_lookup,
+                  std::vector<IndexId> index_lookup, std::vector<ViewId> view_lookup,
+                  std::vector<TriggerId> trigger_lookup,
                   std::vector<std::vector<ColumnId>> column_lookups,
                   std::vector<std::vector<IndexId>> table_indexes,
                   std::vector<std::optional<IndexId>> primary_key_indexes) noexcept;
@@ -279,8 +335,12 @@ class CatalogSnapshot final {
   std::vector<SyntaxTree> definitions_;
   std::vector<CatalogTable> tables_;
   std::vector<CatalogIndex> indexes_;
+  std::vector<CatalogView> views_;
+  std::vector<CatalogTrigger> triggers_;
   std::vector<TableId> table_lookup_;
   std::vector<IndexId> index_lookup_;
+  std::vector<ViewId> view_lookup_;
+  std::vector<TriggerId> trigger_lookup_;
   std::vector<std::vector<ColumnId>> column_lookups_;
   std::vector<std::vector<IndexId>> table_indexes_;
   std::vector<std::optional<IndexId>> primary_key_indexes_;

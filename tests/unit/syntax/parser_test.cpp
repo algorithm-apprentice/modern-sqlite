@@ -1777,7 +1777,6 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
           .sql = "CREATE TABLE t(a NOT DEFERRABLE)",
           .first_unsupported = TokenKind::kNot,
       },
-      Case{.sql = "CREATE VIEW v AS SELECT 1", .first_unsupported = TokenKind::kView},
   };
 
   for (const Case& test_case : cases) {

@@ -235,6 +235,11 @@ struct BoundCurrentTimeExpression {
   LiteralKind kind = LiteralKind::kCurrentTimestamp;
 };
 
+struct BoundRaiseExpression {
+  RaiseAction action = RaiseAction::kIgnore;
+  std::optional<BoundExpressionId> message{};
+};
+
 struct BoundUnaryExpression {
   BoundUnaryOperation operation = BoundUnaryOperation::kPositive;
   BoundExpressionId operand;
@@ -353,7 +358,7 @@ using BoundExpressionPayload =
                  BoundLikelihoodExpression, BoundCollateExpression, BoundAggregateCallExpression,
                  BoundWindowCallExpression, BoundSubqueryExpression, BoundInExpression,
                  BoundLiteralTokenExpression, BoundCastExpression, BoundBetweenExpression,
-                 BoundCaseExpression, BoundCurrentTimeExpression>;
+                 BoundCaseExpression, BoundCurrentTimeExpression, BoundRaiseExpression>;
 
 struct BoundExpression {
   SourceSpan span{};
@@ -471,6 +476,8 @@ enum class ExpressionWalkControl : std::uint8_t { Continue, Prune, Abort };
                              std::is_same_v<Payload, BoundConditionalExpression>) {
           return index < payload.arguments.size() ? std::optional{payload.arguments[index]}
                                                   : std::nullopt;
+        } else if constexpr (std::is_same_v<Payload, BoundRaiseExpression>) {
+          return index == 0U ? payload.message : std::nullopt;
         } else {
           return std::nullopt;
         }
@@ -507,6 +514,9 @@ template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::
                       std::is_same_v<Payload, BoundCurrentTimeExpression> ||
                       std::is_same_v<Payload, BoundWindowCallExpression>) {
           return ExpressionWalkControl::Prune;
+        } else if constexpr (std::is_same_v<Payload, BoundRaiseExpression>) {
+          return payload.message.has_value() ? ExpressionWalkControl::Continue
+                                             : ExpressionWalkControl::Prune;
         } else if constexpr (std::is_same_v<Payload, BoundAggregateCallExpression>) {
           return visitor(BoundQueryCapture{BoundAggregateContextCapture{
                      .query = payload.owner,
@@ -666,6 +676,7 @@ enum class BoundExpressionKind : std::uint8_t {
   Between,
   Case,
   kCurrentTime,
+  kRaise,
 };
 
 [[nodiscard]] BoundExpressionKind BoundExpressionKindOf(const BoundExpression& expression) noexcept;
@@ -918,6 +929,10 @@ enum class BindErrorCode : std::uint8_t {
   kDuplicateColumn,
   kTableAlreadyExists,
   kIndexAlreadyExists,
+  kViewAlreadyExists,
+  kTriggerAlreadyExists,
+  kNoSuchView,
+  kNoSuchTrigger,
   kObjectNameReserved,
   kIndexedTableUnsupported,
   kJoinConditionScope,

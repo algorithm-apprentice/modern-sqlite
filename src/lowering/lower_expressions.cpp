@@ -264,6 +264,17 @@ PlanLowerer::EmissionStepResult PlanLowerer::BeginValueEmission(EmissionFrame& f
       frame.phase = EmissionPhase::CastOperand;
       return DescendPreferred(cast->operand);
     }
+    if (const auto* raise = std::get_if<BoundRaiseExpression>(&payload); raise != nullptr) {
+      if (raise->message.has_value()) {
+        frame.phase = EmissionPhase::RaiseMessage;
+        return DescendPreferred(*raise->message);
+      }
+      return CompleteValueEmission(output, Append(RaiseInstruction{
+                                               .action = BytecodeConflictAction::kIgnore,
+                                               .output = output,
+                                               .message = std::nullopt,
+                                           }));
+    }
     if (const auto* between = std::get_if<BoundBetweenExpression>(&payload); between != nullptr) {
       auto regs = ArgumentBlock(id);
       if (!regs.has_value()) {
@@ -887,6 +898,22 @@ PlanLowerer::EmissionStepResult PlanLowerer::ResumeEmission(EmissionFrame& frame
                                                .input = AssumeValue(child_value),
                                                .target = cast.target,
                                                .output = output,
+                                           }));
+    }
+    case EmissionPhase::RaiseMessage: {
+      const auto& raise = std::get<BoundRaiseExpression>(payload);
+      BytecodeConflictAction action = BytecodeConflictAction::kAbort;
+      if (raise.action == RaiseAction::kRollback) {
+        action = BytecodeConflictAction::kRollback;
+      } else if (raise.action == RaiseAction::kFail) {
+        action = BytecodeConflictAction::kFail;
+      } else if (raise.action == RaiseAction::kIgnore) {
+        action = BytecodeConflictAction::kIgnore;
+      }
+      return CompleteValueEmission(output, Append(RaiseInstruction{
+                                               .action = action,
+                                               .output = output,
+                                               .message = AssumeValue(child_value),
                                            }));
     }
     case EmissionPhase::BetweenOperand: {

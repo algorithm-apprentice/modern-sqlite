@@ -126,6 +126,7 @@ class NativeNonNullRowProof final {
                             std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
                             std::holds_alternative<BoundParameterExpression>(payload) ||
                             std::holds_alternative<BoundCurrentTimeExpression>(payload) ||
+                            std::holds_alternative<BoundRaiseExpression>(payload) ||
                             std::holds_alternative<BoundScalarCallExpression>(payload) ||
                             std::holds_alternative<BoundCoalesceExpression>(payload) ||
                             std::holds_alternative<BoundConditionalExpression>(payload) ||

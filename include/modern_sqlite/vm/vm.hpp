@@ -39,6 +39,7 @@ enum class VmFailureAction : std::uint8_t {
   kAbort,
   kRollback,
   kFail,
+  kIgnore,
 };
 
 struct VmLimits {

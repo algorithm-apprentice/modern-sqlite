@@ -123,6 +123,14 @@ struct AggregateGroupingChoice {
       current_time != nullptr) {
     return current_time->kind == std::get<BoundCurrentTimeExpression>(right.payload).kind;
   }
+  if (const auto* raise = std::get_if<BoundRaiseExpression>(&left.payload); raise != nullptr) {
+    const auto& other = std::get<BoundRaiseExpression>(right.payload);
+    if (raise->action != other.action || raise->message.has_value() != other.message.has_value()) {
+      return false;
+    }
+    return !raise->message.has_value() ||
+           BoundExpressionsEquivalent(bound_select, *raise->message, *other.message);
+  }
   if (const auto* unary = std::get_if<BoundUnaryExpression>(&left.payload); unary != nullptr) {
     const auto& other = std::get<BoundUnaryExpression>(right.payload);
     return unary->operation == other.operation &&

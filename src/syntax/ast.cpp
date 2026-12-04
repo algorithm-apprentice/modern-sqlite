@@ -209,6 +209,48 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
   return false;
 }
 
+[[nodiscard]] constexpr bool IsValid(RaiseAction value) noexcept {
+  switch (value) {
+    case RaiseAction::kIgnore:
+    case RaiseAction::kRollback:
+    case RaiseAction::kAbort:
+    case RaiseAction::kFail:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] constexpr bool IsValid(TriggerTiming value) noexcept {
+  switch (value) {
+    case TriggerTiming::kBefore:
+    case TriggerTiming::kAfter:
+    case TriggerTiming::kInsteadOf:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] constexpr bool IsValid(TriggerEvent value) noexcept {
+  switch (value) {
+    case TriggerEvent::kInsert:
+    case TriggerEvent::kDelete:
+    case TriggerEvent::kUpdate:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] constexpr bool IsValid(DropObjectKind value) noexcept {
+  switch (value) {
+    case DropObjectKind::kTable:
+    case DropObjectKind::kIndex:
+    case DropObjectKind::kView:
+    case DropObjectKind::kTrigger:
+      return true;
+  }
+  return false;
+}
+
 class Validator final {
  public:
   Validator(std::size_t source_size, std::span<const Expression> expressions,
@@ -239,6 +281,12 @@ class Validator final {
             [this](const SelectStatement& select) { return ValidateSelect(select); },
             [this](const CreateTableStatement& table) { return ValidateCreateTable(table); },
             [this](const CreateIndexStatement& index) { return ValidateCreateIndex(index); },
+            [this](const CreateViewStatement& view) { return ValidateCreateView(view); },
+            [this](const CreateTriggerStatement& trigger) {
+              return ValidateCreateTrigger(trigger);
+            },
+            [this](const DropStatement& drop) { return ValidateDrop(drop); },
+            [this](const PragmaStatement& pragma) { return ValidatePragma(pragma); },
             [this](const AnalyzeStatement& analyze) { return ValidateAnalyze(analyze); },
             [this](const InsertStatement& insert) { return ValidateInsert(insert); },
             [this](const UpdateStatement& update) { return ValidateUpdate(update); },
@@ -851,6 +899,21 @@ class Validator final {
               --nested_query_depth_;
               query_parent_ = previous;
               return status;
+            },
+            [this, &expression, index](const RaiseExpression& raise) {
+              if (!IsValid(raise.action)) {
+                return Misuse("RAISE action is invalid");
+              }
+              if (raise.action == RaiseAction::kIgnore) {
+                if (raise.message.has_value()) {
+                  return Misuse("RAISE(IGNORE) must not carry a message");
+                }
+                return Status{};
+              }
+              if (!raise.message.has_value()) {
+                return Misuse("RAISE(ROLLBACK|ABORT|FAIL) requires a message expression");
+              }
+              return ReferenceExpression(*raise.message, expression.span, index);
             },
         },
         expression.payload);
@@ -1550,6 +1613,195 @@ class Validator final {
     return {};
   }
 
+  [[nodiscard]] Status ValidateCreateView(const CreateViewStatement& view) {
+    const Status root_status = ValidateRootSpan(view.span);
+    if (!root_status.has_value()) {
+      return root_status;
+    }
+    const Status name_status = ValidateName(view.name, view.span, 2U);
+    if (!name_status.has_value()) {
+      return name_status;
+    }
+    ByteOffset previous_end = view.name.span.end();
+    for (const SourceSpan column : view.columns) {
+      const Status column_status = ValidateContainedSpan(column, view.span);
+      if (!column_status.has_value()) {
+        return column_status;
+      }
+      if (column.begin() < previous_end) {
+        return Misuse("CREATE VIEW columns must be in source order");
+      }
+      previous_end = column.end();
+    }
+    if (view.query.value >= select_queries_.size()) {
+      return Misuse("CREATE VIEW query reference is out of range");
+    }
+    if (query_reference_counts_[view.query.value] != 0U) {
+      return Misuse("nested query must not have multiple owners");
+    }
+    const SelectStatement& query = select_queries_[view.query.value];
+    if (!Contains(view.span, query.span) || query.span.begin() < previous_end ||
+        query.span.end() != view.span.end()) {
+      return Misuse("CREATE VIEW query must follow header and end the statement");
+    }
+    query_reference_counts_[view.query.value] = 1U;
+    ++nested_query_depth_;
+    const Status status = ValidateSelect(query);
+    --nested_query_depth_;
+    return status;
+  }
+
+  [[nodiscard]] Status ValidateCreateTrigger(const CreateTriggerStatement& trigger) {
+    const Status root_status = ValidateRootSpan(trigger.span);
+    if (!root_status.has_value()) {
+      return root_status;
+    }
+    if (!IsValid(trigger.timing) || !IsValid(trigger.event)) {
+      return Misuse("CREATE TRIGGER timing or event is invalid");
+    }
+    const Status name_status = ValidateName(trigger.name, trigger.span, 2U);
+    if (!name_status.has_value()) {
+      return name_status;
+    }
+    ByteOffset previous_end = trigger.name.span.end();
+    if (!trigger.update_columns.empty() && trigger.event != TriggerEvent::kUpdate) {
+      return Misuse("CREATE TRIGGER UPDATE OF columns require an UPDATE event");
+    }
+    for (const SourceSpan column : trigger.update_columns) {
+      const Status column_status = ValidateContainedSpan(column, trigger.span);
+      if (!column_status.has_value()) {
+        return column_status;
+      }
+      if (column.begin() < previous_end) {
+        return Misuse("CREATE TRIGGER UPDATE OF columns must be in source order");
+      }
+      previous_end = column.end();
+    }
+    const Status target_status = ValidateName(trigger.target, trigger.span, 1U);
+    if (!target_status.has_value()) {
+      return target_status;
+    }
+    if (trigger.target.span.begin() < previous_end) {
+      return Misuse("CREATE TRIGGER target table is out of order");
+    }
+    previous_end = trigger.target.span.end();
+    if (trigger.when.has_value()) {
+      const Status when_status = ReferenceExpression(*trigger.when, trigger.span, std::nullopt);
+      if (!when_status.has_value()) {
+        return when_status;
+      }
+      const SourceSpan when_span = expressions_[trigger.when->value].span;
+      if (when_span.begin() < previous_end) {
+        return Misuse("CREATE TRIGGER WHEN expression is out of order");
+      }
+      previous_end = when_span.end();
+    }
+    if (trigger.body.empty()) {
+      return Misuse("CREATE TRIGGER requires at least one body statement");
+    }
+    for (const TriggerBodyStatement& body_stmt : trigger.body) {
+      const Status body_status = std::visit(
+          Overloaded{
+              [&](SelectQueryId query_id) -> Status {
+                if (query_id.value >= select_queries_.size()) {
+                  return Misuse("trigger body SELECT query reference is out of range");
+                }
+                if (query_reference_counts_[query_id.value] != 0U) {
+                  return Misuse("nested query must not have multiple owners");
+                }
+                const SelectStatement& query = select_queries_[query_id.value];
+                if (!Contains(trigger.span, query.span) || query.span.begin() < previous_end) {
+                  return Misuse("trigger body SELECT statement is out of order");
+                }
+                query_reference_counts_[query_id.value] = 1U;
+                ++nested_query_depth_;
+                const Status status = ValidateSelect(query);
+                --nested_query_depth_;
+                previous_end = query.span.end();
+                return status;
+              },
+              [&](const InsertStatement& insert) -> Status {
+                if (!Contains(trigger.span, insert.span) || insert.span.begin() < previous_end) {
+                  return Misuse("trigger body INSERT statement is out of order");
+                }
+                const Status status = ValidateInsert(insert, false);
+                previous_end = insert.span.end();
+                return status;
+              },
+              [&](const UpdateStatement& update) -> Status {
+                if (!Contains(trigger.span, update.span) || update.span.begin() < previous_end) {
+                  return Misuse("trigger body UPDATE statement is out of order");
+                }
+                const Status status = ValidateUpdate(update, false);
+                previous_end = update.span.end();
+                return status;
+              },
+              [&](const DeleteStatement& del) -> Status {
+                if (!Contains(trigger.span, del.span) || del.span.begin() < previous_end) {
+                  return Misuse("trigger body DELETE statement is out of order");
+                }
+                const Status status = ValidateDelete(del, false);
+                previous_end = del.span.end();
+                return status;
+              },
+          },
+          body_stmt);
+      if (!body_status.has_value()) {
+        return body_status;
+      }
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status ValidateDrop(const DropStatement& drop) const {
+    const Status root_status = ValidateRootSpan(drop.span);
+    if (!root_status.has_value()) {
+      return root_status;
+    }
+    if (!IsValid(drop.kind)) {
+      return Misuse("DROP object kind is invalid");
+    }
+    const Status name_status = ValidateName(drop.name, drop.span, 2U);
+    if (!name_status.has_value()) {
+      return name_status;
+    }
+    if (drop.name.span.end() != drop.span.end()) {
+      return Misuse("DROP target name must end the statement");
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status ValidatePragma(const PragmaStatement& pragma) const {
+    const Status root_status = ValidateRootSpan(pragma.span);
+    if (!root_status.has_value()) {
+      return root_status;
+    }
+    const Status name_status = ValidateName(pragma.name, pragma.span, 2U);
+    if (!name_status.has_value()) {
+      return name_status;
+    }
+    if (pragma.has_value) {
+      if (!pragma.value.has_value()) {
+        return Misuse("PRAGMA with value flag requires a value span");
+      }
+      const Status val_status = ValidateContainedSpan(*pragma.value, pragma.span);
+      if (!val_status.has_value()) {
+        return val_status;
+      }
+      if (pragma.value->begin() < pragma.name.span.end()) {
+        return Misuse("PRAGMA value must follow pragma name");
+      }
+      return {};
+    }
+    if (pragma.value.has_value()) {
+      return Misuse("PRAGMA without value flag must not carry a value span");
+    }
+    if (pragma.name.span.end() != pragma.span.end()) {
+      return Misuse("PRAGMA name must end a value-free PRAGMA statement");
+    }
+    return {};
+  }
+
   [[nodiscard]] Status ValidateAnalyze(const AnalyzeStatement& analyze) {
     const Status root_status = ValidateRootSpan(analyze.span);
     if (!root_status.has_value()) {
@@ -1561,8 +1813,9 @@ class Validator final {
     return ValidateName(*analyze.target, analyze.span, 2U);
   }
 
-  [[nodiscard]] Status ValidateInsert(const InsertStatement& insert) {
-    const Status root_status = ValidateRootSpan(insert.span);
+  [[nodiscard]] Status ValidateInsert(const InsertStatement& insert, bool is_root = true) {
+    const Status root_status =
+        is_root ? ValidateRootSpan(insert.span) : ValidateRequiredSpan(insert.span);
     if (!root_status.has_value()) {
       return root_status;
     }
@@ -1661,8 +1914,9 @@ class Validator final {
     return {};
   }
 
-  [[nodiscard]] Status ValidateUpdate(const UpdateStatement& update) {
-    const Status root_status = ValidateRootSpan(update.span);
+  [[nodiscard]] Status ValidateUpdate(const UpdateStatement& update, bool is_root = true) {
+    const Status root_status =
+        is_root ? ValidateRootSpan(update.span) : ValidateRequiredSpan(update.span);
     if (!root_status.has_value()) {
       return root_status;
     }
@@ -1731,8 +1985,10 @@ class Validator final {
     return {};
   }
 
-  [[nodiscard]] Status ValidateDelete(const DeleteStatement& delete_statement) {
-    const Status root_status = ValidateRootSpan(delete_statement.span);
+  [[nodiscard]] Status ValidateDelete(const DeleteStatement& delete_statement,
+                                      bool is_root = true) {
+    const Status root_status = is_root ? ValidateRootSpan(delete_statement.span)
+                                       : ValidateRequiredSpan(delete_statement.span);
     if (!root_status.has_value()) {
       return root_status;
     }

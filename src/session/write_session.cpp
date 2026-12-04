@@ -1,5 +1,6 @@
 #include "modern_sqlite/session/write_session.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -27,6 +28,7 @@
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "modern_sqlite/vm/vm.hpp"
 #include "session_internal.hpp"
+#include "write_session_triggers.hpp"
 
 namespace modern_sqlite {
 namespace {
@@ -114,6 +116,10 @@ struct StatementExecution {
 
 struct CompiledStatement {
   std::unique_ptr<StatementExecution> execution;
+  std::unique_ptr<session_detail::TriggeredMutation> triggered;
+  std::vector<SqlValue> triggered_parameters;
+  std::optional<BoundPragma> pragma;
+  std::vector<ResultColumnMetadata> pragma_columns;
   std::optional<TransactionCommand> transaction;
   std::vector<std::optional<std::string>> parameter_names;
   bool refreshes_catalog = false;
@@ -252,6 +258,25 @@ struct WriteSession::State final {
     if (catalog == nullptr) {
       return std::unexpected(Internal("statement compilation requires a catalog"));
     }
+    auto maybe_triggered = session_detail::MaybePrepareTriggeredMutation(
+        tree, catalog, recursive_triggers, schema_check);
+    if (!maybe_triggered.has_value()) {
+      return std::unexpected(std::move(maybe_triggered.error()));
+    }
+    if (*maybe_triggered != nullptr) {
+      std::vector<std::optional<std::string>> trig_params = (*maybe_triggered)->parameter_names;
+      std::vector<SqlValue> trig_values(trig_params.size());
+      return CompiledStatement{
+          .execution = nullptr,
+          .triggered = std::move(*maybe_triggered),
+          .triggered_parameters = std::move(trig_values),
+          .pragma = std::nullopt,
+          .pragma_columns = {},
+          .transaction = std::nullopt,
+          .parameter_names = std::move(trig_params),
+          .refreshes_catalog = false,
+      };
+    }
     auto bound = BindStatement(std::move(tree), catalog);
     if (!bound.has_value()) {
       if (schema_check != nullptr) {
@@ -275,6 +300,10 @@ struct WriteSession::State final {
 
     CompiledStatement output{
         .execution = nullptr,
+        .triggered = nullptr,
+        .triggered_parameters = {},
+        .pragma = std::nullopt,
+        .pragma_columns = {},
         .transaction = std::nullopt,
         .parameter_names = std::move(parameter_names),
         .refreshes_catalog = false,
@@ -300,6 +329,10 @@ struct WriteSession::State final {
                      std::get_if<PhysicalCreateIndexMutation>(&mutation->payload());
                  create_index != nullptr) {
         output.refreshes_catalog = !create_index->no_op;
+      } else if (const auto* schema_ddl =
+                     std::get_if<PhysicalSchemaDdlMutation>(&mutation->payload());
+                 schema_ddl != nullptr) {
+        output.refreshes_catalog = !schema_ddl->no_op;
       } else if (std::holds_alternative<PhysicalAnalyzeMutation>(mutation->payload())) {
         output.refreshes_catalog = true;
       }
@@ -315,11 +348,23 @@ struct WriteSession::State final {
       output.execution = std::make_unique<StatementExecution>(std::move(program), std::move(*vm));
       return output;
     }
+    if (const auto* pragma = std::get_if<BoundPragma>(&*physical); pragma != nullptr) {
+      output.pragma = *pragma;
+      if (!pragma->bool_value.has_value()) {
+        output.pragma_columns.push_back(ResultColumnMetadata{
+            .name = "recursive_triggers",
+            .declared_type = std::nullopt,
+            .affinity = TypeAffinity::kNone,
+        });
+      }
+      return output;
+    }
     std::visit(
         [&](auto&& command) {
           using T = std::decay_t<decltype(command)>;
           if constexpr (!std::is_same_v<T, PhysicalPlan> &&
-                        !std::is_same_v<T, PhysicalMutationPlan>) {
+                        !std::is_same_v<T, PhysicalMutationPlan> &&
+                        !std::is_same_v<T, BoundPragma>) {
             output.transaction.emplace(std::forward<decltype(command)>(command));
           }
         },
@@ -342,6 +387,7 @@ struct WriteSession::State final {
   std::uint64_t expired_catalog_generation = 0;
   std::uint64_t changes = 0;
   std::int64_t last_insert_rowid = 0;
+  bool recursive_triggers = false;
   std::atomic<bool> interrupted{false};
 };
 
@@ -351,7 +397,11 @@ struct WriteStatement::Impl final {
       : state(std::move(shared_state)),
         sql(std::move(retained_sql)),
         parameter_names(std::move(compiled.parameter_names)),
+        triggered_parameters(std::move(compiled.triggered_parameters)),
         execution(std::move(compiled.execution)),
+        triggered(std::move(compiled.triggered)),
+        pragma(compiled.pragma),
+        pragma_columns(std::move(compiled.pragma_columns)),
         transaction(std::move(compiled.transaction)),
         refreshes_catalog(compiled.refreshes_catalog) {}
 
@@ -359,7 +409,8 @@ struct WriteStatement::Impl final {
 
   [[nodiscard]] bool valid() const noexcept {
     return lifecycle != StatementState::kFinalized &&
-           (execution != nullptr || transaction.has_value());
+           (execution != nullptr || triggered != nullptr || pragma.has_value() ||
+            transaction.has_value());
   }
 
   [[nodiscard]] Result<void> Recompile() {
@@ -376,17 +427,38 @@ struct WriteStatement::Impl final {
       return std::unexpected(std::move(compiled.error()));
     }
     if (compiled->parameter_names != parameter_names ||
-        (execution == nullptr) != (compiled->execution == nullptr) ||
+        pragma.has_value() != compiled->pragma.has_value() ||
         transaction.has_value() != compiled->transaction.has_value()) {
       return std::unexpected(Internal("automatic reprepare changed statement metadata"));
     }
-    if (execution != nullptr) {
+    if (execution != nullptr && compiled->execution != nullptr) {
       auto transferred = compiled->execution->vm.TransferBindingsFrom(execution->vm);
       if (!transferred.has_value()) {
         return std::unexpected(std::move(transferred.error()));
       }
+      triggered_parameters.clear();
+    } else if (triggered != nullptr && compiled->execution != nullptr) {
+      for (std::size_t idx = 0; idx < triggered_parameters.size(); ++idx) {
+        auto bound = compiled->execution->vm.Bind(ParameterId{static_cast<std::uint32_t>(idx)},
+                                                  triggered_parameters[idx]);
+        if (!bound.has_value()) {
+          return std::unexpected(std::move(bound.error()));
+        }
+      }
+      triggered_parameters.clear();
+    } else if (execution != nullptr && compiled->triggered != nullptr) {
+      const std::span<const SqlValue> prev_bindings = execution->vm.bindings();
+      std::vector<SqlValue> copied;
+      copied.reserve(prev_bindings.size());
+      for (const SqlValue& val : prev_bindings) {
+        copied.push_back(val.Clone());
+      }
+      triggered_parameters = std::move(copied);
     }
     execution = std::move(compiled->execution);
+    triggered = std::move(compiled->triggered);
+    pragma = compiled->pragma;
+    pragma_columns = std::move(compiled->pragma_columns);
     transaction = std::move(compiled->transaction);
     refreshes_catalog = compiled->refreshes_catalog;
     return {};
@@ -599,6 +671,15 @@ struct WriteStatement::Impl final {
           }
           prepared_before_entry = true;
         }
+        if (triggered != nullptr && !state->coordinator.pending_completion().has_value() &&
+            (!state->catalog_initialized || state->catalog == nullptr ||
+             triggered->required_catalog_version != state->catalog->version())) {
+          auto recompiled = Recompile();
+          if (!recompiled.has_value()) {
+            return Fail(std::move(recompiled.error()));
+          }
+          prepared_before_entry = true;
+        }
         const auto pending = state->coordinator.pending_completion();
         const bool completes_transaction =
             transaction.has_value() &&
@@ -613,6 +694,16 @@ struct WriteStatement::Impl final {
             return Fail(std::move(refreshed.error()));
           }
         }
+      }
+      if (pragma.has_value()) {
+        if (pragma->bool_value.has_value()) {
+          state->recursive_triggers = *pragma->bool_value;
+          lifecycle = StatementState::kDone;
+          return WriteStep::kDone;
+        }
+        pragma_row[0] = SqlValue::Integer(state->recursive_triggers ? 1 : 0);
+        lifecycle = StatementState::kRow;
+        return WriteStep::kRow;
       }
       if (transaction.has_value()) {
         const bool is_rollback = std::holds_alternative<BoundRollbackTransaction>(*transaction);
@@ -631,7 +722,126 @@ struct WriteStatement::Impl final {
       }
     }
 
+    if (pragma.has_value() && lifecycle == StatementState::kRow) {
+      lifecycle = StatementState::kDone;
+      return WriteStep::kDone;
+    }
+    if (triggered != nullptr) {
+      return StepTriggered(prepared_before_entry);
+    }
+
     return session_detail::StepDataStatement(*this, prepared_before_entry);
+  }
+
+  [[nodiscard]] Result<WriteStep> StepTriggered(bool already_recompiled = false) try {
+    if (!state->catalog_initialized || state->catalog == nullptr) {
+      auto refreshed = state->RefreshCatalog();
+      if (!refreshed.has_value()) {
+        return Fail(std::move(refreshed.error()));
+      }
+      if (triggered->required_catalog_version != state->catalog->version()) {
+        auto recompiled = Recompile();
+        if (!recompiled.has_value()) {
+          return Fail(std::move(recompiled.error()));
+        }
+        already_recompiled = true;
+        if (triggered == nullptr) {
+          return session_detail::StepDataStatement(*this, true);
+        }
+      }
+    }
+    auto statement = state->coordinator.BeginStatement(TransactionStatementOptions{
+        .access = StatementAccess::kWrite,
+        .rollback = StatementRollbackMode::kStatement,
+        .uses_statement_journal = true,
+        .read_only = false,
+    });
+    if (!statement.has_value()) {
+      if (statement.error().code() == ErrorCode::kInterrupted) {
+        state->interrupted.store(false, std::memory_order_release);
+        return Fail(std::move(statement.error()));
+      }
+      return statement.error().code() == ErrorCode::kBusy
+                 ? Fail(std::move(statement.error()))
+                 : FailAndRollback(std::move(statement.error()));
+    }
+    active_statement.emplace(std::move(*statement));
+    TransactionWriter* const writer = active_statement->writer();
+    if (writer == nullptr) {
+      return FailAndRollback(Internal("triggered write execution requires a transaction writer"));
+    }
+    // Check live schema cookie against catalog version; if stale, rollback & recompile at most
+    // once.
+    if (state->pager->header() != nullptr &&
+        state->pager->header()->schema_cookie() !=
+            triggered->required_catalog_version.schema_cookie) {
+      auto rolled = RollbackActiveStatement();
+      if (!rolled.has_value()) {
+        return Fail(std::move(rolled.error()));
+      }
+      state->catalog_initialized = false;
+      if (already_recompiled) {
+        return Fail(SessionError(ErrorCode::kSchemaChanged, "database schema has changed"));
+      }
+      auto recompiled = Recompile();
+      if (!recompiled.has_value()) {
+        return Fail(std::move(recompiled.error()));
+      }
+      if (triggered == nullptr) {
+        return session_detail::StepDataStatement(*this, true);
+      }
+      return StepTriggered(true);
+    }
+    const session_detail::TriggeredExecutionContext exec_ctx{
+        .catalog = state->catalog,
+        .catalog_generation = state->catalog_generation,
+        .database = state->database,
+        .writer = writer,
+        .temporary_storage = &state->temporary_storage,
+        .interrupted = &state->interrupted,
+        .recursive_triggers = state->recursive_triggers,
+    };
+    auto outcome =
+        session_detail::ExecuteTriggeredMutation(exec_ctx, *triggered, triggered_parameters);
+    if (!outcome.has_value()) {
+      const auto& fail = outcome.error();
+      if (fail.last_insert_rowid.has_value()) {
+        state->last_insert_rowid = *fail.last_insert_rowid;
+      }
+      if (fail.error.code() == ErrorCode::kConstraint) {
+        if (fail.action == VmFailureAction::kFail) {
+          pending_changes = fail.partial_changes;
+          success_pending = true;
+          auto completed = CompletePendingSuccess();
+          if (!completed.has_value()) {
+            return Fail(
+                CombineErrors(fail.error, completed.error(), "OR FAIL statement completion"));
+          }
+          return Fail(fail.error);
+        }
+        if (fail.action == VmFailureAction::kRollback) {
+          auto rolled = FailAndRollback(fail.error, StatementRollbackMode::kTransaction);
+          state->changes = 0;
+          return rolled;
+        }
+      }
+      auto rolled = FailAndRollback(fail.error);
+      state->changes = 0;
+      return rolled;
+    }
+    if (outcome->last_insert_rowid.has_value()) {
+      state->last_insert_rowid = *outcome->last_insert_rowid;
+    }
+    pending_changes = outcome->top_level_changes;
+    success_pending = true;
+    auto completed = CompletePendingSuccess();
+    if (!completed.has_value()) {
+      return Fail(std::move(completed.error()));
+    }
+    lifecycle = StatementState::kDone;
+    return WriteStep::kDone;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(FailForOutOfMemory(true));
   }
 
   [[nodiscard]] Status ReprepareAfterSchemaError(const Error& primary) {
@@ -651,6 +861,9 @@ struct WriteStatement::Impl final {
   }
 
   [[nodiscard]] Result<WriteStep> StepExecution() try {
+    if (triggered != nullptr) {
+      return StepTriggered(true);
+    }
     if (lifecycle == StatementState::kReady) {
       if (refreshes_catalog) {
         const auto next = session_detail::NextCatalogGeneration(state->catalog_generation);
@@ -854,8 +1067,12 @@ struct WriteStatement::Impl final {
       state->interrupted.store(false, std::memory_order_release);
     }
     execution.reset();
+    triggered.reset();
+    pragma.reset();
+    pragma_columns.clear();
     transaction.reset();
     parameter_names.clear();
+    triggered_parameters.clear();
     sql.clear();
     lifecycle = StatementState::kFinalized;
     state.reset();
@@ -867,9 +1084,10 @@ struct WriteStatement::Impl final {
 
   [[nodiscard]] Error FailForOutOfMemory(bool executing_statement) noexcept {
     Error error = Error::OutOfMemory();
-    if (executing_statement && execution != nullptr &&
-        execution->program->mutation_result().publishes_changes &&
-        !execution->vm.schema_expired()) {
+    if (executing_statement &&
+        ((execution != nullptr && execution->program->mutation_result().publishes_changes &&
+          !execution->vm.schema_expired()) ||
+         triggered != nullptr)) {
       state->changes = 0;
     }
     if (state != nullptr) {
@@ -920,8 +1138,12 @@ struct WriteStatement::Impl final {
     }
     active_statement.reset();
     execution.reset();
+    triggered.reset();
+    pragma.reset();
+    pragma_columns.clear();
     transaction.reset();
     parameter_names.clear();
+    triggered_parameters.clear();
     sql.clear();
     last_error.reset();
     lifecycle = StatementState::kFinalized;
@@ -931,7 +1153,12 @@ struct WriteStatement::Impl final {
   std::shared_ptr<WriteSession::State> state;
   std::string sql;
   std::vector<std::optional<std::string>> parameter_names;
+  std::vector<SqlValue> triggered_parameters;
   std::unique_ptr<StatementExecution> execution;
+  std::unique_ptr<session_detail::TriggeredMutation> triggered;
+  std::optional<BoundPragma> pragma;
+  std::vector<ResultColumnMetadata> pragma_columns;
+  std::array<SqlValue, 1> pragma_row{};
   std::optional<TransactionCommand> transaction;
   std::optional<TransactionStatement> active_statement;
   std::optional<std::uint64_t> pending_changes;
@@ -976,13 +1203,29 @@ std::size_t WriteStatement::parameter_index(std::string_view name) const noexcep
 }
 
 std::span<const ResultColumnMetadata> WriteStatement::result_columns() const noexcept {
-  return valid() && impl_->execution != nullptr ? impl_->execution->program->result_columns()
-                                                : std::span<const ResultColumnMetadata>{};
+  if (!valid()) {
+    return {};
+  }
+  if (impl_->execution != nullptr) {
+    return impl_->execution->program->result_columns();
+  }
+  if (impl_->pragma.has_value() && !impl_->pragma_columns.empty()) {
+    return impl_->pragma_columns;
+  }
+  return {};
 }
 
 std::span<const SqlValue> WriteStatement::row() const noexcept {
-  return valid() && impl_->execution != nullptr ? impl_->execution->vm.row()
-                                                : std::span<const SqlValue>{};
+  if (!valid()) {
+    return {};
+  }
+  if (impl_->execution != nullptr) {
+    return impl_->execution->vm.row();
+  }
+  if (impl_->pragma.has_value() && impl_->lifecycle == StatementState::kRow) {
+    return impl_->pragma_row;
+  }
+  return {};
 }
 
 Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& value) {
@@ -990,15 +1233,22 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
     if (!valid()) {
       return std::unexpected(Misuse("cannot bind a finalized writable statement"));
     }
-    if (impl_->execution == nullptr || impl_->lifecycle != StatementState::kReady) {
+    if ((impl_->execution == nullptr && impl_->triggered == nullptr) ||
+        impl_->lifecycle != StatementState::kReady) {
       return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
           SessionError(ErrorCode::kOutOfRange, "parameter index is out of range"));
     }
-    return impl_->execution->vm.Bind(
-        ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
+    if (impl_->execution != nullptr) {
+      return impl_->execution->vm.Bind(
+          ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
+    }
+    if (parameter_index_value - 1U < impl_->triggered_parameters.size()) {
+      impl_->triggered_parameters[parameter_index_value - 1U] = value.Clone();
+    }
+    return {};
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
@@ -1269,6 +1519,16 @@ void WriteSession::SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept 
 
 std::uint32_t WriteSession::wal_auto_checkpoint() const noexcept {
   return valid() ? state_->coordinator.wal_auto_checkpoint() : 0U;
+}
+
+void WriteSession::SetRecursiveTriggers(bool enabled) noexcept {
+  if (valid()) {
+    state_->recursive_triggers = enabled;
+  }
+}
+
+bool WriteSession::recursive_triggers() const noexcept {
+  return valid() && state_->recursive_triggers;
 }
 
 }  // namespace modern_sqlite

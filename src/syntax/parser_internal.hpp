@@ -298,9 +298,11 @@ class Parser final {
   [[nodiscard]] ExpressionResult ParseQualifiedOrWildcard(ExpressionOptions options);
   [[nodiscard]] ExpressionResult ParsePrefix(ExpressionOptions options,
                                              std::size_t recursion_depth);
+  [[nodiscard]] ExpressionResult ParseSpecialPrefix(Token token, std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult ParseNonrecursivePrefix(Token token, ExpressionOptions options);
   [[nodiscard]] ExpressionResult ParseCaseExpression(std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult ParseCastExpression(std::size_t recursion_depth);
+  [[nodiscard]] ExpressionResult ParseRaiseExpression(std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult ParseUnaryPrefix(Token token, std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult FinishUnaryPrefix(Token token, ExpressionResult operand);
   [[nodiscard]] ExpressionResult ParseAtomicPrefix(Token token, ExpressionOptions options);
@@ -371,6 +373,11 @@ class Parser final {
   [[nodiscard]] std::expected<ParsedTableOptions, ParseError> ParseTableOptions();
   [[nodiscard]] StatementResult ParseCreateTable(Token create_keyword, bool temporary);
   [[nodiscard]] StatementResult ParseCreateIndex(Token create_keyword, bool unique);
+  [[nodiscard]] StatementResult ParseCreateView(Token create_keyword, bool temporary);
+  [[nodiscard]] StatementResult ParseCreateTrigger(Token create_keyword, bool temporary);
+  [[nodiscard]] std::expected<bool, ParseError> ParseIfExists();
+  [[nodiscard]] StatementResult ParseDrop();
+  [[nodiscard]] StatementResult ParsePragma();
   [[nodiscard]] StatementResult ParseAnalyze();
   [[nodiscard]] StatementResult ParseCreate();
   [[nodiscard]] bool IsUnsupportedStatementStart(TokenKind kind) const noexcept;

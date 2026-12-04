@@ -31,6 +31,7 @@ enum class SubroutineVisitState : std::uint8_t {
     case InstructionKind::kLoadConstant:
     case InstructionKind::kLoadParameter:
     case InstructionKind::kCurrentTime:
+    case InstructionKind::kRaise:
     case InstructionKind::kCopy:
     case InstructionKind::EncodeRecord:
     case InstructionKind::Move:

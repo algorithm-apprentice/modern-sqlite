@@ -242,6 +242,7 @@ template <typename T>
     case ProgramStatementKind::kDelete:
     case ProgramStatementKind::kCreateTable:
     case ProgramStatementKind::kCreateIndex:
+    case ProgramStatementKind::kSchemaDdl:
     case ProgramStatementKind::kAnalyze:
       return true;
   }
@@ -415,6 +416,7 @@ template <typename T>
     case BytecodeConflictAction::kAbort:
     case BytecodeConflictAction::kRollback:
     case BytecodeConflictAction::kFail:
+    case BytecodeConflictAction::kIgnore:
       return true;
   }
   return false;

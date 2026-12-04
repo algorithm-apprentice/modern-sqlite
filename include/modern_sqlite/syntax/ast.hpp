@@ -259,11 +259,23 @@ struct InExpression {
   bool has_local_function = false;
 };
 
+enum class RaiseAction : std::uint8_t {
+  kIgnore,
+  kRollback,
+  kAbort,
+  kFail,
+};
+
+struct RaiseExpression {
+  RaiseAction action = RaiseAction::kIgnore;
+  std::optional<ExpressionId> message{};
+};
+
 using ExpressionPayload =
     std::variant<LiteralExpression, VariableExpression, IdentifierExpression, WildcardExpression,
                  UnaryExpression, BinaryExpression, FunctionCallExpression, CollateExpression,
                  CastExpression, NullTestExpression, BetweenExpression, CaseExpression,
-                 ParenthesizedExpression, SubqueryExpression, InExpression>;
+                 ParenthesizedExpression, SubqueryExpression, InExpression, RaiseExpression>;
 
 struct Expression {
   SourceSpan span;
@@ -310,6 +322,8 @@ template <typename ChildPresence>
           return child_presence(payload.inner);
         } else if constexpr (std::is_same_v<Payload, InExpression>) {
           return payload.has_local_function;
+        } else if constexpr (std::is_same_v<Payload, RaiseExpression>) {
+          return payload.message.has_value() && child_presence(*payload.message);
         } else {
           return false;
         }
@@ -726,8 +740,69 @@ struct RollbackToSavepointStatement {
   bool savepoint_keyword = false;
 };
 
+struct CreateViewStatement {
+  SourceSpan span;
+  bool temporary = false;
+  bool if_not_exists = false;
+  QualifiedName name;
+  std::vector<SourceSpan> columns{};
+  SelectQueryId query{};
+};
+
+enum class TriggerTiming : std::uint8_t {
+  kBefore,
+  kAfter,
+  kInsteadOf,
+};
+
+enum class TriggerEvent : std::uint8_t {
+  kInsert,
+  kDelete,
+  kUpdate,
+};
+
+using TriggerBodyStatement =
+    std::variant<SelectQueryId, InsertStatement, UpdateStatement, DeleteStatement>;
+
+struct CreateTriggerStatement {
+  SourceSpan span;
+  bool temporary = false;
+  bool if_not_exists = false;
+  QualifiedName name;
+  TriggerTiming timing = TriggerTiming::kBefore;
+  TriggerEvent event = TriggerEvent::kInsert;
+  std::vector<SourceSpan> update_columns{};
+  QualifiedName target;
+  bool for_each_row = false;
+  std::optional<ExpressionId> when{};
+  std::vector<TriggerBodyStatement> body{};
+};
+
+enum class DropObjectKind : std::uint8_t {
+  kTable,
+  kIndex,
+  kView,
+  kTrigger,
+};
+
+struct DropStatement {
+  SourceSpan span;
+  DropObjectKind kind = DropObjectKind::kView;
+  bool if_exists = false;
+  QualifiedName name;
+};
+
+struct PragmaStatement {
+  SourceSpan span;
+  QualifiedName name;
+  std::optional<SourceSpan> value{};
+  bool has_value = false;
+  bool is_call_syntax = false;
+};
+
 using Statement =
-    std::variant<SelectStatement, CreateTableStatement, CreateIndexStatement, AnalyzeStatement,
+    std::variant<SelectStatement, CreateTableStatement, CreateIndexStatement, CreateViewStatement,
+                 CreateTriggerStatement, DropStatement, PragmaStatement, AnalyzeStatement,
                  InsertStatement, UpdateStatement, DeleteStatement, BeginTransactionStatement,
                  CommitTransactionStatement, RollbackTransactionStatement, SavepointStatement,
                  ReleaseSavepointStatement, RollbackToSavepointStatement>;

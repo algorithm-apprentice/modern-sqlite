@@ -203,6 +203,7 @@ struct TableSourceDefinition {
   std::optional<TableId> table;
   std::optional<SelectQueryId> subquery{};
   std::optional<CteRef> cte{};
+  std::optional<ViewId> view{};
   std::string_view name;
   std::optional<std::string> alias;
   std::vector<std::string> subquery_columns{};
@@ -845,12 +846,14 @@ namespace binder_detail {
 class StatementBinder final {
  public:
   StatementBinder(SyntaxTree tree, CatalogSnapshotPtr catalog, BindEnvironment environment,
-                  BindOptions options)
-      : impl_(std::make_unique<BoundSelect::Impl>(std::move(tree))),
+                  BindOptions options, const TriggerBindContext* trigger_context = nullptr)
+      : owned_impl_(std::make_unique<BoundSelect::Impl>(std::move(tree))),
+        impl_(owned_impl_.get()),
         tree_(impl_->syntax),
         catalog_(std::move(catalog)),
         environment_(environment),
-        options_(options) {}
+        options_(options),
+        trigger_context_(trigger_context) {}
 
   [[nodiscard]] bool requires_schema_check() const noexcept { return schema_check_requested_; }
 
@@ -868,9 +871,48 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<BoundCreateIndex> RunCreateIndex();
 
+  [[nodiscard]] BindExpected<BoundSchemaDdl> RunCreateView();
+
+  [[nodiscard]] BindExpected<BoundSchemaDdl> RunDropView();
+
+  [[nodiscard]] BindExpected<BoundSchemaDdl> RunCreateTrigger();
+
+  [[nodiscard]] BindExpected<BoundSchemaDdl> RunDropTrigger();
+
+  [[nodiscard]] BindExpected<BoundPragma> RunPragma();
+
   [[nodiscard]] BindExpected<BoundAnalyze> RunAnalyze();
 
  private:
+  StatementBinder(const SyntaxTree& view_tree, BoundSelect::Impl* shared_impl,
+                  CatalogSnapshotPtr catalog, BindEnvironment environment, BindOptions options,
+                  std::uint32_t* shared_next_source_id, std::vector<ViewId>* shared_active_views,
+                  std::uint32_t* shared_next_values_producer_id)
+      : impl_(shared_impl),
+        tree_(view_tree),
+        catalog_(std::move(catalog)),
+        environment_(environment),
+        options_(options),
+        detached_syntax_tree_(true),
+        next_source_id_(shared_next_source_id),
+        active_views_(shared_active_views),
+        next_values_producer_id_(shared_next_values_producer_id) {}
+
+  [[nodiscard]] BindExpected<std::vector<std::string>> PrepareViewColumns(ViewId view_id,
+                                                                          SourceSpan span);
+
+  [[nodiscard]] BindExpected<BoundQueryId> BindViewSubquery(ViewId view_id, SourceSpan span);
+
+  [[nodiscard]] BindExpected<BoundQueryId> BindViewRootAsNestedQuery(SelectQueryId view_query,
+                                                                     BoundQueryId parent_query,
+                                                                     SourceSpan span);
+
+  [[nodiscard]] BindExpected<std::optional<BoundExpressionId>> ResolveTriggerColumn(
+      const DecodedNameParts& qualified_parts, SourceSpan span);
+
+  [[nodiscard]] BindExpected<BoundExpressionId> FinishRaiseBinding(
+      const RaiseExpression& raise, SourceSpan span, std::optional<BoundExpressionId> message);
+
   [[nodiscard]] BindExpected<void> ValidateEnvironment() const;
 
   [[nodiscard]] BindExpected<void> ValidateWithClauseDuplicates(const WithClause& with) const;
@@ -881,7 +923,7 @@ class StatementBinder final {
 
   template <typename Output>
   void MoveCommon(Output& output) {
-    output.query_owner.emplace(BoundSelect{std::move(impl_)});
+    output.query_owner.emplace(BoundSelect{std::move(owned_impl_)});
   }
 
   [[nodiscard]] BindExpected<BoundMutationTarget> ResolveMutationTarget(const QualifiedName& name);
@@ -1603,6 +1645,10 @@ class StatementBinder final {
               height = std::max(expression_height(payload.left), expression_height(payload.right));
             } else if constexpr (std::is_same_v<Payload, SubqueryExpression>) {
               height = SelectExpressionHeight(tree_.select_query(payload.query), expression_height);
+            } else if constexpr (std::is_same_v<Payload, RaiseExpression>) {
+              if (payload.message.has_value()) {
+                height = expression_height(*payload.message);
+              }
             } else {
               static_assert(std::is_same_v<Payload, FunctionCallExpression>);
               for (const ExpressionId argument : payload.arguments) {
@@ -1770,6 +1816,7 @@ class StatementBinder final {
     BetweenLow,
     BetweenHigh,
     CaseChildren,
+    RaiseMessage,
     MembershipOperand,
     MembershipValues,
     ScalarArguments,
@@ -2257,12 +2304,15 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<BoundCollationId> SelectFunctionCollation(
       std::span<const BoundExpressionId> arguments, SourceSpan span);
 
-  std::unique_ptr<BoundSelect::Impl> impl_;
+  std::unique_ptr<BoundSelect::Impl> owned_impl_;
+  BoundSelect::Impl* impl_ = nullptr;
   const SyntaxTree& tree_;
   CatalogSnapshotPtr catalog_;
   mutable bool schema_check_requested_ = false;
   BindEnvironment environment_;
   BindOptions options_;
+  const TriggerBindContext* trigger_context_ = nullptr;
+  bool detached_syntax_tree_ = false;
   BoundQueryId active_query_{0};
   std::optional<BoundQueryId> expression_owner_;
   std::size_t resolution_height_ = 0;
@@ -2289,7 +2339,10 @@ class StatementBinder final {
   std::vector<RecursiveWorkingTableState> recursive_tables_;
   std::optional<std::size_t> active_recursive_table_;
   SourceBindingScope source_scope_;
-  std::uint32_t next_source_id_ = 0;
+  std::uint32_t owned_next_source_id_ = 0;
+  std::uint32_t* next_source_id_ = &owned_next_source_id_;
+  std::vector<ViewId> owned_active_views_;
+  std::vector<ViewId>* active_views_ = &owned_active_views_;
   AggregateOccurrencePhase active_aggregate_phase_ = AggregateOccurrencePhase::kResult;
   bool active_core_is_aggregate_ = false;
   std::vector<BoundGroupingTerm> active_group_by_;
@@ -2306,7 +2359,8 @@ class StatementBinder final {
   std::vector<std::optional<BoundParameterId>> parameter_bindings_;
   std::vector<SyntaxNormalization> syntax_normalization_;
   std::vector<NativeValuesConstruction> values_constructions_;
-  std::uint32_t next_values_producer_id_ = 0;
+  std::uint32_t owned_next_values_producer_id_ = 0;
+  std::uint32_t* next_values_producer_id_ = &owned_next_values_producer_id_;
   std::vector<ValuesTypeInfoWork> values_type_info_work_;
   ValuesTypeInfoScope values_type_info_scope_;
   bool record_values_type_info_ = true;

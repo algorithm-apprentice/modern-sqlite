@@ -3,11 +3,11 @@
 namespace modern_sqlite::binder_detail {
 
 BindExpected<BoundSourceId> StatementBinder::AllocateSourceId(SourceSpan span) {
-  if (next_source_id_ == std::numeric_limits<std::uint32_t>::max()) {
+  if (*next_source_id_ == std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(
         BinderError(BindErrorCode::kInternalInvariant, span, "bound source ID overflow"));
   }
-  return BoundSourceId{next_source_id_++};
+  return BoundSourceId{(*next_source_id_)++};
 }
 
 std::string_view StatementBinder::InternSourceString(std::string value) {
@@ -364,6 +364,8 @@ std::optional<ExpressionId> StatementBinder::SyntaxHeightChild(ExpressionId id,
           }
           return index - 1U < payload.values.size() ? std::optional{payload.values[index - 1U]}
                                                     : std::nullopt;
+        } else if constexpr (std::is_same_v<Payload, RaiseExpression>) {
+          return index == 0U ? payload.message : std::nullopt;
         } else if constexpr (std::is_same_v<Payload, FunctionCallExpression>) {
           if (index < payload.arguments.size()) {
             return payload.arguments[index];
@@ -783,9 +785,10 @@ TypeAffinity StatementBinder::DerivedColumnAffinityFromCores(
     }
     const auto& payload = impl_->expressions[id.value()].payload;
     if (const auto* token = std::get_if<BoundLiteralTokenExpression>(&payload); token != nullptr) {
-      return (token->kind == LiteralKind::kInteger || token->kind == LiteralKind::kReal)
-                 ? SoftKind::kNumeric
-                 : SoftKind::kNeutral;
+      if (token->kind == LiteralKind::kInteger || token->kind == LiteralKind::kReal) {
+        return SoftKind::kNumeric;
+      }
+      return token->kind == LiteralKind::kString ? SoftKind::kText : SoftKind::kNeutral;
     }
     if (const auto* literal = std::get_if<BoundLiteralExpression>(&payload); literal != nullptr) {
       switch (literal->value.type()) {
@@ -992,15 +995,32 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   }
 
   const std::optional<TableId> table_id = catalog_->FindTable(requested_name);
-  if (!table_id.has_value()) {
-    return NoSuchTable(source.name.span);
+  if (table_id.has_value()) {
+    return TableSourceDefinition{
+        .kind = BoundSourceKind::kCatalogTable,
+        .table = table_id,
+        .name = catalog_->table(*table_id).name,
+        .alias = std::move(alias),
+    };
   }
-  return TableSourceDefinition{
-      .kind = BoundSourceKind::kCatalogTable,
-      .table = table_id,
-      .name = catalog_->table(*table_id).name,
-      .alias = std::move(alias),
-  };
+  const std::optional<ViewId> view_id = catalog_->FindView(requested_name);
+  if (view_id.has_value()) {
+    auto columns = PrepareViewColumns(*view_id, source.name.span);
+    if (!columns.has_value()) {
+      return std::unexpected(std::move(columns.error()));
+    }
+    return TableSourceDefinition{
+        .kind = BoundSourceKind::kSubquery,
+        .table = std::nullopt,
+        .subquery = std::nullopt,
+        .cte = std::nullopt,
+        .view = view_id,
+        .name = catalog_->view(*view_id).name,
+        .alias = std::move(alias),
+        .subquery_columns = std::move(*columns),
+    };
+  }
+  return NoSuchTable(source.name.span);
 }
 
 BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
