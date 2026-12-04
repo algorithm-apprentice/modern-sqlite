@@ -236,7 +236,7 @@ class JsonVtabCursor final : public VirtualTableCursor {
           fk.push_back(']');
           auto row = BuildJsonRow(
               doc, target.array_elements[i], SqlValue::Integer(static_cast<std::int64_t>(i)),
-              static_cast<std::int64_t>(i + 1U), std::nullopt,
+              static_cast<std::int64_t>(i) + 1, std::nullopt,
               JsonPathPair{.fullkey = std::move(fk), .path = start->root_fullkey});
           if (!row.has_value()) {
             return std::unexpected(std::move(row.error()));
@@ -250,7 +250,7 @@ class JsonVtabCursor final : public VirtualTableCursor {
           AppendJsonPathSegment(fk, target.object_members[i].key);
           auto row = BuildJsonRow(
               doc, target.object_members[i].value, SqlValue::Text(target.object_members[i].key),
-              static_cast<std::int64_t>(i + 1U), std::nullopt,
+              static_cast<std::int64_t>(i) + 1, std::nullopt,
               JsonPathPair{.fullkey = std::move(fk), .path = start->root_fullkey});
           if (!row.has_value()) {
             return std::unexpected(std::move(row.error()));
