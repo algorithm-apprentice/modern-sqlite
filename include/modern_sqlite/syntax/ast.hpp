@@ -97,6 +97,8 @@ enum class BinaryOperator : std::uint8_t {
   kBitwiseAnd,
   kBitwiseOr,
   kConcatenate,
+  kJsonExtract,
+  kJsonExtractText,
   kLike,
   kNotLike,
   kGlob,

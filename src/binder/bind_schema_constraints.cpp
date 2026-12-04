@@ -1164,6 +1164,37 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
       values.pop_back();
       const BoundExpressionId left = values.back();
       values.pop_back();
+      if (binary->op == BinaryOperator::kJsonExtract ||
+          binary->op == BinaryOperator::kJsonExtractText) {
+        const std::string_view fn_name =
+            binary->op == BinaryOperator::kJsonExtractText ? "->>" : "->";
+        auto resolved = environment_.functions().Resolve(fn_name, 2U);
+        if (!resolved.has_value()) {
+          return std::unexpected(BinderError(BindErrorCode::kNoSuchFunction, owner_span,
+                                             std::string{resolved.error().message()}));
+        }
+        auto fn_id = InternFunction(**resolved, owner_span);
+        if (!fn_id.has_value()) {
+          return std::unexpected(std::move(fn_id.error()));
+        }
+        auto coll = InternCollation("BINARY", owner_span);
+        if (!coll.has_value()) {
+          return std::unexpected(std::move(coll.error()));
+        }
+        auto call = AppendExpression(owner_span,
+                                     BoundScalarCallExpression{
+                                         .function = *fn_id,
+                                         .collation = *coll,
+                                         .arguments = {left, right},
+                                     },
+                                     PropagatedExplicitProperties(std::array{left, right}),
+                                     ExpressionFlagSource::ExplicitProperties);
+        if (!call.has_value()) {
+          return std::unexpected(std::move(call.error()));
+        }
+        values.push_back(*call);
+        continue;
+      }
       if (binary->op == BinaryOperator::kLike || binary->op == BinaryOperator::kNotLike ||
           binary->op == BinaryOperator::kGlob || binary->op == BinaryOperator::kNotGlob) {
         const bool is_glob =

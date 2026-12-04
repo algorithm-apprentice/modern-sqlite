@@ -236,6 +236,8 @@ class AggregateFunction final {
     kMinimum,
     kMaximum,
     kGroupConcat,
+    kJsonGroupArray,
+    kJsonGroupObject,
     kCustom,
   };
 

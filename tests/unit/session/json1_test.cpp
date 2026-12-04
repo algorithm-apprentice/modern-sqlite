@@ -1,0 +1,534 @@
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "modern_sqlite/base/result.hpp"
+#include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/session/write_session.hpp"
+#include "modern_sqlite/text/text.hpp"
+
+namespace modern_sqlite {
+namespace {
+
+template <typename T>
+T Must(Result<T> result) {
+  if (!result.has_value()) {
+    ADD_FAILURE() << "Unexpected error: " << result.error().message();
+    std::abort();
+  }
+  return std::move(*result);
+}
+
+std::string ValueToString(const SqlValue& value) {
+  switch (value.type()) {
+    case SqlValueType::kNull:
+      return "NULL";
+    case SqlValueType::kInteger:
+      return std::to_string(value.integer_value().value_or(0));
+    case SqlValueType::kReal: {
+      std::ostringstream oss;
+      oss << value.real_value().value_or(0.0);
+      return oss.str();
+    }
+    case SqlValueType::kText:
+      return std::string{value.text_value().value_or(Utf8View{}).bytes()};
+    case SqlValueType::kBlob:
+      return "<blob>";
+  }
+  return "?";
+}
+
+void Exec(WriteSession& db, std::string_view sql) {
+  auto prepared = Must(db.Prepare(Utf8View{sql}));
+  ASSERT_TRUE(prepared.statement.has_value()) << sql;
+  if (!prepared.statement.has_value()) {
+    return;
+  }
+  WriteStatement& stmt = *prepared.statement;
+  while (true) {
+    const auto step = Must(stmt.Step());
+    if (step == WriteStep::kDone) {
+      break;
+    }
+  }
+}
+
+std::vector<std::vector<std::string>> QueryRows(WriteSession& db, std::string_view sql) {
+  auto prepared = Must(db.Prepare(Utf8View{sql}));
+  EXPECT_TRUE(prepared.statement.has_value()) << sql;
+  std::vector<std::vector<std::string>> rows;
+  if (!prepared.statement.has_value()) {
+    return rows;
+  }
+  while (true) {
+    const auto step = Must(prepared.statement->Step());
+    if (step == WriteStep::kDone) {
+      break;
+    }
+    std::vector<std::string> row;
+    for (const SqlValue& v : prepared.statement->row()) {
+      row.push_back(ValueToString(v));
+    }
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
+std::string QueryOne(WriteSession& db, std::string_view sql) {
+  const auto rows = QueryRows(db, sql);
+  if (rows.empty() || rows[0].empty()) {
+    return "<empty>";
+  }
+  return rows[0][0];
+}
+
+bool ExpectQueryError(WriteSession& db, std::string_view sql) {
+  auto prepared = db.Prepare(Utf8View{sql});
+  if (!prepared.has_value()) {
+    return true;
+  }
+  if (!prepared->statement.has_value()) {
+    return false;
+  }
+  while (true) {
+    auto step = prepared->statement->Step();
+    if (!step.has_value()) {
+      return true;
+    }
+    if (*step == WriteStep::kDone) {
+      return false;
+    }
+  }
+}
+
+TEST(Json1, ParseValidatePrettyAndJson5) {
+  auto db = Must(WriteSession::Open(":memory:"));
+
+  EXPECT_EQ(QueryOne(db, "SELECT json(' { \"a\" : 1 , \"b\" : [ 2 , 3 ] } ')"),
+            R"({"a":1,"b":[2,3]})");
+  EXPECT_EQ(QueryOne(db, "SELECT json(NULL)"), "NULL");
+  EXPECT_EQ(QueryOne(db, "SELECT json(123)"), "123");
+  EXPECT_EQ(QueryOne(db, "SELECT json('-0')"), "-0");
+  EXPECT_EQ(QueryOne(db, "SELECT json('1.0')"), "1.0");
+  EXPECT_EQ(QueryOne(db, "SELECT json('1e5')"), "1e5");
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json('{bad}')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json(X'0102')"));
+
+  // JSON5 extensions canonicalize to strict RFC 8259 JSON.
+  EXPECT_EQ(
+      QueryOne(
+          db,
+          "SELECT json('{a: 0x10, b: ''hi'', c: [1, 2,], d: +5, e: .5, f: 5., /*cmt*/ //line\n "
+          "g: Infinity, h: -Infinity, i: NaN}')"),
+      R"({"a":16,"b":"hi","c":[1,2],"d":5,"e":0.5,"f":5.0,"g":9e999,"h":-9e999,"i":null})");
+
+  // Surrogate pair decoding and control char escaping.
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_extract('"\uD83D\uDE00"', '$'))"), "\xF0\x9F\x98\x80");
+  EXPECT_EQ(QueryOne(db, "SELECT json_quote('a\"b\\c\nd\te')"), R"("a\"b\\c\nd\te")");
+
+  // json_valid flags (1 = RFC 8259, 2 = JSON5, 3 = RFC 8259 | JSON5; outside 1..15 errors).
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_valid('{a:1}'), json_valid('{a:1}', 1), "
+                      "json_valid('{a:1}', 2), json_valid('{a:1}', 3), "
+                      "json_valid(NULL), json_valid(123), json_valid(X'7B7D')"),
+            (std::vector<std::vector<std::string>>{{"0", "0", "1", "1", "NULL", "1", "1"}}));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_valid('{\"a\":1}', 0)"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_valid('{}', 17)"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_valid('{}', NULL)"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_valid(NULL, 0)"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_valid('{}', 'abc')"));
+
+  // json_error_position
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_error_position('{\"a\":1}'), "
+                      "json_error_position('{\"a\":}'), "
+                      "json_error_position('{a:1}'), json_error_position(NULL)"),
+            (std::vector<std::vector<std::string>>{{"0", "6", "0", "NULL"}}));
+
+  // json_pretty
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_pretty('{"a":1,"b":[2,3],"c":{},"d":[]}'))"),
+            "{\n    \"a\": 1,\n    \"b\": [\n        2,\n        3\n    ],\n    \"c\": {},\n    "
+            "\"d\": []\n}");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_pretty('{"a":[1,2]}', '  '))"),
+            "{\n  \"a\": [\n    1,\n    2\n  ]\n}");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_pretty('{"a":[1,2]}', NULL))"),
+            "{\n    \"a\": [\n        1,\n        2\n    ]\n}");
+  EXPECT_EQ(QueryOne(db, "SELECT json_pretty(NULL)"), "NULL");
+
+  // Nesting depth limit (> 1000 rejected cleanly without stack overflow).
+  std::string deep(1005U, '[');
+  deep.append(1005U, ']');
+  EXPECT_EQ(QueryOne(db, "SELECT json_valid('" + deep + "')"), "0");
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json('" + deep + "')"));
+}
+
+TEST(Json1, BuildersSubtypesTypeAndLength) {
+  auto db = Must(WriteSession::Open(":memory:"));
+
+  // Builders & subtype 'J' nesting.
+  EXPECT_EQ(QueryOne(db, "SELECT json_array()"), "[]");
+  EXPECT_EQ(QueryOne(db, "SELECT json_array(1, 2.5, 'hi', NULL, json('[3,4]'))"),
+            R"([1,2.5,"hi",null,[3,4]])");
+  EXPECT_EQ(QueryOne(db, "SELECT json_array('[3,4]')"), R"(["[3,4]"])");
+  EXPECT_EQ(QueryOne(db, "SELECT json_object()"), "{}");
+  EXPECT_EQ(QueryOne(db, "SELECT json_object('a', 1, 'b', json_array(2, 3), 'c', NULL)"),
+            R"({"a":1,"b":[2,3],"c":null})");
+  EXPECT_EQ(QueryOne(db, "SELECT json_object('a', 1, 'a', 2)"), R"({"a":1,"a":2})");
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_object('a')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_object(1, 'x')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_object(NULL, 'x')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_array(X'01')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_quote(X'01')"));
+
+  // Subtype preserved through COALESCE / CASE.
+  EXPECT_EQ(QueryOne(db, "SELECT json_array(COALESCE(NULL, json('{\"x\":1}')))"), R"([{"x":1}])");
+  EXPECT_EQ(QueryOne(db, "SELECT json_quote(json('[1,2]'))"), "[1,2]");
+  EXPECT_EQ(QueryOne(db, "SELECT json_quote(NULL)"), "null");
+  EXPECT_EQ(QueryOne(db, "SELECT json_quote(1.0)"), "1.0");
+
+  // json_type & json_array_length
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_type('null'), json_type('true'), json_type('false'), "
+                      "json_type('1'), json_type('1.0'), json_type('\"s\"'), "
+                      "json_type('[]'), json_type('{}')"),
+            (std::vector<std::vector<std::string>>{
+                {"null", "true", "false", "integer", "real", "text", "array", "object"}}));
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_type('{\"a\":1}', '$.missing'), "
+                      "json_type('{\"a\":null}', '$.a'), json_type(NULL)"),
+            (std::vector<std::vector<std::string>>{{"NULL", "null", "NULL"}}));
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_array_length('42'), json_array_length('{}'), "
+                      "json_array_length('[1,2,3]'), "
+                      "json_array_length('{\"a\":[7,8]}', '$.a'), "
+                      "json_array_length('{\"a\":1}', '$.missing'), json_array_length(NULL)"),
+            (std::vector<std::vector<std::string>>{{"0", "0", "3", "2", "NULL", "NULL"}}));
+}
+
+TEST(Json1, ExtractAndArrowOperators) {
+  auto db = Must(WriteSession::Open(":memory:"));
+
+  // json_extract single & multi-path & quoted keys.
+  EXPECT_EQ(QueryRows(db, R"(SELECT json_extract('{"a":1,"b":"hi","c":true,"d":null}', '$.a'),
+                                    json_extract('{"a":1,"b":"hi","c":true,"d":null}', '$.b'),
+                                    json_extract('{"a":1,"b":"hi","c":true,"d":null}', '$.c'),
+                                    json_extract('{"a":1,"b":"hi","c":true,"d":null}', '$.d'),
+                                    json_extract('{"a":1}', '$.missing'))"),
+            (std::vector<std::vector<std::string>>{{"1", "hi", "1", "NULL", "NULL"}}));
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_extract('{"a":1,"b":2}', '$.a', '$.missing', '$.b'))"),
+            "[1,null,2]");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_extract('{"a.b":1,"c\"d":2}', '$."a.b"', '$."c\"d"'))"),
+            "[1,2]");
+  EXPECT_EQ(QueryOne(db, "SELECT json_extract('[10,20,30]', '$[#-1]')"), "30");
+  EXPECT_EQ(QueryOne(db, "SELECT json_extract('{\"a\":1}', NULL)"), "NULL");
+  EXPECT_EQ(QueryOne(db, "SELECT json_extract('{\"a\":1}', '$.a', NULL)"), "NULL");
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_extract('{\"a\":1}', 'bad')"));
+
+  // -> vs ->> operators, chaining, shorthand, and precedence.
+  EXPECT_EQ(QueryRows(db, R"(SELECT '{"a":null}' -> 'a', '{"a":null}' ->> 'a',
+                                    typeof('{"a":null}' -> 'a'), typeof('{"a":null}' ->> 'a'))"),
+            (std::vector<std::vector<std::string>>{{"null", "NULL", "text", "null"}}));
+  EXPECT_EQ(QueryRows(db, R"(SELECT '{"a":"hi"}' -> 'a', '{"a":"hi"}' ->> 'a',
+                                    '{"a":true}' -> 'a', '{"a":true}' ->> 'a',
+                                    typeof('{"a":true}' ->> 'a'))"),
+            (std::vector<std::vector<std::string>>{{R"("hi")", "hi", "true", "1", "integer"}}));
+  EXPECT_EQ(QueryRows(db, R"(SELECT '[10,20,30]' -> -1, '[10,20,30]' ->> -1,
+                                    '[10,20,30]' -> 1.0, '{"1.5":99}' -> 1.5, '{"1":77}' -> 1)"),
+            (std::vector<std::vector<std::string>>{{"30", "30", "NULL", "99", "NULL"}}));
+  EXPECT_EQ(QueryRows(db, R"(SELECT '{"a.b":42}' -> 'a.b', '{"a":{"b":7}}' -> '$.a.b')"),
+            (std::vector<std::vector<std::string>>{{"42", "7"}}));
+  EXPECT_EQ(QueryOne(db, R"(SELECT '{"a":{"b":[10,20]}}' -> 'a' -> 'b' ->> 1)"), "20");
+  EXPECT_EQ(QueryOne(db, R"(SELECT ('{"a":2}' ->> 'a') + 3)"), "5");
+  EXPECT_EQ(QueryOne(db, R"(SELECT '{"a":2}' ->> 'a' + 3)"), "5");
+  EXPECT_EQ(QueryOne(db, R"(SELECT '{"a":"x"}' ->> 'a' || 'y')"), "xy");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_array('{"a":[1,2]}' -> 'a'))"), "[[1,2]]");
+  EXPECT_EQ(QueryOne(db, R"(SELECT "->"('{"k":5}', 'k'))"), "5");
+  EXPECT_EQ(QueryOne(db, R"(SELECT "->>"('{"k":"v"}', 'k'))"), "v");
+}
+
+TEST(Json1, MutatorsAndMergePatch) {
+  auto db = Must(WriteSession::Open(":memory:"));
+
+  // json_set / json_insert / json_replace / json_array_insert
+  EXPECT_EQ(QueryRows(db, R"(SELECT json_set('[1,2]', '$[#]', 3),
+                                    json_set('[1,2,3]', '$[#-1]', 99),
+                                    json_insert('[1,2]', '$[#]', 3),
+                                    json_insert('[1,2]', '$[0]', 99),
+                                    json_replace('[1,2]', '$[#]', 3),
+                                    json_replace('[1,2]', '$[1]', 99))"),
+            (std::vector<std::vector<std::string>>{
+                {"[1,2,3]", "[1,2,99]", "[1,2,3]", "[1,2]", "[1,2]", "[1,99]"}}));
+  EXPECT_EQ(QueryRows(db, R"(SELECT json_array_insert('[1,2,3]', '$[1]', 99),
+                                    json_array_insert('[1,2,3]', '$[#]', 99),
+                                    json_array_insert('[1,2,3]', '$[0]', 0))"),
+            (std::vector<std::vector<std::string>>{{"[1,99,2,3]", "[1,2,3,99]", "[0,1,2,3]"}}));
+  EXPECT_EQ(QueryRows(db, R"(SELECT json_set('{"a":1}', '$', 99),
+                                    json_replace('{"a":1}', '$', 99),
+                                    json_insert('{"a":1}', '$', 99),
+                                    json_set('{"a":1}', NULL, 2))"),
+            (std::vector<std::vector<std::string>>{{"99", "99", R"({"a":1})", R"({"a":1})"}}));
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_set('{}', '$."a.b"', json('[1,2]')))"), R"({"a.b":[1,2]})");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_set('{"a":1,"a":2}', '$.a', 9))"), R"({"a":9,"a":2})");
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_set('{}', '$.a')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json_set('{}', 'bad', 1)"));
+
+  // json_remove
+  EXPECT_EQ(
+      QueryRows(db, R"(SELECT json_remove('[0,1,2,3]', '$[1]', '$[1]'),
+                                    json_remove('[0,1,2,3]', '$[#-1]'),
+                                    json_remove('{"a":1,"a":2}', '$.a'),
+                                    json_remove('{"a":1}', '$'),
+                                    json_remove('{"a":1}', NULL))"),
+      (std::vector<std::vector<std::string>>{{"[0,3]", "[0,1,2]", R"({"a":2})", "NULL", "NULL"}}));
+
+  // RFC 7396 json_patch
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_patch('{"a":1,"b":2,"c":{"x":1,"y":2}}',
+                                              '{"b":null,"c":{"y":3,"z":4},"d":{"k":1,"gone":null}}'))"),
+            R"({"a":1,"c":{"x":1,"y":3,"z":4},"d":{"k":1}})");
+  EXPECT_EQ(QueryRows(db, R"(SELECT json_patch('{"a":1}', '[1,2]'),
+                                    json_patch('[1,2]', '{"a":1,"b":null}'),
+                                    json_patch(NULL, '{}'), json_patch('{}', NULL))"),
+            (std::vector<std::vector<std::string>>{{"[1,2]", R"({"a":1})", "NULL", "NULL"}}));
+}
+
+TEST(Json1, AggregateAndWindowFunctions) {
+  auto db = Must(WriteSession::Open(":memory:"));
+
+  Exec(db, "CREATE TABLE items(grp TEXT, k ANY, v ANY)");
+  Exec(db,
+       "INSERT INTO items VALUES ('a', 'x', 1), ('a', 'y', NULL), ('a', 2, 'hi'), "
+       "('a', NULL, 99), ('b', 'z', '[1,2]')");
+
+  // Empty groups
+  EXPECT_EQ(QueryOne(db, "SELECT json_group_array(v) FROM items WHERE 0"), "[]");
+  EXPECT_EQ(QueryOne(db, "SELECT json_group_object(k, v) FROM items WHERE 0"), "{}");
+
+  // GROUP BY + ORDER BY inside aggregate + FILTER + subtype nesting
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT grp, json_group_array(v ORDER BY rowid) FROM items "
+                      "GROUP BY grp ORDER BY grp"),
+            (std::vector<std::vector<std::string>>{
+                {"a", R"([1,null,"hi",99])"},
+                {"b", R"(["[1,2]"])"},
+            }));
+  EXPECT_EQ(QueryOne(db, "SELECT json_group_array(json(v)) FROM items WHERE grp = 'b'"), "[[1,2]]");
+  EXPECT_EQ(QueryOne(db,
+                     "SELECT json_group_array(v) FILTER (WHERE v IS NOT NULL) "
+                     "FROM items WHERE grp = 'a'"),
+            R"([1,"hi",99])");
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT grp, json_group_object(k, v ORDER BY rowid) FROM items "
+                      "GROUP BY grp ORDER BY grp"),
+            (std::vector<std::vector<std::string>>{
+                {"a", R"({"x":1,"y":null,"2":"hi"})"},
+                {"b", R"({"z":"[1,2]"})"},
+            }));
+  EXPECT_EQ(QueryOne(db,
+                     "SELECT json_group_array(json_object('g', grp, 'v', v)) "
+                     "FROM items WHERE grp = 'b'"),
+            R"([{"g":"b","v":"[1,2]"}])");
+
+  // Window function OVER (...)
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT rowid, json_group_array(v) OVER (ORDER BY rowid) "
+                      "FROM items WHERE grp = 'a' AND k IS NOT NULL ORDER BY rowid"),
+            (std::vector<std::vector<std::string>>{
+                {"1", "[1]"},
+                {"2", "[1,null]"},
+                {"3", R"([1,null,"hi"])"},
+            }));
+}
+
+TEST(Json1, JsonEachAndJsonTreeTvfs) {
+  auto db = Must(WriteSession::Open(":memory:"));
+
+  // json_each over object, array, scalar, and path
+  EXPECT_EQ(QueryRows(db, R"(SELECT key, value, type, atom, parent, fullkey, path
+                             FROM json_each('{"a":1,"b":[2,3]}'))"),
+            (std::vector<std::vector<std::string>>{
+                {"a", "1", "integer", "1", "NULL", "$.a", "$"},
+                {"b", "[2,3]", "array", "NULL", "NULL", "$.b", "$"},
+            }));
+  EXPECT_EQ(QueryRows(db, R"(SELECT key, value, type, fullkey, path FROM json_each('[10,20]'))"),
+            (std::vector<std::vector<std::string>>{
+                {"0", "10", "integer", "$[0]", "$"},
+                {"1", "20", "integer", "$[1]", "$"},
+            }));
+  EXPECT_EQ(QueryRows(db, R"(SELECT key, value, type, atom, fullkey, path FROM json_each('42'))"),
+            (std::vector<std::vector<std::string>>{{"NULL", "42", "integer", "42", "$", "$"}}));
+  EXPECT_EQ(QueryRows(db, R"(SELECT key, value, type, fullkey, path
+                             FROM json_each('{"a":[10,20]}', '$.a'))"),
+            (std::vector<std::vector<std::string>>{
+                {"0", "10", "integer", "$.a[0]", "$.a"},
+                {"1", "20", "integer", "$.a[1]", "$.a"},
+            }));
+  EXPECT_EQ(QueryRows(db, R"(SELECT key, value, fullkey, path
+                             FROM json_each('{"a.b":1,"ok_1":2,"ok":3}'))"),
+            (std::vector<std::vector<std::string>>{
+                {"a.b", "1", R"($."a.b")", "$"},
+                {"ok_1", "2", R"($."ok_1")", "$"},
+                {"ok", "3", "$.ok", "$"},
+            }));
+  EXPECT_EQ(QueryRows(db, R"(SELECT * FROM json_each('{"a":1}', '$.missing'))").size(), 0U);
+  EXPECT_EQ(QueryRows(db, "SELECT * FROM json_each(NULL)").size(), 0U);
+  EXPECT_EQ(QueryRows(db, R"(SELECT * FROM json_each('{"a":1}', NULL))").size(), 0U);
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT * FROM json_each('{bad}')"));
+  EXPECT_TRUE(ExpectQueryError(db, R"(SELECT * FROM json_each('{"a":1}', 'bad'))"));
+
+  // json_tree over nested object & with root path + parent/id consistency
+  EXPECT_EQ(QueryRows(db, R"(SELECT key, value, type, atom, id, parent, fullkey, path
+                             FROM json_tree('{"a":1,"b":[2,3]}'))"),
+            (std::vector<std::vector<std::string>>{
+                {"NULL", R"({"a":1,"b":[2,3]})", "object", "NULL", "0", "NULL", "$", "$"},
+                {"a", "1", "integer", "1", "1", "0", "$.a", "$"},
+                {"b", "[2,3]", "array", "NULL", "2", "0", "$.b", "$"},
+                {"0", "2", "integer", "2", "3", "2", "$.b[0]", "$.b"},
+                {"1", "3", "integer", "3", "4", "2", "$.b[1]", "$.b"},
+            }));
+  EXPECT_EQ(QueryRows(db, R"(SELECT key, value, type, fullkey, path
+                             FROM json_tree('{"a":[10,20]}', '$.a'))"),
+            (std::vector<std::vector<std::string>>{
+                {"a", "[10,20]", "array", "$.a", "$"},
+                {"0", "10", "integer", "$.a[0]", "$.a"},
+                {"1", "20", "integer", "$.a[1]", "$.a"},
+            }));
+  EXPECT_EQ(QueryRows(db, R"(SELECT key, value, type, fullkey, path
+                             FROM json_tree('[[10,20]]', '$[0]'))"),
+            (std::vector<std::vector<std::string>>{
+                {"0", "[10,20]", "array", "$[0]", "$"},
+                {"0", "10", "integer", "$[0][0]", "$[0]"},
+                {"1", "20", "integer", "$[0][1]", "$[0]"},
+            }));
+
+  // Correlated lateral join over table rows using json_each & json_tree!
+  Exec(db, "CREATE TABLE docs(id INT, body TEXT)");
+  Exec(db, R"(INSERT INTO docs VALUES (1, '{"tags":["sql","cpp"]}'), (2, '{"tags":["json"]}'))");
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT d.id, e.value FROM docs d, json_each(d.body, '$.tags') e "
+                      "ORDER BY d.id, e.key"),
+            (std::vector<std::vector<std::string>>{{"1", "sql"}, {"1", "cpp"}, {"2", "json"}}));
+
+  // WHERE pushdown onto hidden columns json / root
+  EXPECT_EQ(QueryRows(db, R"(SELECT key, value FROM json_each
+                             WHERE json = '{"x":10,"y":20}' ORDER BY key)"),
+            (std::vector<std::vector<std::string>>{{"x", "10"}, {"y", "20"}}));
+}
+
+TEST(Json1, AdversarialReviewRegressions) {
+  auto db = Must(WriteSession::Open(":memory:"));
+
+  // C1: -> and ->> inside CHECK and GENERATED ALWAYS AS (STORED and VIRTUAL).
+  Exec(db,
+       "CREATE TABLE g(j TEXT CHECK((j ->> 'a') > 0), "
+       "a INT GENERATED ALWAYS AS (j ->> 'a') STORED, "
+       "b TEXT GENERATED ALWAYS AS (j -> 'b') VIRTUAL)");
+  Exec(db, R"(INSERT INTO g(j) VALUES ('{"a":42,"b":[7]}'))");
+  EXPECT_EQ(QueryRows(db, "SELECT a, b FROM g"),
+            (std::vector<std::vector<std::string>>{{"42", "[7]"}}));
+  EXPECT_TRUE(ExpectQueryError(db, R"(INSERT INTO g(j) VALUES ('{"a":-1}'))"));
+
+  // C2: Intermediate auto-creation, index == size, $[#-0], json_array_insert errors, BLOB checks.
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_set('{"a":1}', '$.b.c', 2))"), R"({"a":1,"b":{"c":2}})");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_set('{"a":1}', '$.b[0].c', 2))"),
+            R"({"a":1,"b":[{"c":2}]})");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_set('{"a":1}', '$.b[#].c', 2))"),
+            R"({"a":1,"b":[{"c":2}]})");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_set('{"a":1}', '$.b[1].c', 2))"), R"({"a":1})");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_insert('{"a":1}', '$.b.c', 2))"), R"({"a":1,"b":{"c":2}})");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_replace('{"a":1}', '$.b.c', 2))"), R"({"a":1})");
+  EXPECT_EQ(QueryOne(db, "SELECT json_set('[1,2]', '$[2]', 9)"), "[1,2,9]");
+  EXPECT_EQ(QueryOne(db, "SELECT json_set('[1,2]', '$[#-0]', 9)"), "[1,2,9]");
+  EXPECT_EQ(QueryOne(db, "SELECT json_insert('[]', '$[0]', 9)"), "[9]");
+  EXPECT_EQ(QueryOne(db, "SELECT json_array_insert('[]', '$[0]', 9)"), "[9]");
+  EXPECT_EQ(QueryOne(db, "SELECT json_array_insert('[1,2]', '$[2]', 9)"), "[1,2,9]");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_array_insert('{"a":1}', '$.b[0]', 2))"),
+            R"({"a":1,"b":[2]})");
+  EXPECT_TRUE(ExpectQueryError(db, R"(SELECT json_array_insert('{"a":1}', '$.b', 2))"));
+  EXPECT_TRUE(ExpectQueryError(db, R"(SELECT json_insert('{"a":1}', '$.a', X'DEADBEEF'))"));
+  EXPECT_TRUE(ExpectQueryError(db, R"(SELECT json_replace('{"a":1}', '$.b', X'DEADBEEF'))"));
+
+  // C3: json_patch duplicate keys (FIFO merge, first-only delete) and NULL LHS short-circuit.
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_patch('{"a":1}', '{"a":{"x":1},"a":{"x":2}}'))"),
+            R"({"a":{"x":2}})");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_patch('{"a":1}', '{"a":{"x":1},"a":{"x":null}}'))"),
+            R"({"a":{}})");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_patch('{"a":1,"a":2,"a":3}', '{"a":null}'))"),
+            R"({"a":2,"a":3})");
+  EXPECT_EQ(QueryOne(db, "SELECT json_patch(NULL, '{bad}')"), "NULL");
+
+  // C4: ->> and json_pretty return plain TEXT (no subtype 'J'); FROM subquery strips subtype 'J'.
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_array('{"a":[1,2]}' ->> 'a'))"), R"(["[1,2]"])");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_array(json_pretty('{}')))"), R"(["{}"])");
+  EXPECT_EQ(QueryOne(db, "SELECT json_array(x) FROM (SELECT json('[1,2]') AS x)"), R"(["[1,2]"])");
+
+  // C5 & C6: UTF-8 BLOB inputs, empty RHS -> '', '{bad}' -> NULL, BLOB paths, $.a"b, JSON5 path
+  // esc.
+  EXPECT_EQ(QueryOne(db, "SELECT json(X'7B7D')"), "{}");
+  EXPECT_EQ(QueryOne(db, "SELECT json_error_position(X'7B7D')"), "0");
+  EXPECT_TRUE(ExpectQueryError(db, R"(SELECT '{"":42}' -> '')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT '{bad}' -> NULL"));
+  EXPECT_EQ(QueryOne(db, R"(SELECT '{"a":1}' -> X'61')"), "1");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_extract('{"a\"b":1}', '$.a"b'))"), "1");
+  EXPECT_EQ(QueryOne(db, R"(SELECT json_extract('{"aAb":9}', '$."a\x41b"'))"), "9");
+
+  // C7: Correlated join on json_each.root, default root='$', typeof(json)='text', numeric keys, raw
+  // path.
+  Exec(db, "CREATE TABLE paths(p TEXT)");
+  Exec(db, "INSERT INTO paths VALUES ('$.a'), ('$.b')");
+  EXPECT_EQ(QueryRows(db, R"(SELECT p.p, e.value FROM json_each e, paths p
+                             WHERE e.json = '{"a":[10],"b":[20]}' AND e.root = p.p ORDER BY p.p)"),
+            (std::vector<std::vector<std::string>>{{"$.a", "10"}, {"$.b", "20"}}));
+  EXPECT_EQ(QueryRows(db, R"(SELECT root, typeof(json) FROM json_each(123))"),
+            (std::vector<std::vector<std::string>>{{"$", "text"}}));
+  EXPECT_EQ(QueryRows(db, R"(SELECT key, fullkey FROM json_each('{"123":1,"1a":2,"a1":3}'))"),
+            (std::vector<std::vector<std::string>>{
+                {"123", R"($."123")"}, {"1a", R"($."1a")"}, {"a1", "$.a1"}}));
+  EXPECT_EQ(
+      QueryRows(db, R"(SELECT value, fullkey, path, root FROM json_each('[[10,20]]', '$[#-1]'))"),
+      (std::vector<std::vector<std::string>>{
+          {"10", "$[#-1][0]", "$[#-1]", "$[#-1]"},
+          {"20", "$[#-1][1]", "$[#-1]", "$[#-1]"},
+      }));
+
+  // C8: JSON5 & UTF-8 parser fixes.
+  EXPECT_EQ(QueryOne(db, "SELECT json_error_position('{\"\xF0\x9F\x98\x80\":}')"), "6");
+  EXPECT_EQ(QueryOne(db, "SELECT json_error_position('{\"\xF0\x9F\x98\x80\":  x}')"), "8");
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json('+NaN')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json('-NaN')"));
+  EXPECT_EQ(QueryOne(db, "SELECT json('[infinity, -INFINITY, nan]')"), "[9e999,-9e999,null]");
+  EXPECT_TRUE(ExpectQueryError(db, R"(SELECT json('"\a"'))"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json('{true: 1}')"));
+  EXPECT_TRUE(ExpectQueryError(db, "SELECT json('{Infinity: 1}')"));
+  EXPECT_EQ(QueryOne(db, "SELECT json('{a\xC2\xA0: 1}')"), R"({"a":1})");
+  EXPECT_EQ(
+      QueryRows(db,
+                "SELECT json('0x8000000000000000'), json_type('0x8000000000000000'), "
+                "json('-0x0'), json(1e999)"),
+      (std::vector<std::vector<std::string>>{{"9223372036854775808", "integer", "-0", "9e999"}}));
+  EXPECT_EQ(QueryOne(db, "SELECT json_valid(char(34, 9, 34), 2)"), "1");
+  EXPECT_EQ(QueryOne(db, "SELECT json('1' || char(0) || 'garbage')"), "1");
+
+  // C9 & H4: BLOB keys in json_group_object, 0/1-arg arities, sliding window frame.
+  EXPECT_EQ(QueryOne(db, "SELECT json_group_object(X'61', 1)"), R"({"a":1})");
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT json_extract(), json_extract('{\"a\":1}'), json_set(), "
+                      "json_insert(), json_replace(), json_remove(), json_array_insert()"),
+            (std::vector<std::vector<std::string>>{
+                {"NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL"}}));
+  Exec(db, "CREATE TABLE win(x INT)");
+  Exec(db, "INSERT INTO win VALUES (10), (20), (30)");
+  EXPECT_EQ(QueryRows(db,
+                      "SELECT x, json_group_array(x) OVER (ORDER BY x "
+                      "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM win ORDER BY x"),
+            (std::vector<std::vector<std::string>>{
+                {"10", "[10]"}, {"20", "[10,20]"}, {"30", "[20,30]"}}));
+}
+
+}  // namespace
+}  // namespace modern_sqlite
