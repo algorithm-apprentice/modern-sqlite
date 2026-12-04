@@ -30,6 +30,10 @@ jobs:
       GIT_CONFIG_COUNT: "1"
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: "false"
+      CCACHE_DIR: ${{ github.workspace }}\.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
     steps:
       - name: Own native temporary storage
         run: |
@@ -60,6 +64,17 @@ jobs:
             "TMP=$($directory.FullName)"
           ) | Out-File -LiteralPath $environmentFile -Encoding utf8 -Append
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-windows-debug-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-windows-debug-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            sqlite-build/sqlite3.c
+            sqlite-build/sqlite3.h
+          key: pinned-sqlite-${{ runner.os }}-${{ runner.arch }}-cb547ab3e931c7766e24834af5ef6c4578863e3d
       - name: Select the native MSVC developer environment
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -111,24 +126,29 @@ jobs:
       - name: Generate the pinned native oracle inputs
         run: |
           $source = (Resolve-Path sqlite-source).Path
-          $build = (New-Item -ItemType Directory sqlite-build).FullName
+          if (-not (Test-Path -LiteralPath sqlite-build -PathType Container)) {
+            [void](New-Item -ItemType Directory sqlite-build -ErrorAction Stop)
+          }
+          $build = (Resolve-Path sqlite-build).Path
           Push-Location $build
           try {
-            nmake /nologo /f "$source\Makefile.msc" "TOP=$source" jimsh0.exe
-            if ($LASTEXITCODE -ne 0) { throw "Could not build the native SQLite generator" }
-            $jim = Join-Path $build 'jimsh0.exe'
-            nmake /nologo /f "$source\Makefile.msc" "TOP=$source" "JIM_TCLSH=$jim" sqlite3.c
-            if ($LASTEXITCODE -ne 0) { throw "Could not generate the pinned SQLite source" }
-            $hostTools = (New-Item -ItemType Directory host-tools).FullName
-            Copy-Item -LiteralPath .\src-verify.exe -Destination "$hostTools\src-verify.exe"
-            if ((Get-FileHash .\src-verify.exe).Hash -ne `
-                (Get-FileHash "$hostTools\src-verify.exe").Hash) {
-              throw "Native source verifier staging changed its bytes"
+            if (-not ((Test-Path -LiteralPath .\sqlite3.c) -and (Test-Path -LiteralPath .\sqlite3.h))) {
+              nmake /nologo /f "$source\Makefile.msc" "TOP=$source" jimsh0.exe
+              if ($LASTEXITCODE -ne 0) { throw "Could not build the native SQLite generator" }
+              $jim = Join-Path $build 'jimsh0.exe'
+              nmake /nologo /f "$source\Makefile.msc" "TOP=$source" "JIM_TCLSH=$jim" sqlite3.c
+              if ($LASTEXITCODE -ne 0) { throw "Could not generate the pinned SQLite source" }
+              $hostTools = (New-Item -ItemType Directory host-tools).FullName
+              Copy-Item -LiteralPath .\src-verify.exe -Destination "$hostTools\src-verify.exe"
+              if ((Get-FileHash .\src-verify.exe).Hash -ne `
+                  (Get-FileHash "$hostTools\src-verify.exe").Hash) {
+                throw "Native source verifier staging changed its bytes"
+              }
+              $env:PATH = "$hostTools;$env:PATH"
+              "set argv [list --linemacros=0]`nsource [file normalize {$source\tool\mksqlite3c.tcl}]" |
+                & $jim
+              if ($LASTEXITCODE -ne 0) { throw "Could not attest the pinned SQLite source" }
             }
-            $env:PATH = "$hostTools;$env:PATH"
-            "set argv [list --linemacros=0]`nsource [file normalize {$source\tool\mksqlite3c.tcl}]" |
-              & $jim
-            if ($LASTEXITCODE -ne 0) { throw "Could not attest the pinned SQLite source" }
             $pins = @{
               'sqlite3.c' = '4cee66a6b5eecaf9a016fd62bdc64be75a1f5ab1c34c5881a539fdca639fada6'
               'sqlite3.h' = 'ab12aaa090d3921ba8fd2c8c198ae1e8cafce79fd9897a5b89830fab1f6ecef5'
@@ -141,23 +161,34 @@ jobs:
           } finally {
             Pop-Location
           }
+      - name: Install native compiler cache
+        run: |
+          if (-not (Get-Command ccache.exe -ErrorAction SilentlyContinue)) {
+            choco install ccache --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Could not install ccache" }
+          }
+          ccache --version
       - name: Configure native Windows
         run: |
           $python = (Get-Command python.exe).Source
           cmake --preset windows-debug `
             "-DPython3_EXECUTABLE=$python" `
+            "-DCMAKE_C_COMPILER_LAUNCHER=ccache" `
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" `
+            "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded" `
+            "-DMODERN_SQLITE_CTEST_UNIT_SHARDS=8" `
             "-DMODERN_SQLITE_PINNED_SQLITE_C=$PWD\sqlite-build\sqlite3.c" `
             "-DMODERN_SQLITE_PINNED_SQLITE_H=$PWD\sqlite-build\sqlite3.h"
       - name: Build native owning contracts
         run: >-
-          cmake --build --preset windows-debug --parallel 2 --target
+          cmake --build --preset windows-debug --parallel 4 --target
           modern_sqlite_windows_vfs_tests modern_sqlite_windows_vfs_oom_test
       - name: Run native owning contracts
         run: >-
           ctest --test-dir build\windows-msvc-debug --output-on-failure --no-tests=error
           -R '^(WindowsProcess\.|WindowsVfs\.|platform\.windows_vfs_oom$)'
       - name: Build native Windows
-        run: cmake --build --preset windows-debug --parallel 2
+        run: cmake --build --preset windows-debug --parallel 4
       - name: Measure native temporary storage controls
         run: >-
           python tools\native_temporary_storage_probe.py
@@ -238,14 +269,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Could not configure native Windows quality" }
           cmake --build build\windows-quality --parallel 2 --target `
             CMakeFiles/modern_sqlite.dir/src/platform/windows_vfs.cpp.obj
+      - name: Report compiler cache
+        run: ccache --show-stats
 
   build-and-test:
     name: build-and-test (${{ matrix.os }}, ${{ matrix.preset }})
     timeout-minutes: 30
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 500M
+      CCACHE_MAXSIZE: 1G
       CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
     strategy:
       fail-fast: false
       matrix:
@@ -270,8 +304,8 @@ jobs:
         if: github.event_name == 'push' || matrix.run_on_pr
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}
-          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.preset }}-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
       - name: Install Ninja on Linux
         if: >-
           (github.event_name == 'push' || matrix.run_on_pr) &&
@@ -294,12 +328,13 @@ jobs:
         run: >
           cmake --preset "${{ matrix.preset }}"
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DMODERN_SQLITE_CTEST_UNIT_SHARDS=8
       - name: Build
         if: github.event_name == 'push' || matrix.run_on_pr
-        run: cmake --build --preset "${{ matrix.preset }}" --parallel 3
+        run: cmake --build --preset "${{ matrix.preset }}" --parallel ${{ runner.os == 'Linux' && 4 || 3 }}
       - name: Test
         if: github.event_name == 'push' || matrix.run_on_pr
-        run: ctest --preset "${{ matrix.preset }}" --parallel 2
+        run: ctest --preset "${{ matrix.preset }}" --parallel ${{ runner.os == 'Linux' && 4 || 3 }}
       - name: Report compiler cache
         if: github.event_name == 'push' || matrix.run_on_pr
         run: ccache --show-stats
@@ -309,23 +344,27 @@ jobs:
     timeout-minutes: 25
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 500M
+      CCACHE_MAXSIZE: 1G
       CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-asan-ubsan-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}
-          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-asan-ubsan-
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-asan-ubsan-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-asan-ubsan-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
       - name: Install Ninja
         run: sudo apt-get update && sudo apt-get install --yes ccache ninja-build
       - name: Configure
-        run: cmake --preset asan-ubsan -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        run: >
+          cmake --preset asan-ubsan
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DMODERN_SQLITE_CTEST_UNIT_SHARDS=8
       - name: Build
-        run: cmake --build --preset asan-ubsan --parallel 3
+        run: cmake --build --preset asan-ubsan --parallel 4
       - name: Test
-        run: ctest --preset asan-ubsan --parallel 2
+        run: ctest --preset asan-ubsan --parallel 4
       - name: Report compiler cache
         run: ccache --show-stats
 
@@ -402,8 +441,9 @@ jobs:
     timeout-minutes: 20
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 500M
+      CCACHE_MAXSIZE: 1G
       CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
     strategy:
       fail-fast: false
       matrix:
@@ -420,8 +460,15 @@ jobs:
         if: github.event_name == 'push' || matrix.run_on_pr
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}
-          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-release-
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('CMakePresets.json', 'cmake/**') }}-
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        if: github.event_name == 'push' || matrix.run_on_pr
+        with:
+          path: |
+            sqlite-build/sqlite3.c
+            sqlite-build/sqlite3.h
+          key: pinned-sqlite-${{ runner.os }}-${{ runner.arch }}-cb547ab3e931c7766e24834af5ef6c4578863e3d
       - name: Validate committed read baseline
         if: github.event_name == 'push' || matrix.run_on_pr
         run: |
@@ -538,10 +585,12 @@ jobs:
       - name: Generate pinned SQLite amalgamation
         if: github.event_name == 'push' || matrix.run_on_pr
         run: |
-          mkdir sqlite-build
+          mkdir -p sqlite-build
           cd sqlite-build
-          ../sqlite-source/configure
-          make sqlite3.c -j2
+          if [ ! -f sqlite3.c ] || [ ! -f sqlite3.h ]; then
+            ../sqlite-source/configure
+            make sqlite3.c -j4
+          fi
           printf '%s  %s\n' \
             '4cee66a6b5eecaf9a016fd62bdc64be75a1f5ab1c34c5881a539fdca639fada6' \
             'sqlite3.c' | shasum -a 256 -c -
@@ -561,11 +610,12 @@ jobs:
         run: >
           python3 tools/verify.py build-native
           --build-directory build/benchmark
-          --parallel 3
+          --parallel 4
       - name: Run benchmark smoke and fixture contracts
         if: github.event_name == 'push' || matrix.run_on_pr
         run: |
           ctest --test-dir build/benchmark \
+            --parallel 4 \
             --output-on-failure \
             -R '^(performance\.((read|index|write)_(benchmark_cli|fixture_regeneration)|write_benchmark_diagnostic_.*|order_by_(benchmark_cli|fixture_regeneration)|(distinct_compound|aggregate)_benchmark_cli|preparation_benchmark_contract)|compatibility\.(btree_writer_sqlite|rollback_journal_fixture_regeneration|transaction_sqlite|write_pager_sqlite|write_session_sqlite(_(page_case|crash_case|invalid_case))?))$'
       - name: Report compiler cache
