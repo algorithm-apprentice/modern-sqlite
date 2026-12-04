@@ -155,34 +155,6 @@ struct DoubleFormatSpec {
   return large;
 }
 
-// NOLINTBEGIN(bugprone-branch-clone) -- va_arg extracts distinct promoted C types per branch.
-[[nodiscard]] std::int64_t ReadSignedPrintfArg(va_list& ap, bool is_size_t, int long_count) {
-  if (is_size_t) {
-    return static_cast<std::int64_t>(va_arg(ap, std::ptrdiff_t));
-  }
-  if (long_count >= 2) {
-    return static_cast<std::int64_t>(va_arg(ap, long long));
-  }
-  if (long_count == 1) {
-    return static_cast<std::int64_t>(va_arg(ap, long));
-  }
-  return static_cast<std::int64_t>(va_arg(ap, int));
-}
-
-[[nodiscard]] std::uint64_t ReadUnsignedPrintfArg(va_list& ap, bool is_size_t, int long_count) {
-  if (is_size_t) {
-    return static_cast<std::uint64_t>(va_arg(ap, std::size_t));
-  }
-  if (long_count >= 2) {
-    return static_cast<std::uint64_t>(va_arg(ap, unsigned long long));
-  }
-  if (long_count == 1) {
-    return static_cast<std::uint64_t>(va_arg(ap, unsigned long));
-  }
-  return static_cast<std::uint64_t>(va_arg(ap, unsigned int));
-}
-// NOLINTEND(bugprone-branch-clone)
-
 // Self-contained SQLite printf formatter:
 // - Uses only compile-time literal format strings (passes -Wformat=2 -Werror on GCC & Clang)
 // - Supports dynamic `*` width/precision, length modifiers h/hh/l/ll/z/j/t
@@ -332,7 +304,18 @@ struct DoubleFormatSpec {
       continue;
     }
     if (conv == 'd' || conv == 'i') {
-      const std::int64_t sval = ReadSignedPrintfArg(ap, is_size_t, long_count);
+      // NOLINTBEGIN(bugprone-branch-clone) -- va_arg extracts distinct promoted C types per branch.
+      std::int64_t sval = 0;
+      if (is_size_t) {
+        sval = static_cast<std::int64_t>(va_arg(ap, std::ptrdiff_t));
+      } else if (long_count >= 2) {
+        sval = static_cast<std::int64_t>(va_arg(ap, long long));
+      } else if (long_count == 1) {
+        sval = static_cast<std::int64_t>(va_arg(ap, long));
+      } else {
+        sval = static_cast<std::int64_t>(va_arg(ap, int));
+      }
+      // NOLINTEND(bugprone-branch-clone)
       const bool neg = sval < 0;
       const std::uint64_t mag =
           neg ? (static_cast<std::uint64_t>(-(sval + 1)) + 1U) : static_cast<std::uint64_t>(sval);
@@ -365,7 +348,17 @@ struct DoubleFormatSpec {
         base = 16;
         alt_form = true;
       } else {
-        uval = ReadUnsignedPrintfArg(ap, is_size_t, long_count);
+        // NOLINTBEGIN(bugprone-branch-clone) -- va_arg extracts distinct promoted C types.
+        if (is_size_t) {
+          uval = static_cast<std::uint64_t>(va_arg(ap, std::size_t));
+        } else if (long_count >= 2) {
+          uval = static_cast<std::uint64_t>(va_arg(ap, unsigned long long));
+        } else if (long_count == 1) {
+          uval = static_cast<std::uint64_t>(va_arg(ap, unsigned long));
+        } else {
+          uval = static_cast<std::uint64_t>(va_arg(ap, unsigned int));
+        }
+        // NOLINTEND(bugprone-branch-clone)
         if (conv == 'x') {
           base = 16;
         } else if (conv == 'X') {
@@ -1282,7 +1275,7 @@ char* sqlite3_vsnprintf(int n, char* buf, const char* fmt, va_list ap) {
   try {
     const std::string formatted = FormatSqlitePrintf(fmt, ap);
     const std::size_t copy_len =
-        std::min<std::size_t>(formatted.size(), static_cast<std::size_t>(n - 1));
+        std::min<std::size_t>(formatted.size(), static_cast<std::size_t>(n) - 1U);
     if (copy_len > 0U) {
       std::memcpy(buf, formatted.data(), copy_len);
     }

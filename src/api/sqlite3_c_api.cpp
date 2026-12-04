@@ -1492,7 +1492,8 @@ int sqlite3_get_table(sqlite3* db, const char* zSql, char*** pazResult,
     return fail_nomem();
   }
   const auto alloc_bytes =
-      static_cast<sqlite3_uint64>(sizeof(TableBlockHeader) + (count * sizeof(char*)));
+      static_cast<sqlite3_uint64>(sizeof(TableBlockHeader)) +
+      (static_cast<sqlite3_uint64>(count) * static_cast<sqlite3_uint64>(sizeof(char*)));
   void* const raw_block = sqlite3_malloc64(alloc_bytes);
   if (raw_block == nullptr) {
     return fail_nomem();
