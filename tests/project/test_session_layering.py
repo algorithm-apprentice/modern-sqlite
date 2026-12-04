@@ -6,25 +6,36 @@ import unittest
 class SessionLayeringTest(unittest.TestCase):
     def test_public_header_exposes_only_direct_session_contracts(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[2]
-        for name in ("read_session.hpp", "write_session.hpp"):
+        expected_by_header = {
+            "read_session.hpp": {
+                "modern_sqlite/base/bytes.hpp",
+                "modern_sqlite/base/result.hpp",
+                "modern_sqlite/bytecode/program.hpp",
+                "modern_sqlite/platform/vfs.hpp",
+                "modern_sqlite/runtime/sql_value.hpp",
+                "modern_sqlite/temporary_storage/temporary_storage.hpp",
+                "modern_sqlite/text/text.hpp",
+            },
+            "write_session.hpp": {
+                "modern_sqlite/base/bytes.hpp",
+                "modern_sqlite/base/result.hpp",
+                "modern_sqlite/bytecode/program.hpp",
+                "modern_sqlite/platform/vfs.hpp",
+                "modern_sqlite/runtime/collation.hpp",
+                "modern_sqlite/runtime/function_registry.hpp",
+                "modern_sqlite/runtime/sql_value.hpp",
+                "modern_sqlite/temporary_storage/temporary_storage.hpp",
+                "modern_sqlite/text/text.hpp",
+            },
+        }
+        for name, expected in expected_by_header.items():
             header = (
                 root / f"include/modern_sqlite/session/{name}"
             ).read_text(encoding="utf-8")
             includes = set(
                 re.findall(r'^#include "([^"]+)"', header, flags=re.MULTILINE)
             )
-            self.assertSetEqual(
-                {
-                    "modern_sqlite/base/bytes.hpp",
-                    "modern_sqlite/base/result.hpp",
-                    "modern_sqlite/bytecode/program.hpp",
-                    "modern_sqlite/platform/vfs.hpp",
-                    "modern_sqlite/runtime/sql_value.hpp",
-                    "modern_sqlite/temporary_storage/temporary_storage.hpp",
-                    "modern_sqlite/text/text.hpp",
-                },
-                includes,
-            )
+            self.assertSetEqual(expected, includes)
 
     def test_lower_layers_do_not_depend_on_session(self) -> None:
         root = pathlib.Path(__file__).resolve().parents[2]
@@ -33,7 +44,7 @@ class SessionLayeringTest(unittest.TestCase):
             for path in source_root.rglob("*"):
                 if path.suffix not in {".hpp", ".cpp"}:
                     continue
-                if "session" in path.parts:
+                if "session" in path.parts or "api" in path.parts:
                     continue
                 text = path.read_text(encoding="utf-8")
                 self.assertNotIn("modern_sqlite/session/", text, str(path))

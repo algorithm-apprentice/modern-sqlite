@@ -245,6 +245,10 @@ class CoordinatorState final {
     if (terminal_phase_ != TerminalPhase::kNone) {
       return std::unexpected(Misuse("transaction cleanup must finish before a new statement"));
     }
+    if (options.access == StatementAccess::kWrite && !pager_->writable()) {
+      return std::unexpected(
+          MakeError(ErrorCode::kReadOnly, "attempt to write a readonly database"));
+    }
     if (active_.has_value()) {
       return std::unexpected(Busy("another transaction statement is active"));
     }
@@ -1225,6 +1229,23 @@ Result<TransactionCoordinator> TransactionCoordinator::Open(
   if (!pager.writable()) {
     return std::unexpected(Misuse("transaction coordinator requires a writable pager"));
   }
+  if (pager.state() != PagerState::kOpen || pager.in_read_transaction()) {
+    return std::unexpected(Misuse("transaction coordinator requires an idle pager"));
+  }
+  try {
+    auto state = std::make_shared<transaction_detail::CoordinatorState>(std::move(database));
+    return TransactionCoordinator{std::move(state)};
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Result<TransactionCoordinator> TransactionCoordinator::OpenReadOnly(
+    std::unique_ptr<BtreeDatabase> database) {
+  if (database == nullptr) {
+    return std::unexpected(Misuse("transaction coordinator requires a B-tree database"));
+  }
+  const Pager& pager = database->pager();
   if (pager.state() != PagerState::kOpen || pager.in_read_transaction()) {
     return std::unexpected(Misuse("transaction coordinator requires an idle pager"));
   }

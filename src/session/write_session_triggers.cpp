@@ -388,8 +388,8 @@ std::expected<SubQueryResult, TriggeredExecutionFailure> TriggerExecutor::Execut
     return std::unexpected(MakeFailure(
         TriggerError(ErrorCode::kGeneric, "unable to parse trigger query: " + std::string{sql})));
   }
-  auto bound = BindStatement(std::move(*parsed->tree), ctx_.catalog, BindEnvironment::Core(),
-                             BindOptions{}, trigger_bind_ctx);
+  auto bound = BindStatement(std::move(*parsed->tree), ctx_.catalog,
+                             BindEnvOrCore(ctx_.registrations), BindOptions{}, trigger_bind_ctx);
   if (!bound.has_value()) {
     return std::unexpected(
         MakeFailure(TriggerError(bound.error().base_error_code(), bound.error().detail)));
@@ -419,7 +419,7 @@ std::expected<SubQueryResult, TriggeredExecutionFailure> TriggerExecutor::Execut
     return std::unexpected(
         MakeFailure(TriggerError(lowered.error().base_error_code(), lowered.error().detail)));
   }
-  auto vm = Vm::Create(*lowered, VmEnvironment::Core());
+  auto vm = Vm::Create(*lowered, VmEnvOrCore(ctx_.registrations));
   if (!vm.has_value()) {
     return std::unexpected(MakeFailure(std::move(vm.error())));
   }
@@ -460,8 +460,8 @@ std::expected<SubQueryResult, TriggeredExecutionFailure> TriggerExecutor::Execut
 std::expected<SubDmlResult, TriggeredExecutionFailure> TriggerExecutor::ExecuteFastPathDml(
     SyntaxTree tree, std::span<const SqlValue> params, const TriggerBindContext* trigger_bind_ctx,
     bool is_top_level) {
-  auto bound = BindStatement(std::move(tree), ctx_.catalog, BindEnvironment::Core(), BindOptions{},
-                             trigger_bind_ctx);
+  auto bound = BindStatement(std::move(tree), ctx_.catalog, BindEnvOrCore(ctx_.registrations),
+                             BindOptions{}, trigger_bind_ctx);
   if (!bound.has_value()) {
     return std::unexpected(
         MakeFailure(TriggerError(bound.error().base_error_code(), bound.error().detail)));
@@ -491,7 +491,7 @@ std::expected<SubDmlResult, TriggeredExecutionFailure> TriggerExecutor::ExecuteF
     return std::unexpected(
         MakeFailure(TriggerError(lowered.error().base_error_code(), lowered.error().detail)));
   }
-  auto vm = Vm::Create(*lowered, VmEnvironment::Core());
+  auto vm = Vm::Create(*lowered, VmEnvOrCore(ctx_.registrations));
   if (!vm.has_value()) {
     return std::unexpected(MakeFailure(std::move(vm.error())));
   }
@@ -1355,7 +1355,8 @@ CollectParameters(const SyntaxTree& tree) {
 
 [[nodiscard]] Status ValidateViewDmlAtPrepare(const SyntaxTree& tree,
                                               const CatalogSnapshotPtr& catalog, ViewId view_id,
-                                              bool* schema_check) {
+                                              bool* schema_check,
+                                              const SessionRegistrationSnapshot* registrations) {
   const CatalogView& view = catalog->view(view_id);
   const std::string probe_sql =
       "SELECT * FROM " + QualifiedTargetSql(*catalog, view.name) + " WHERE 0";
@@ -1363,7 +1364,8 @@ CollectParameters(const SyntaxTree& tree) {
   if (!probe_parsed.has_value() || !probe_parsed->tree.has_value()) {
     return std::unexpected(TriggerError(ErrorCode::kInternal, "unable to parse view probe"));
   }
-  auto probe_bound = BindStatement(std::move(*probe_parsed->tree), catalog);
+  auto probe_bound =
+      BindStatement(std::move(*probe_parsed->tree), catalog, BindEnvOrCore(registrations));
   if (!probe_bound.has_value()) {
     if (schema_check != nullptr) {
       *schema_check = probe_bound.error().requires_schema_check;
@@ -1391,7 +1393,7 @@ CollectParameters(const SyntaxTree& tree) {
     if (!parsed.has_value() || !parsed->tree.has_value()) {
       return std::unexpected(TriggerError(ErrorCode::kGeneric, "invalid view DML expression"));
     }
-    auto bound = BindStatement(std::move(*parsed->tree), catalog);
+    auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
     if (!bound.has_value()) {
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;
@@ -1634,7 +1636,8 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
     return std::unexpected(std::move(params.error()));
   }
   if (matched_view.has_value()) {
-    auto valid = ValidateViewDmlAtPrepare(tree, catalog, *matched_view, schema_check);
+    auto valid =
+        ValidateViewDmlAtPrepare(tree, catalog, *matched_view, schema_check, options.registrations);
     if (!valid.has_value()) {
       return std::unexpected(std::move(valid.error()));
     }
@@ -1670,7 +1673,8 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
       return std::unexpected(
           TriggerError(ErrorCode::kInternal, "unable to validate triggered SQL"));
     }
-    auto bound = BindStatement(std::move(*reparsed->tree), catalog);
+    auto bound =
+        BindStatement(std::move(*reparsed->tree), catalog, BindEnvOrCore(options.registrations));
     if (!bound.has_value()) {
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;
@@ -1680,8 +1684,9 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
   }
   std::vector<ResultColumnMetadata> returning_columns;
   if (has_upsert_or_returning) {
-    auto validated = ValidateUpsertAndReturningAtPrepare(tree, catalog, matched_table, matched_view,
-                                                         params->second, schema_check);
+    auto validated =
+        ValidateUpsertAndReturningAtPrepare(tree, catalog, matched_table, matched_view,
+                                            params->second, schema_check, options.registrations);
     if (!validated.has_value()) {
       return std::unexpected(std::move(validated.error()));
     }

@@ -51,6 +51,7 @@ add_executable(
   unit/session/alter_table_test.cpp
   unit/session/drop_table_ctas_test.cpp
   unit/session/core_pragmas_test.cpp
+  unit/session/in_memory_and_extensions_test.cpp
   unit/session/window_function_test.cpp
   unit/session/read_session_test.cpp
   unit/session/write_session_test.cpp
@@ -1392,6 +1393,72 @@ gtest_discover_tests(
   modern_sqlite_instrumentation_disabled_tests
   DISCOVERY_MODE PRE_TEST
   DISCOVERY_TIMEOUT 30
+  PROPERTIES
+    LABELS unit
+    TIMEOUT 10
+)
+
+add_executable(
+  modern_sqlite_c_api_tests
+  unit/api/c_api_test.cpp
+)
+target_link_libraries(
+  modern_sqlite_c_api_tests
+  PRIVATE
+    modern_sqlite::c_api
+    GTest::gtest_main
+)
+modern_sqlite_set_project_warnings(modern_sqlite_c_api_tests PRIVATE)
+modern_sqlite_enable_sanitizers(modern_sqlite_c_api_tests)
+modern_sqlite_enable_clang_tidy(modern_sqlite_c_api_tests)
+add_test(
+  NAME api.c_api_tests
+  COMMAND modern_sqlite_c_api_tests --gtest_brief=1
+)
+set_tests_properties(
+  api.c_api_tests
+  PROPERTIES
+    LABELS unit
+    TIMEOUT 30
+)
+
+enable_language(C)
+add_executable(
+  modern_sqlite_c_api_c11_smoke_test
+  unit/api/c_api_smoke_test.c
+)
+target_link_libraries(
+  modern_sqlite_c_api_c11_smoke_test
+  PRIVATE
+    modern_sqlite::c_api
+)
+set_target_properties(
+  modern_sqlite_c_api_c11_smoke_test
+  PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+    LINKER_LANGUAGE CXX
+)
+if(MSVC)
+  target_compile_options(modern_sqlite_c_api_c11_smoke_test PRIVATE /W4 /WX)
+else()
+  target_compile_options(
+    modern_sqlite_c_api_c11_smoke_test
+    PRIVATE
+      -Wall
+      -Wextra
+      -Wpedantic
+      -Werror
+  )
+endif()
+modern_sqlite_enable_sanitizers(modern_sqlite_c_api_c11_smoke_test)
+add_test(
+  NAME api.c_api_c11_smoke
+  COMMAND modern_sqlite_c_api_c11_smoke_test
+)
+set_tests_properties(
+  api.c_api_c11_smoke
   PROPERTIES
     LABELS unit
     TIMEOUT 10

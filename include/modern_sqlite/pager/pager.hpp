@@ -89,6 +89,7 @@ struct PagerOptions {
 struct WritablePagerOptions {
   PagerOptions pager;
   RollbackJournalOptions journal;
+  bool create_if_missing = true;
 };
 
 enum class PagerState : std::uint8_t {

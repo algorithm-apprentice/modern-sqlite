@@ -25,6 +25,7 @@
 #include "modern_sqlite/syntax/parser.hpp"
 #include "modern_sqlite/text/text.hpp"
 #include "session_internal.hpp"
+#include "session_registrations.hpp"
 #include "write_session_triggers.hpp"
 #include "write_session_triggers_internal.hpp"
 
@@ -130,14 +131,15 @@ using trigger_internal::SliceSpan;
 }
 
 [[nodiscard]] Result<std::vector<BoundResultColumn>> BindViewColumns(
-    const CatalogSnapshotPtr& catalog, std::string_view view_name) {
+    const CatalogSnapshotPtr& catalog, std::string_view view_name,
+    const SessionRegistrationSnapshot* registrations) {
   const std::string sql = "SELECT * FROM " + QualifiedTargetSql(*catalog, view_name);
   auto parsed = ParseOne(Utf8View{sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
     return std::unexpected(
         PragmaError(ErrorCode::kInternal, "unable to parse view introspection query"));
   }
-  auto bound = BindSelectStatement(std::move(*parsed->tree), catalog);
+  auto bound = BindSelectStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations));
   if (!bound.has_value()) {
     return std::unexpected(
         PragmaError(bound.error().base_error_code(), std::string{bound.error().detail}));
@@ -156,23 +158,13 @@ using trigger_internal::SliceSpan;
   return options;
 }
 
-[[nodiscard]] const Collation& ResolvePragmaCollation(std::string_view name) noexcept {
-  if (CatalogNamesEqual(name, "NOCASE")) {
-    return NoCaseCollation();
-  }
-  if (CatalogNamesEqual(name, "RTRIM")) {
-    return RTrimCollation();
-  }
-  return BinaryCollation();
-}
-
-[[nodiscard]] Result<IndexComparisonInfo> BuildIndexComparisonInfo(const CatalogIndex& idx,
-                                                                   bool full_key) {
+[[nodiscard]] Result<IndexComparisonInfo> BuildIndexComparisonInfo(
+    const CatalogIndex& idx, bool full_key, std::span<const Collation* const> collations) {
   const std::size_t count = full_key ? idx.terms.size() : idx.key_term_count;
   std::vector<IndexColumnOrder> orders;
   orders.reserve(count);
   for (std::size_t t = 0U; t < count; ++t) {
-    const Collation& coll = ResolvePragmaCollation(idx.terms[t].collation_name);
+    const Collation& coll = ResolveSessionCollation(collations, idx.terms[t].collation_name);
     const bool desc = idx.terms[t].order == SortOrder::kDescending;
     orders.emplace_back(coll,
                         desc ? IndexSortDirection::kDescending : IndexSortDirection::kAscending,
@@ -227,6 +219,7 @@ class LiveIntegrityRunner final {
     bool auto_vacuum = false;
     std::size_t max_errors = 100U;
     bool full_check = true;
+    const SessionRegistrationSnapshot* registrations = nullptr;
   };
 
   explicit LiveIntegrityRunner(Config cfg)
@@ -242,6 +235,8 @@ class LiveIntegrityRunner final {
         auto_vacuum_(cfg.auto_vacuum),
         max_errors_(cfg.max_errors == 0U ? 1U : cfg.max_errors),
         full_check_(cfg.full_check),
+        registrations_(cfg.registrations),
+        collations_(CollationsOrEmpty(cfg.registrations)),
         claimed_(static_cast<std::size_t>(cfg.page_count) + 1U, 0U) {}
 
   [[nodiscard]] Result<std::vector<std::string>> Run(const DatabaseHeader& header,
@@ -732,7 +727,7 @@ class LiveIntegrityRunner final {
     } else if (const auto pk_id = catalog_->primary_key_index(tid); pk_id.has_value()) {
       // Scan WITHOUT ROWID primary key B-tree and validate NOT NULL + raw STRICT types.
       const CatalogIndex& pk_idx = catalog_->index(*pk_id);
-      auto cmp = BuildIndexComparisonInfo(pk_idx, false);
+      auto cmp = BuildIndexComparisonInfo(pk_idx, false, collations_);
       if (cmp.has_value()) {
         auto cursor =
             IndexBtreeCursor::Open(database_, PageNumber{tbl.root_page.value}, std::move(*cmp));
@@ -813,7 +808,7 @@ class LiveIntegrityRunner final {
           const std::string sql = "SELECT 1 FROM " + QualifiedTargetSql(*catalog_, tbl.name) +
                                   " WHERE " + QuoteIdent(col.name) + " IS NULL LIMIT 1";
           auto res = RunReadOnlyQuery(catalog_, catalog_generation_, database_, temporary_storage_,
-                                      interrupted_, sql, {});
+                                      interrupted_, sql, {}, registrations_);
           if (!res.has_value()) {
             if (IsFatalRuntimeError(res.error().code())) {
               return std::unexpected(std::move(res.error()));
@@ -828,7 +823,7 @@ class LiveIntegrityRunner final {
           const std::string sql = "SELECT count(" + QuoteIdent(col.name) + ") FROM " +
                                   QualifiedTargetSql(*catalog_, tbl.name);
           auto res = RunReadOnlyQuery(catalog_, catalog_generation_, database_, temporary_storage_,
-                                      interrupted_, sql, {});
+                                      interrupted_, sql, {}, registrations_);
           if (!res.has_value()) {
             if (IsFatalRuntimeError(res.error().code())) {
               return std::unexpected(std::move(res.error()));
@@ -849,7 +844,7 @@ class LiveIntegrityRunner final {
       const std::string sql = "SELECT 1 FROM " + QualifiedTargetSql(*catalog_, tbl.name) +
                               " WHERE NOT (" + std::string{expr_sql} + ") LIMIT 1";
       auto res = RunReadOnlyQuery(catalog_, catalog_generation_, database_, temporary_storage_,
-                                  interrupted_, sql, {});
+                                  interrupted_, sql, {}, registrations_);
       if (!res.has_value()) {
         if (IsFatalRuntimeError(res.error().code())) {
           return std::unexpected(std::move(res.error()));
@@ -991,7 +986,7 @@ class LiveIntegrityRunner final {
       return {};
     }
     const CatalogIndex& pk_idx = catalog_->index(*pk_id);
-    auto pk_cmp = BuildIndexComparisonInfo(pk_idx, false);
+    auto pk_cmp = BuildIndexComparisonInfo(pk_idx, false, collations_);
     if (!pk_cmp.has_value()) {
       return {};
     }
@@ -1073,7 +1068,7 @@ class LiveIntegrityRunner final {
       if (pk_id.has_value()) {
         const CatalogIndex& pk_idx = catalog_->index(*pk_id);
         pk_keys = pk_idx.key_term_count;
-        if (auto built = BuildIndexComparisonInfo(pk_idx, false); built.has_value()) {
+        if (auto built = BuildIndexComparisonInfo(pk_idx, false, collations_); built.has_value()) {
           pk_cmp = std::move(*built);
         }
       }
@@ -1107,11 +1102,11 @@ class LiveIntegrityRunner final {
       }
       std::optional<IndexComparisonInfo> full_cmp;
       std::optional<IndexComparisonInfo> prefix_cmp;
-      if (auto built = BuildIndexComparisonInfo(idx, true); built.has_value()) {
+      if (auto built = BuildIndexComparisonInfo(idx, true, collations_); built.has_value()) {
         full_cmp = std::move(*built);
       }
       if (idx.unique) {
-        if (auto built = BuildIndexComparisonInfo(idx, false); built.has_value()) {
+        if (auto built = BuildIndexComparisonInfo(idx, false, collations_); built.has_value()) {
           prefix_cmp = std::move(*built);
         }
       }
@@ -1132,7 +1127,7 @@ class LiveIntegrityRunner final {
                                       QualifiedTargetSql(*catalog_, tbl.name) + " WHERE " +
                                       std::string{where_sql};
           auto res = RunReadOnlyQuery(catalog_, catalog_generation_, database_, temporary_storage_,
-                                      interrupted_, cnt_sql, {});
+                                      interrupted_, cnt_sql, {}, registrations_);
           if (!res.has_value()) {
             if (IsFatalRuntimeError(res.error().code())) {
               return std::unexpected(std::move(res.error()));
@@ -1172,6 +1167,8 @@ class LiveIntegrityRunner final {
   bool auto_vacuum_ = false;
   std::size_t max_errors_ = 100U;
   bool full_check_ = true;
+  const SessionRegistrationSnapshot* registrations_ = nullptr;
+  std::span<const Collation* const> collations_{};
   std::vector<std::uint8_t> claimed_{};
   std::vector<std::string> issues_{};
 };
@@ -1180,7 +1177,7 @@ class LiveIntegrityRunner final {
     Pager& pager, BtreeDatabase& database, CatalogSnapshotPtr catalog,
     std::uint64_t catalog_generation, TemporaryStorageFactory* temporary_storage,
     const std::atomic<bool>* interrupted, std::size_t max_errors, bool full_check,
-    const std::optional<std::string>& target) {
+    const std::optional<std::string>& target, const SessionRegistrationSnapshot* registrations) {
   if (pager.page_count() == 0U) {
     if (target.has_value() && !IsSchemaTableName(*target)) {
       return std::unexpected(PragmaError(ErrorCode::kGeneric, "no such table: " + *target));
@@ -1212,6 +1209,7 @@ class LiveIntegrityRunner final {
       .auto_vacuum = header->largest_root_page().value() != 0U,
       .max_errors = max_errors,
       .full_check = full_check,
+      .registrations = registrations,
   });
   return runner.Run(*header, target);
 }
@@ -1221,7 +1219,8 @@ class LiveIntegrityRunner final {
 // ============================================================================
 
 [[nodiscard]] Result<std::vector<std::vector<SqlValue>>> BuildTableInfoRows(
-    const CatalogSnapshotPtr& catalog, std::string_view target_name, bool xinfo) {
+    const CatalogSnapshotPtr& catalog, std::string_view target_name, bool xinfo,
+    const SessionRegistrationSnapshot* registrations) {
   std::vector<std::vector<SqlValue>> rows;
   if (IsSchemaTableName(target_name)) {
     struct SchemaColDef {
@@ -1296,7 +1295,7 @@ class LiveIntegrityRunner final {
 
   if (const auto vid = catalog->FindView(target_name); vid.has_value()) {
     const CatalogView& view = catalog->view(*vid);
-    auto bound_cols = BindViewColumns(catalog, view.name);
+    auto bound_cols = BindViewColumns(catalog, view.name, registrations);
     if (!bound_cols.has_value()) {
       return std::unexpected(std::move(bound_cols.error()));
     }
@@ -1435,7 +1434,8 @@ class LiveIntegrityRunner final {
 }
 
 [[nodiscard]] Result<std::vector<std::vector<SqlValue>>> BuildTableListRows(
-    const CatalogSnapshotPtr& catalog, const std::optional<std::string>& filter) {
+    const CatalogSnapshotPtr& catalog, const std::optional<std::string>& filter,
+    const SessionRegistrationSnapshot* registrations) {
   std::vector<std::vector<SqlValue>> rows;
   const auto matches = [&](std::string_view name) {
     return !filter.has_value() || CatalogNamesEqual(name, *filter);
@@ -1459,7 +1459,7 @@ class LiveIntegrityRunner final {
       continue;
     }
     std::int64_t ncol = 0;
-    if (auto cols = BindViewColumns(catalog, view.name); cols.has_value()) {
+    if (auto cols = BindViewColumns(catalog, view.name, registrations); cols.has_value()) {
       ncol = static_cast<std::int64_t>(cols->size());
     }
     std::vector<SqlValue> row;
@@ -1712,9 +1712,9 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
 
     case BoundPragmaKind::kForeignKeyCheck:
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
-        auto checked =
-            ExecuteForeignKeyCheck(*ctx.catalog, *ctx.catalog_generation, *ctx.database,
-                                   ctx.temporary_storage, ctx.interrupted, pragma.target_name);
+        auto checked = ExecuteForeignKeyCheck(*ctx.catalog, *ctx.catalog_generation, *ctx.database,
+                                              ctx.temporary_storage, ctx.interrupted,
+                                              pragma.target_name, ctx.registrations);
         if (!checked.has_value()) {
           return std::unexpected(std::move(checked.error()));
         }
@@ -1743,7 +1743,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       }
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
         return BuildTableInfoRows(*ctx.catalog, *pragma.target_name,
-                                  pragma.kind == BoundPragmaKind::kTableXInfo);
+                                  pragma.kind == BoundPragmaKind::kTableXInfo, ctx.registrations);
       });
 
     case BoundPragmaKind::kIndexList:
@@ -1774,7 +1774,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
 
     case BoundPragmaKind::kTableList:
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
-        return BuildTableListRows(*ctx.catalog, pragma.target_name);
+        return BuildTableListRows(*ctx.catalog, pragma.target_name, ctx.registrations);
       });
 
     case BoundPragmaKind::kDatabaseList: {
@@ -1783,7 +1783,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       row.reserve(3U);
       row.push_back(SqlValue::Integer(0));
       row.push_back(SqlValue::Text("main"));
-      row.push_back(SqlValue::Text(std::string{ctx.pager->path()}));
+      row.push_back(SqlValue::Text(std::string{ctx.display_path}));
       rows.push_back(std::move(row));
       return rows;
     }
@@ -1798,7 +1798,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
         auto messages = RunLiveIntegrityCheck(
             *ctx.pager, *ctx.database, *ctx.catalog, *ctx.catalog_generation, ctx.temporary_storage,
             ctx.interrupted, max_errors, pragma.kind == BoundPragmaKind::kIntegrityCheck,
-            pragma.target_name);
+            pragma.target_name, ctx.registrations);
         if (!messages.has_value()) {
           return std::unexpected(std::move(messages.error()));
         }
@@ -1813,6 +1813,9 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       });
 
     case BoundPragmaKind::kJournalMode: {
+      if (ctx.in_memory) {
+        return SingleScalarRow(SqlValue::Text("memory"));
+      }
       const auto mode_name = [](JournalMode mode) -> std::string {
         return mode == JournalMode::kWal ? "wal" : "delete";
       };
@@ -1864,6 +1867,16 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
     case BoundPragmaKind::kWalCheckpoint: {
       if (ctx.pager->state() != PagerState::kOpen) {
         return std::unexpected(PragmaError(ErrorCode::kLocked, "database table is locked"));
+      }
+      if (ctx.in_memory) {
+        std::vector<std::vector<SqlValue>> rows;
+        std::vector<SqlValue> row;
+        row.reserve(3U);
+        row.push_back(SqlValue::Integer(0));
+        row.push_back(SqlValue::Integer(-1));
+        row.push_back(SqlValue::Integer(-1));
+        rows.push_back(std::move(row));
+        return rows;
       }
       WalCheckpointMode mode = WalCheckpointMode::kPassive;
       if (pragma.text_value.has_value()) {

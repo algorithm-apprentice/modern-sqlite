@@ -3,17 +3,21 @@
 
 #include <atomic>
 #include <cstdint>
+#include <span>
+#include <string_view>
 #include <vector>
 
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/pager/pager.hpp"
+#include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/session/read_session.hpp"
 #include "modern_sqlite/storage/btree/database.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
+#include "session_registrations.hpp"
 
 namespace modern_sqlite::session_detail {
 
@@ -35,6 +39,9 @@ struct PragmaExecutionContext {
   std::int64_t* configured_cache_size = nullptr;
   std::int64_t* busy_timeout_ms = nullptr;
   std::atomic<bool>* interrupted = nullptr;
+  bool in_memory = false;
+  std::string_view display_path{};
+  const SessionRegistrationSnapshot* registrations = nullptr;
 };
 
 [[nodiscard]] std::vector<ResultColumnMetadata> PragmaResultColumns(const BoundPragma& pragma);

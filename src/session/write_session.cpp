@@ -22,11 +22,13 @@
 #include "modern_sqlite/optimizer/physical_plan.hpp"
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/planner/logical_plan.hpp"
+#include "modern_sqlite/platform/memory_vfs.hpp"
 #include "modern_sqlite/platform/native_vfs.hpp"
 #include "modern_sqlite/syntax/parser.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "modern_sqlite/vm/vm.hpp"
 #include "session_internal.hpp"
+#include "session_registrations.hpp"
 #include "write_session_alter.hpp"
 #include "write_session_drop_ctas.hpp"
 #include "write_session_pragma.hpp"
@@ -109,9 +111,15 @@ using TransactionCommand =
                  BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
 struct StatementExecution {
-  StatementExecution(std::unique_ptr<BytecodeProgram> owned_program, Vm owned_vm) noexcept
-      : program(std::move(owned_program)), vm(std::move(owned_vm)) {}
+  StatementExecution(
+      std::shared_ptr<const session_detail::SessionRegistrationSnapshot> owned_registrations,
+      std::unique_ptr<BytecodeProgram> owned_program, Vm owned_vm) noexcept
+      : registrations(std::move(owned_registrations)),
+        program(std::move(owned_program)),
+        vm(std::move(owned_vm)) {}
 
+  // registrations is declared before vm so VM aggregate states release before snapshot drops.
+  std::shared_ptr<const session_detail::SessionRegistrationSnapshot> registrations;
   std::unique_ptr<BytecodeProgram> program;
   Vm vm;
 };
@@ -266,11 +274,13 @@ struct WriteSession::State final {
     if (catalog == nullptr) {
       return std::unexpected(Internal("statement compilation requires a catalog"));
     }
+    auto reg_snap = registrations.snapshot();
     auto maybe_triggered =
         session_detail::MaybePrepareTriggeredMutation(tree, catalog,
                                                       session_detail::TriggerPrepareOptions{
                                                           .recursive_triggers = recursive_triggers,
                                                           .foreign_keys = foreign_keys,
+                                                          .registrations = reg_snap.get(),
                                                       },
                                                       schema_check);
     if (!maybe_triggered.has_value()) {
@@ -294,7 +304,7 @@ struct WriteSession::State final {
           .refreshes_catalog = false,
       };
     }
-    auto bound = BindStatement(std::move(tree), catalog);
+    auto bound = BindStatement(std::move(tree), catalog, reg_snap->bind_environment());
     if (!bound.has_value()) {
       if (schema_check != nullptr) {
         *schema_check = bound.error().requires_schema_check;
@@ -335,11 +345,12 @@ struct WriteSession::State final {
         return std::unexpected(LoweringFailure(lowered.error()));
       }
       auto program = std::make_unique<BytecodeProgram>(std::move(*lowered));
-      auto vm = Vm::Create(*program, VmEnvironment::Core());
+      auto vm = Vm::Create(*program, reg_snap->vm_environment());
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
       }
-      output.execution = std::make_unique<StatementExecution>(std::move(program), std::move(*vm));
+      output.execution = std::make_unique<StatementExecution>(std::move(reg_snap),
+                                                              std::move(program), std::move(*vm));
       return output;
     }
     if (const auto* mutation = std::get_if<PhysicalMutationPlan>(&*physical); mutation != nullptr) {
@@ -362,11 +373,12 @@ struct WriteSession::State final {
         return std::unexpected(LoweringFailure(lowered.error()));
       }
       auto program = std::make_unique<BytecodeProgram>(std::move(*lowered));
-      auto vm = Vm::Create(*program, VmEnvironment::Core());
+      auto vm = Vm::Create(*program, reg_snap->vm_environment());
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
       }
-      output.execution = std::make_unique<StatementExecution>(std::move(program), std::move(*vm));
+      output.execution = std::make_unique<StatementExecution>(std::move(reg_snap),
+                                                              std::move(program), std::move(*vm));
       return output;
     }
     if (const auto* pragma = std::get_if<BoundPragma>(&*physical); pragma != nullptr) {
@@ -392,11 +404,12 @@ struct WriteSession::State final {
           return std::unexpected(LoweringFailure(lowered.error()));
         }
         auto program = std::make_unique<BytecodeProgram>(std::move(*lowered));
-        auto vm = Vm::Create(*program, VmEnvironment::Core());
+        auto vm = Vm::Create(*program, reg_snap->vm_environment());
         if (!vm.has_value()) {
           return std::unexpected(std::move(vm.error()));
         }
-        output.execution = std::make_unique<StatementExecution>(std::move(program), std::move(*vm));
+        output.execution = std::make_unique<StatementExecution>(std::move(reg_snap),
+                                                                std::move(program), std::move(*vm));
       }
       output.ctas_parameters.resize(output.parameter_names.size());
       output.ctas = session_detail::CtasExecutionSpec{
@@ -453,7 +466,12 @@ struct WriteSession::State final {
   std::uint64_t expired_catalog_generation = 0;
   std::uint64_t fk_config_generation = 0;
   std::uint64_t changes = 0;
+  std::uint64_t total_changes = 0;
   std::int64_t last_insert_rowid = 0;
+  bool in_memory = false;
+  bool read_only = false;
+  std::string display_path{};
+  session_detail::SessionRegistrationTable registrations{};
   bool recursive_triggers = false;
   bool foreign_keys = false;
   bool defer_foreign_keys = false;
@@ -483,6 +501,7 @@ struct WriteStatement::Impl final {
         ctas(std::move(compiled.ctas)),
         transaction(std::move(compiled.transaction)),
         compiled_fk_config_generation(state != nullptr ? state->fk_config_generation : 0U),
+        compiled_registration_generation(state != nullptr ? state->registrations.generation() : 0U),
         refreshes_catalog(compiled.refreshes_catalog) {}
 
   ~Impl() { FinalizeNoThrow(); }
@@ -558,6 +577,7 @@ struct WriteStatement::Impl final {
     ctas = std::move(compiled->ctas);
     transaction = std::move(compiled->transaction);
     compiled_fk_config_generation = state->fk_config_generation;
+    compiled_registration_generation = state->registrations.generation();
     refreshes_catalog = compiled->refreshes_catalog;
     return {};
   }
@@ -694,6 +714,7 @@ struct WriteStatement::Impl final {
                                  (execution != nullptr && !execution->program->read_only());
     if (pending_changes.has_value()) {
       state->changes = *pending_changes;
+      state->total_changes += *pending_changes;
     }
     if (!state->coordinator.autocommit()) {
       if (pending_deferred_fk.has_value()) {
@@ -859,7 +880,8 @@ struct WriteStatement::Impl final {
         if (execution != nullptr && !state->coordinator.pending_completion().has_value() &&
             (execution->vm.schema_expired() ||
              execution->program->schema_version().generation <= state->expired_catalog_generation ||
-             compiled_fk_config_generation != state->fk_config_generation)) {
+             compiled_fk_config_generation != state->fk_config_generation ||
+             compiled_registration_generation != state->registrations.generation())) {
           auto recompiled = Recompile();
           if (!recompiled.has_value()) {
             return Fail(std::move(recompiled.error()));
@@ -869,7 +891,8 @@ struct WriteStatement::Impl final {
         if (triggered != nullptr && !state->coordinator.pending_completion().has_value() &&
             (!state->catalog_initialized || state->catalog == nullptr ||
              triggered->required_catalog_version != state->catalog->version() ||
-             compiled_fk_config_generation != state->fk_config_generation)) {
+             compiled_fk_config_generation != state->fk_config_generation ||
+             compiled_registration_generation != state->registrations.generation())) {
           auto recompiled = Recompile();
           if (!recompiled.has_value()) {
             return Fail(std::move(recompiled.error()));
@@ -878,7 +901,8 @@ struct WriteStatement::Impl final {
         }
         if (alter.has_value() && !state->coordinator.pending_completion().has_value() &&
             (!state->catalog_initialized || state->catalog == nullptr ||
-             alter->required_catalog_version != state->catalog->version())) {
+             alter->required_catalog_version != state->catalog->version() ||
+             compiled_registration_generation != state->registrations.generation())) {
           auto recompiled = Recompile();
           if (!recompiled.has_value()) {
             return Fail(std::move(recompiled.error()));
@@ -887,7 +911,8 @@ struct WriteStatement::Impl final {
         }
         if (drop_object.has_value() && !state->coordinator.pending_completion().has_value() &&
             (!state->catalog_initialized || state->catalog == nullptr ||
-             drop_object->required_catalog_version != state->catalog->version())) {
+             drop_object->required_catalog_version != state->catalog->version() ||
+             compiled_registration_generation != state->registrations.generation())) {
           auto recompiled = Recompile();
           if (!recompiled.has_value()) {
             return Fail(std::move(recompiled.error()));
@@ -896,7 +921,8 @@ struct WriteStatement::Impl final {
         }
         if (ctas.has_value() && !state->coordinator.pending_completion().has_value() &&
             (!state->catalog_initialized || state->catalog == nullptr ||
-             ctas->required_catalog_version != state->catalog->version())) {
+             ctas->required_catalog_version != state->catalog->version() ||
+             compiled_registration_generation != state->registrations.generation())) {
           auto recompiled = Recompile();
           if (!recompiled.has_value()) {
             return Fail(std::move(recompiled.error()));
@@ -926,6 +952,7 @@ struct WriteStatement::Impl final {
                                      pragma->kind == BoundPragmaKind::kApplicationId)) {
           return StepPragmaHeaderWrite();
         }
+        const auto reg_snap = state->registrations.snapshot();
         const session_detail::PragmaExecutionContext pragma_ctx{
             .database = state->database,
             .pager = state->pager,
@@ -944,6 +971,9 @@ struct WriteStatement::Impl final {
             .configured_cache_size = &state->configured_cache_size,
             .busy_timeout_ms = &state->busy_timeout_ms,
             .interrupted = &state->interrupted,
+            .in_memory = state->in_memory,
+            .display_path = state->display_path,
+            .registrations = reg_snap.get(),
         };
         auto executed = session_detail::ExecutePragma(*pragma, pragma_ctx);
         if (!executed.has_value()) {
@@ -1133,6 +1163,7 @@ struct WriteStatement::Impl final {
     }
     const std::uint32_t current_schema_format =
         state->pager->header() != nullptr ? state->pager->header()->schema_format() : 4U;
+    const auto reg_snap = state->registrations.snapshot();
     const session_detail::AlterTableExecutionContext alter_ctx{
         .database = state->database,
         .writer = writer,
@@ -1142,6 +1173,7 @@ struct WriteStatement::Impl final {
         .temporary_storage = &state->temporary_storage,
         .interrupted = &state->interrupted,
         .foreign_keys = state->foreign_keys,
+        .registrations = reg_snap.get(),
     };
     const Status executed = session_detail::ExecuteAlterTable(*alter, alter_ctx);
     if (!executed.has_value()) {
@@ -1233,6 +1265,7 @@ struct WriteStatement::Impl final {
     }
     const std::uint32_t current_schema_format =
         state->pager->header() != nullptr ? state->pager->header()->schema_format() : 4U;
+    const auto reg_snap = state->registrations.snapshot();
     const session_detail::DropExecutionContext drop_ctx{
         .database = state->database,
         .writer = writer,
@@ -1246,6 +1279,7 @@ struct WriteStatement::Impl final {
         .defer_foreign_keys = state->defer_foreign_keys,
         .deferred_fk_violations = state->deferred_fk_violations,
         .deferred_imm_fk_violations = state->deferred_imm_fk_violations,
+        .registrations = reg_snap.get(),
     };
     auto executed = session_detail::ExecuteDropObject(*drop_object, drop_ctx);
     if (!executed.has_value()) {
@@ -1456,6 +1490,7 @@ struct WriteStatement::Impl final {
       }
       return StepTriggered(true);
     }
+    const auto reg_snap = state->registrations.snapshot();
     const session_detail::TriggeredExecutionContext exec_ctx{
         .catalog = state->catalog,
         .catalog_generation = state->catalog_generation,
@@ -1468,6 +1503,7 @@ struct WriteStatement::Impl final {
         .defer_foreign_keys = state->defer_foreign_keys,
         .initial_deferred_fk = state->deferred_fk_violations,
         .initial_deferred_imm_fk = state->deferred_imm_fk_violations,
+        .registrations = reg_snap.get(),
     };
     auto outcome =
         session_detail::ExecuteTriggeredMutation(exec_ctx, *triggered, triggered_parameters);
@@ -1901,6 +1937,7 @@ struct WriteStatement::Impl final {
   std::optional<std::uint64_t> candidate_generation;
   std::optional<Error> last_error;
   std::uint64_t compiled_fk_config_generation = 0;
+  std::uint64_t compiled_registration_generation = 0;
   StatementState lifecycle = StatementState::kReady;
   bool refreshes_catalog = false;
   bool success_pending = false;
@@ -1912,6 +1949,39 @@ WriteStatement& WriteStatement::operator=(WriteStatement&&) noexcept = default;
 WriteStatement::~WriteStatement() = default;
 
 bool WriteStatement::valid() const noexcept { return impl_ != nullptr && impl_->valid(); }
+
+Utf8View WriteStatement::sql() const noexcept {
+  return valid() ? Utf8View{impl_->sql} : Utf8View{};
+}
+
+bool WriteStatement::read_only() const noexcept {
+  if (!valid()) {
+    return true;
+  }
+  if (impl_->triggered != nullptr || impl_->alter.has_value() || impl_->drop_object.has_value() ||
+      impl_->ctas.has_value()) {
+    return false;
+  }
+  if (impl_->execution != nullptr) {
+    return impl_->execution->program->read_only();
+  }
+  if (impl_->pragma.has_value()) {
+    const BoundPragmaKind kind = impl_->pragma->kind;
+    if (kind == BoundPragmaKind::kWalCheckpoint) {
+      return false;
+    }
+    if (!impl_->pragma->has_argument) {
+      return true;
+    }
+    return kind != BoundPragmaKind::kUserVersion && kind != BoundPragmaKind::kSchemaVersion &&
+           kind != BoundPragmaKind::kApplicationId && kind != BoundPragmaKind::kJournalMode;
+  }
+  return true;
+}
+
+bool WriteStatement::busy() const noexcept {
+  return valid() && impl_->lifecycle == StatementState::kRow;
+}
 
 std::size_t WriteStatement::parameter_count() const noexcept {
   return valid() ? impl_->parameter_names.size() : 0U;
@@ -1978,13 +2048,15 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
     if (!valid()) {
       return std::unexpected(Misuse("cannot bind a finalized writable statement"));
     }
-    if ((impl_->execution == nullptr && impl_->triggered == nullptr && !impl_->ctas.has_value()) ||
-        impl_->lifecycle != StatementState::kReady) {
+    if (impl_->lifecycle != StatementState::kReady) {
       return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
     }
     if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
       return std::unexpected(
           SessionError(ErrorCode::kOutOfRange, "parameter index is out of range"));
+    }
+    if (impl_->execution == nullptr && impl_->triggered == nullptr && !impl_->ctas.has_value()) {
+      return std::unexpected(Misuse("statement does not accept parameter bindings"));
     }
     if (impl_->ctas.has_value()) {
       if (parameter_index_value - 1U < impl_->ctas_parameters.size()) {
@@ -2002,6 +2074,35 @@ Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& v
     }
     if (parameter_index_value - 1U < impl_->triggered_parameters.size()) {
       impl_->triggered_parameters[parameter_index_value - 1U] = value.Clone();
+    }
+    return {};
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Status WriteStatement::ClearBindings() {
+  try {
+    if (!valid()) {
+      return std::unexpected(Misuse("cannot clear bindings on a finalized writable statement"));
+    }
+    if (impl_->lifecycle != StatementState::kReady) {
+      return std::unexpected(Misuse("parameters can only be cleared while a statement is ready"));
+    }
+    if (impl_->ctas.has_value()) {
+      for (SqlValue& val : impl_->ctas_parameters) {
+        val = SqlValue{};
+      }
+      if (impl_->execution != nullptr) {
+        return impl_->execution->vm.ClearBindings();
+      }
+      return {};
+    }
+    if (impl_->execution != nullptr) {
+      return impl_->execution->vm.ClearBindings();
+    }
+    for (SqlValue& val : impl_->triggered_parameters) {
+      val = SqlValue{};
     }
     return {};
   } catch (const std::bad_alloc&) {
@@ -2048,6 +2149,10 @@ Status WriteStatement::Finalize() {
 
 Result<WriteSession> WriteSession::Open(std::string_view path, WriteSessionOptions options) {
   try {
+    if (path == ":memory:" || path.empty()) {
+      options.temporary_storage.mode = TemporaryStoreMode::kMemory;
+      return Open(std::make_unique<MemoryVfs>(), path, options);
+    }
     return Open(std::make_unique<NativeVfs>(), path, options);
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
@@ -2060,19 +2165,42 @@ Result<WriteSession> WriteSession::Open(std::unique_ptr<Vfs> vfs, std::string_vi
     if (vfs == nullptr) {
       return std::unexpected(Misuse("write session requires an owned VFS"));
     }
+    const bool is_memory = (path == ":memory:" || path.empty());
+    if (is_memory) {
+      options.temporary_storage.mode = TemporaryStoreMode::kMemory;
+    }
     auto valid_options = ValidateTemporaryStorageOptions(options.temporary_storage);
     if (!valid_options.has_value()) {
       return std::unexpected(std::move(valid_options.error()));
     }
-    RollbackJournalOptions journal_options;
-    if (options.temporary_storage.mode == TemporaryStoreMode::kMemory) {
-      journal_options.statement_journal_spill_threshold = std::nullopt;
+    const std::string_view effective_path = is_memory ? ":memory:" : path;
+    Result<std::unique_ptr<BtreeDatabase>> database =
+        std::unexpected(Internal("database initialization not started"));
+    if (options.read_only) {
+      if (is_memory) {
+        // Touch empty in-memory slot so read-only Pager::Open sees a valid 0-byte image.
+        auto created = vfs->Open(effective_path, FileOpenOptions{
+                                                     .kind = FileKind::kMainDatabase,
+                                                     .access = FileAccessMode::kReadWrite,
+                                                     .create = true,
+                                                 });
+        if (!created.has_value()) {
+          return std::unexpected(std::move(created.error()));
+        }
+      }
+      database = BtreeDatabase::Open(*vfs, effective_path, PagerOptions{});
+    } else {
+      RollbackJournalOptions journal_options;
+      if (options.temporary_storage.mode == TemporaryStoreMode::kMemory) {
+        journal_options.statement_journal_spill_threshold = std::nullopt;
+      }
+      database = BtreeDatabase::OpenWritable(*vfs, effective_path,
+                                             WritablePagerOptions{
+                                                 .pager = {},
+                                                 .journal = journal_options,
+                                                 .create_if_missing = options.create_if_missing,
+                                             });
     }
-    auto database = BtreeDatabase::OpenWritable(*vfs, path,
-                                                WritablePagerOptions{
-                                                    .pager = {},
-                                                    .journal = journal_options,
-                                                });
     if (!database.has_value()) {
       return std::unexpected(std::move(database.error()));
     }
@@ -2082,12 +2210,18 @@ Result<WriteSession> WriteSession::Open(std::unique_ptr<Vfs> vfs, std::string_vi
     if (!temporary_storage.has_value()) {
       return std::unexpected(std::move(temporary_storage.error()));
     }
-    auto coordinator = TransactionCoordinator::Open(std::move(*database));
+    auto coordinator = options.read_only
+                           ? TransactionCoordinator::OpenReadOnly(std::move(*database))
+                           : TransactionCoordinator::Open(std::move(*database));
     if (!coordinator.has_value()) {
       return std::unexpected(std::move(coordinator.error()));
     }
     auto state = std::make_shared<State>(std::move(vfs), *database_identity,
                                          std::move(*coordinator), std::move(*temporary_storage));
+    state->in_memory = is_memory;
+    state->read_only = options.read_only;
+    state->display_path =
+        is_memory ? std::string{} : std::string{database_identity->pager().path()};
     return WriteSession(std::move(state));
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
@@ -2100,6 +2234,14 @@ WriteSession& WriteSession::operator=(WriteSession&&) noexcept = default;
 WriteSession::~WriteSession() = default;
 
 bool WriteSession::valid() const noexcept { return state_ != nullptr; }
+
+bool WriteSession::read_only() const noexcept { return valid() && state_->read_only; }
+
+bool WriteSession::in_memory() const noexcept { return valid() && state_->in_memory; }
+
+std::string_view WriteSession::path() const noexcept {
+  return valid() ? std::string_view{state_->display_path} : std::string_view{};
+}
 
 Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source) {
   try {
@@ -2162,6 +2304,10 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source) {
 
 std::uint64_t WriteSession::changes() const noexcept { return valid() ? state_->changes : 0U; }
 
+std::uint64_t WriteSession::total_changes() const noexcept {
+  return valid() ? state_->total_changes : 0U;
+}
+
 std::int64_t WriteSession::last_insert_rowid() const noexcept {
   return valid() ? state_->last_insert_rowid : 0;
 }
@@ -2208,6 +2354,9 @@ Result<bool> WriteSession::SetWalMode(bool enabled) {
     if (!valid()) {
       return std::unexpected(Misuse("cannot change WAL mode on a moved-from write session"));
     }
+    if (state_->in_memory) {
+      return false;
+    }
     auto cleaned = state_->CleanupPreparation();
     if (!cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
@@ -2232,6 +2381,9 @@ Result<WriteSession::CheckpointResult> WriteSession::CheckpointWal(CheckpointMod
     if (!valid()) {
       return std::unexpected(Misuse("cannot checkpoint WAL on a moved-from write session"));
     }
+    if (state_->in_memory) {
+      return CheckpointResult{};
+    }
     auto cleaned = state_->CleanupPreparation();
     if (!cleaned.has_value()) {
       return std::unexpected(std::move(cleaned.error()));
@@ -2249,6 +2401,9 @@ Result<WriteSession::CheckpointResult> WriteSession::CheckpointWal(CheckpointMod
         break;
       case CheckpointMode::kTruncate:
         internal_mode = WalCheckpointMode::kTruncate;
+        break;
+      case CheckpointMode::kNoOp:
+        internal_mode = WalCheckpointMode::kNoOp;
         break;
     }
     auto result = state_->coordinator.CheckpointWal(internal_mode);
@@ -2287,6 +2442,49 @@ void WriteSession::SetRecursiveTriggers(bool enabled) noexcept {
 
 bool WriteSession::recursive_triggers() const noexcept {
   return valid() && state_->recursive_triggers;
+}
+
+Status WriteSession::RegisterScalarFunction(std::string name, FunctionArity arity,
+                                            FunctionDeterminism determinism,
+                                            CustomScalarFunctionCallback callback,
+                                            std::shared_ptr<void> user_data) {
+  if (!valid()) {
+    return std::unexpected(Misuse("cannot register function on a moved-from write session"));
+  }
+  return state_->registrations.RegisterScalar(std::move(name), arity, determinism, callback,
+                                              std::move(user_data));
+}
+
+Status WriteSession::RegisterAggregateFunction(std::string name, FunctionArity arity,
+                                               FunctionDeterminism determinism,
+                                               CustomAggregateHooks hooks,
+                                               std::shared_ptr<void> user_data) {
+  if (!valid()) {
+    return std::unexpected(Misuse("cannot register aggregate on a moved-from write session"));
+  }
+  return state_->registrations.RegisterAggregate(std::move(name), arity, determinism, hooks,
+                                                 std::move(user_data));
+}
+
+Status WriteSession::RemoveFunction(std::string_view name, std::optional<FunctionArity> arity) {
+  if (!valid()) {
+    return std::unexpected(Misuse("cannot remove function on a moved-from write session"));
+  }
+  return state_->registrations.RemoveFunction(name, arity);
+}
+
+Status WriteSession::RegisterCollation(std::shared_ptr<Collation> collation) {
+  if (!valid()) {
+    return std::unexpected(Misuse("cannot register collation on a moved-from write session"));
+  }
+  return state_->registrations.RegisterCollation(std::move(collation));
+}
+
+Status WriteSession::RemoveCollation(std::string_view name) {
+  if (!valid()) {
+    return std::unexpected(Misuse("cannot remove collation on a moved-from write session"));
+  }
+  return state_->registrations.RemoveCollation(name);
 }
 
 }  // namespace modern_sqlite

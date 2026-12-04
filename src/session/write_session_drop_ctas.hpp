@@ -14,6 +14,7 @@
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "modern_sqlite/vm/vm.hpp"
+#include "session_registrations.hpp"
 
 namespace modern_sqlite::session_detail {
 
@@ -30,6 +31,7 @@ struct DropExecutionContext {
   bool defer_foreign_keys = false;
   std::int64_t deferred_fk_violations = 0;
   std::int64_t deferred_imm_fk_violations = 0;
+  const SessionRegistrationSnapshot* registrations = nullptr;
 };
 
 struct DropExecutionOutcome {

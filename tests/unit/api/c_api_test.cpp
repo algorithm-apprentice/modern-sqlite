@@ -1,0 +1,760 @@
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "modern_sqlite/api/sqlite3.h"
+
+namespace {
+
+class TempDbPath final {
+ public:
+  explicit TempDbPath(std::string_view tag) {
+    static std::atomic<std::uint64_t> counter{0U};
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    dir_ = std::filesystem::temp_directory_path() /
+           ("modern_sqlite_c_api_" + std::string{tag} + "_" + std::to_string(now) + "_" +
+            std::to_string(counter.fetch_add(1U)));
+    std::filesystem::create_directories(dir_);
+    path_ = dir_ / "test.db";
+  }
+
+  ~TempDbPath() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+
+  [[nodiscard]] std::string path_str() const { return path_.string(); }
+
+ private:
+  std::filesystem::path dir_;
+  std::filesystem::path path_;
+};
+
+struct AggSumState {
+  sqlite3_int64 sum;
+  sqlite3_int64 count;
+};
+
+void CustomAggStep(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+  auto* state = static_cast<AggSumState*>(
+      sqlite3_aggregate_context(ctx, static_cast<int>(sizeof(AggSumState))));
+  if (state == nullptr || argc != 1) {
+    return;
+  }
+  if (sqlite3_value_type(argv[0]) != SQLITE_NULL) {
+    state->sum += sqlite3_value_int64(argv[0]);
+    state->count += 1;
+  }
+}
+
+void CustomAggFinal(sqlite3_context* ctx) {
+  auto* state = static_cast<AggSumState*>(sqlite3_aggregate_context(ctx, 0));
+  if (state == nullptr || state->count == 0) {
+    // Distinguish 0-row finalization cleanly to prove xFinal is always invoked on 0 rows.
+    sqlite3_result_text(ctx, "EMPTY", -1, SQLITE_STATIC);
+    return;
+  }
+  sqlite3_result_int64(ctx, state->sum * 10 + state->count);
+}
+
+void CustomScalarWithAux(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+  if (argc != 1) {
+    sqlite3_result_error(ctx, "expected 1 argument", -1);
+    return;
+  }
+  auto* bias = static_cast<int*>(sqlite3_user_data(ctx));
+  auto* deleted_count = static_cast<int*>(sqlite3_get_auxdata(ctx, 0));
+  if (deleted_count == nullptr) {
+    auto* marker = new int(7);
+    sqlite3_set_auxdata(ctx, 0, marker, [](void* p) { delete static_cast<int*>(p); });
+    deleted_count = static_cast<int*>(sqlite3_get_auxdata(ctx, 0));
+  }
+  const int aux_val = deleted_count != nullptr ? *deleted_count : 0;
+  if (sqlite3_value_type(argv[0]) == SQLITE_NULL) {
+    sqlite3_result_null(ctx);
+    return;
+  }
+  sqlite3_result_int64(ctx, sqlite3_value_int64(argv[0]) + (bias != nullptr ? *bias : 0) + aux_val);
+}
+
+void CustomErrorFunc(sqlite3_context* ctx, int /*argc*/, sqlite3_value** /*argv*/) {
+  sqlite3_result_error(ctx, "custom boom", -1);
+  sqlite3_result_error_code(ctx, SQLITE_CONSTRAINT);
+}
+
+int ReverseCollation(void* arg, int len1, const void* s1, int len2, const void* s2) {
+  auto* calls = static_cast<int*>(arg);
+  if (calls != nullptr) {
+    ++(*calls);
+  }
+  const int min_len = len1 < len2 ? len1 : len2;
+  int cmp = min_len > 0 ? std::memcmp(s1, s2, static_cast<std::size_t>(min_len)) : 0;
+  if (cmp == 0) {
+    cmp = len1 - len2;
+  }
+  return -cmp;
+}
+
+TEST(CApi, OpenFlagsMemoryReadOnlyAndZombieClose) {
+  // Missing file with READONLY or READWRITE without CREATE fails with SQLITE_CANTOPEN and still
+  // returns a valid error handle.
+  TempDbPath missing("missing");
+  sqlite3* db = nullptr;
+  EXPECT_EQ(sqlite3_open_v2(missing.path_str().c_str(), &db, SQLITE_OPEN_READONLY, nullptr),
+            SQLITE_CANTOPEN);
+  ASSERT_NE(db, nullptr);
+  EXPECT_EQ(sqlite3_errcode(db), SQLITE_CANTOPEN);
+  EXPECT_NE(sqlite3_errmsg(db), nullptr);
+  EXPECT_EQ(sqlite3_close(db), SQLITE_OK);
+
+  db = nullptr;
+  EXPECT_EQ(sqlite3_open_v2(missing.path_str().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr),
+            SQLITE_CANTOPEN);
+  ASSERT_NE(db, nullptr);
+  EXPECT_EQ(sqlite3_close(db), SQLITE_OK);
+
+  // Invalid open flag combinations return SQLITE_MISUSE.
+  db = nullptr;
+  EXPECT_EQ(sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_CREATE, nullptr),
+            SQLITE_MISUSE);
+  ASSERT_NE(db, nullptr);
+  EXPECT_EQ(sqlite3_close(db), SQLITE_OK);
+
+  // Create real file, populate, then reopen READONLY and verify writes fail with SQLITE_READONLY.
+  TempDbPath ro_db("readonly");
+  ASSERT_EQ(sqlite3_open(ro_db.path_str().c_str(), &db), SQLITE_OK);
+  EXPECT_EQ(sqlite3_db_readonly(db, "main"), 0);
+  EXPECT_EQ(sqlite3_db_readonly(db, "unknown"), -1);
+  EXPECT_NE(std::string{sqlite3_db_filename(db, "main")}.find("test.db"), std::string::npos);
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE t(a INT); INSERT INTO t VALUES (42);", nullptr, nullptr,
+                         nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_open_v2(ro_db.path_str().c_str(), &db, SQLITE_OPEN_READONLY, nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(sqlite3_db_readonly(db, "main"), 1);
+  sqlite3_stmt* stmt = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT a FROM t", -1, &stmt, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_int(stmt, 0), 42);
+  EXPECT_EQ(sqlite3_stmt_busy(stmt), 1);
+  EXPECT_EQ(sqlite3_stmt_readonly(stmt), 1);
+  EXPECT_EQ(sqlite3_db_handle(stmt), db);
+  EXPECT_EQ(sqlite3_next_stmt(db, nullptr), stmt);
+  EXPECT_EQ(sqlite3_next_stmt(db, stmt), nullptr);
+
+  // sqlite3_close refuses while unfinalized statement exists; sqlite3_close_v2 defers destruction.
+  EXPECT_EQ(sqlite3_close(db), SQLITE_BUSY);
+  EXPECT_EQ(sqlite3_exec(db, "INSERT INTO t VALUES (99)", nullptr, nullptr, nullptr),
+            SQLITE_READONLY);
+  EXPECT_EQ(sqlite3_close_v2(db), SQLITE_OK);
+  // Finalizing the last statement destroys the zombie db cleanly (verified by ASan/LSan).
+  EXPECT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+}
+
+TEST(CApi, InMemoryTransactionsSavepointsAndPragmas) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  EXPECT_STREQ(sqlite3_db_filename(db, "main"), "");
+  EXPECT_EQ(sqlite3_get_autocommit(db), 1);
+
+  ASSERT_EQ(sqlite3_exec(db,
+                         "CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT NOT NULL);"
+                         "INSERT INTO kv VALUES (1, 'one');",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_exec(db, "BEGIN;", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_EQ(sqlite3_get_autocommit(db), 0);
+  ASSERT_EQ(sqlite3_exec(db, "INSERT INTO kv VALUES (2, 'two'); SAVEPOINT sp1;", nullptr, nullptr,
+                         nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "INSERT INTO kv VALUES (3, 'three');", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "ROLLBACK TO sp1; RELEASE sp1; COMMIT;", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(sqlite3_get_autocommit(db), 1);
+
+  char** table = nullptr;
+  int nrows = 0;
+  int ncols = 0;
+  ASSERT_EQ(
+      sqlite3_get_table(db, "SELECT k, v FROM kv ORDER BY k;", &table, &nrows, &ncols, nullptr),
+      SQLITE_OK);
+  ASSERT_EQ(nrows, 2);
+  ASSERT_EQ(ncols, 2);
+  EXPECT_STREQ(table[0], "k");
+  EXPECT_STREQ(table[1], "v");
+  EXPECT_STREQ(table[2], "1");
+  EXPECT_STREQ(table[3], "one");
+  EXPECT_STREQ(table[4], "2");
+  EXPECT_STREQ(table[5], "two");
+  sqlite3_free_table(table);
+
+  // PRAGMA journal_mode on :memory: reports "memory" and PRAGMA database_list reports empty path.
+  ASSERT_EQ(sqlite3_get_table(db, "PRAGMA journal_mode;", &table, &nrows, &ncols, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(nrows, 1);
+  EXPECT_STREQ(table[1], "memory");
+  sqlite3_free_table(table);
+
+  ASSERT_EQ(sqlite3_get_table(db, "PRAGMA database_list;", &table, &nrows, &ncols, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(nrows, 1);
+  EXPECT_STREQ(table[5], "");
+  sqlite3_free_table(table);
+
+  ASSERT_EQ(sqlite3_get_table(db, "PRAGMA integrity_check;", &table, &nrows, &ncols, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(nrows, 1);
+  EXPECT_STREQ(table[1], "ok");
+  sqlite3_free_table(table);
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(CApi, BindingsColumnCoercionsDestructorsAndErrors) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE vals(i INTEGER, r REAL, t TEXT, b BLOB, n TEXT);",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  sqlite3_stmt* ins = nullptr;
+  ASSERT_EQ(
+      sqlite3_prepare_v2(db, "INSERT INTO vals VALUES (:i, ?2, $t, @b, ?5)", -1, &ins, nullptr),
+      SQLITE_OK);
+  EXPECT_EQ(sqlite3_stmt_readonly(ins), 0);
+  EXPECT_EQ(sqlite3_bind_parameter_count(ins), 5);
+  EXPECT_STREQ(sqlite3_bind_parameter_name(ins, 1), ":i");
+  EXPECT_EQ(sqlite3_bind_parameter_index(ins, "$t"), 3);
+  EXPECT_EQ(sqlite3_bind_parameter_index(ins, "@b"), 4);
+  EXPECT_EQ(sqlite3_bind_parameter_index(ins, ":missing"), 0);
+
+  // Verify custom destructor is invoked on bind.
+  static int destructor_calls = 0;
+  destructor_calls = 0;
+  char* owned_str = static_cast<char*>(sqlite3_malloc(8));
+  ASSERT_NE(owned_str, nullptr);
+  std::memcpy(owned_str, "123.5", 6U);
+
+  const unsigned char raw_blob[3] = {0xDE, 0xAD, 0xBE};
+  EXPECT_EQ(sqlite3_bind_int64(ins, 1, 9007199254740993LL), SQLITE_OK);
+  EXPECT_EQ(sqlite3_bind_double(ins, 2, 3.25), SQLITE_OK);
+  EXPECT_EQ(sqlite3_bind_text(ins, 3, owned_str, -1,
+                              [](void* p) {
+                                ++destructor_calls;
+                                sqlite3_free(p);
+                              }),
+            SQLITE_OK);
+  EXPECT_EQ(destructor_calls, 1);
+  EXPECT_EQ(sqlite3_bind_blob(ins, 4, raw_blob, 3, SQLITE_TRANSIENT), SQLITE_OK);
+  EXPECT_EQ(sqlite3_bind_null(ins, 5), SQLITE_OK);
+  EXPECT_EQ(sqlite3_bind_int(ins, 99, 1), SQLITE_RANGE);
+  EXPECT_EQ(sqlite3_step(ins), SQLITE_DONE);
+
+  // Reset + clear_bindings + zeroblob.
+  EXPECT_EQ(sqlite3_reset(ins), SQLITE_OK);
+  EXPECT_EQ(sqlite3_clear_bindings(ins), SQLITE_OK);
+  EXPECT_EQ(sqlite3_bind_zeroblob(ins, 4, 4), SQLITE_OK);
+  EXPECT_EQ(sqlite3_step(ins), SQLITE_DONE);
+  EXPECT_EQ(sqlite3_finalize(ins), SQLITE_OK);
+
+  // Inspect column coercions, column_decltype, column_value, and value_dup/free.
+  sqlite3_stmt* sel = nullptr;
+  ASSERT_EQ(
+      sqlite3_prepare_v2(db, "SELECT i, r, t, b, n FROM vals ORDER BY rowid;", -1, &sel, nullptr),
+      SQLITE_OK);
+  EXPECT_EQ(sqlite3_column_count(sel), 5);
+  EXPECT_STREQ(sqlite3_column_name(sel, 0), "i");
+  EXPECT_STREQ(sqlite3_column_decltype(sel, 0), "INTEGER");
+  EXPECT_STREQ(sqlite3_column_decltype(sel, 2), "TEXT");
+  EXPECT_EQ(sqlite3_data_count(sel), 0);
+
+  ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_data_count(sel), 5);
+  EXPECT_EQ(sqlite3_column_type(sel, 0), SQLITE_INTEGER);
+  EXPECT_EQ(sqlite3_column_int64(sel, 0), 9007199254740993LL);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(sel, 0)), "9007199254740993");
+  EXPECT_EQ(sqlite3_column_bytes(sel, 0), 16);
+
+  EXPECT_EQ(sqlite3_column_type(sel, 1), SQLITE_FLOAT);
+  EXPECT_DOUBLE_EQ(sqlite3_column_double(sel, 1), 3.25);
+  EXPECT_EQ(sqlite3_column_int(sel, 1), 3);
+
+  EXPECT_EQ(sqlite3_column_type(sel, 2), SQLITE_TEXT);
+  EXPECT_DOUBLE_EQ(sqlite3_column_double(sel, 2), 123.5);
+  EXPECT_EQ(sqlite3_column_int(sel, 2), 123);
+  sqlite3_value* col2_val = sqlite3_column_value(sel, 2);
+  ASSERT_NE(col2_val, nullptr);
+  EXPECT_EQ(sqlite3_value_numeric_type(col2_val), SQLITE_FLOAT);
+  sqlite3_value* dup = sqlite3_value_dup(col2_val);
+  ASSERT_NE(dup, nullptr);
+  EXPECT_DOUBLE_EQ(sqlite3_value_double(dup), 123.5);
+  sqlite3_value_free(dup);
+
+  EXPECT_EQ(sqlite3_column_type(sel, 3), SQLITE_BLOB);
+  EXPECT_EQ(sqlite3_column_bytes(sel, 3), 3);
+  const auto* blob_ptr = static_cast<const unsigned char*>(sqlite3_column_blob(sel, 3));
+  ASSERT_NE(blob_ptr, nullptr);
+  EXPECT_EQ(blob_ptr[0], 0xDE);
+  EXPECT_EQ(blob_ptr[1], 0xAD);
+  EXPECT_EQ(blob_ptr[2], 0xBE);
+
+  EXPECT_EQ(sqlite3_column_type(sel, 4), SQLITE_NULL);
+  EXPECT_EQ(sqlite3_column_text(sel, 4), nullptr);
+  EXPECT_EQ(sqlite3_column_blob(sel, 4), nullptr);
+  EXPECT_EQ(sqlite3_column_bytes(sel, 4), 0);
+
+  // Second row has NULLs and 4-byte zeroblob.
+  ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_type(sel, 0), SQLITE_NULL);
+  EXPECT_EQ(sqlite3_column_type(sel, 3), SQLITE_BLOB);
+  EXPECT_EQ(sqlite3_column_bytes(sel, 3), 4);
+  const auto* zb = static_cast<const unsigned char*>(sqlite3_column_blob(sel, 3));
+  ASSERT_NE(zb, nullptr);
+  EXPECT_EQ(zb[0] | zb[1] | zb[2] | zb[3], 0);
+  EXPECT_EQ(sqlite3_step(sel), SQLITE_DONE);
+  EXPECT_EQ(sqlite3_finalize(sel), SQLITE_OK);
+
+  // Constraint error persists across reset() once, then clears.
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE u(x INT UNIQUE); INSERT INTO u VALUES (1);", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  sqlite3_stmt* dup_ins = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "INSERT INTO u VALUES (1)", -1, &dup_ins, nullptr), SQLITE_OK);
+  EXPECT_EQ(sqlite3_step(dup_ins), SQLITE_CONSTRAINT);
+  EXPECT_EQ(sqlite3_reset(dup_ins), SQLITE_CONSTRAINT);
+  EXPECT_EQ(sqlite3_reset(dup_ins), SQLITE_OK);
+  EXPECT_EQ(sqlite3_finalize(dup_ins), SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(CApi, CustomFunctionsAggregatesCollationsAndLifecycle) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+
+  static int scalar_destroyed = 0;
+  static int agg_destroyed = 0;
+  static int coll_destroyed = 0;
+  scalar_destroyed = 0;
+  agg_destroyed = 0;
+  coll_destroyed = 0;
+
+  int bias = 100;
+  ASSERT_EQ(sqlite3_create_function_v2(db, "add_bias", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, &bias,
+                                       CustomScalarWithAux, nullptr, nullptr,
+                                       [](void*) { ++scalar_destroyed; }),
+            SQLITE_OK);
+  ASSERT_EQ(
+      sqlite3_create_function_v2(db, "my_agg", 1, SQLITE_UTF8, nullptr, nullptr, CustomAggStep,
+                                 CustomAggFinal, [](void*) { ++agg_destroyed; }),
+      SQLITE_OK);
+  ASSERT_EQ(sqlite3_create_function_v2(db, "boom", 0, SQLITE_UTF8, nullptr, CustomErrorFunc,
+                                       nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  int coll_calls = 0;
+  ASSERT_EQ(sqlite3_create_collation_v2(db, "REV", SQLITE_UTF8, &coll_calls, ReverseCollation,
+                                        [](void*) { ++coll_destroyed; }),
+            SQLITE_OK);
+
+  // Invalid callback combination still invokes xDestroy and returns SQLITE_MISUSE.
+  static int bad_destroyed = 0;
+  bad_destroyed = 0;
+  EXPECT_EQ(
+      sqlite3_create_function_v2(db, "bad_fn", 1, SQLITE_UTF8, nullptr, CustomScalarWithAux,
+                                 CustomAggStep, CustomAggFinal, [](void*) { ++bad_destroyed; }),
+      SQLITE_MISUSE);
+  EXPECT_EQ(bad_destroyed, 1);
+
+  ASSERT_EQ(sqlite3_exec(db,
+                         "CREATE TABLE nums(grp TEXT, x INT);"
+                         "CREATE TABLE empty_t(x INT);"
+                         "CREATE TABLE words(w TEXT COLLATE REV);"
+                         "CREATE INDEX idx_words ON words(w COLLATE REV);"
+                         "INSERT INTO nums VALUES ('a', 1), ('a', 2), ('a', NULL), ('b', 5);"
+                         "INSERT INTO words VALUES ('apple'), ('cherry'), ('banana');",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  // Scalar with user_data + auxdata + NULL.
+  char** tbl = nullptr;
+  int nrows = 0;
+  int ncols = 0;
+  ASSERT_EQ(
+      sqlite3_get_table(db, "SELECT add_bias(5), add_bias(NULL);", &tbl, &nrows, &ncols, nullptr),
+      SQLITE_OK);
+  ASSERT_EQ(nrows, 1);
+  EXPECT_STREQ(tbl[2], "112");  // 5 + bias(100) + aux(7)
+  EXPECT_EQ(tbl[3], nullptr);
+  sqlite3_free_table(tbl);
+
+  // Custom aggregate across GROUP BY and 0-row table!
+  ASSERT_EQ(sqlite3_get_table(db, "SELECT grp, my_agg(x) FROM nums GROUP BY grp ORDER BY grp;",
+                              &tbl, &nrows, &ncols, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(nrows, 2);
+  EXPECT_STREQ(tbl[2], "a");
+  EXPECT_STREQ(tbl[3], "32");  // (1+2)*10 + 2
+  EXPECT_STREQ(tbl[4], "b");
+  EXPECT_STREQ(tbl[5], "51");  // 5*10 + 1
+  sqlite3_free_table(tbl);
+
+  ASSERT_EQ(sqlite3_get_table(db, "SELECT my_agg(x) FROM empty_t;", &tbl, &nrows, &ncols, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(nrows, 1);
+  EXPECT_STREQ(tbl[1], "EMPTY");
+  sqlite3_free_table(tbl);
+
+  // Custom error propagation.
+  char* errmsg = nullptr;
+  EXPECT_EQ(sqlite3_exec(db, "SELECT boom();", nullptr, nullptr, &errmsg), SQLITE_CONSTRAINT);
+  ASSERT_NE(errmsg, nullptr);
+  EXPECT_NE(std::string{errmsg}.find("custom boom"), std::string::npos);
+  sqlite3_free(errmsg);
+
+  // Custom collation on ORDER BY and indexed lookup.
+  ASSERT_EQ(sqlite3_get_table(db, "SELECT w FROM words ORDER BY w;", &tbl, &nrows, &ncols, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(nrows, 3);
+  EXPECT_STREQ(tbl[1], "cherry");
+  EXPECT_STREQ(tbl[2], "banana");
+  EXPECT_STREQ(tbl[3], "apple");
+  EXPECT_GT(coll_calls, 0);
+  sqlite3_free_table(tbl);
+
+  // Overriding custom scalar triggers old xDestroy and transparently recompiles prepared stmt!
+  sqlite3_stmt* prepared = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT add_bias(10);", -1, &prepared, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(prepared), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_int(prepared, 0), 117);
+  ASSERT_EQ(sqlite3_reset(prepared), SQLITE_OK);
+
+  int new_bias = 500;
+  ASSERT_EQ(sqlite3_create_function_v2(db, "add_bias", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                                       &new_bias, CustomScalarWithAux, nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(prepared), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_int(prepared, 0), 517);
+  EXPECT_EQ(scalar_destroyed, 1);
+  ASSERT_EQ(sqlite3_finalize(prepared), SQLITE_OK);
+
+  // Removing a built-in function disables it.
+  ASSERT_EQ(sqlite3_create_function_v2(db, "abs", 1, SQLITE_UTF8, nullptr, nullptr, nullptr,
+                                       nullptr, nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(sqlite3_exec(db, "SELECT abs(-1);", nullptr, nullptr, nullptr), SQLITE_ERROR);
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  EXPECT_EQ(agg_destroyed, 1);
+  EXPECT_EQ(coll_destroyed, 1);
+}
+
+TEST(CApi, UtilitiesMemoryWalCheckpointAndExecAbort) {
+  // Memory allocator + highwater tracking.
+  const sqlite3_int64 before = sqlite3_memory_used();
+  void* p = sqlite3_malloc(128);
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(sqlite3_msize(p), 128U);
+  EXPECT_GE(sqlite3_memory_used(), before + 128);
+  EXPECT_GE(sqlite3_memory_highwater(0), before + 128);
+  p = sqlite3_realloc(p, 256);
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(sqlite3_msize(p), 256U);
+  sqlite3_free(p);
+  EXPECT_EQ(sqlite3_memory_used(), before);
+
+  // String & SQL completeness utilities.
+  EXPECT_EQ(sqlite3_stricmp("AbC", "abc"), 0);
+  EXPECT_NE(sqlite3_stricmp("AbC", "abd"), 0);
+  EXPECT_EQ(sqlite3_strnicmp("HelloWorld", "hELLOx", 5), 0);
+  EXPECT_EQ(sqlite3_complete("SELECT 'a;b';"), 1);
+  EXPECT_EQ(sqlite3_complete("SELECT 'a;b'"), 0);
+  EXPECT_EQ(sqlite3_complete("CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO a VALUES(1);"),
+            0);
+  EXPECT_EQ(
+      sqlite3_complete("CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO a VALUES(1); END;"),
+      1);
+
+  char* formatted = sqlite3_mprintf("SELECT %Q, %d, %q;", "it's", 42, "a'b");
+  ASSERT_NE(formatted, nullptr);
+  EXPECT_STREQ(formatted, "SELECT 'it''s', 42, a''b;");
+  sqlite3_free(formatted);
+
+  char buf[32];
+  EXPECT_STREQ(sqlite3_snprintf(sizeof(buf), buf, "%s=%lld", "k", 99LL), "k=99");
+
+  // WAL checkpoint via C API on a file database + exec callback abort + interrupt.
+  TempDbPath wal_db("wal_ckpt");
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(wal_db.path_str().c_str(), &db), SQLITE_OK);
+  EXPECT_EQ(sqlite3_busy_timeout(db, 100), SQLITE_OK);
+  EXPECT_EQ(sqlite3_wal_autocheckpoint(db, 1000), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db,
+                         "PRAGMA journal_mode = WAL;"
+                         "CREATE TABLE t(x INT);"
+                         "INSERT INTO t VALUES (1), (2), (3);",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  int log_frames = -1;
+  int ckpt_frames = -1;
+  EXPECT_EQ(
+      sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, &log_frames, &ckpt_frames),
+      SQLITE_OK);
+  EXPECT_GE(log_frames, 0);
+  EXPECT_EQ(ckpt_frames, log_frames);
+
+  int callback_rows = 0;
+  char* errmsg = nullptr;
+  EXPECT_EQ(sqlite3_exec(
+                db, "SELECT x FROM t;",
+                [](void* arg, int, char**, char**) -> int {
+                  ++(*static_cast<int*>(arg));
+                  return 1;  // abort on first row
+                },
+                &callback_rows, &errmsg),
+            SQLITE_ABORT);
+  EXPECT_EQ(callback_rows, 1);
+  ASSERT_NE(errmsg, nullptr);
+  sqlite3_free(errmsg);
+
+  sqlite3_interrupt(db);
+  EXPECT_EQ(sqlite3_is_interrupted(db), 1);
+  EXPECT_EQ(sqlite3_exec(db, "SELECT x FROM t;", nullptr, nullptr, nullptr), SQLITE_INTERRUPT);
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(CApi, AdversarialReviewRegressions) {
+  // C1: Dynamic `*` width/precision, `%s` NULL -> "", >128-byte doubles without truncation.
+  {
+    char* s1 = sqlite3_mprintf("%.*s|%s|%*d", 3, "hello", static_cast<const char*>(nullptr), 5, 42);
+    ASSERT_NE(s1, nullptr);
+    EXPECT_STREQ(s1, "hel||   42");
+    sqlite3_free(s1);
+
+    char* big = sqlite3_mprintf("%.0f", 1e150);
+    ASSERT_NE(big, nullptr);
+    EXPECT_GT(std::strlen(big), 140U);
+    sqlite3_free(big);
+  }
+
+  // C2: sqlite3_close_v2(db) inside sqlite3_exec callback must not UAF when exec exits.
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    EXPECT_EQ(sqlite3_exec(
+                  db, "SELECT 1; SELECT 2;",
+                  [](void* arg, int, char**, char**) -> int {
+                    auto* target = static_cast<sqlite3*>(arg);
+                    EXPECT_EQ(sqlite3_close_v2(target), SQLITE_OK);
+                    return 0;
+                  },
+                  db, nullptr),
+              SQLITE_OK);
+    // db was destroyed cleanly when sqlite3_exec returned (ASan/LSan verifies 0 UAF & 0 leaks).
+  }
+
+  // C5: Custom functions and collations propagate to views (PRAGMA table_info), ALTER TABLE,
+  // triggers, UPSERT/RETURNING, and foreign keys!
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    int bias = 10;
+    ASSERT_EQ(sqlite3_create_function_v2(db, "plus_ten", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                                         &bias, CustomScalarWithAux, nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(
+        sqlite3_create_collation_v2(db, "REV", SQLITE_UTF8, nullptr, ReverseCollation, nullptr),
+        SQLITE_OK);
+
+    ASSERT_EQ(sqlite3_exec(db,
+                           "PRAGMA foreign_keys = ON;"
+                           "CREATE TABLE p(k TEXT PRIMARY KEY COLLATE REV);"
+                           "CREATE TABLE c(id INTEGER PRIMARY KEY, pk TEXT REFERENCES p(k), v INT);"
+                           "CREATE VIEW v AS SELECT plus_ten(v) AS pv FROM c;"
+                           "CREATE TABLE log(msg TEXT);"
+                           "CREATE TRIGGER tr AFTER INSERT ON c BEGIN "
+                           "  INSERT INTO log VALUES (CAST(plus_ten(NEW.v) AS TEXT)); "
+                           "END;",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+
+    // PRAGMA table_info(v) binds view using custom function plus_ten().
+    char** tbl = nullptr;
+    int nrows = 0;
+    int ncols = 0;
+    ASSERT_EQ(sqlite3_get_table(db, "PRAGMA table_info(v);", &tbl, &nrows, &ncols, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(nrows, 1);
+    EXPECT_STREQ(tbl[ncols + 1], "pv");
+    sqlite3_free_table(tbl);
+
+    // ALTER TABLE revalidates views & triggers with custom function & collation.
+    ASSERT_EQ(sqlite3_exec(db, "ALTER TABLE c ADD COLUMN extra INT DEFAULT 0;", nullptr, nullptr,
+                           nullptr),
+              SQLITE_OK);
+
+    // Trigger + FK + RETURNING with custom function!
+    ASSERT_EQ(sqlite3_exec(db, "INSERT INTO p VALUES ('abc');", nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_get_table(
+                  db, "INSERT INTO c(id, pk, v) VALUES (1, 'abc', 3) RETURNING plus_ten(v);", &tbl,
+                  &nrows, &ncols, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(nrows, 1);
+    EXPECT_STREQ(tbl[1], "20");  // 3 + bias(10) + aux(7)
+    sqlite3_free_table(tbl);
+
+    ASSERT_EQ(sqlite3_get_table(db, "SELECT msg FROM log;", &tbl, &nrows, &ncols, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(nrows, 1);
+    EXPECT_STREQ(tbl[1], "20");
+    sqlite3_free_table(tbl);
+
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+
+  // C6: Non-window custom aggregate is rejected in OVER (...).
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_create_function_v2(db, "my_agg", 1, SQLITE_UTF8, nullptr, nullptr,
+                                         CustomAggStep, CustomAggFinal, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE t(x INT); INSERT INTO t VALUES (1), (2);", nullptr,
+                           nullptr, nullptr),
+              SQLITE_OK);
+    char* errmsg = nullptr;
+    EXPECT_EQ(
+        sqlite3_exec(db, "SELECT my_agg(x) OVER (ORDER BY x) FROM t;", nullptr, nullptr, &errmsg),
+        SQLITE_ERROR);
+    ASSERT_NE(errmsg, nullptr);
+    EXPECT_NE(std::string{errmsg}.find("window function"), std::string::npos);
+    sqlite3_free(errmsg);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+
+  // H3: sqlite3_clear_bindings() after constraint error + reset does NOT wipe newly bound value;
+  // and clear_bindings() while busy (SQLITE_ROW) takes effect on next execution after reset.
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE u(x INT UNIQUE); INSERT INTO u VALUES (1);", nullptr,
+                           nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_stmt* ins = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "INSERT INTO u VALUES (?1);", -1, &ins, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_bind_int(ins, 1, 1), SQLITE_OK);
+    EXPECT_EQ(sqlite3_step(ins), SQLITE_CONSTRAINT);
+    EXPECT_EQ(sqlite3_clear_bindings(ins), SQLITE_OK);
+    EXPECT_EQ(sqlite3_reset(ins), SQLITE_CONSTRAINT);
+    EXPECT_EQ(sqlite3_bind_int(ins, 1, 2), SQLITE_OK);
+    EXPECT_EQ(sqlite3_step(ins), SQLITE_DONE);
+    EXPECT_EQ(sqlite3_finalize(ins), SQLITE_OK);
+
+    sqlite3_stmt* sel = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT ?1 UNION ALL SELECT ?1;", -1, &sel, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(sqlite3_bind_int(sel, 1, 42), SQLITE_OK);
+    EXPECT_EQ(sqlite3_step(sel), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_clear_bindings(sel), SQLITE_OK);
+    EXPECT_EQ(sqlite3_step(sel), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_reset(sel), SQLITE_OK);
+    EXPECT_EQ(sqlite3_step(sel), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_column_type(sel, 0), SQLITE_NULL);
+    EXPECT_EQ(sqlite3_finalize(sel), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+
+  // H4: Transparent schema recompilation updates sqlite3_column_count / sqlite3_column_name!
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE t(a INT);", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_stmt* stmt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT * FROM t;", -1, &stmt, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_column_count(stmt), 1);
+    EXPECT_STREQ(sqlite3_column_name(stmt, 0), "a");
+    ASSERT_EQ(sqlite3_exec(db, "ALTER TABLE t ADD COLUMN b TEXT; INSERT INTO t VALUES (7, 'ok');",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_column_count(stmt), 2);
+    EXPECT_STREQ(sqlite3_column_name(stmt, 1), "b");
+    EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1)), "ok");
+    EXPECT_EQ(sqlite3_finalize(stmt), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+
+  // H5: Overriding varargs built-in min(-1) works, and H7: sqlite3_complete DFA edge cases!
+  {
+    EXPECT_EQ(sqlite3_complete("CREATE TABLE trigger(begin INT);"), 1);
+    EXPECT_EQ(sqlite3_complete("CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT CASE WHEN 1 THEN "
+                               "2 END;"),
+              0);
+    EXPECT_EQ(sqlite3_complete("CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT CASE WHEN 1 THEN "
+                               "2 END; END;"),
+              1);
+
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_create_function_v2(
+                  db, "min", -1, SQLITE_UTF8, nullptr,
+                  [](sqlite3_context* ctx, int argc, sqlite3_value**) {
+                    sqlite3_result_int(ctx, 777 + argc);
+                  },
+                  nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_stmt* s = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT min(1, 2, 3);", -1, &s, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(s), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_column_int(s, 0), 780);
+    EXPECT_EQ(sqlite3_finalize(s), SQLITE_OK);
+
+    // M1 & M2 & M3 & M4: URI open, unknown zVfs, bind_blob NULL/-1, stmt_readonly wal_checkpoint,
+    // parameterless bind -> SQLITE_RANGE, create_function UTF-16 rejected.
+    sqlite3* uri_db = nullptr;
+    EXPECT_EQ(
+        sqlite3_open_v2("file::memory:?mode=memory", &uri_db,
+                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, nullptr),
+        SQLITE_OK);
+    EXPECT_EQ(sqlite3_close(uri_db), SQLITE_OK);
+
+    sqlite3* bad_vfs = nullptr;
+    EXPECT_EQ(sqlite3_open_v2(":memory:", &bad_vfs, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                              "no_such_vfs"),
+              SQLITE_ERROR);
+    EXPECT_EQ(sqlite3_close(bad_vfs), SQLITE_OK);
+
+    EXPECT_EQ(sqlite3_create_function_v2(db, "u16", 1, SQLITE_UTF16LE, nullptr, CustomErrorFunc,
+                                         nullptr, nullptr, nullptr),
+              SQLITE_MISUSE);
+
+    sqlite3_stmt* pr = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "PRAGMA wal_checkpoint;", -1, &pr, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_stmt_readonly(pr), 0);
+    EXPECT_EQ(sqlite3_bind_int(pr, 1, 5), SQLITE_RANGE);
+    EXPECT_EQ(sqlite3_finalize(pr), SQLITE_OK);
+
+    sqlite3_stmt* b = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT ?1;", -1, &b, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_bind_blob(b, 1, nullptr, -1, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_bind_blob(b, 1, "x", -1, nullptr), SQLITE_TOOBIG);
+    EXPECT_EQ(sqlite3_finalize(b), SQLITE_OK);
+
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+}
+
+}  // namespace

@@ -90,7 +90,7 @@ struct UpsertConflictHit {
 [[nodiscard]] Result<std::vector<ResultColumnMetadata>> ValidateUpsertAndReturningAtPrepare(
     const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, std::optional<TableId> table_id,
     std::optional<ViewId> view_id, std::span<const TriggeredParameterOccurrence> param_occurrences,
-    bool* schema_check);
+    bool* schema_check, const SessionRegistrationSnapshot* registrations = nullptr);
 
 [[nodiscard]] Result<PreparedReturning> BuildPreparedReturning(
     std::string_view full_sql, const SyntaxTree& tree, const std::optional<WithClause>& with_clause,
@@ -112,7 +112,8 @@ struct SubQueryResult {
 [[nodiscard]] Result<SubQueryResult> RunReadOnlyQuery(
     const CatalogSnapshotPtr& catalog, std::uint64_t catalog_generation, BtreeDatabase& database,
     const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
-    std::string_view sql, std::span<const SqlValue> params);
+    std::string_view sql, std::span<const SqlValue> params,
+    const SessionRegistrationSnapshot* registrations = nullptr);
 
 struct SubDmlResult {
   std::uint64_t changes = 0;

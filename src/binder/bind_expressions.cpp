@@ -643,6 +643,13 @@ StatementBinder::BindingStepResult StatementBinder::BeginFunctionBinding(
     return std::unexpected(std::move(admitted.error()));
   }
   frame.scalar = FindRegisteredScalar(name, argument_count);
+  const AggregateFunction* const resolved_agg = FindRegisteredAggregate(name, argument_count);
+  if (resolved_agg != nullptr && (frame.scalar == nullptr || (!frame.scalar->arity().is_exact() &&
+                                                              resolved_agg->arity().is_exact()))) {
+    frame.scalar = nullptr;
+    frame.aggregate = resolved_agg;
+    return BeginAggregateBinding(frame, call, span, has_wildcard);
+  }
   if (frame.scalar != nullptr) {
     frame.phase = BindingPhase::ScalarArguments;
   } else if (frame.special == SpecialScalarKind::Coalesce ||
@@ -1593,9 +1600,14 @@ bool StatementBinder::FunctionNameExists(const std::string_view& name) const noe
 }
 
 bool StatementBinder::AggregateFunctionNameExists(const std::string_view& name) const noexcept {
-  return std::ranges::any_of(
-      environment_.functions().aggregate_functions(),
-      [name](const AggregateFunction& function) { return NamesEqual(function.name(), name); });
+  return std::ranges::any_of(environment_.functions().aggregate_functions(),
+                             [name](const AggregateFunction& function) {
+                               return NamesEqual(function.name(), name);
+                             }) ||
+         std::ranges::any_of(environment_.functions().aggregate_pointers(),
+                             [name](const AggregateFunction* function) {
+                               return function != nullptr && NamesEqual(function->name(), name);
+                             });
 }
 
 const Expression& StatementBinder::ParenthesesTransparentExpression(

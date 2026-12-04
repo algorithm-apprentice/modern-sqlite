@@ -10,6 +10,7 @@
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/syntax/ast.hpp"
+#include "session_registrations.hpp"
 
 namespace modern_sqlite::session_detail::alter_internal {
 
@@ -42,8 +43,9 @@ struct RenameColumnSpec {
 
 [[nodiscard]] bool HasSqliteInternalPrefix(std::string_view name) noexcept;
 
-[[nodiscard]] Status FixSchemaDoubleQuotedStrings(std::vector<SchemaRow>& rows,
-                                                  const CatalogSnapshotPtr& catalog);
+[[nodiscard]] Status FixSchemaDoubleQuotedStrings(
+    std::vector<SchemaRow>& rows, const CatalogSnapshotPtr& catalog,
+    const SessionRegistrationSnapshot* registrations = nullptr);
 
 [[nodiscard]] Result<std::optional<std::string>> RewriteSqlForRenameTable(
     const SchemaRow& row, const RenameTableSpec& spec);
