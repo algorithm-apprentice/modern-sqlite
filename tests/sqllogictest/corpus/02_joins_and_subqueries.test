@@ -1,0 +1,128 @@
+# 02: Joins, Subqueries, and Compound Queries
+# Oracle-verified against SQLite 3.54.1
+hash-threshold 8
+
+statement ok
+CREATE TABLE a(k INT, av TEXT);
+
+statement ok
+CREATE TABLE b(k INT, bv TEXT);
+
+statement ok
+CREATE TABLE c(k INT, cv TEXT);
+
+statement ok
+INSERT INTO a VALUES (1,'a1'),(2,'a2'),(2,'a2b'),(3,'a3'),(NULL,'anull');
+
+statement ok
+INSERT INTO b VALUES (2,'b2'),(3,'b3'),(4,'b4'),(NULL,'bnull');
+
+statement ok
+INSERT INTO c VALUES (1,'c1'),(3,'c3'),(5,'c5');
+
+query ITT rowsort
+SELECT a.k, a.av, b.bv FROM a INNER JOIN b ON a.k = b.k
+----
+9 values hashing to f7ce0a7885693598c8fcf750f3906b60
+
+query ITT rowsort
+SELECT a.k, a.av, b.bv FROM a LEFT JOIN b ON a.k = b.k
+----
+15 values hashing to 803f2677692c578a717cfb191ac7e4c0
+
+query ITIT rowsort
+SELECT a.k, a.av, b.k, b.bv FROM a RIGHT JOIN b ON a.k = b.k
+----
+20 values hashing to b8ef0813d7349ad317ec71eb034ec3ed
+
+query ITIT rowsort
+SELECT a.k, a.av, b.k, b.bv FROM a FULL OUTER JOIN b ON a.k = b.k
+----
+28 values hashing to ac37e4073f81547b92b5a20c6e1bc6d6
+
+query ITT rowsort
+SELECT k, av, bv FROM a NATURAL JOIN b
+----
+9 values hashing to f7ce0a7885693598c8fcf750f3906b60
+
+query ITT rowsort
+SELECT k, av, bv FROM a LEFT JOIN b USING(k)
+----
+15 values hashing to 803f2677692c578a717cfb191ac7e4c0
+
+query ITT rowsort
+SELECT a.k, b.bv, c.cv FROM a LEFT JOIN b ON a.k = b.k LEFT JOIN c ON a.k = c.k
+----
+15 values hashing to dc1dfbf5733e59e717edefd7744e3375
+
+query IT rowsort
+SELECT a.k, a.av FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k)
+----
+2
+a2
+2
+a2b
+3
+a3
+
+query IT rowsort
+SELECT a.k, a.av FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k)
+----
+1
+a1
+NULL
+anull
+
+query IT rowsort
+SELECT a.k, a.av FROM a WHERE a.k IN (SELECT b.k FROM b)
+----
+2
+a2
+2
+a2b
+3
+a3
+
+query IT rowsort
+SELECT a.k, a.av FROM a WHERE a.k NOT IN (SELECT b.k FROM b WHERE b.k IS NOT NULL)
+----
+1
+a1
+
+query II nosort
+SELECT a.k, (SELECT count(*) FROM b WHERE b.k = a.k) FROM a ORDER BY a.k, a.av
+----
+10 values hashing to 8f76478a18e502bef5706c3506f55946
+
+query I nosort
+SELECT k FROM a UNION SELECT k FROM b ORDER BY 1
+----
+NULL
+1
+2
+3
+4
+
+query I nosort
+SELECT k FROM a UNION ALL SELECT k FROM b ORDER BY 1
+----
+9 values hashing to e7b55c554b7a0dd45ad81ec3a3fa8eeb
+
+query I nosort
+SELECT k FROM a INTERSECT SELECT k FROM b ORDER BY 1
+----
+NULL
+2
+3
+
+query I nosort
+SELECT k FROM a EXCEPT SELECT k FROM b ORDER BY 1
+----
+1
+
+query I nosort
+SELECT k FROM (SELECT k FROM a UNION SELECT k FROM c) WHERE k IS NOT NULL ORDER BY k DESC LIMIT 3 OFFSET 1
+----
+3
+2
+1

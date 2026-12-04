@@ -1,0 +1,2038 @@
+# 11: Multi-way Joins, Collations, NULLS FIRST/LAST, LIKE/GLOB, and Windows
+# Oracle-verified against SQLite 3.54.1
+hash-threshold 8
+
+statement ok
+CREATE TABLE t1(a INT, b INT, c TEXT, d REAL, e INT);
+
+statement ok
+CREATE TABLE t2(a INT, b INT, c TEXT, d REAL, e INT);
+
+statement ok
+CREATE TABLE t3(a INT, b INT, c TEXT);
+
+statement ok
+CREATE INDEX i1_a ON t1(a);
+
+statement ok
+CREATE INDEX i1_bc ON t1(b DESC, c COLLATE NOCASE);
+
+statement ok
+CREATE INDEX i2_ab ON t2(a, b);
+
+statement ok
+CREATE INDEX i3_a ON t3(a);
+
+statement ok
+INSERT INTO t1 VALUES (0, NULL, 'a_b', 0.5, 12), (NULL, -2, 'Alpha', 0.5, -8), (-11, NULL, '-5', 2.25, NULL), (4, -1, '0', 0.5, 14), (20, -3, '0', -10.5, 0), (7, -9, 'a_b', NULL, 10), (-2, -9, 'Alpha', 15.75, -7), (7, NULL, 'a_b', -10.5, 15), (NULL, 4, '10', 2.25, 15), (NULL, -4, '0', 0.0, 11), (2, -2, '', 2.25, 20), (4, -12, 'Alpha', 1.0, -11), (12, -2, 'Alpha', 0.5, 12), (10, NULL, 'BETA  ', -0.0, 19), (-1, -10, NULL, NULL, 15), (-1, 10, 'a_b', 2.25, -6), (11, 19, '10', -1.0, 16), (3, 11, '', 1.0, 5), (15, 3, 'a_b', 2.25, 7), (10, 9, 'beta', 0.0, -6), (-5, NULL, 'a%b', 2.25, 16), (13, NULL, 'a%b', 0.5, 16), (-2, 12, '', -10.5, -6), (14, -7, '0', -10.5, -12), (11, -5, '', NULL, -2), (9, -7, 'beta', 2.25, 4), (16, 7, '-5', -0.0, -4), (-5, -11, '', -1.0, -5), (-2, NULL, 'beta', 0.0, 7), (NULL, 12, 'beta', 0.5, 0), (13, NULL, 'beta', -10.5, 9), (-6, NULL, '10', 0.5, -3), (6, -12, 'alpha', 0.5, 6), (-8, 17, '-5', -1.0, 17), (-9, 13, 'beta', 0.5, -4);
+
+statement ok
+INSERT INTO t2 VALUES (10, 2, 'alpha', -10.5, 13), (2, NULL, 'a%b', 2.25, -9), (-8, NULL, 'a_b', 2.25, NULL), (3, -11, 'a_b', 0.5, -7), (6, NULL, '', NULL, -3), (11, 14, '-5', -10.5, -2), (-12, 13, 'Alpha', 1.0, -1), (11, 3, '10', -0.0, -4), (1, 15, '10', 1.0, NULL), (-5, 20, '0', -0.0, -7), (-7, 18, '', 2.25, 17), (14, -11, 'Alpha', 2.25, -1), (3, 7, 'alpha', NULL, -8), (9, 6, 'a_b', 1.0, 10), (7, -11, 'alpha', 0.0, -4), (16, 16, '10', -1.0, -4), (1, 9, 'Alpha', -0.0, 2), (NULL, 1, 'beta', 1.0, 11), (16, 6, '10', 2.25, 1), (-10, 13, 'Alpha', -10.5, 19), (-2, NULL, '', 1.0, 9), (-9, -11, '-5', 2.25, 13), (-3, -11, '10', 0.0, NULL), (-4, 8, 'alpha', -0.0, NULL), (NULL, -2, '10', -10.5, 4), (4, 12, 'beta', 0.5, -10), (0, 20, 'BETA  ', -1.0, 8), (2, 14, 'a%b', -10.5, 4), (10, 16, 'alpha', -1.0, -3), (9, -2, 'a_b', 0.5, -4);
+
+statement ok
+INSERT INTO t3 VALUES (17, -3, '-5'), (3, -2, 'beta'), (NULL, 12, '0'), (-3, 8, 'beta'), (20, -4, ''), (-3, 11, 'a%b'), (-8, 8, '0'), (-7, 19, 'a%b'), (11, 6, '0'), (11, -4, 'alpha'), (6, 0, 'BETA  '), (9, 4, 'alpha'), (12, 9, 'alpha'), (13, 3, 'beta'), (-9, -11, 'a%b'), (14, -3, ''), (7, 4, 'BETA  '), (11, NULL, ''), (5, NULL, '0'), (NULL, 11, '0'), (6, -9, 'a_b'), (10, -12, 'alpha'), (7, 10, 'a_b'), (-3, -5, ''), (17, -2, 'Alpha');
+
+statement ok
+ANALYZE;
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (e <= 15 OR abs(a) >= 5) ORDER BY e DESC NULLS LAST, a, b, c, d, e
+----
+170 values hashing to bc74eabdc6f54767d6b33fff421873b7
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((a + coalesce(a, 0)) <> 12 AND NULLIF(e, 0) IS NOT NULL) ORDER BY c DESC NULLS LAST, a, b, c, d, e LIMIT 14 OFFSET 1
+----
+70 values hashing to feec69053662f89f550e547e09b3e721
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (d >= 2.5 AND a NOT BETWEEN -10 AND 0) ORDER BY c DESC , a, b, c, d, e LIMIT 6 OFFSET 2
+----
+30 values hashing to 1e38e633bf76d6ebb612aa90a0344c4b
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((a > 0) IS TRUE OR (b > 0) IS TRUE) ORDER BY e ASC , a, b, c, d, e LIMIT 14 OFFSET 1
+----
+70 values hashing to 7da410de52c03ef9b966edcdc9da37db
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (b BETWEEN -2 AND 8 AND e > a) ORDER BY e DESC NULLS FIRST, a, b, c, d, e LIMIT 12 OFFSET 3
+----
+60 values hashing to 04e64119483d09461ba91381a4e8b30a
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (d <= 10.0 AND c NOT LIKE '_l%') ORDER BY b DESC NULLS LAST, a, b, c, d, e LIMIT 15 OFFSET 4
+----
+75 values hashing to ceaf2caa8efae8a7ee78a24ce4e92897
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((a + coalesce(e, 0)) > 13 AND (b + coalesce(b, 0)) >= 11) ORDER BY e ASC , a, b, c, d, e
+----
+11
+19
+10
+-1.000
+16
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (c NOT LIKE '%a%' OR c NOT GLOB 'a*') ORDER BY d DESC , a, b, c, d, e
+----
+40 values hashing to 192cbd036a06635e8869cb7554da891c
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE ((e + coalesce(b, 0)) = 20 AND e <> b) ORDER BY d ASC NULLS LAST, a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (c <> 'a_b' COLLATE RTRIM OR e NOT BETWEEN -4 AND -3) ORDER BY d ASC NULLS FIRST, a, b, c, d, e
+----
+175 values hashing to 9747d8c848bd58de7c9a9bbb6f7ae7d0
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c LIKE '_l%' AND c < '' COLLATE NOCASE) ORDER BY b ASC , a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (d = 0.0 AND NULLIF(a, 6) IS NULL) ORDER BY c ASC , a, b, c, d, e
+----
+NULL
+-4
+0
+0.000
+11
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT (a IS NOT a AND c GLOB 'a*') ORDER BY a DESC NULLS LAST, a, b, c, d, e
+----
+175 values hashing to e42d1c191a707adcb1db8b8e048e90ed
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (c LIKE '_l%' OR b IN (NULL)) ORDER BY b ASC , a, b, c, d, e LIMIT 2 OFFSET 0
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c LIKE 'a%' OR e <> NULL) ORDER BY a ASC NULLS FIRST, a, b, c, d, e
+----
+60 values hashing to dedb8b7e32b4c87b8d1eee416a2af0a9
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (e < NULL AND abs(e) >= 9) ORDER BY e ASC NULLS FIRST, a, b, c, d, e
+----
+85 values hashing to 30e89a40e083080f1a2c1da21578335f
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (NULLIF(b, -1) IS NULL OR (a + coalesce(e, 0)) >= 13) ORDER BY c ASC , a, b, c, d, e LIMIT 15 OFFSET 0
+----
+75 values hashing to a3599b0a789c2adf258aed5fd0f5a24a
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c NOT LIKE 'b_ta%' AND (a + coalesce(b, 0)) <= 21) ORDER BY a DESC , a, b, c, d, e
+----
+110 values hashing to 921fd256a91c408cfda92a74e558a171
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c GLOB '[aA]*' AND b NOT IN (NULL, NULL)) ORDER BY e DESC , a, b, c, d, e LIMIT 1 OFFSET 4
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (a NOT BETWEEN 0 AND 11 OR d <= 0.0) ORDER BY a ASC NULLS LAST, a, b, c, d, e
+----
+115 values hashing to 2428f551dda98aed0fddf85ded81a3f0
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c < 'BETA  ' COLLATE NOCASE OR d <> 1.0) ORDER BY e ASC NULLS FIRST, a, b, c, d, e LIMIT 14 OFFSET 2
+----
+70 values hashing to 8400c8e6a48f9747f8aef23e670154b4
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (e <> e OR e NOT IN (8)) ORDER BY d DESC NULLS LAST, a, b, c, d, e
+----
+170 values hashing to 335242b505e759775f1895c4434e2edf
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT (e NOT BETWEEN 3 AND 7 AND c < 'beta' COLLATE BINARY) ORDER BY e DESC NULLS LAST, a, b, c, d, e
+----
+45 values hashing to 3584421ca5702872a2f41b013d5d46cf
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (abs(a) >= 2 AND abs(a) >= 5) ORDER BY e DESC NULLS LAST, a, b, c, d, e LIMIT 11 OFFSET 4
+----
+55 values hashing to d7b6763359779748cf27a8240ffbc873
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (b < 13 OR c NOT GLOB '?l*') ORDER BY a DESC NULLS LAST, a, b, c, d, e LIMIT 7 OFFSET 0
+----
+35 values hashing to 5b2ae6df8e0eab6bc42a622992bd2bbc
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT (e IS NOT -4 AND e NOT IN (NULL, NULL)) ORDER BY c ASC NULLS LAST, a, b, c, d, e LIMIT 15 OFFSET 3
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (b BETWEEN -1 AND 1 AND b BETWEEN 0 AND 9) ORDER BY c DESC NULLS LAST, a, b, c, d, e LIMIT 15 OFFSET 0
+----
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (d <> -5.0 OR e >= NULL) ORDER BY e DESC , a, b, c, d, e LIMIT 4 OFFSET 5
+----
+20 values hashing to 985fdc232379b918aae18f8c34bc1b15
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT (a IN (8) OR a = a) ORDER BY d ASC NULLS LAST, a, b, c, d, e LIMIT 10 OFFSET 0
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (a IS NOT e OR abs(b) >= 10) ORDER BY c DESC , a, b, c, d, e
+----
+170 values hashing to 5322c20320cc8f74d49895c80fd4e532
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((b + coalesce(b, 0)) < 11 AND b <> e) ORDER BY b ASC NULLS LAST, a, b, c, d, e LIMIT 4 OFFSET 5
+----
+20 values hashing to d07daaa343b68a8a8f41d9e0bf2c063a
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (NULLIF(a, -4) IS NOT NULL OR NULLIF(e, 4) IS NULL) ORDER BY b ASC NULLS LAST, a, b, c, d, e
+----
+155 values hashing to ee41beb7faad4d35e3b0e8e6ad70dc61
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c GLOB '[aA]*' OR NULLIF(e, 5) IS NOT NULL) ORDER BY d ASC NULLS LAST, a, b, c, d, e LIMIT 12 OFFSET 3
+----
+60 values hashing to 5b0db585031e43f4650db9eb6ae87550
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((e > 0) IS NOT FALSE OR c NOT LIKE 'a%') ORDER BY a DESC NULLS FIRST, a, b, c, d, e LIMIT 9 OFFSET 4
+----
+45 values hashing to 746fc79077be0d2a55ed84abd757fb5f
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT (e < a AND NULLIF(a, 4) IS NOT NULL) ORDER BY c DESC NULLS LAST, a, b, c, d, e
+----
+115 values hashing to bf444048cde09bf37d7e83c8f49bd541
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (b >= a AND c GLOB '[aA]*') ORDER BY e ASC , a, b, c, d, e
+----
+-1
+10
+a_b
+2.250
+-6
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (e < a OR c GLOB '[aA]*') ORDER BY c ASC NULLS LAST, a, b, c, d, e LIMIT 6 OFFSET 5
+----
+30 values hashing to 0cd63b03b53a43049cd8121a66b63093
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (abs(b) >= 5 OR (a + coalesce(b, 0)) = 4) ORDER BY b DESC NULLS LAST, a, b, c, d, e
+----
+90 values hashing to 9db70245bf456bcb834798a0c50bf29f
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (a IS b AND a <> NULL) ORDER BY c DESC NULLS LAST, a, b, c, d, e LIMIT 11 OFFSET 5
+----
+55 values hashing to 230c27f4f9897cadda8ebbfb62a5993b
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (a IN (NULL, -1, NULL) AND b NOT IN (-5, NULL, NULL, NULL)) ORDER BY d ASC NULLS FIRST, a, b, c, d, e LIMIT 12 OFFSET 2
+----
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (abs(e) >= 5 AND abs(a) >= 4) ORDER BY c ASC NULLS LAST, a, b, c, d, e
+----
+80 values hashing to 793088cd254c396e4775f3e704229440
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (b IS NOT b OR b NOT BETWEEN 3 AND 14) ORDER BY e ASC NULLS FIRST, a, b, c, d, e LIMIT 9 OFFSET 0
+----
+45 values hashing to cea87150701a01bac164bc4f720a5cfe
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((a > 0) IS TRUE OR c GLOB '*a*') ORDER BY d ASC NULLS FIRST, a, b, c, d, e
+----
+135 values hashing to 69b49cd99a4e39621f0edeb30e25e063
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (a BETWEEN 5 AND 16 OR a = 6) ORDER BY a ASC NULLS FIRST, a, b, c, d, e
+----
+70 values hashing to c08863643638b2bac6c4450b5ec46deb
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (c NOT GLOB '*a*' AND abs(a) >= 8) ORDER BY d ASC , a, b, c, d, e
+----
+125 values hashing to c5444a9173088ef87c635a3fc2215600
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((b + coalesce(a, 0)) > 9 OR e BETWEEN -9 AND -7) ORDER BY c ASC NULLS LAST, a, b, c, d, e
+----
+55 values hashing to cf7a0eac392bdb055290cdcfdedd84cd
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (e > b OR c NOT GLOB '?l*') ORDER BY c DESC NULLS LAST, a, b, c, d, e LIMIT 7 OFFSET 4
+----
+35 values hashing to ae51c97131e4737d0cc9f42baa15344a
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c NOT GLOB '*a*' OR (b > 0) IS NULL) ORDER BY e ASC NULLS LAST, a, b, c, d, e
+----
+110 values hashing to eb0cfebd6cee2f3e94dcee89e1de6071
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (a < 17 AND a IN (-6, NULL)) ORDER BY d ASC NULLS LAST, a, b, c, d, e LIMIT 12 OFFSET 5
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (d <= -5.0 AND c GLOB '*a*') ORDER BY c ASC NULLS LAST, a, b, c, d, e LIMIT 7 OFFSET 4
+----
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE ((a + coalesce(b, 0)) <= 0 OR b >= b) ORDER BY c ASC , a, b, c, d, e
+----
+155 values hashing to 46111e7ba29a2a75a10d23499a7cca75
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT ((b > 0) IS TRUE AND d <= 1.0) ORDER BY e DESC NULLS FIRST, a, b, c, d, e LIMIT 10 OFFSET 5
+----
+50 values hashing to f9679c53955dfffed287a7279469306e
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (b < b AND b <> b) ORDER BY c ASC , a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (c GLOB '?l*' OR d = 1.0) ORDER BY b ASC NULLS LAST, a, b, c, d, e
+----
+130 values hashing to 06f3ec3cf3b0698b2055e11c9cb920c5
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (d >= 1.0 OR abs(b) >= 6) ORDER BY d ASC , a, b, c, d, e
+----
+110 values hashing to a9d6e9c5627327b9ffae84e887e9876b
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c <> 'beta' COLLATE NOCASE OR c NOT LIKE '%a%') ORDER BY b ASC NULLS FIRST, a, b, c, d, e
+----
+140 values hashing to a512a3dbf8b3f2f31bd511d5119864f0
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT (NULLIF(e, 0) IS NOT NULL AND NULLIF(e, -3) IS NULL) ORDER BY d DESC NULLS FIRST, a, b, c, d, e LIMIT 11 OFFSET 5
+----
+55 values hashing to cc3294e4d4fda08abfd08e5702eaf8b5
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (e = a OR c <> 'Alpha' COLLATE NOCASE) ORDER BY a DESC , a, b, c, d, e
+----
+155 values hashing to 5d405073e35eccf08d9a0d14e1c1ca09
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((a > 0) IS NOT FALSE AND c LIKE 'a%') ORDER BY a DESC NULLS LAST, a, b, c, d, e LIMIT 14 OFFSET 2
+----
+30 values hashing to 48faec19a42360cde0b75b307700e9bc
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (a >= a OR d > 1.0) ORDER BY b DESC NULLS LAST, a, b, c, d, e
+----
+160 values hashing to def4eba9ca01d7c1aa4b891bb2ce17a4
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (b NOT IN (NULL) AND c > 'BETA  ' COLLATE NOCASE) ORDER BY b ASC , a, b, c, d, e
+----
+170 values hashing to 96af2dd0e14b05a3025377abdecea51b
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (abs(b) >= 6 OR (a > 0) IS FALSE) ORDER BY e ASC NULLS FIRST, a, b, c, d, e LIMIT 7 OFFSET 3
+----
+35 values hashing to 159cb7a66c8aade4db0b6b13ea08d66e
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (e NOT BETWEEN 2 AND 11 AND a > a) ORDER BY a ASC NULLS LAST, a, b, c, d, e LIMIT 1 OFFSET 5
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (c LIKE 'a%' AND c < 'a_b' COLLATE NOCASE) ORDER BY c ASC , a, b, c, d, e
+----
+160 values hashing to c8c7e4cd2fdba2a9b7d57829168c304d
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c LIKE '_l%' OR c GLOB 'a*') ORDER BY e DESC NULLS FIRST, a, b, c, d, e
+----
+60 values hashing to 0919feca665a66fb09222d526b083bce
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (a <= b AND b BETWEEN -3 AND 4) ORDER BY c DESC NULLS FIRST, a, b, c, d, e LIMIT 5 OFFSET 2
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (abs(a) >= 2 AND (a + coalesce(b, 0)) <= 22) ORDER BY c DESC NULLS LAST, a, b, c, d, e
+----
+25 values hashing to 58ebdce5baa8bc56ab4d24b904b092e3
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (c GLOB 'a*' OR c LIKE '%') ORDER BY e ASC , a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((a + coalesce(a, 0)) >= 18 AND e <= a) ORDER BY c DESC NULLS FIRST, a, b, c, d, e
+----
+45 values hashing to 4a1794a9c5522fbcb5ad12ab7d088464
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT (e > a OR NULLIF(e, 2) IS NOT NULL) ORDER BY b DESC NULLS FIRST, a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT ((b + coalesce(e, 0)) < -9 OR e NOT BETWEEN -4 AND 7) ORDER BY e DESC NULLS LAST, a, b, c, d, e LIMIT 12 OFFSET 4
+----
+25 values hashing to 14af77925d47f34b126678df697182a6
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c <> '0' COLLATE BINARY AND c LIKE 'b_ta%') ORDER BY e DESC NULLS LAST, a, b, c, d, e LIMIT 4 OFFSET 0
+----
+20 values hashing to deb06bb00ab8fd937a79ccb0f6d85ebe
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (e BETWEEN 1 AND 7 OR e > e) ORDER BY d DESC NULLS LAST, a, b, c, d, e
+----
+25 values hashing to c89f8ddfd17a610646b29acd0fde54c5
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (b IN (4, 7, NULL, 5) OR c LIKE '_l%') ORDER BY c DESC NULLS LAST, a, b, c, d, e
+----
+35 values hashing to ede61669765d194846a59a5c03fbe09d
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (b <> 10 OR d <= 0.0) ORDER BY a ASC NULLS FIRST, a, b, c, d, e LIMIT 8 OFFSET 4
+----
+40 values hashing to 4f30b88ea58bf01f1e31f3ba1ac61426
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (c < '10' COLLATE NOCASE OR c NOT LIKE 'b_ta%') ORDER BY d ASC NULLS LAST, a, b, c, d, e
+----
+135 values hashing to e9c089592757f325d4b74cb18c43fc4b
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (e BETWEEN 3 AND 3 AND c NOT LIKE '%a%') ORDER BY e DESC NULLS FIRST, a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (b BETWEEN -9 AND -4 AND e > a) ORDER BY e DESC NULLS LAST, a, b, c, d, e
+----
+7
+-9
+a_b
+NULL
+10
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (abs(b) >= 3 OR e < e) ORDER BY b DESC NULLS FIRST, a, b, c, d, e LIMIT 10 OFFSET 1
+----
+50 values hashing to fff673539508404a884f4276f2479580
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (b < NULL AND c NOT LIKE '_l%') ORDER BY b DESC NULLS FIRST, a, b, c, d, e
+----
+25 values hashing to 37be9d738d68c70d9a1519c29a9ace00
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (a IS NOT b OR (e + coalesce(e, 0)) < 9) ORDER BY d ASC NULLS LAST, a, b, c, d, e LIMIT 8 OFFSET 1
+----
+40 values hashing to cfa48fa950f6d1ff660eb9e650130a27
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (d < 1.0 AND d > 1.0) ORDER BY c DESC NULLS LAST, a, b, c, d, e
+----
+160 values hashing to abe69ed1e75c2df6a0075989ddbffd88
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c < 'BETA  ' COLLATE RTRIM AND b NOT BETWEEN -6 AND -2) ORDER BY d DESC , a, b, c, d, e
+----
+55 values hashing to e43d4533b5106c5c1a2bae3183ef71fb
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (d < 2.5 AND a BETWEEN 0 AND 9) ORDER BY c DESC NULLS FIRST, a, b, c, d, e LIMIT 4 OFFSET 4
+----
+20 values hashing to 9280a333e8239b9a05ca31ff300074f0
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (abs(b) >= 1 AND abs(a) >= 6) ORDER BY a DESC NULLS LAST, a, b, c, d, e LIMIT 12 OFFSET 2
+----
+55 values hashing to 4ff4fee2aca3751589f58925147997ea
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((e > 0) IS NOT TRUE OR d >= -5.0) ORDER BY c ASC NULLS FIRST, a, b, c, d, e
+----
+155 values hashing to 375f4113a33de912aac0e2f8e1d1e8b9
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c GLOB '?l*' AND a IS b) ORDER BY c ASC , a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (a > 3 AND NULLIF(a, 1) IS NULL) ORDER BY c DESC NULLS LAST, a, b, c, d, e LIMIT 3 OFFSET 5
+----
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT (c LIKE 'a%' OR e <= 3) ORDER BY a DESC NULLS FIRST, a, b, c, d, e
+----
+55 values hashing to 034e3d02be7aef8eda4ef5ef8e2780d4
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (a >= NULL OR NULLIF(b, 8) IS NOT NULL) ORDER BY e DESC NULLS LAST, a, b, c, d, e LIMIT 8 OFFSET 3
+----
+40 values hashing to 91119660f67160c1f8f32b94597bb040
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (d <= 0.0 OR a IN (8, NULL, NULL)) ORDER BY d ASC NULLS FIRST, a, b, c, d, e
+----
+65 values hashing to cf3478b6fbea13b9a0d068887a5f4a9a
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (NULLIF(a, 0) IS NOT NULL AND abs(a) >= 0) ORDER BY e ASC , a, b, c, d, e
+----
+150 values hashing to 49466648a543904706db5df81580913c
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (a < NULL OR abs(b) >= 2) ORDER BY a ASC , a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (c GLOB 'a*' AND e NOT IN (NULL)) ORDER BY d DESC NULLS FIRST, a, b, c, d, e
+----
+130 values hashing to 0f11ec5b5ae71faf226f5c418f5c14e4
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c LIKE 'b_ta%' OR (b + coalesce(a, 0)) > -5) ORDER BY a DESC , a, b, c, d, e LIMIT 8 OFFSET 2
+----
+40 values hashing to e0e310dabca2e8b5d30514d450c66ebc
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (a IS NULL OR b IS NOT b) ORDER BY a ASC , a, b, c, d, e
+----
+20 values hashing to d87e7031aa0b84e965e56198532c6b50
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (c GLOB '?l*' OR c NOT LIKE '%') ORDER BY c ASC NULLS FIRST, a, b, c, d, e
+----
+25 values hashing to 2c664340a631c104c10c30e4e661b6ff
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT (c <> 'beta' COLLATE BINARY AND c NOT GLOB '[aA]*') ORDER BY c ASC , a, b, c, d, e
+----
+90 values hashing to ce0fe7e53d691512173740a865369695
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (c LIKE 'b_ta%' OR (a + coalesce(e, 0)) = -6) ORDER BY a ASC , a, b, c, d, e LIMIT 4 OFFSET 4
+----
+15 values hashing to 388dc86c7aabede5fbb8e2d99e623e58
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (NULLIF(e, 3) IS NULL OR abs(e) >= 5) ORDER BY a ASC , a, b, c, d, e
+----
+35 values hashing to e2b26d432d6b3b4c10c0784d849edcb1
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (d >= 1.0 AND abs(b) >= 6) ORDER BY c DESC , a, b, c, d, e LIMIT 3 OFFSET 3
+----
+10 values hashing to a5caf86c89ffed774ff3ebed72b7aed5
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (e IN (NULL, NULL, NULL, NULL) OR a BETWEEN -3 AND 8) ORDER BY b ASC NULLS LAST, a, b, c, d, e
+----
+65 values hashing to 44e4881b4cde46522f2930b29675c7a2
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (e > -3 AND (e + coalesce(a, 0)) <= -2) ORDER BY e DESC NULLS FIRST, a, b, c, d, e LIMIT 15 OFFSET 0
+----
+75 values hashing to 3070c93f679d8b4b5993ebe84046d84a
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (b > b AND d >= 2.5) ORDER BY e ASC NULLS FIRST, a, b, c, d, e
+----
+175 values hashing to c98d541b6085e5b72ebbabbbf6e895a6
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c GLOB '*a*' AND a IS -2) ORDER BY d ASC NULLS FIRST, a, b, c, d, e LIMIT 8 OFFSET 3
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT ((b > 0) IS NOT NULL AND abs(b) >= 2) ORDER BY e ASC , a, b, c, d, e
+----
+50 values hashing to 4d7e4cab7d38ef321143827cb3953c58
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (e IN (-6) AND c LIKE 'a%') ORDER BY d DESC , a, b, c, d, e
+----
+-1
+10
+a_b
+2.250
+-6
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (b > NULL OR e IN (-7, NULL)) ORDER BY e ASC , a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (a IS a OR c GLOB '?l*') ORDER BY e ASC NULLS FIRST, a, b, c, d, e
+----
+175 values hashing to c98d541b6085e5b72ebbabbbf6e895a6
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (b NOT BETWEEN -10 AND -10 AND c < '' COLLATE NOCASE) ORDER BY e DESC NULLS FIRST, a, b, c, d, e LIMIT 1 OFFSET 3
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c NOT GLOB 'a*' AND c > 'beta' COLLATE RTRIM) ORDER BY d DESC NULLS LAST, a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (abs(a) >= 7 AND e NOT IN (0)) ORDER BY b ASC , a, b, c, d, e
+----
+75 values hashing to 810d0038b74a59e5c4a3e476850606cb
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (b IN (-4, -8, 11, 5) OR c GLOB 'a*') ORDER BY b DESC NULLS FIRST, a, b, c, d, e
+----
+95 values hashing to 3f95c746e6c3151b46d729012b46b484
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (b > 12 AND b IS NULL) ORDER BY c DESC , a, b, c, d, e
+----
+130 values hashing to b374403f118ac53d962bccb444435ee5
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (c LIKE '%a%' OR NULLIF(a, -3) IS NOT NULL) ORDER BY b DESC NULLS FIRST, a, b, c, d, e
+----
+10 values hashing to 44a17c2ce13b9d37e0def4e4b83aa547
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT (c GLOB '*a*' AND NULLIF(e, 8) IS NULL) ORDER BY c DESC , a, b, c, d, e LIMIT 15 OFFSET 0
+----
+75 values hashing to 2381c3fbdfc1c6af6e3d988a74b74aea
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (b NOT IN (NULL) AND (b > 0) IS TRUE) ORDER BY c DESC , a, b, c, d, e LIMIT 15 OFFSET 1
+----
+75 values hashing to e7bc5bfb38b6c5d2e955637a6148084d
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c NOT GLOB 'a*' AND d <> 10.0) ORDER BY a DESC NULLS FIRST, a, b, c, d, e LIMIT 3 OFFSET 3
+----
+15 values hashing to 8dbc7825c61708b5f9726f482d0f14b4
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (d <= 2.5 OR (a + coalesce(a, 0)) <> -7) ORDER BY a ASC , a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (d >= 0.0 OR e NOT IN (3)) ORDER BY b ASC NULLS LAST, a, b, c, d, e
+----
+175 values hashing to b5b2e3e1ae414e36d14429ef18c4ccfd
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (e IN (11, NULL, 6, 6) AND c GLOB '*a*') ORDER BY b ASC NULLS LAST, a, b, c, d, e LIMIT 6 OFFSET 4
+----
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE ((a > 0) IS NOT FALSE AND abs(e) >= 3) ORDER BY d ASC NULLS FIRST, a, b, c, d, e LIMIT 14 OFFSET 3
+----
+70 values hashing to d600eb67a53b3115104c525c1d47c246
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT ((b > 0) IS NOT FALSE OR c > 'beta' COLLATE BINARY) ORDER BY d DESC NULLS LAST, a, b, c, d, e LIMIT 13 OFFSET 5
+----
+45 values hashing to c5e161aef803c910c7899e3c6c4306c7
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c = 'alpha' COLLATE RTRIM AND e NOT IN (NULL, 0, 3, -2)) ORDER BY c ASC NULLS LAST, a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (abs(b) >= 10 OR (e > 0) IS FALSE) ORDER BY c DESC , a, b, c, d, e LIMIT 12 OFFSET 4
+----
+60 values hashing to 8570b79caecd47228091e5a2d7c3821f
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((b + coalesce(e, 0)) < 21 AND b = NULL) ORDER BY c DESC , a, b, c, d, e LIMIT 1 OFFSET 0
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (a <= b AND c GLOB 'a*') ORDER BY d DESC NULLS FIRST, a, b, c, d, e
+----
+150 values hashing to 6839fbc15d9068593c6ba02aed6cb56c
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT ((b + coalesce(a, 0)) < -3 OR b <= e) ORDER BY b DESC NULLS FIRST, a, b, c, d, e LIMIT 12 OFFSET 4
+----
+30 values hashing to 139dc2283a9c331f53c19ff0d76bf09b
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((e + coalesce(b, 0)) <> 5 OR a > b) ORDER BY c ASC , a, b, c, d, e
+----
+170 values hashing to a01f0e9c9068de02a477758beb3fd4eb
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT ((b > 0) IS NULL OR c LIKE '_l%') ORDER BY a ASC NULLS LAST, a, b, c, d, e
+----
+100 values hashing to 84e7b935b4574b41802cf09de3007d94
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (d > 1.0 OR NULLIF(b, 6) IS NULL) ORDER BY c ASC , a, b, c, d, e
+----
+75 values hashing to abd3ef6fd8c1ff1a8ba4954a4f1e3366
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((b + coalesce(e, 0)) <> 12 AND b NOT BETWEEN -4 AND 3) ORDER BY d ASC NULLS LAST, a, b, c, d, e LIMIT 14 OFFSET 0
+----
+70 values hashing to c1b12236bab9c5be950b5263ca87b886
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (b = a OR c GLOB '*a*') ORDER BY c DESC , a, b, c, d, e
+----
+90 values hashing to c1721f054d5cfbb49c826101b8c6cde2
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE NOT (c GLOB '*a*' OR c NOT LIKE '_l%') ORDER BY c ASC NULLS FIRST, a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c <> '-5' COLLATE RTRIM AND (b > 0) IS NOT NULL) ORDER BY b DESC NULLS LAST, a, b, c, d, e
+----
+115 values hashing to 8a38606a9386127d240aa9bc17cc04ed
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((e > 0) IS NOT NULL OR e NOT BETWEEN -9 AND 2) ORDER BY a ASC , a, b, c, d, e
+----
+170 values hashing to 6a189870ce6bba90fa3b9f33b62834e3
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c LIKE '%a%' AND a = b) ORDER BY e DESC NULLS LAST, a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (abs(b) >= 9 AND c NOT GLOB 'a*') ORDER BY c ASC NULLS FIRST, a, b, c, d, e
+----
+95 values hashing to 9e43a2c8f1be37a57b3b9dc8d23782e5
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (c > 'beta' COLLATE BINARY OR b BETWEEN -3 AND 8) ORDER BY d ASC NULLS FIRST, a, b, c, d, e
+----
+85 values hashing to 9a8e91f501f3a1dcd55317f9efb13530
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT ((b > 0) IS NOT TRUE OR e BETWEEN -9 AND -9) ORDER BY d DESC NULLS FIRST, a, b, c, d, e
+----
+55 values hashing to d92f839b122daf98e8c4190b82c6180c
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (a <= -8 OR NULLIF(b, -4) IS NOT NULL) ORDER BY c DESC NULLS LAST, a, b, c, d, e
+----
+130 values hashing to f75d55367327b4016ca2e35af00fcdc8
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (NULLIF(a, 0) IS NOT NULL AND NULLIF(a, 0) IS NULL) ORDER BY a ASC , a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE ((b + coalesce(a, 0)) < 20 OR c = 'Alpha' COLLATE NOCASE) ORDER BY b DESC NULLS LAST, a, b, c, d, e LIMIT 5 OFFSET 4
+----
+25 values hashing to c0fff6b78d6eb059c39dcfd264098e29
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE ((e > 0) IS FALSE AND b >= -10) ORDER BY e DESC NULLS FIRST, a, b, c, d, e
+----
+55 values hashing to 41e9ee2ce30290cc35cd884c23b057b8
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (NULLIF(a, 7) IS NOT NULL AND d <> 10.0) ORDER BY b ASC NULLS LAST, a, b, c, d, e
+----
+30 values hashing to e09bd91c1ac1544309d1915526b9a4b8
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (c NOT GLOB '?l*' AND a = NULL) ORDER BY c DESC , a, b, c, d, e
+----
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (b BETWEEN 3 AND 3 OR e NOT IN (NULL, 3, 11)) ORDER BY a ASC NULLS LAST, a, b, c, d, e
+----
+15
+3
+a_b
+2.250
+7
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE NOT (NULLIF(a, 0) IS NULL OR e BETWEEN 1 AND 1) ORDER BY d DESC NULLS LAST, a, b, c, d, e
+----
+145 values hashing to 1782a772efde162a726351b410c0f970
+
+query IITRI nosort
+SELECT a, b, c, d, e FROM t1 WHERE (a IN (-8) OR NULLIF(a, 8) IS NULL) ORDER BY b DESC NULLS FIRST, a, b, c, d, e LIMIT 9 OFFSET 5
+----
+
+query IITRI nosort
+SELECT DISTINCT a, b, c, d, e FROM t1 WHERE (abs(b) >= 0 AND a < a) ORDER BY a ASC NULLS FIRST, a, b, c, d, e
+----
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE NULLIF(t1.a, -2) IS NULL
+----
+9 values hashing to 4e33f68ccdfaf32586344736da2905f6
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.c < 'alpha' COLLATE BINARY WHERE t1.c NOT GLOB '*a*' OR t1.a IS NULL
+----
+144 values hashing to 065a4446c6e254706ba3e894dff929ba
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.e IN (3)
+----
+60 values hashing to 9cc0bae093a786571cfe23e03d08186b
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE t2.a IS NOT t2.a)
+----
+70 values hashing to d5616359ace1c8d3dfb283059697da3c
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.b IN (12))
+----
+66 values hashing to 6f3021bc319eb25858409edb2eae61e3
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.d = 2.5
+----
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.a IS NOT t2.a WHERE NULLIF(t1.e, 8) IS NULL OR t1.a IS NULL
+----
+140 values hashing to e6012766f9b27135634a0785165251fc
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.c NOT LIKE 'a%'
+----
+70 values hashing to f133ae09eb1668a28071ef367056554c
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE abs(t2.e) >= 8)
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.d = -5.0)
+----
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.a > 13
+----
+9 values hashing to 9f94a7a015e79cd3981fab47dead2f37
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND NULLIF(t2.e, 2) IS NULL WHERE (t1.e > 0) IS TRUE OR t1.a IS NULL
+----
+204 values hashing to 648cfe966b124f7103f322b796301f4d
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.e <= t1.b
+----
+60 values hashing to 486b8ea0a9faefd57848d2a27f75b136
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE t2.a IS NOT -10)
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.c NOT LIKE 'a%')
+----
+56 values hashing to 955207a385fd0d7b0320c7c547b6bf8e
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE (t1.a + coalesce(t1.a, 0)) > 22
+----
+9 values hashing to 9f94a7a015e79cd3981fab47dead2f37
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND (t2.e > 0) IS TRUE WHERE (t1.e + coalesce(t1.b, 0)) >= -8 OR t1.a IS NULL
+----
+212 values hashing to e99df18c9b0aa5f24edf63f684242e66
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.b >= t1.b
+----
+68 values hashing to 2005dfff80d2b4c932c4c3fbaf4f9686
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE abs(t2.a) >= 10)
+----
+12 values hashing to 7fcb493cd4b683e4668676c69f19121f
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND abs(t2.a) >= 4)
+----
+16 values hashing to 0676e67128c6795379f8360c58510e00
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE (t1.b > 0) IS FALSE
+----
+42 values hashing to d5fac00e787463e12721bcb21ede7581
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.d > 2.5 WHERE t1.e >= 9 OR t1.a IS NULL
+----
+188 values hashing to 652f8a2253bfad03d73ba09258dceca6
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.e NOT IN (-2, NULL)
+----
+60 values hashing to 9cc0bae093a786571cfe23e03d08186b
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE (t2.e + coalesce(t2.e, 0)) <= 23)
+----
+40 values hashing to 925e7f73d8db0763571f240ba7600402
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND abs(t2.a) >= 3)
+----
+52 values hashing to 8190414b6f54639d922747600481b97b
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.c GLOB 'a*'
+----
+15 values hashing to b6810c2a6077e3ceed0c94ec345a6655
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND NULLIF(t2.a, 1) IS NOT NULL WHERE (t1.b > 0) IS NOT NULL OR t1.a IS NULL
+----
+168 values hashing to b29b98253d35f2c7dd0540bcbf33d267
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND NULLIF(t1.b, -3) IS NOT NULL
+----
+68 values hashing to 2005dfff80d2b4c932c4c3fbaf4f9686
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE t2.b IS 17)
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.e BETWEEN 3 AND 14)
+----
+-5
+-11
+12
+-2
+2
+-2
+NULL
+-2
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE (t1.b + coalesce(t1.a, 0)) = -5
+----
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.e NOT BETWEEN -6 AND 1 WHERE t1.b <> t1.b OR t1.a IS NULL
+----
+92 values hashing to 21f5ca49de6f8ed3f4416830826b2469
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.b IN (8, NULL, NULL)
+----
+60 values hashing to 9cc0bae093a786571cfe23e03d08186b
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE (t2.e + coalesce(t2.e, 0)) >= -9)
+----
+32 values hashing to 6c83142d063887b815eb081e5ae7ada0
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND abs(t2.a) >= 3)
+----
+18 values hashing to e1e56b16ff38a35758e8d73791e09814
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE (t1.e > 0) IS NOT TRUE
+----
+36 values hashing to 4d4402607c809627df0f4f1a6cfd0479
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.e <> t2.b WHERE (t1.a > 0) IS NOT NULL OR t1.a IS NULL
+----
+220 values hashing to 5b873d7d017b8f246353a8e87fa35ee7
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.c <> 'a_b' COLLATE NOCASE
+----
+76 values hashing to 1f498a9b8589162212bf567c27c0218f
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE t2.c LIKE '%a%')
+----
+24 values hashing to 61b8c63d45fc74d1d2761557e6b732c3
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND (t2.e + coalesce(t2.e, 0)) = 17)
+----
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.e >= t1.e
+----
+93 values hashing to 27ff507a49e8ca3909e234e187e87473
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND (t2.a + coalesce(t2.b, 0)) <= 3 WHERE (t1.a > 0) IS NULL OR t1.a IS NULL
+----
+108 values hashing to e3481506f88faff9c3f16027544e9e4c
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.e NOT IN (10, 8)
+----
+76 values hashing to 73f0649e75d8ff1cdde90c8769ac23c4
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE NULLIF(t2.b, -3) IS NOT NULL)
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.a > 13)
+----
+-5
+-11
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.a <> -5
+----
+87 values hashing to d8097c49e0015a479a96b5df7ef6b605
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.c LIKE 'a%' WHERE (t1.a > 0) IS NOT TRUE OR t1.a IS NULL
+----
+140 values hashing to 3fae314ca5312c01290dd374d31981d6
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.e IS NOT t1.e
+----
+60 values hashing to 9cc0bae093a786571cfe23e03d08186b
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE t2.e <> t2.a)
+----
+20 values hashing to 34747a8222fc29728cb05de7b2c6a11a
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND NULLIF(t2.e, 10) IS NOT NULL)
+----
+20 values hashing to 69565001e10c6bda2e7a8f4fd8b87a63
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.a IN (-7)
+----
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND abs(t2.b) >= 7 WHERE t1.d <= 10.0 OR t1.a IS NULL
+----
+200 values hashing to 54e79562b058d7c391b286df650aa03c
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND NULLIF(t1.e, -1) IS NOT NULL
+----
+78 values hashing to f89cac94c1d4ed91e4d87f2cac5d42ae
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE t2.b IS NOT NULL)
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND NULLIF(t2.a, 1) IS NULL)
+----
+62 values hashing to c383608f7a026a30f50632dd95b2490f
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.c LIKE '%'
+----
+93 values hashing to 27ff507a49e8ca3909e234e187e87473
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.b >= NULL WHERE t1.a IN (NULL) OR t1.a IS NULL
+----
+136 values hashing to 136e8781af8fea46adc510b5b4cf26ea
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.c LIKE '%'
+----
+78 values hashing to f89cac94c1d4ed91e4d87f2cac5d42ae
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE t2.b IN (-7, -7))
+----
+70 values hashing to d5616359ace1c8d3dfb283059697da3c
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND (t2.b > 0) IS NOT FALSE)
+----
+12 values hashing to 8540f863b699255605ebce1326d82c80
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE NULLIF(t1.e, 10) IS NULL
+----
+7
+-11
+a%b
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND NULLIF(t2.b, 2) IS NOT NULL WHERE t1.c > '-5' COLLATE RTRIM OR t1.a IS NULL
+----
+168 values hashing to aa281f33e19cf275cf4028b432b37c3a
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.c GLOB '*a*'
+----
+64 values hashing to 73ba851145c85b220812be374fe80b41
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE t2.c LIKE '%')
+----
+44 values hashing to 5c2e0a1ac62ad8adb806cb4625ea0658
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND NULLIF(t2.e, 6) IS NULL)
+----
+68 values hashing to 025e937ec48a0f7ba68079e3011d6e79
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.c GLOB '[aA]*'
+----
+21 values hashing to d2742469fe5e13c46ddd4755fef4aef9
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.c NOT LIKE 'b_ta%' WHERE t1.b > 5 OR t1.a IS NULL
+----
+108 values hashing to c34c4f9849b3cf229c708f39aab3c489
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.e <= t1.e
+----
+78 values hashing to f89cac94c1d4ed91e4d87f2cac5d42ae
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE t2.b <> NULL)
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.c = '10' COLLATE NOCASE)
+----
+10 values hashing to f2e2b5a776de9787872320999988d1e8
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE abs(t1.e) >= 6
+----
+60 values hashing to c0ca59f129197de62099a2f5a755e85a
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.c LIKE '%a%' WHERE t1.a NOT IN (NULL, -1) OR t1.a IS NULL
+----
+84 values hashing to 8cbc0954e6ff9ec4e5e746b69575a792
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.a = -3
+----
+60 values hashing to 9cc0bae093a786571cfe23e03d08186b
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE t2.c NOT GLOB '[aA]*')
+----
+26 values hashing to 7c601a1e704a62972f35c588e013793a
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND (t2.e > 0) IS NULL)
+----
+68 values hashing to 025e937ec48a0f7ba68079e3011d6e79
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.a NOT BETWEEN 2 AND 9
+----
+57 values hashing to 39773a548ae0aa73eb8368d929410b64
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND NULLIF(t2.a, 8) IS NULL WHERE t1.e IN (NULL, 9) OR t1.a IS NULL
+----
+140 values hashing to 4a009154665926e743c1a20bdbbaddd8
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.e NOT BETWEEN -8 AND -3
+----
+68 values hashing to 14c75ba57c390cfedcdb48852400a6dc
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE t2.b BETWEEN -5 AND 1)
+----
+9
+-7
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.e >= NULL)
+----
+70 values hashing to d5616359ace1c8d3dfb283059697da3c
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.e >= 0
+----
+57 values hashing to 177eba8766c3dc5cd3bea1ccfa670c53
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND NULLIF(t2.a, -3) IS NULL WHERE (t1.b + coalesce(t1.e, 0)) < 2 OR t1.a IS NULL
+----
+172 values hashing to 3bb863001aeddd68e6ac6b1d9301a446
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.d >= 0.0
+----
+68 values hashing to 5b15c36ec357d83a26d5f5d4d3749fd6
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE t2.b = t2.a)
+----
+16
+7
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND abs(t2.e) >= 0)
+----
+20 values hashing to 69565001e10c6bda2e7a8f4fd8b87a63
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.e < t1.e
+----
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND (t2.b + coalesce(t2.b, 0)) > 21 WHERE t1.c GLOB '?l*' OR t1.a IS NULL
+----
+124 values hashing to fbd437545f881e0dffb94587dd02a64b
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.a BETWEEN 2 AND 14
+----
+72 values hashing to ea8d7a21b3fd83cf515372315df7917d
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE NULLIF(t2.a, 4) IS NULL)
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.c > 'Alpha' COLLATE RTRIM)
+----
+56 values hashing to 320c015963fced6746ef87f238a159d0
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.a IS NOT t1.b
+----
+93 values hashing to 27ff507a49e8ca3909e234e187e87473
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.c = 'beta' COLLATE RTRIM WHERE (t1.e + coalesce(t1.b, 0)) < 6 OR t1.a IS NULL
+----
+188 values hashing to f56cc3eed6fb14023bcc983555a8f284
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND NULLIF(t1.a, 4) IS NOT NULL
+----
+76 values hashing to 91de02dfd4b8cc22fcaf85f018814af6
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE abs(t2.e) >= 6)
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.c NOT LIKE 'b_ta%')
+----
+16 values hashing to 6c63abfc6daa8dc249cb617bfab3e601
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.a IN (-7, NULL, NULL, 7)
+----
+7
+-11
+a%b
+7
+-11
+a%b
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND (t2.e > 0) IS FALSE WHERE t1.d <= 10.0 OR t1.a IS NULL
+----
+200 values hashing to c801b6d70de1d0a9caf6eaee10e2b558
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.a NOT IN (-8, NULL, -6)
+----
+60 values hashing to 9cc0bae093a786571cfe23e03d08186b
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE abs(t2.e) >= 1)
+----
+42 values hashing to fa4ed8d4be28221e247dbc172d7b7269
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.b > NULL)
+----
+70 values hashing to d5616359ace1c8d3dfb283059697da3c
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE abs(t1.e) >= 0
+----
+93 values hashing to 27ff507a49e8ca3909e234e187e87473
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.b IN (NULL, NULL) WHERE t1.c > '-5' COLLATE RTRIM OR t1.a IS NULL
+----
+224 values hashing to c04b71697bf9bfb790288487c759609f
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.c = '0' COLLATE RTRIM
+----
+60 values hashing to 9b32d79df0e6da9e77caf818c6ff42ab
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE t2.a IS t2.e)
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.b > t2.b)
+----
+70 values hashing to d5616359ace1c8d3dfb283059697da3c
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.b BETWEEN -9 AND -1
+----
+33 values hashing to b10bcdb38a214d57ccceea4a5b0aa447
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND NULLIF(t2.a, 9) IS NOT NULL WHERE NULLIF(t1.a, 8) IS NOT NULL OR t1.a IS NULL
+----
+212 values hashing to f67f3c74f46d5c5450c95e0de7a1c51a
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND abs(t1.b) >= 10
+----
+60 values hashing to 484f25b384b3e7c0acb9e67b55b650af
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE (t2.b > 0) IS NULL)
+----
+12 values hashing to ceeb9d55d93930ded6d8ea17642598ea
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.c LIKE '%a%')
+----
+18 values hashing to 468c7698aa1378145ccaaca9a91f4a06
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE (t1.a + coalesce(t1.a, 0)) <= 10
+----
+42 values hashing to 22673f123263ae5b3495fcc8ddff2b6d
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND (t2.b + coalesce(t2.a, 0)) < 5 WHERE t1.d <> 1.0 OR t1.a IS NULL
+----
+224 values hashing to f443af0c004858e03e8cc23fec1ba505
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.b < t1.b
+----
+60 values hashing to 9cc0bae093a786571cfe23e03d08186b
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE t2.d <= 2.5)
+----
+42 values hashing to 7a50a76eb9e0e2464b8af7190f85d529
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.c GLOB '[aA]*')
+----
+14 values hashing to 18bc070ab99fdafa3514c2e293f82b0b
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.e > t1.e
+----
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.c <> 'Alpha' COLLATE RTRIM WHERE (t1.b + coalesce(t1.b, 0)) < 0 OR t1.a IS NULL
+----
+120 values hashing to a8227478f53088e548304602f13f1407
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.b < NULL
+----
+60 values hashing to 9cc0bae093a786571cfe23e03d08186b
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE t2.c = '0' COLLATE NOCASE)
+----
+58 values hashing to 3655b8d0320eaec3003d34d24f1754ae
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND (t2.e > 0) IS NOT TRUE)
+----
+18 values hashing to e1e56b16ff38a35758e8d73791e09814
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE (t1.e + coalesce(t1.b, 0)) = 15
+----
+7
+-11
+a%b
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.a NOT BETWEEN -4 AND -2 WHERE t1.d <= 0.0 OR t1.a IS NULL
+----
+120 values hashing to 8d4948641e2243ac996dc11af498a344
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND (t1.a + coalesce(t1.b, 0)) <= 13
+----
+70 values hashing to 052ddb3e48e47eb0a176f8d873ab6fd4
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE t2.c GLOB '*a*')
+----
+22 values hashing to 0449ff0fe068d2e80448a17273cbddae
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND (t2.b > 0) IS TRUE)
+----
+58 values hashing to 6a8312482f05651789e7ff4368f524a5
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.c GLOB '[aA]*'
+----
+21 values hashing to d2742469fe5e13c46ddd4755fef4aef9
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND (t2.b > 0) IS NOT NULL WHERE (t1.e > 0) IS NOT NULL OR t1.a IS NULL
+----
+216 values hashing to 61728e2418851e274b4b6087fbabafe6
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND abs(t1.a) >= 3
+----
+74 values hashing to 1ea265679b784357a34f5c276b17c911
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE t2.c = '-5' COLLATE BINARY)
+----
+56 values hashing to 0f3cf08d82d5e07abef8d48549a489f3
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.b >= t2.b)
+----
+20 values hashing to 69565001e10c6bda2e7a8f4fd8b87a63
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.c NOT GLOB '?l*'
+----
+84 values hashing to 8943285e94f581b7caf88dcb2f49a044
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.c LIKE '%' WHERE t1.c <> 'BETA  ' COLLATE RTRIM OR t1.a IS NULL
+----
+196 values hashing to 7662243fd47247f30ea6b00bf431624f
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.e NOT IN (6, NULL, 3)
+----
+60 values hashing to 9cc0bae093a786571cfe23e03d08186b
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a IN (SELECT t2.a FROM t2 WHERE t2.e = 5)
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.b IS 8)
+----
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE (t1.a + coalesce(t1.b, 0)) = 0
+----
+9 values hashing to 05c68949b481e3b18258ff585f26e0de
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.a IS NULL WHERE t1.c LIKE '%' OR t1.a IS NULL
+----
+256 values hashing to 7870367527a188996182e8f45ed20c1e
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND NULLIF(t1.e, 8) IS NOT NULL
+----
+78 values hashing to f89cac94c1d4ed91e4d87f2cac5d42ae
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE t2.c NOT LIKE 'b_ta%')
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.c GLOB 'a*')
+----
+10 values hashing to eca9fdee1dd830c903dafd9f21420e1b
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.c NOT GLOB '*a*'
+----
+51 values hashing to d324d674010d5848eb2236287a947058
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.d < 1.0 WHERE t1.c GLOB '[aA]*' OR t1.a IS NULL
+----
+132 values hashing to da6c11f3b46aa3b7c1bcb6cd8fbf2fbe
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.c LIKE 'b_ta%'
+----
+64 values hashing to 5c90644854b9eb93c9e3ac3e56b81961
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE t2.b IS t2.a)
+----
+60 values hashing to dd83c4f33f39e378e1af048343f20904
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND t2.b BETWEEN -9 AND -3)
+----
+70 values hashing to d5616359ace1c8d3dfb283059697da3c
+
+query IIT rowsort
+SELECT t1.a, t2.b, t3.c FROM t1 JOIN t2 ON t1.a = t2.a LEFT JOIN t3 ON t2.b = t3.b WHERE t1.a NOT IN (NULL, NULL, 2)
+----
+
+query ITIT rowsort
+SELECT t1.a, t1.c, t2.a, t2.c FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a AND t2.e NOT IN (NULL, NULL, -6) WHERE (t1.b + coalesce(t1.b, 0)) > 10 OR t1.a IS NULL
+----
+168 values hashing to 35d6892711328e5586c1c8c10a38ebe7
+
+query II rowsort
+SELECT t1.a, t2.b FROM t1 RIGHT JOIN t2 ON t1.a = t2.a AND t1.c GLOB '*a*'
+----
+64 values hashing to 73ba851145c85b220812be374fe80b41
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.a NOT IN (SELECT t2.a FROM t2 WHERE t2.e BETWEEN 3 AND 5)
+----
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = t1.b AND (t2.a > 0) IS NULL)
+----
+12
+-2
+2
+-2
+NULL
+-2
+
+query IIIIII rowsort
+SELECT b, count(*), count(DISTINCT e), sum(e), min(e), max(e) FROM t1 WHERE b NOT BETWEEN -5 AND 7 GROUP BY b HAVING count(*) >= 2
+----
+24 values hashing to 528de09959ed55f3bce53ed0212cdb3c
+
+query TT rowsort
+SELECT c, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE c NOT GLOB '[aA]*' GROUP BY c
+----
+12 values hashing to 190ddac2add2d59a3456c338aa389a94
+
+query III rowsort
+SELECT b, sum(b) FILTER (WHERE (b + coalesce(e, 0)) < -1), count(*) FILTER (WHERE c LIKE 'b_ta%') FROM t1 GROUP BY b
+----
+63 values hashing to c1241a56c465cb69e9b3ab6a42050a1a
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY e ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE c GLOB '?l*' WINDOW w AS (PARTITION BY e ORDER BY a, b, c, d, e)
+----
+20 values hashing to 80ecb1707cfb971b3a21abdfa246312e
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE e IS NOT a UNION SELECT a, c FROM t2 WHERE c GLOB 'a*'
+----
+78 values hashing to c29a996bbf5c7e643af1e7a72e9312f0
+
+query IIIIII rowsort
+SELECT e, count(*), count(DISTINCT a), sum(a), min(a), max(a) FROM t1 WHERE (e + coalesce(e, 0)) = 19 GROUP BY e HAVING count(*) >= 1
+----
+
+query IT rowsort
+SELECT b, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE (b + coalesce(e, 0)) > 3 GROUP BY b
+----
+24 values hashing to 666ac2f19217c173503fe3a9940f8514
+
+query III rowsort
+SELECT b, sum(b) FILTER (WHERE abs(e) >= 10), count(*) FILTER (WHERE d > 2.5) FROM t1 GROUP BY b
+----
+63 values hashing to f617befbaaf36712d485fc8a3d865942
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY c ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE c LIKE '%' WINDOW w AS (PARTITION BY c ORDER BY a, b, c, d, e)
+----
+136 values hashing to 1e4cf0eb86543f9c7d2b2f21ea9c59aa
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE d >= 2.5 UNION ALL SELECT a, c FROM t2 WHERE e IN (-3, -3)
+----
+-2
+Alpha
+10
+alpha
+6
+(empty)
+
+query IIIIII rowsort
+SELECT a, count(*), count(DISTINCT b), sum(b), min(b), max(b) FROM t1 WHERE c LIKE '%' GROUP BY a HAVING count(*) >= 2
+----
+48 values hashing to 0bb37a8ed406d6fe9460409dab362729
+
+query TT rowsort
+SELECT c, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE c NOT LIKE 'b_ta%' GROUP BY c
+----
+16 values hashing to 2583288f56d3a716b6c33d1d1823610b
+
+query TII rowsort
+SELECT c, sum(b) FILTER (WHERE a IS NOT a), count(*) FILTER (WHERE e BETWEEN -1 AND -1) FROM t1 GROUP BY c
+----
+33 values hashing to a78eb83acc498a81f2802a6f7c99b77d
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY a ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE e > 4 WINDOW w AS (PARTITION BY a ORDER BY a, b, c, d, e)
+----
+76 values hashing to 84fb487cd2116b991f85717c1d15092e
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE NULLIF(e, 5) IS NULL INTERSECT SELECT a, c FROM t2 WHERE (e > 0) IS NOT TRUE
+----
+
+query IIIIII rowsort
+SELECT b, count(*), count(DISTINCT a), sum(a), min(a), max(a) FROM t1 WHERE a NOT BETWEEN 4 AND 5 GROUP BY b HAVING count(*) >= 1
+----
+108 values hashing to afd9d2722d81c90764b304e1fee914b0
+
+query IT rowsort
+SELECT b, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE d = -5.0 GROUP BY b
+----
+
+query III rowsort
+SELECT e, sum(b) FILTER (WHERE abs(e) >= 2), count(*) FILTER (WHERE a NOT BETWEEN 2 AND 4) FROM t1 GROUP BY e
+----
+75 values hashing to e9694ddd5ddcbe5c9c8b6e4c6603144a
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY c ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE c LIKE '%a%' WINDOW w AS (PARTITION BY c ORDER BY a, b, c, d, e)
+----
+76 values hashing to ba2f2eaf8808e645596be3cad274a9f3
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE b NOT BETWEEN -7 AND 2 UNION ALL SELECT a, c FROM t2 WHERE c = 'beta' COLLATE NOCASE
+----
+38 values hashing to 93c1d2cc96acf17a6d627b8c456e0764
+
+query TIIIII rowsort
+SELECT c, count(*), count(DISTINCT e), sum(e), min(e), max(e) FROM t1 WHERE e < 18 GROUP BY c HAVING count(*) >= 2
+----
+48 values hashing to 6dc5a5cf8a6f4008039ac311890d6f78
+
+query IT rowsort
+SELECT e, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE d <> -5.0 GROUP BY e
+----
+46 values hashing to c8906b6b8287745bf2e319e2357f07e3
+
+query III rowsort
+SELECT e, sum(b) FILTER (WHERE e <> NULL), count(*) FILTER (WHERE c NOT LIKE '%') FROM t1 GROUP BY e
+----
+75 values hashing to a53f4cfac5c8bb8cd84f21f91ccc5fc3
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY c ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE (b > 0) IS NOT FALSE WINDOW w AS (PARTITION BY c ORDER BY a, b, c, d, e)
+----
+80 values hashing to 156fbd0bcd3b4acb551a56f6ae1bbdee
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE b NOT IN (NULL, -2, NULL) INTERSECT SELECT a, c FROM t2 WHERE c GLOB '[aA]*'
+----
+
+query TIIIII rowsort
+SELECT c, count(*), count(DISTINCT b), sum(b), min(b), max(b) FROM t1 WHERE a IN (5, NULL) GROUP BY c HAVING count(*) >= 2
+----
+
+query IT rowsort
+SELECT a, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE c NOT GLOB '?l*' GROUP BY a
+----
+42 values hashing to 7208b213bfe814cc856d2912fdf1eb2a
+
+query III rowsort
+SELECT b, sum(a) FILTER (WHERE d <= 10.0), count(*) FILTER (WHERE a IN (NULL, 9, NULL, NULL)) FROM t1 GROUP BY b
+----
+63 values hashing to 44dd36cd13ab3d30e1e0dfccf9c08f23
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY a ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE e BETWEEN 4 AND 10 WINDOW w AS (PARTITION BY a ORDER BY a, b, c, d, e)
+----
+28 values hashing to 418ff1c81afeae438053dbf9208f66ee
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE a IN (10, NULL) EXCEPT SELECT a, c FROM t2 WHERE b BETWEEN 1 AND 5
+----
+10
+BETA  
+10
+beta
+
+query TIIIII rowsort
+SELECT c, count(*), count(DISTINCT b), sum(b), min(b), max(b) FROM t1 WHERE (e > 0) IS NOT NULL GROUP BY c HAVING count(*) >= 2
+----
+48 values hashing to e5a3008e28a56488b40f3796c85a2fd8
+
+query TT rowsort
+SELECT c, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE d = 2.5 GROUP BY c
+----
+
+query TII rowsort
+SELECT c, sum(b) FILTER (WHERE (a > 0) IS NOT NULL), count(*) FILTER (WHERE abs(e) >= 0) FROM t1 GROUP BY c
+----
+33 values hashing to a471855e947d8137ed8fa818efd88882
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY c ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE c < 'a_b' COLLATE BINARY WINDOW w AS (PARTITION BY c ORDER BY a, b, c, d, e)
+----
+88 values hashing to ccd40f5d7ea1144b5b0520d92a2c3fbf
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE d = 0.0 UNION ALL SELECT a, c FROM t2 WHERE b = e
+----
+10 values hashing to ddddf66a3031c5c63d79f518d4b42f8a
+
+query IIIIII rowsort
+SELECT b, count(*), count(DISTINCT b), sum(b), min(b), max(b) FROM t1 WHERE e BETWEEN -6 AND -2 GROUP BY b HAVING count(*) >= 1
+----
+48 values hashing to d52dff156824ed780ae184ded077954f
+
+query IT rowsort
+SELECT b, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE c LIKE '%a%' GROUP BY b
+----
+20 values hashing to 0b562ac2e9a2c482d11ca22073df5f62
+
+query TII rowsort
+SELECT c, sum(e) FILTER (WHERE d < 10.0), count(*) FILTER (WHERE c GLOB '?l*') FROM t1 GROUP BY c
+----
+33 values hashing to ad8f14f77113d3b695f2253ab59b4f95
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY a ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE d >= 0.0 WINDOW w AS (PARTITION BY a ORDER BY a, b, c, d, e)
+----
+96 values hashing to 1cfbed771907908e4067609e64f688d7
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE NULLIF(b, 9) IS NULL UNION SELECT a, c FROM t2 WHERE NULLIF(b, -3) IS NOT NULL
+----
+66 values hashing to 74dbb475b2338a66dcf07dc3d857a8ca
+
+query IIIIII rowsort
+SELECT b, count(*), count(DISTINCT b), sum(b), min(b), max(b) FROM t1 WHERE a < a GROUP BY b HAVING count(*) >= 1
+----
+
+query IT rowsort
+SELECT b, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE abs(b) >= 6 GROUP BY b
+----
+26 values hashing to 230fcf9ef27db3431593810152b12e54
+
+query III rowsort
+SELECT b, sum(a) FILTER (WHERE c NOT GLOB 'a*'), count(*) FILTER (WHERE b <> NULL) FROM t1 GROUP BY b
+----
+63 values hashing to da50424633b5aef2739b6f5e9edb7c24
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY a ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE e IN (12, 9, -4, 9) WINDOW w AS (PARTITION BY a ORDER BY a, b, c, d, e)
+----
+20 values hashing to 8db9617960f6245f490031957a01bd6d
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE NULLIF(e, -5) IS NOT NULL INTERSECT SELECT a, c FROM t2 WHERE c GLOB 'a*'
+----
+
+query TIIIII rowsort
+SELECT c, count(*), count(DISTINCT a), sum(a), min(a), max(a) FROM t1 WHERE a BETWEEN -7 AND -5 GROUP BY c HAVING count(*) >= 2
+----
+
+query TT rowsort
+SELECT c, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE a = b GROUP BY c
+----
+
+query III rowsort
+SELECT a, sum(a) FILTER (WHERE abs(a) >= 0), count(*) FILTER (WHERE NULLIF(e, 8) IS NOT NULL) FROM t1 GROUP BY a
+----
+69 values hashing to 72ffc8dfc82b524cf3e89166b1a13069
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY c ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE b BETWEEN 5 AND 12 WINDOW w AS (PARTITION BY c ORDER BY a, b, c, d, e)
+----
+24 values hashing to 9fa311c7ac54f327bbef624ecf8721ae
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE NULLIF(e, 8) IS NOT NULL EXCEPT SELECT a, c FROM t2 WHERE e < b
+----
+64 values hashing to e59ab9c971166d3b9b37ff3ee0bf1363
+
+query IIIIII rowsort
+SELECT b, count(*), count(DISTINCT a), sum(a), min(a), max(a) FROM t1 WHERE b < NULL GROUP BY b HAVING count(*) >= 2
+----
+
+query TT rowsort
+SELECT c, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE a IS NOT b GROUP BY c
+----
+22 values hashing to e034240cbcbf3ee862cd03c833a345e3
+
+query TII rowsort
+SELECT c, sum(b) FILTER (WHERE (b > 0) IS NOT FALSE), count(*) FILTER (WHERE b < -6) FROM t1 GROUP BY c
+----
+33 values hashing to dc9b5ea3122c500c66161cfcdfe9c9c3
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY e ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE (e > 0) IS FALSE WINDOW w AS (PARTITION BY e ORDER BY a, b, c, d, e)
+----
+56 values hashing to ef3e5647af01c0591c4e954e898e50cf
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE c GLOB 'a*' INTERSECT SELECT a, c FROM t2 WHERE c GLOB '?l*'
+----
+
+query IIIIII rowsort
+SELECT e, count(*), count(DISTINCT b), sum(b), min(b), max(b) FROM t1 WHERE b BETWEEN 3 AND 13 GROUP BY e HAVING count(*) >= 1
+----
+36 values hashing to ae028f618119f5a9cb90de8536601c1b
+
+query IT rowsort
+SELECT a, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE e IN (9) GROUP BY a
+----
+13
+beta
+
+query III rowsort
+SELECT e, sum(b) FILTER (WHERE e BETWEEN -7 AND -5), count(*) FILTER (WHERE b = e) FROM t1 GROUP BY e
+----
+75 values hashing to 1833fc5b05f4ad005fbbe6422a110825
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY c ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE d < 2.5 WINDOW w AS (PARTITION BY c ORDER BY a, b, c, d, e)
+----
+124 values hashing to a6210e571a1da0284b85afd2b7cd4bf1
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE NULLIF(b, 8) IS NOT NULL EXCEPT SELECT a, c FROM t2 WHERE c NOT LIKE '%a%'
+----
+46 values hashing to 2506f3f23752794978a3a07d3f64e7f0
+
+query IIIIII rowsort
+SELECT a, count(*), count(DISTINCT e), sum(e), min(e), max(e) FROM t1 WHERE NULLIF(b, 5) IS NOT NULL GROUP BY a HAVING count(*) >= 1
+----
+114 values hashing to 390cb10d2fc16806b329a3a64917bb67
+
+query IT rowsort
+SELECT e, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE c GLOB 'a*' GROUP BY e
+----
+14 values hashing to cc77a0611b7376b866e4f9c0dd093506
+
+query III rowsort
+SELECT a, sum(e) FILTER (WHERE NULLIF(b, -1) IS NOT NULL), count(*) FILTER (WHERE (a > 0) IS NOT FALSE) FROM t1 GROUP BY a
+----
+69 values hashing to 691a32c47d3670240e8c9495f1297784
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY a ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE NULLIF(e, 4) IS NOT NULL WINDOW w AS (PARTITION BY a ORDER BY a, b, c, d, e)
+----
+132 values hashing to 2b4882669c695bc46312f4164bae499c
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE (a + coalesce(a, 0)) > 1 UNION SELECT a, c FROM t2 WHERE (a > 0) IS NOT TRUE
+----
+60 values hashing to 0165c5b73447d188972eb1e9c9fbbe4f
+
+query TIIIII rowsort
+SELECT c, count(*), count(DISTINCT b), sum(b), min(b), max(b) FROM t1 WHERE a <= NULL GROUP BY c HAVING count(*) >= 1
+----
+
+query IT rowsort
+SELECT b, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE c = 'Alpha' COLLATE BINARY GROUP BY b
+----
+-12
+Alpha
+-2
+Alpha,Alpha
+-9
+Alpha
+
+query III rowsort
+SELECT e, sum(b) FILTER (WHERE c LIKE 'b_ta%'), count(*) FILTER (WHERE (a > 0) IS NOT FALSE) FROM t1 GROUP BY e
+----
+75 values hashing to 3ffdf7a1ee88e0b5d60ace3e04aad04c
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY b ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE e IS NOT -6 WINDOW w AS (PARTITION BY b ORDER BY a, b, c, d, e)
+----
+128 values hashing to e1921660f68d322f84569badb24ed332
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE e IN (8) UNION ALL SELECT a, c FROM t2 WHERE c LIKE '%'
+----
+60 values hashing to 1da23fb3a1d203b24438f8b31bd7b09b
+
+query IIIIII rowsort
+SELECT e, count(*), count(DISTINCT b), sum(b), min(b), max(b) FROM t1 WHERE b NOT BETWEEN 0 AND 8 GROUP BY e HAVING count(*) >= 2
+----
+12 values hashing to 698cc1174b1fa25c21edcc3cdf97e84d
+
+query TT rowsort
+SELECT c, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE b BETWEEN -9 AND -9 GROUP BY c
+----
+Alpha
+Alpha
+a_b
+a_b
+
+query TII rowsort
+SELECT c, sum(e) FILTER (WHERE (a > 0) IS NOT TRUE), count(*) FILTER (WHERE b BETWEEN 5 AND 12) FROM t1 GROUP BY c
+----
+33 values hashing to 6ec3adb152775cb8e0d10a6c9f847dec
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY e ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE c GLOB 'a*' WINDOW w AS (PARTITION BY e ORDER BY a, b, c, d, e)
+----
+32 values hashing to 6fcdfce2e7c5e31524d0e46077e5303a
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE c NOT GLOB '[aA]*' UNION ALL SELECT a, c FROM t2 WHERE NULLIF(a, 5) IS NULL
+----
+48 values hashing to 06ee24530d2b60f7aa5717fb85ff30d6
+
+query TIIIII rowsort
+SELECT c, count(*), count(DISTINCT e), sum(e), min(e), max(e) FROM t1 WHERE abs(a) >= 6 GROUP BY c HAVING count(*) >= 1
+----
+60 values hashing to f168aa82c091455ce8b6c9cefd8bb7b4
+
+query TT rowsort
+SELECT c, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE d >= 0.0 GROUP BY c
+----
+20 values hashing to 38cb2f004f0047e026f4d7d266f8d917
+
+query III rowsort
+SELECT e, sum(a) FILTER (WHERE abs(b) >= 2), count(*) FILTER (WHERE c NOT LIKE 'a%') FROM t1 GROUP BY e
+----
+75 values hashing to 392b5a6318871bbf126f5dafc4190503
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY a ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE abs(b) >= 0 WINDOW w AS (PARTITION BY a ORDER BY a, b, c, d, e)
+----
+104 values hashing to 742944bbe621cfcf840ba5459ecb06d0
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE c LIKE '%a%' UNION SELECT a, c FROM t2 WHERE c LIKE '%'
+----
+86 values hashing to ecdc95a2c153bae9df3187ad2631d2ad
+
+query IIIIII rowsort
+SELECT b, count(*), count(DISTINCT e), sum(e), min(e), max(e) FROM t1 WHERE NULLIF(a, 6) IS NOT NULL GROUP BY b HAVING count(*) >= 1
+----
+114 values hashing to feaeb7347cf88c75125b287731c65a9a
+
+query IT rowsort
+SELECT e, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE b IS NOT b GROUP BY e
+----
+
+query III rowsort
+SELECT e, sum(e) FILTER (WHERE (e + coalesce(e, 0)) < -5), count(*) FILTER (WHERE d <> 0.0) FROM t1 GROUP BY e
+----
+75 values hashing to ca7075cb6a2254a4d05ef64307e22f6b
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY e ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE b NOT BETWEEN 5 AND 5 WINDOW w AS (PARTITION BY e ORDER BY a, b, c, d, e)
+----
+104 values hashing to 8faa42446f64958f7b64a32239763c7b
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE b NOT BETWEEN -7 AND 5 EXCEPT SELECT a, c FROM t2 WHERE abs(a) >= 0
+----
+26 values hashing to b75a8fa0a2d6e787efeadfcf69d7f6bf
+
+query IIIIII rowsort
+SELECT e, count(*), count(DISTINCT a), sum(a), min(a), max(a) FROM t1 WHERE abs(e) >= 7 GROUP BY e HAVING count(*) >= 1
+----
+90 values hashing to 1681ca086fc5e5164259af67037bc0f5
+
+query IT rowsort
+SELECT e, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE (e > 0) IS FALSE GROUP BY e
+----
+20 values hashing to 1c8a24b9b598a114ed7d7ee893a64be7
+
+query III rowsort
+SELECT a, sum(b) FILTER (WHERE NULLIF(e, -3) IS NULL), count(*) FILTER (WHERE e NOT IN (NULL)) FROM t1 GROUP BY a
+----
+69 values hashing to 94d1688902e465f8d623bad0ac6498b1
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY c ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE c NOT GLOB '?l*' WINDOW w AS (PARTITION BY c ORDER BY a, b, c, d, e)
+----
+116 values hashing to e452f1e7f84c6a53db48ef198d00047d
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE (a + coalesce(e, 0)) > 13 EXCEPT SELECT a, c FROM t2 WHERE a <= NULL
+----
+22 values hashing to 5676dc7169b3dea131941973edcb8249
+
+query IIIIII rowsort
+SELECT e, count(*), count(DISTINCT b), sum(b), min(b), max(b) FROM t1 WHERE c > 'a_b' COLLATE RTRIM GROUP BY e HAVING count(*) >= 2
+----
+
+query TT rowsort
+SELECT c, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE a BETWEEN 1 AND 6 GROUP BY c
+----
+(empty)
+,
+0
+0
+Alpha
+Alpha
+alpha
+alpha
+
+query III rowsort
+SELECT e, sum(b) FILTER (WHERE c = '10' COLLATE BINARY), count(*) FILTER (WHERE NULLIF(e, -4) IS NULL) FROM t1 GROUP BY e
+----
+75 values hashing to 14ad725b097e9f69165db1bf1518771a
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY c ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE c LIKE '_l%' WINDOW w AS (PARTITION BY c ORDER BY a, b, c, d, e)
+----
+20 values hashing to 80a02b7487727126babfefd5557d7d59
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE NULLIF(e, -4) IS NOT NULL UNION ALL SELECT a, c FROM t2 WHERE b NOT IN (2, 9, 5, NULL)
+----
+64 values hashing to 829a63d2864fb516adccc8be0aa694e9
+
+query IIIIII rowsort
+SELECT b, count(*), count(DISTINCT b), sum(b), min(b), max(b) FROM t1 WHERE c <> '-5' COLLATE BINARY GROUP BY b HAVING count(*) >= 2
+----
+36 values hashing to 54cdab6c5e7d8422fdd34501f4463d98
+
+query TT rowsort
+SELECT c, group_concat(c, ',' ORDER BY a, b, c) FROM t1 WHERE d < 1.0 GROUP BY c
+----
+20 values hashing to d123acf6ec3cc8f65f1f045437f0e819
+
+query III rowsort
+SELECT b, sum(b) FILTER (WHERE e NOT BETWEEN -7 AND 5), count(*) FILTER (WHERE b BETWEEN -5 AND 0) FROM t1 GROUP BY b
+----
+63 values hashing to 9d2810d06c78649abcbf859c364ab9f2
+
+query IIII rowsort
+SELECT a, b, row_number() OVER w, sum(e) OVER (PARTITION BY a ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE d <= -5.0 WINDOW w AS (PARTITION BY a ORDER BY a, b, c, d, e)
+----
+20 values hashing to 926c6c7d3bf317a8d2118672c51f6a4d
+
+query IT rowsort
+SELECT a, c FROM t1 WHERE c GLOB 'a*' INTERSECT SELECT a, c FROM t2 WHERE NULLIF(b, 3) IS NOT NULL
+----

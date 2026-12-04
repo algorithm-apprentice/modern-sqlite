@@ -1,0 +1,88 @@
+# 06: DML, Constraints, Conflict Clauses, UPSERT, RETURNING, Generated, STRICT
+# Oracle-verified against SQLite 3.54.1
+hash-threshold 8
+
+statement ok
+CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT UNIQUE NOT NULL, qty INT NOT NULL DEFAULT 1 CHECK(qty >= 0), price INT NOT NULL DEFAULT 10, total INT GENERATED ALWAYS AS (qty * price) STORED, label TEXT GENERATED ALWAYS AS (sku || ':' || qty) VIRTUAL);
+
+statement ok
+INSERT INTO items(sku, qty, price) VALUES ('a', 2, 50), ('b', 3, 20);
+
+statement error
+INSERT INTO items(sku, qty, price) VALUES ('a', 1, 10);
+
+statement error
+INSERT INTO items(sku, qty, price) VALUES ('c', -1, 10);
+
+statement error
+INSERT INTO items(sku, qty, price) VALUES (NULL, 1, 10);
+
+statement ok
+INSERT OR IGNORE INTO items(sku, qty, price) VALUES ('a', 99, 99), ('c', 4, 25);
+
+statement ok
+INSERT OR REPLACE INTO items(sku, qty, price) VALUES ('b', 5, 30);
+
+query TIIT nosort
+SELECT sku, qty, total, label FROM items ORDER BY sku
+----
+12 values hashing to f76a654a2e517035d408476dc139aead
+
+query TII rowsort
+INSERT INTO items(sku, qty, price) VALUES ('a', 10, 50), ('d', 2, 15) ON CONFLICT(sku) DO UPDATE SET qty = items.qty + excluded.qty WHERE excluded.qty > 5 RETURNING sku, qty, total
+----
+a
+12
+600
+d
+2
+30
+
+query T nosort
+INSERT INTO items(sku, qty, price) VALUES ('a', 1, 1) ON CONFLICT(sku) DO NOTHING RETURNING sku
+----
+
+query TII rowsort
+UPDATE items SET price = price + 5 WHERE sku IN ('a', 'c') RETURNING sku, price, total
+----
+a
+55
+660
+c
+30
+120
+
+query TI nosort
+DELETE FROM items WHERE sku = 'd' RETURNING sku, qty
+----
+d
+2
+
+query TIIIT nosort
+SELECT sku, qty, price, total, label FROM items ORDER BY sku
+----
+15 values hashing to 60f2226c78fa9ed23322d8a8c1d1b493
+
+statement ok
+CREATE TABLE strict_t(id INT PRIMARY KEY, name TEXT NOT NULL, score REAL, raw ANY) STRICT;
+
+statement ok
+INSERT INTO strict_t VALUES (1, 'ok', 9.5, X'CAFE'), (2, 'num', 3, 'text');
+
+statement error
+INSERT INTO strict_t VALUES ('not_int', 'bad', 1.0, 0);
+
+statement error
+INSERT INTO strict_t VALUES (3, 'bad', 'not_real', 0);
+
+query ITRT nosort
+SELECT id, name, score, typeof(raw) FROM strict_t ORDER BY id
+----
+1
+ok
+9.500
+blob
+2
+num
+3.000
+text

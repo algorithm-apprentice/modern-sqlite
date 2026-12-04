@@ -1,0 +1,92 @@
+# 03: Aggregates, GROUP BY, HAVING, FILTER, and Ordered Aggregates
+# Oracle-verified against SQLite 3.54.1
+hash-threshold 8
+
+statement ok
+CREATE TABLE sales(dept TEXT, emp TEXT, amt INT, bonus REAL);
+
+statement ok
+INSERT INTO sales VALUES ('eng','alice',100,10.5),('eng','bob',200,NULL),('eng','carol',250,20.0),('ops','dave',50,5.0),('ops','eve',NULL,NULL),('hr','frank',150,15.5),(NULL,'ghost',10,1.0);
+
+query IIIIIRII nosort
+SELECT count(*), count(amt), count(DISTINCT amt), sum(amt), total(amt), avg(amt), min(amt), max(amt) FROM sales
+----
+7
+6
+6
+760
+760
+126.667
+10
+250
+
+query IIIRIII nosort
+SELECT count(*), count(amt), sum(amt), total(amt), avg(amt), min(amt), max(amt) FROM sales WHERE 0
+----
+0
+0
+NULL
+0.000
+NULL
+NULL
+NULL
+
+query TIIR nosort
+SELECT dept, count(*), sum(amt), round(avg(amt), 2) FROM sales GROUP BY dept ORDER BY dept
+----
+16 values hashing to 76ad5375a99b6355d83769b7d1bb31ef
+
+query TI nosort
+SELECT dept, sum(amt) FROM sales GROUP BY dept HAVING count(*) >= 2 ORDER BY dept
+----
+eng
+550
+ops
+50
+
+query TT nosort
+SELECT dept, group_concat(emp, ',' ORDER BY emp) FROM sales GROUP BY dept ORDER BY dept
+----
+NULL
+ghost
+eng
+alice,bob,carol
+hr
+frank
+ops
+dave,eve
+
+query TT nosort
+SELECT dept, string_agg(emp, '|' ORDER BY amt DESC, emp ASC) FROM sales WHERE dept IS NOT NULL GROUP BY dept ORDER BY dept
+----
+eng
+carol|bob|alice
+hr
+frank
+ops
+dave|eve
+
+query TII nosort
+SELECT dept, count(*) FILTER (WHERE amt >= 100), sum(amt) FILTER (WHERE bonus IS NOT NULL) FROM sales GROUP BY dept ORDER BY dept
+----
+12 values hashing to 49e9ab0ef041b79c3a659b5a33dfdddb
+
+query TTI nosort
+SELECT dept, emp, max(amt) FROM sales WHERE dept IS NOT NULL GROUP BY dept ORDER BY dept
+----
+9 values hashing to 55d5fc24b530320883f460f0933dc87a
+
+query IT nosort
+SELECT sum(DISTINCT amt), group_concat(DISTINCT dept ORDER BY dept) FROM sales
+----
+760
+eng,hr,ops
+
+query I nosort
+SELECT count(*) FROM sales HAVING sum(amt) > 500
+----
+7
+
+query I nosort
+SELECT count(*) FROM sales HAVING sum(amt) > 99999
+----

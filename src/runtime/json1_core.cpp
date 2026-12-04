@@ -132,11 +132,15 @@ class JsonParser final {
     };
 
     while (true) {
+      const std::size_t before_ws = pos_;
       SkipWhitespace();
       if (pos_ >= input_.size()) {
-        return FailAt(pos_, "malformed JSON");
+        return FailAt(before_ws, "malformed JSON");
       }
       const char c = input_[pos_];
+      if (c == '}' || c == ']' || c == ',') {
+        return FailAt(before_ws, "malformed JSON");
+      }
       if (c == '[' || c == '{') {
         if (stack.size() >= kJsonMaxDepth) {
           return FailAt(pos_, "JSON nesting depth exceeded");

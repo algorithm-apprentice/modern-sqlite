@@ -1,0 +1,866 @@
+# 08: Transactions, Savepoints, Indexes, ANALYZE, and PRAGMAs
+# Oracle-verified against SQLite 3.54.1
+hash-threshold 8
+
+statement ok
+CREATE TABLE kv(k TEXT COLLATE NOCASE, n INT, v TEXT);
+
+statement ok
+CREATE INDEX idx_kv_k_n ON kv(k COLLATE NOCASE, n DESC);
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO kv VALUES ('Alpha', 1, 'v1'), ('beta', 2, 'v2');
+
+statement ok
+SAVEPOINT sp1;
+
+statement ok
+INSERT INTO kv VALUES ('ALPHA', 3, 'v3');
+
+statement ok
+SAVEPOINT sp2;
+
+statement ok
+DELETE FROM kv WHERE k = 'beta';
+
+statement ok
+ROLLBACK TO sp2;
+
+statement ok
+RELEASE sp1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM kv;
+
+statement ok
+ROLLBACK;
+
+statement ok
+ANALYZE;
+
+query TIT nosort
+SELECT k, n, v FROM kv WHERE k = 'alpha' ORDER BY n DESC
+----
+ALPHA
+3
+v3
+Alpha
+1
+v1
+
+query I nosort
+SELECT count(*) FROM kv
+----
+3
+
+statement ok
+PRAGMA user_version = 42;
+
+query I nosort
+PRAGMA user_version
+----
+42
+
+query T nosort
+PRAGMA integrity_check
+----
+ok
+
+query ITTIIT nosort
+PRAGMA table_info('kv')
+----
+18 values hashing to 8c03f2cfe37dc1f459341cbaa0a29524
+
+query IIT nosort
+PRAGMA index_info('idx_kv_k_n')
+----
+0
+0
+k
+1
+1
+n
+
+statement ok
+CREATE TABLE tx(k INT PRIMARY KEY, v INT);
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (10, -42);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (13, -16);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (11, -10);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (9, -6);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (7, 44);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (4, -48);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (8, 31);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (14, -11);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (1, 9);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (8, 32);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (6, 30);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (11, -31);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (12, 1);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (15, 41);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (13, 14);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (14, 41);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (11, -11);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (7, -24);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (4, -29);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (2, 38);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (5, -33);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (7, 36);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (11, -5);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (9, -50);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (8, -48);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (12, 31);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (4, -27);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (10, -16);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (15, 15);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (9, 15);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (13, 19);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (4, -13);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (12, 44);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (11, 17);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (11, -41);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (4, 11);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (2, 20);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (14, 49);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (2, 45);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 0;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT OR REPLACE INTO tx VALUES (12, -35);
+
+statement ok
+SAVEPOINT s1;
+
+statement ok
+UPDATE tx SET v = v + 7 WHERE k % 2 = 1;
+
+statement ok
+ROLLBACK TO s1;
+
+statement ok
+RELEASE s1;
+
+statement ok
+COMMIT;
+
+query II nosort
+SELECT k, v FROM tx ORDER BY k
+----
+24 values hashing to f8e31c63a5439c56ccf675cde42a354b
+
+query T nosort
+PRAGMA integrity_check
+----
+ok
