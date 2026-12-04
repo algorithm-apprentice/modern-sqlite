@@ -152,6 +152,12 @@ struct IndexStatistics {
   bool no_skip_scan = false;
 };
 
+enum class GeneratedColumnKind : std::uint8_t {
+  kNone,
+  kVirtual,
+  kStored,
+};
+
 struct CatalogColumnInput {
   std::string name{};
   std::optional<std::string> declared_type{};
@@ -160,6 +166,8 @@ struct CatalogColumnInput {
   bool primary_key = false;
   std::optional<SchemaExpression> default_expression{};
   std::shared_ptr<const SqlValue> missing_record_value{};
+  GeneratedColumnKind generated_kind = GeneratedColumnKind::kNone;
+  std::optional<SchemaExpression> generated_expression{};
 };
 
 struct CatalogForeignKey {
@@ -211,6 +219,21 @@ struct CatalogColumn {
   bool primary_key = false;
   std::optional<SchemaExpression> default_expression{};
   std::shared_ptr<const SqlValue> missing_record_value{};
+  GeneratedColumnKind generated_kind = GeneratedColumnKind::kNone;
+  std::optional<SchemaExpression> generated_expression{};
+  // Dense on-disk B-tree record index for non-virtual (ordinary and STORED) columns; nullopt for
+  // VIRTUAL columns.
+  std::optional<std::uint32_t> storage_index{};
+
+  [[nodiscard]] bool is_generated() const noexcept {
+    return generated_kind != GeneratedColumnKind::kNone;
+  }
+  [[nodiscard]] bool is_virtual() const noexcept {
+    return generated_kind == GeneratedColumnKind::kVirtual;
+  }
+  [[nodiscard]] bool is_stored() const noexcept {
+    return generated_kind == GeneratedColumnKind::kStored;
+  }
 };
 
 struct CatalogTable {
@@ -225,6 +248,9 @@ struct CatalogTable {
   bool without_rowid = false;
   bool strict = false;
   bool autoincrement = false;
+  bool has_generated_columns = false;
+  bool has_virtual_columns = false;
+  std::uint32_t stored_column_count = 0;
   TableStatistics statistics{};
 };
 

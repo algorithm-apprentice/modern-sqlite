@@ -44,6 +44,23 @@ BindExpected<void> StatementBinder::BindSource(const SelectCore& select,
       return bound;
     }
   }
+  for (std::size_t index = 1; index < source_scope_.table_sources.size(); ++index) {
+    const SourceJoinKind join = source_scope_.table_sources[index].join;
+    if (SourceJoinPreservesLeft(join)) {
+      const BoundTableSource& right = source_scope_.table_sources[index];
+      for (std::size_t c = 0; c < right.source_column_count; ++c) {
+        impl_->source_columns[right.source_column_begin + c].source_nullable = true;
+      }
+    }
+    if (SourceJoinPreservesRight(join)) {
+      for (std::size_t prev = 0; prev < index; ++prev) {
+        const BoundTableSource& left = source_scope_.table_sources[prev];
+        for (std::size_t c = 0; c < left.source_column_count; ++c) {
+          impl_->source_columns[left.source_column_begin + c].source_nullable = true;
+        }
+      }
+    }
+  }
   source_scope_.column_count = impl_->source_columns.size() - source_scope_.column_begin;
   if (auto* active_rec = ActiveRecursiveTable(); active_rec != nullptr) {
     active_rec->direct_from_allowed = false;
@@ -115,6 +132,11 @@ bool StatementBinder::JoinedValueMatches(BoundSourceColumnId column,
     const auto& payload = impl_->expressions[current.expression.value()].payload;
     if (const auto* leaf = std::get_if<BoundColumnExpression>(&payload); leaf != nullptr) {
       if (JoinedColumnRepresentative(leaf->column) != JoinedColumnRepresentative(column)) {
+        return false;
+      }
+    } else if (const auto* aff = std::get_if<BoundAffinityExpression>(&payload); aff != nullptr) {
+      if (!aff->source_column.has_value() ||
+          JoinedColumnRepresentative(*aff->source_column) != JoinedColumnRepresentative(column)) {
         return false;
       }
     } else if (const auto* alias = std::get_if<BoundAliasReferenceExpression>(&payload);
@@ -1149,6 +1171,8 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
           .affinity = column.affinity,
           .collation_name = column.collation_name,
           .catalog_column = ColumnId{index},
+          .catalog_table = definition.table,
+          .source_column_begin = column_begin,
       });
     }
   }

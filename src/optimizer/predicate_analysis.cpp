@@ -171,6 +171,10 @@ class NativeNonNullRowProof final {
         } else if (const auto* cast = std::get_if<BoundCastExpression>(&payload); cast != nullptr) {
           id = cast->operand;
           continue;
+        } else if (const auto* aff = std::get_if<BoundAffinityExpression>(&payload);
+                   aff != nullptr) {
+          id = aff->operand;
+          continue;
         } else if (const auto* between = std::get_if<BoundBetweenExpression>(&payload);
                    between != nullptr) {
           id = between->operand;
@@ -936,7 +940,8 @@ bool IsSupportedIndexShape(const BoundQueryView& bound_select, const CatalogTabl
     }
     if (term_index < index.key_term_count) {
       const auto* column = std::get_if<ColumnId>(&term.target);
-      if (column == nullptr || column->value >= table.columns.size()) {
+      if (column == nullptr || column->value >= table.columns.size() ||
+          table.columns[column->value].is_virtual()) {
         return false;
       }
     }

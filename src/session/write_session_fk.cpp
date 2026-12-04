@@ -975,7 +975,33 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
       std::vector<SqlValue> values{};
     };
     std::vector<ChildRow> rows;
-    if (!child.without_rowid) {
+    const std::optional<std::string> child_rref =
+        (!child.without_rowid && child.has_virtual_columns) ? RowIdReferenceForTable(child)
+                                                            : std::nullopt;
+    if (child_rref.has_value()) {
+      std::string scan_sql = "SELECT " + *child_rref;
+      for (const CatalogColumn& col : child.columns) {
+        scan_sql.append(", " + QuoteIdent(col.name));
+      }
+      scan_sql.append(" FROM " + QualifiedTargetSql(*catalog, child.name));
+      auto scanned = RunReadOnlyQuery(catalog, catalog_generation, database, temporary_storage,
+                                      interrupted, scan_sql, {});
+      if (!scanned.has_value()) {
+        return std::unexpected(std::move(scanned.error()));
+      }
+      for (auto& r : scanned->rows) {
+        if (r.size() != child.columns.size() + 1U) {
+          continue;
+        }
+        const std::optional<std::int64_t> rid = r[0].integer_value();
+        std::vector<SqlValue> vals;
+        vals.reserve(child.columns.size());
+        for (std::size_t c = 0; c < child.columns.size(); ++c) {
+          vals.push_back(std::move(r[c + 1U]));
+        }
+        rows.push_back(ChildRow{.rowid = rid, .values = std::move(vals)});
+      }
+    } else if (!child.without_rowid) {
       auto cursor = TableBtreeCursor::Open(database, PageNumber{child.root_page.value});
       if (!cursor.has_value()) {
         return std::unexpected(std::move(cursor.error()));
@@ -1000,19 +1026,20 @@ Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
         std::vector<SqlValue> vals;
         vals.reserve(child.columns.size());
         for (std::size_t c = 0; c < child.columns.size(); ++c) {
+          const CatalogColumn& col = child.columns[c];
           if (child.rowid_alias.has_value() && child.rowid_alias->value == c) {
             vals.push_back(SqlValue::Integer(*rid));
-          } else if (c < decoded->size()) {
-            SqlValue val = (*decoded)[c].Clone();
-            if (child.columns[c].affinity == TypeAffinity::kReal &&
-                val.type() == SqlValueType::kInteger) {
+          } else if (!col.is_virtual() && col.storage_index.has_value() &&
+                     *col.storage_index < decoded->size()) {
+            SqlValue val = (*decoded)[*col.storage_index].Clone();
+            if (col.affinity == TypeAffinity::kReal && val.type() == SqlValueType::kInteger) {
               if (const auto iv = val.integer_value(); iv.has_value()) {
                 val = SqlValue::Real(static_cast<double>(*iv));
               }
             }
             vals.push_back(std::move(val));
-          } else if (child.columns[c].missing_record_value != nullptr) {
-            vals.push_back(child.columns[c].missing_record_value->Clone());
+          } else if (!col.is_virtual() && col.missing_record_value != nullptr) {
+            vals.push_back(col.missing_record_value->Clone());
           } else {
             vals.emplace_back();
           }

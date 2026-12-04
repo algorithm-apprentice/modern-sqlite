@@ -141,6 +141,13 @@ struct AggregateGroupingChoice {
     return cast->target == other.target &&
            BoundExpressionsEquivalent(bound_select, cast->operand, other.operand);
   }
+  if (const auto* aff = std::get_if<BoundAffinityExpression>(&left.payload); aff != nullptr) {
+    const auto& other = std::get<BoundAffinityExpression>(right.payload);
+    return aff->affinity == other.affinity && aff->check_strict == other.check_strict &&
+           aff->catalog_table == other.catalog_table &&
+           aff->catalog_column == other.catalog_column &&
+           BoundExpressionsEquivalent(bound_select, aff->operand, other.operand);
+  }
   if (const auto* between = std::get_if<BoundBetweenExpression>(&left.payload);
       between != nullptr) {
     const auto& other = std::get<BoundBetweenExpression>(right.payload);

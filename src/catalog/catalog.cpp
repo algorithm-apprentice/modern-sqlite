@@ -478,6 +478,10 @@ class CatalogBuilder final {
 
       std::vector<CatalogColumn> columns;
       columns.reserve(input.columns.size());
+      std::uint32_t next_storage_index = 0;
+      std::size_t non_generated_count = 0;
+      bool has_generated_columns = false;
+      bool has_virtual_columns = false;
       for (std::size_t column_index = 0; column_index < input.columns.size(); ++column_index) {
         CatalogColumnInput& column = input.columns[column_index];
         if (ContainsNull(column.name) ||
@@ -493,6 +497,46 @@ class CatalogBuilder final {
                                          CatalogObjectKind::kTable, table_index,
                                          "column NOT NULL conflict action is invalid",
                                          CatalogMemberKind::kColumn, column_index));
+        }
+        if (column.generated_kind != GeneratedColumnKind::kNone &&
+            column.generated_kind != GeneratedColumnKind::kVirtual &&
+            column.generated_kind != GeneratedColumnKind::kStored) {
+          return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
+                                         CatalogObjectKind::kTable, table_index,
+                                         "generated column storage kind is invalid",
+                                         CatalogMemberKind::kColumn, column_index));
+        }
+        if (column.generated_kind != GeneratedColumnKind::kNone) {
+          has_generated_columns = true;
+          if (column.generated_kind == GeneratedColumnKind::kVirtual) {
+            has_virtual_columns = true;
+          }
+          if (!column.generated_expression.has_value()) {
+            return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
+                                           CatalogObjectKind::kTable, table_index,
+                                           "generated column requires an expression",
+                                           CatalogMemberKind::kColumn, column_index));
+          }
+          if (column.default_expression.has_value() || column.primary_key) {
+            return Failure(ValidationError(
+                CatalogValidationCode::kInvalidTableShape, CatalogObjectKind::kTable, table_index,
+                "generated column cannot combine with DEFAULT or PRIMARY KEY",
+                CatalogMemberKind::kColumn, column_index));
+          }
+          if (auto status = ValidateExpression(*column.generated_expression, input.definition,
+                                               CatalogObjectKind::kTable, table_index,
+                                               CatalogMemberKind::kDefaultExpression, column_index);
+              !status.has_value()) {
+            return status;
+          }
+        } else {
+          ++non_generated_count;
+          if (column.generated_expression.has_value()) {
+            return Failure(ValidationError(
+                CatalogValidationCode::kInvalidTableShape, CatalogObjectKind::kTable, table_index,
+                "non-generated column cannot have a generated expression",
+                CatalogMemberKind::kColumn, column_index));
+          }
         }
         if (column.default_expression.has_value()) {
           if (auto status = ValidateExpression(*column.default_expression, input.definition,
@@ -535,6 +579,11 @@ class CatalogBuilder final {
               ApplyAffinity(column.missing_record_value->Clone(), affinity));
         }
 
+        std::optional<std::uint32_t> storage_index;
+        if (column.generated_kind != GeneratedColumnKind::kVirtual) {
+          storage_index = next_storage_index++;
+        }
+
         columns.push_back(CatalogColumn{
             .name = std::move(column.name),
             .declared_type = std::move(column.declared_type),
@@ -545,7 +594,15 @@ class CatalogBuilder final {
             .primary_key = column.primary_key,
             .default_expression = column.default_expression,
             .missing_record_value = std::move(missing_record_value),
+            .generated_kind = column.generated_kind,
+            .generated_expression = column.generated_expression,
+            .storage_index = storage_index,
         });
+      }
+      if (non_generated_count == 0U) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
+                                       CatalogObjectKind::kTable, table_index,
+                                       "table must have at least one non-generated column"));
       }
 
       if (input.rowid_alias.has_value()) {
@@ -617,6 +674,9 @@ class CatalogBuilder final {
           .without_rowid = input.without_rowid,
           .strict = input.strict,
           .autoincrement = input.autoincrement,
+          .has_generated_columns = has_generated_columns,
+          .has_virtual_columns = has_virtual_columns,
+          .stored_column_count = next_storage_index,
           .statistics = input.statistics,
       });
       column_lookups_.push_back(std::move(column_lookup));
@@ -1165,6 +1225,9 @@ class CatalogBuilder final {
           }
         }
         for (std::size_t column = 0; column < table.columns.size(); ++column) {
+          if (table.columns[column].is_virtual()) {
+            continue;
+          }
           if (!ContainsColumn(key_terms, ColumnId{column})) {
             expected_auxiliary.push_back(CatalogIndexTerm{
                 .target = ColumnId{column},

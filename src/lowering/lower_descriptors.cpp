@@ -822,7 +822,11 @@ LoweringResult<CursorFieldSource> PlanLowerer::CatalogFieldSource(const CatalogT
   if (table.rowid_alias.has_value() && *table.rowid_alias == column) {
     return CursorFieldSource{.kind = CursorFieldSourceKind::kRowId, .record_field = 0};
   }
-  return CatalogFieldSource(table.columns[column.value], static_cast<std::uint32_t>(column.value));
+  const CatalogColumn& col = table.columns[column.value];
+  if (col.is_virtual() || !col.storage_index.has_value()) {
+    return CursorFieldSource{.kind = CursorFieldSourceKind::kNull, .record_field = 0};
+  }
+  return CatalogFieldSource(col, *col.storage_index);
 }
 
 LoweringResult<void> PlanLowerer::MapCoveringSourceFields(
@@ -875,7 +879,7 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
   ReadCursorDescriptor construction{
       .root_page = RootPageNumber(table.root_page.value),
       .storage = CursorStorageKind::kRowIdTable,
-      .record_field_count = static_cast<std::uint32_t>(table.columns.size()),
+      .record_field_count = table.stored_column_count,
       .fields = {},
       .index_columns = {},
   };
@@ -1193,7 +1197,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       if (table.columns.size() > std::numeric_limits<std::uint32_t>::max()) {
         return std::unexpected(InternalFailure("table record field count is too large"));
       }
-      descriptor.record_field_count = static_cast<std::uint32_t>(table.columns.size());
+      descriptor.record_field_count = table.stored_column_count;
       descriptor.fields.reserve(active_columns.size());
       for (std::size_t index = 0; index < active_columns.size(); ++index) {
         const std::size_t source_index = active_source_column_begin_ + index;
@@ -1256,6 +1260,14 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
               InternalFailure("bound source column is not a WITHOUT ROWID column"));
         }
         const ColumnId column_id = *source_column.catalog_column;
+        if (table.columns[column_id.value].is_virtual()) {
+          descriptor.fields.push_back(
+              CursorFieldSource{.kind = CursorFieldSourceKind::kNull, .record_field = 0});
+          source_cursor_fields_[source_index] =
+              CursorFieldId{static_cast<std::uint32_t>(descriptor.fields.size() - 1U)};
+          source_field_real_affinity_[source_index] = false;
+          continue;
+        }
         if (!field_by_column[column_id.value].has_value()) {
           return std::unexpected(
               InternalFailure("WITHOUT ROWID primary record omits a table column"));
@@ -1335,7 +1347,7 @@ LoweringResult<void> PlanLowerer::AddMutationReadCursorDescriptor(const BoundMut
   ReadCursorDescriptor descriptor{
       .root_page = RootPageNumber(target.root_page.value),
       .storage = CursorStorageKind::kRowIdTable,
-      .record_field_count = static_cast<std::uint32_t>(table.columns.size()),
+      .record_field_count = table.stored_column_count,
       .fields = {},
       .index_columns = {},
   };
@@ -1390,6 +1402,7 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
     const BoundMutationColumn& column = target.columns[index];
     const bool check_not_null =
         column.not_null && (bound_update_ == nullptr || column.rowid_alias ||
+                            column.generated_kind != GeneratedColumnKind::kNone ||
                             std::ranges::any_of(bound_update_->assignments(),
                                                 [&](const BoundUpdateAssignment& assignment) {
                                                   return assignment.effective &&
@@ -1431,6 +1444,8 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
         .affinity = column.affinity,
         .not_null = check_not_null,
         .rowid_alias = column.rowid_alias,
+        .is_virtual = column.generated_kind == GeneratedColumnKind::kVirtual,
+        .storage_index = column.storage_index,
         .default_value = default_value,
     });
   }
@@ -1574,30 +1589,40 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
   ReadCursorDescriptor read_descriptor{
       .root_page = RootPageNumber(table.root_page.value),
       .storage = CursorStorageKind::kRowIdTable,
-      .record_field_count = static_cast<std::uint32_t>(table.columns.size()),
+      .record_field_count = table.stored_column_count,
       .fields = {},
       .index_columns = {},
   };
-  read_descriptor.fields.reserve(terms.size());
-  for (const BoundCreateIndexTerm& term : terms) {
-    if (term.column.value >= table.columns.size()) {
-      return std::unexpected(InternalFailure("CREATE INDEX term column is out of range"));
-    }
-    if (term.rowid) {
-      if (table.rowid_alias != term.column) {
-        return std::unexpected(InternalFailure("CREATE INDEX rowid term metadata is invalid"));
-      }
-      read_descriptor.fields.push_back(CursorFieldSource{
-          .kind = CursorFieldSourceKind::kRowId,
-          .record_field = 0,
-      });
-    } else {
-      auto field = CatalogFieldSource(table.columns[term.column.value],
-                                      static_cast<std::uint32_t>(term.column.value));
+  if (bound_create_index_->virtual_target() != nullptr) {
+    read_descriptor.fields.reserve(table.columns.size());
+    for (std::size_t col_idx = 0; col_idx < table.columns.size(); ++col_idx) {
+      auto field = CatalogFieldSource(table, ColumnId{col_idx});
       if (!field.has_value()) {
         return std::unexpected(std::move(field.error()));
       }
       read_descriptor.fields.push_back(*field);
+    }
+  } else {
+    read_descriptor.fields.reserve(terms.size());
+    for (const BoundCreateIndexTerm& term : terms) {
+      if (term.column.value >= table.columns.size()) {
+        return std::unexpected(InternalFailure("CREATE INDEX term column is out of range"));
+      }
+      if (term.rowid) {
+        if (table.rowid_alias != term.column) {
+          return std::unexpected(InternalFailure("CREATE INDEX rowid term metadata is invalid"));
+        }
+        read_descriptor.fields.push_back(CursorFieldSource{
+            .kind = CursorFieldSourceKind::kRowId,
+            .record_field = 0,
+        });
+      } else {
+        auto field = CatalogFieldSource(table, term.column);
+        if (!field.has_value()) {
+          return std::unexpected(std::move(field.error()));
+        }
+        read_descriptor.fields.push_back(*field);
+      }
     }
   }
   auto read_cursor =
@@ -1809,9 +1834,13 @@ LoweringResult<bool> PlanLowerer::UpdateAffectsIndex(const BoundUpdate& update,
           InternalFailure("bound index maintenance term has no physical source"));
     }
     const ColumnId indexed_column = term.column.value();
-    if (!TargetColumnIndex(target, indexed_column).has_value()) {
+    const std::optional<std::uint32_t> target_col_idx = TargetColumnIndex(target, indexed_column);
+    if (!target_col_idx.has_value()) {
       return std::unexpected(
           InternalFailure("bound index maintenance term targets an unknown column"));
+    }
+    if (target.columns[*target_col_idx].generated_kind != GeneratedColumnKind::kNone) {
+      return true;
     }
     for (const BoundUpdateAssignment& assignment : update.assignments()) {
       if (!assignment.effective || !assignment.target.column.has_value()) {

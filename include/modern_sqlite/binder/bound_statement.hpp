@@ -33,6 +33,14 @@ struct BoundMutationColumn {
   std::optional<BoundExpressionId> default_expression{};
   std::shared_ptr<const SqlValue> missing_record_value{};
   bool rowid_alias = false;
+  GeneratedColumnKind generated_kind = GeneratedColumnKind::kNone;
+  std::optional<std::uint32_t> storage_index{};
+};
+
+struct BoundGeneratedColumn {
+  ColumnId column{};
+  GeneratedColumnKind kind = GeneratedColumnKind::kVirtual;
+  BoundExpressionId expression{0};
 };
 
 struct BoundIndexTerm {
@@ -69,9 +77,12 @@ struct BoundMutationTarget {
   ConflictAction rowid_primary_key_conflict = ConflictAction::kDefault;
   bool autoincrement = false;
   bool strict = false;
+  bool has_virtual_columns = false;
+  std::uint32_t stored_column_count = 0;
   std::optional<RootPageId> sequence_root_page{};
   std::vector<BoundIndexMaintenance> indexes{};
   std::vector<BoundCheckConstraint> check_constraints{};
+  std::vector<BoundGeneratedColumn> generated_columns{};
   std::size_t check_source_column_begin = 0;
   std::optional<BoundSourceId> check_source_id{};
 };
@@ -286,6 +297,8 @@ class BoundCreateIndex final {
   [[nodiscard]] bool no_op() const noexcept;
   [[nodiscard]] std::string_view canonical_sql() const noexcept;
   [[nodiscard]] std::span<const BoundCreateIndexTerm> terms() const noexcept;
+  [[nodiscard]] const BoundSelect* query_owner() const noexcept;
+  [[nodiscard]] const BoundMutationTarget* virtual_target() const noexcept;
 
  private:
   friend class binder_detail::StatementBinder;

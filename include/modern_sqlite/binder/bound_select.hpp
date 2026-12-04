@@ -127,6 +127,9 @@ struct BoundSourceColumn {
   TypeAffinity affinity = TypeAffinity::kNone;
   std::string_view collation_name{};
   std::optional<ColumnId> catalog_column{};
+  std::optional<TableId> catalog_table{};
+  std::size_t source_column_begin = 0;
+  bool source_nullable = false;
   // A direct link to the visible USING/NATURAL representative in this core.
   std::optional<BoundSourceColumnId> merged_into{};
   std::optional<BoundExpressionId> joined_value{};
@@ -316,6 +319,15 @@ struct BoundCastExpression {
   CastTarget target = CastTarget::kNumeric;
 };
 
+struct BoundAffinityExpression {
+  BoundExpressionId operand;
+  TypeAffinity affinity = TypeAffinity::kNone;
+  bool check_strict = false;
+  TableId catalog_table{};
+  ColumnId catalog_column{};
+  std::optional<BoundSourceColumnId> source_column{};
+};
+
 struct BoundBetweenExpression {
   BoundExpressionId operand;
   BoundExpressionId low;
@@ -358,7 +370,8 @@ using BoundExpressionPayload =
                  BoundLikelihoodExpression, BoundCollateExpression, BoundAggregateCallExpression,
                  BoundWindowCallExpression, BoundSubqueryExpression, BoundInExpression,
                  BoundLiteralTokenExpression, BoundCastExpression, BoundBetweenExpression,
-                 BoundCaseExpression, BoundCurrentTimeExpression, BoundRaiseExpression>;
+                 BoundCaseExpression, BoundCurrentTimeExpression, BoundRaiseExpression,
+                 BoundAffinityExpression>;
 
 struct BoundExpression {
   SourceSpan span{};
@@ -433,7 +446,8 @@ enum class ExpressionWalkControl : std::uint8_t { Continue, Prune, Abort };
                       std::is_same_v<Payload, BoundTruthTestExpression> ||
                       std::is_same_v<Payload, BoundLikelihoodExpression> ||
                       std::is_same_v<Payload, BoundCollateExpression> ||
-                      std::is_same_v<Payload, BoundCastExpression>) {
+                      std::is_same_v<Payload, BoundCastExpression> ||
+                      std::is_same_v<Payload, BoundAffinityExpression>) {
           return index == 0U ? std::optional{payload.operand} : std::nullopt;
         } else if constexpr (std::is_same_v<Payload, BoundAliasReferenceExpression>) {
           return index == 0U ? std::optional{payload.target} : std::nullopt;
@@ -559,6 +573,7 @@ template <typename CaptureLookup, typename Visitor, typename NodeVisitor = std::
                              std::is_same_v<Payload, BoundLikelihoodExpression> ||
                              std::is_same_v<Payload, BoundCollateExpression> ||
                              std::is_same_v<Payload, BoundCastExpression> ||
+                             std::is_same_v<Payload, BoundAffinityExpression> ||
                              std::is_same_v<Payload, BoundBetweenExpression> ||
                              std::is_same_v<Payload, BoundCaseExpression> ||
                              std::is_same_v<Payload, BoundBinaryExpression> ||
@@ -677,6 +692,7 @@ enum class BoundExpressionKind : std::uint8_t {
   Case,
   kCurrentTime,
   kRaise,
+  kAffinity,
 };
 
 [[nodiscard]] BoundExpressionKind BoundExpressionKindOf(const BoundExpression& expression) noexcept;

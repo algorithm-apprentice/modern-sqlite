@@ -29,6 +29,8 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 [[nodiscard]] std::optional<std::string> RowIdReferenceForTable(const CatalogTable& table);
 [[nodiscard]] bool TableHasReplaceConstraint(const CatalogSnapshot& catalog, TableId table_id,
                                              const CatalogTable& table) noexcept;
+[[nodiscard]] bool TableHasVirtualColumnIndex(const CatalogSnapshot& catalog, TableId table_id,
+                                              const CatalogTable& table) noexcept;
 [[nodiscard]] bool TableHasAnyTriggerFor(const CatalogSnapshot& catalog,
                                          std::string_view target_name, TriggerEvent event,
                                          bool check_instead_of,
@@ -44,7 +46,10 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 [[nodiscard]] std::optional<std::int64_t> LosslessRowIdValue(const SqlValue& value);
 [[nodiscard]] std::vector<SqlValue> CloneValues(std::span<const SqlValue> values);
 [[nodiscard]] TriggerRowValues CloneTriggerRow(const TriggerRowValues& src);
-[[nodiscard]] Status CheckStrictRowTypes(const CatalogTable& table, std::vector<SqlValue>& vals);
+[[nodiscard]] Status CheckStrictRowTypes(const CatalogTable& table, std::vector<SqlValue>& vals,
+                                         bool skip_generated = false);
+void AppendDirtyGeneratedColumns(const CatalogSnapshot& catalog, const CatalogTable& table,
+                                 std::vector<std::string>& updated_cols);
 
 enum class UpsertTargetKind : std::uint8_t {
   kCatchAll,
@@ -297,6 +302,9 @@ class TriggerExecutor final {
   [[nodiscard]] std::expected<SqlValue, TriggeredExecutionFailure> EvaluateSchemaExprOnCandidate(
       const CatalogTable& table, const SchemaExpression& expr_ref,
       std::span<const SqlValue> candidate_values, std::int64_t candidate_rowid);
+
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> ComputeGeneratedColumnsForRow(
+      const CatalogTable& table, std::vector<SqlValue>& vals, std::int64_t rowid);
 
   [[nodiscard]] std::expected<std::vector<std::int64_t>, TriggeredExecutionFailure>
   ComputeReplaceConflictRowIds(TableId table_id, const CatalogTable& table,

@@ -936,6 +936,14 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
     }
     return EquivalenceChild<BoundExpressionId>{.left = cast->operand, .right = other.operand};
   }
+  if (const auto* aff = std::get_if<BoundAffinityExpression>(&left.payload); aff != nullptr) {
+    const auto& other = std::get<BoundAffinityExpression>(right.payload);
+    if (aff->affinity != other.affinity || aff->check_strict != other.check_strict ||
+        aff->catalog_table != other.catalog_table || aff->catalog_column != other.catalog_column) {
+      return false;
+    }
+    return EquivalenceChild<BoundExpressionId>{.left = aff->operand, .right = other.operand};
+  }
   if (const auto* between = std::get_if<BoundBetweenExpression>(&left.payload);
       between != nullptr) {
     const auto& other = std::get<BoundBetweenExpression>(right.payload);

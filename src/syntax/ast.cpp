@@ -1534,6 +1534,13 @@ class Validator final {
               }
               return Status{};
             },
+            [this, &constraint](const GeneratedColumnConstraint& generated) {
+              if (generated.storage != GeneratedColumnStorage::kVirtual &&
+                  generated.storage != GeneratedColumnStorage::kStored) {
+                return Misuse("generated column storage mode is invalid");
+              }
+              return ReferenceExpression(generated.expression, constraint.span, std::nullopt);
+            },
         },
         constraint.payload);
   }

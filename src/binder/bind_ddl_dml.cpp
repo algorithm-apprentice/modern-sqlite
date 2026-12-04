@@ -188,12 +188,36 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
     if (auto defaults = MaterializeInsertDefaults(*output); !defaults.has_value()) {
       return std::unexpected(std::move(defaults.error()));
     }
+    if (auto gen = BindTargetGeneratedColumns(output->target, true); !gen.has_value()) {
+      return std::unexpected(std::move(gen.error()));
+    }
     if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
       return std::unexpected(std::move(checks.error()));
     }
     MoveCommon(*output);
     return BoundInsert(std::move(output));
   }
+
+  std::vector<ColumnId> implicit_columns;
+  if (insert.columns.empty()) {
+    implicit_columns.reserve(output->target.columns.size());
+    for (const BoundMutationColumn& col : output->target.columns) {
+      if (col.generated_kind == GeneratedColumnKind::kNone) {
+        implicit_columns.push_back(col.column);
+      }
+    }
+  }
+  const auto check_not_generated_insert = [&](const BoundMutationField& field,
+                                              SourceSpan span) -> BindExpected<void> {
+    if (field.column.has_value() && field.column->value < output->target.columns.size() &&
+        output->target.columns[field.column->value].generated_kind != GeneratedColumnKind::kNone) {
+      return std::unexpected(
+          BinderError(BindErrorCode::kInvalidInput, span,
+                      "cannot INSERT into generated column \"" +
+                          std::string{output->target.columns[field.column->value].name} + "\""));
+    }
+    return {};
+  };
 
   if (const auto* select_source = std::get_if<InsertSelectSource>(&insert.source);
       select_source != nullptr) {
@@ -227,7 +251,7 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
     }
     const std::size_t source_column_count = Query(source_id).output_columns.size();
     const std::size_t target_count =
-        insert.columns.empty() ? output->target.columns.size() : insert.columns.size();
+        insert.columns.empty() ? implicit_columns.size() : insert.columns.size();
     if (source_column_count != target_count) {
       return std::unexpected(BinderError(BindErrorCode::kColumnCountMismatch, insert.span,
                                          std::to_string(source_column_count) + " values for " +
@@ -237,19 +261,28 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
     output->target_fields.reserve(target_count);
     for (std::size_t index = 0; index < target_count; ++index) {
       BindExpected<BoundMutationField> field =
-          insert.columns.empty() ? BindExpected<BoundMutationField>{BoundMutationField{
-                                       .column = ColumnId{index},
-                                       .rowid = output->target.rowid_alias == ColumnId{index},
-                                   }}
-                                 : ResolveMutationField(output->target, insert.columns[index]);
+          insert.columns.empty()
+              ? BindExpected<BoundMutationField>{BoundMutationField{
+                    .column = implicit_columns[index],
+                    .rowid = output->target.rowid_alias == implicit_columns[index],
+                }}
+              : ResolveMutationField(output->target, insert.columns[index]);
       if (!field.has_value()) {
         return std::unexpected(std::move(field.error()));
+      }
+      if (!insert.columns.empty()) {
+        if (auto ok = check_not_generated_insert(*field, insert.columns[index]); !ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
       }
       output->target_fields.push_back(BoundInsertTargetField{.target = *field});
     }
     MarkInsertTargetEffectiveness(output->target_fields);
     if (auto defaults = MaterializeInsertDefaults(*output); !defaults.has_value()) {
       return std::unexpected(std::move(defaults.error()));
+    }
+    if (auto gen = BindTargetGeneratedColumns(output->target, true); !gen.has_value()) {
+      return std::unexpected(std::move(gen.error()));
     }
     if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
       return std::unexpected(std::move(checks.error()));
@@ -260,7 +293,7 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
 
   const auto& values = std::get<InsertValuesSource>(insert.source).values;
   const std::size_t target_count =
-      insert.columns.empty() ? output->target.columns.size() : insert.columns.size();
+      insert.columns.empty() ? implicit_columns.size() : insert.columns.size();
   if (values.size() != target_count) {
     return std::unexpected(BinderError(BindErrorCode::kColumnCountMismatch, insert.span,
                                        std::to_string(values.size()) + " values for " +
@@ -271,12 +304,17 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
   for (std::size_t index = 0; index < values.size(); ++index) {
     BindExpected<BoundMutationField> field =
         insert.columns.empty() ? BindExpected<BoundMutationField>{BoundMutationField{
-                                     .column = ColumnId{index},
-                                     .rowid = output->target.rowid_alias == ColumnId{index},
+                                     .column = implicit_columns[index],
+                                     .rowid = output->target.rowid_alias == implicit_columns[index],
                                  }}
                                : ResolveMutationField(output->target, insert.columns[index]);
     if (!field.has_value()) {
       return std::unexpected(std::move(field.error()));
+    }
+    if (!insert.columns.empty()) {
+      if (auto ok = check_not_generated_insert(*field, insert.columns[index]); !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
     }
     output->values.push_back(BoundInsertValue{
         .target = *field,
@@ -296,6 +334,9 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
   }
   if (auto defaults = MaterializeInsertDefaults(*output); !defaults.has_value()) {
     return std::unexpected(std::move(defaults.error()));
+  }
+  if (auto gen = BindTargetGeneratedColumns(output->target, true); !gen.has_value()) {
+    return std::unexpected(std::move(gen.error()));
   }
   if (auto checks = BindTargetCheckConstraints(output->target, true); !checks.has_value()) {
     return std::unexpected(std::move(checks.error()));
@@ -345,6 +386,14 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
     BoundMutationField resolved;
     if (field->has_value()) {
       resolved = field->value();
+      if (resolved.column.has_value() && resolved.column->value < output->target.columns.size() &&
+          output->target.columns[resolved.column->value].generated_kind !=
+              GeneratedColumnKind::kNone) {
+        return std::unexpected(BinderError(
+            BindErrorCode::kInvalidInput, assignment.column,
+            "cannot UPDATE generated column \"" +
+                std::string{output->target.columns[resolved.column->value].name} + "\""));
+      }
     } else if (!missing_target.has_value()) {
       missing_target = output->assignments.size();
     }
@@ -414,6 +463,9 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
   if (auto defaults = BindUpdateNotNullDefaults(*output); !defaults.has_value()) {
     return std::unexpected(std::move(defaults.error()));
   }
+  if (auto gen = BindTargetGeneratedColumns(output->target, false); !gen.has_value()) {
+    return std::unexpected(std::move(gen.error()));
+  }
   if (auto checks = BindTargetCheckConstraints(output->target, false); !checks.has_value()) {
     return std::unexpected(std::move(checks.error()));
   }
@@ -447,6 +499,8 @@ BindExpected<BoundDelete> StatementBinder::RunDelete() {
 
   auto output = std::make_unique<BoundDelete::Impl>();
   output->target = std::move(*target);
+  output->target.check_source_column_begin = 0U;
+  output->target.check_source_id = source_scope_.table_sources.front().id;
   if (delete_statement.where.has_value()) {
     BindExpected<BoundExpressionId> where = BindExpression(
         *delete_statement.where, BindScope{.source_columns = true, .result_aliases = false});
@@ -454,6 +508,11 @@ BindExpected<BoundDelete> StatementBinder::RunDelete() {
       return std::unexpected(std::move(where.error()));
     }
     output->where = *where;
+  }
+  if (output->target.has_virtual_columns && !output->target.indexes.empty()) {
+    if (auto gen = BindTargetGeneratedColumns(output->target, false); !gen.has_value()) {
+      return std::unexpected(std::move(gen.error()));
+    }
   }
   MoveCommon(*output);
   return BoundDelete(std::move(output));
@@ -518,6 +577,9 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   std::vector<std::string> column_collations;
   column_collations.reserve(table.columns.size());
   std::vector<bool> column_not_null(table.columns.size(), false);
+  std::vector<bool> column_is_generated(table.columns.size(), false);
+  std::vector<std::optional<ExpressionId>> column_generated_expr(table.columns.size());
+  std::size_t non_generated_count = 0;
   for (std::size_t index = 0; index < table.columns.size(); ++index) {
     const ColumnDefinition& column = table.columns[index];
     BindExpected<std::string> column_name = Dequote(column.name);
@@ -592,11 +654,25 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       if (const auto* default_constraint =
               std::get_if<DefaultColumnConstraint>(&constraint.payload);
           default_constraint != nullptr) {
+        if (column_is_generated[index]) {
+          return std::unexpected(BinderError(BindErrorCode::kInvalidInput, constraint.span,
+                                             "cannot use DEFAULT on a generated column"));
+        }
         auto validated = ValidateCreateDefault(default_constraint->expression, *column_name);
         if (!validated.has_value()) {
           return std::unexpected(std::move(validated.error()));
         }
         default_expression = tree_.expression(default_constraint->expression).span;
+        continue;
+      }
+      if (const auto* generated = std::get_if<GeneratedColumnConstraint>(&constraint.payload);
+          generated != nullptr) {
+        if (column_is_generated[index] || default_expression.has_value()) {
+          return std::unexpected(BinderError(BindErrorCode::kInvalidInput, constraint.span,
+                                             "error in generated column \"" + *column_name + "\""));
+        }
+        column_is_generated[index] = true;
+        column_generated_expr[index] = generated->expression;
         continue;
       }
       if (std::holds_alternative<PrimaryKeyColumnConstraint>(constraint.payload) ||
@@ -608,6 +684,9 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       }
       return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, constraint.span,
                                          "column constraint is not supported"));
+    }
+    if (!column_is_generated[index]) {
+      ++non_generated_count;
     }
 
     column_collations.push_back(std::move(collation_name));
@@ -761,6 +840,12 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
                       "table \"" + std::string{table_name} + "\" has more than one primary key"));
     }
     primary_seen = true;
+    for (const BoundCreateIndexTerm& term : terms) {
+      if (column_is_generated[term.column.value]) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, span,
+                                           "generated columns cannot be part of the PRIMARY KEY"));
+      }
+    }
     bool is_rowid_alias = false;
     if (possible_alias.has_value() && terms.size() == 1U && !declared_desc) {
       const BoundCreateColumn& col = output->columns[possible_alias->value];
@@ -920,6 +1005,129 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         auto pcol = Dequote(col_span);
         if (!pcol.has_value()) {
           return std::unexpected(std::move(pcol.error()));
+        }
+      }
+    }
+  }
+
+  if (non_generated_count == 0U) {
+    return std::unexpected(BinderError(BindErrorCode::kInvalidInput, table.span,
+                                       "must have at least one non-generated column"));
+  }
+  std::vector<std::vector<bool>> gen_deps(table.columns.size());
+  for (std::size_t col_idx = 0; col_idx < table.columns.size(); ++col_idx) {
+    if (column_generated_expr[col_idx].has_value()) {
+      if (auto ok =
+              ValidateCreateGeneratedExpression(*column_generated_expr[col_idx], column_names);
+          !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+      gen_deps[col_idx].assign(table.columns.size(), false);
+      std::vector<ExpressionId> stack{*column_generated_expr[col_idx]};
+      while (!stack.empty()) {
+        const ExpressionId eid = stack.back();
+        stack.pop_back();
+        const Expression& e = tree_.expression(eid);
+        if (const auto* ident = std::get_if<IdentifierExpression>(&e.payload);
+            ident != nullptr && ident->name.parts.size() == 1U) {
+          if (auto cname = Dequote(ident->name.parts.front()); cname.has_value()) {
+            for (std::size_t k = 0; k < column_names.size(); ++k) {
+              if (NamesEqual(column_names[k], *cname)) {
+                gen_deps[col_idx][k] = true;
+                break;
+              }
+            }
+          }
+        } else if (const auto* lit = std::get_if<LiteralExpression>(&e.payload);
+                   lit != nullptr && lit->kind == LiteralKind::kString) {
+          const std::string_view tok = SpanText(lit->token);
+          if (!tok.empty() && tok.front() == '"') {
+            if (auto cname = Dequote(lit->token); cname.has_value()) {
+              for (std::size_t k = 0; k < column_names.size(); ++k) {
+                if (NamesEqual(column_names[k], *cname)) {
+                  gen_deps[col_idx][k] = true;
+                  break;
+                }
+              }
+            }
+          }
+        } else if (const auto* p = std::get_if<ParenthesizedExpression>(&e.payload); p != nullptr) {
+          stack.push_back(p->inner);
+        } else if (const auto* u = std::get_if<UnaryExpression>(&e.payload); u != nullptr) {
+          stack.push_back(u->operand);
+        } else if (const auto* b = std::get_if<BinaryExpression>(&e.payload); b != nullptr) {
+          stack.push_back(b->left);
+          stack.push_back(b->right);
+        } else if (const auto* c = std::get_if<CollateExpression>(&e.payload); c != nullptr) {
+          stack.push_back(c->operand);
+        } else if (const auto* ca = std::get_if<CastExpression>(&e.payload); ca != nullptr) {
+          stack.push_back(ca->operand);
+        } else if (const auto* nt = std::get_if<NullTestExpression>(&e.payload); nt != nullptr) {
+          stack.push_back(nt->operand);
+        } else if (const auto* bt = std::get_if<BetweenExpression>(&e.payload); bt != nullptr) {
+          stack.push_back(bt->operand);
+          stack.push_back(bt->low);
+          stack.push_back(bt->high);
+        } else if (const auto* in_e = std::get_if<InExpression>(&e.payload); in_e != nullptr) {
+          stack.push_back(in_e->operand);
+          for (const ExpressionId v : in_e->values) {
+            stack.push_back(v);
+          }
+        } else if (const auto* ce = std::get_if<CaseExpression>(&e.payload); ce != nullptr) {
+          if (ce->base.has_value()) {
+            stack.push_back(*ce->base);
+          }
+          for (const CaseWhenClause& br : ce->branches) {
+            stack.push_back(br.when);
+            stack.push_back(br.then);
+          }
+          if (ce->else_expression.has_value()) {
+            stack.push_back(*ce->else_expression);
+          }
+        } else if (const auto* fn = std::get_if<FunctionCallExpression>(&e.payload);
+                   fn != nullptr) {
+          for (const ExpressionId arg : fn->arguments) {
+            stack.push_back(arg);
+          }
+        }
+      }
+    }
+  }
+  {
+    std::vector<bool> available(table.columns.size(), true);
+    std::size_t remaining = 0U;
+    for (std::size_t c = 0; c < table.columns.size(); ++c) {
+      if (column_is_generated[c]) {
+        available[c] = false;
+        ++remaining;
+      }
+    }
+    while (remaining > 0U) {
+      bool progressed = false;
+      for (std::size_t c = 0; c < table.columns.size(); ++c) {
+        if (available[c]) {
+          continue;
+        }
+        bool ready = true;
+        for (std::size_t d = 0; d < gen_deps[c].size(); ++d) {
+          if (gen_deps[c][d] && !available[d]) {
+            ready = false;
+            break;
+          }
+        }
+        if (ready) {
+          available[c] = true;
+          --remaining;
+          progressed = true;
+        }
+      }
+      if (!progressed) {
+        for (std::size_t c = 0; c < table.columns.size(); ++c) {
+          if (!available[c]) {
+            return std::unexpected(
+                BinderError(BindErrorCode::kInvalidInput, table.columns[c].span,
+                            "generated column loop on \"" + column_names[c] + "\""));
+          }
         }
       }
     }
@@ -1090,6 +1298,25 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
     });
   }
 
+  const bool indexes_virtual =
+      std::ranges::any_of(output->terms, [&](const BoundCreateIndexTerm& t) {
+        return t.column.value < table.columns.size() && table.columns[t.column.value].is_virtual();
+      });
+  if (indexes_virtual) {
+    if (auto init = InitializeCommon(); !init.has_value()) {
+      return std::unexpected(std::move(init.error()));
+    }
+    auto target = ResolveMutationTarget(index.table);
+    if (!target.has_value()) {
+      return std::unexpected(std::move(target.error()));
+    }
+    if (auto gen = BindTargetGeneratedColumns(*target, true); !gen.has_value()) {
+      return std::unexpected(std::move(gen.error()));
+    }
+    output->virtual_target.emplace(std::move(*target));
+    MoveCommon(*output);
+  }
+
   const std::size_t retained_begin = index.name.parts.back().begin().value();
   const std::size_t retained_end = index.span.end().value();
   output->canonical_sql = index.unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ";
@@ -1221,7 +1448,7 @@ BindExpected<BoundAnalyze> StatementBinder::RunAnalyze() {
       output->tables.push_back(BoundAnalyzeTable{
           .root_page = table.root_page,
           .table_name = table.name,
-          .record_field_count = static_cast<std::uint32_t>(table.columns.size()),
+          .record_field_count = table.stored_column_count,
       });
     }
     return {};
@@ -1407,6 +1634,8 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
       .rowid_primary_key_conflict = table.rowid_primary_key_conflict,
       .autoincrement = table.autoincrement,
       .strict = table.strict,
+      .has_virtual_columns = table.has_virtual_columns,
+      .stored_column_count = table.stored_column_count,
       .sequence_root_page = sequence_root_page,
   };
   target.columns.reserve(table.columns.size());
@@ -1424,6 +1653,8 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
         .has_default = column.default_expression.has_value(),
         .missing_record_value = column.missing_record_value,
         .rowid_alias = table.rowid_alias == ColumnId{index},
+        .generated_kind = column.generated_kind,
+        .storage_index = column.storage_index,
     });
   }
   const std::span<const IndexId> table_indexes = catalog_->table_indexes(*table_id);
@@ -1509,6 +1740,8 @@ BindExpected<void> StatementBinder::PublishMutationSource(const BoundMutationTar
         .affinity = column.affinity,
         .collation_name = catalog_->column(target.table, column.column).collation_name,
         .catalog_column = column.column,
+        .catalog_table = target.table,
+        .source_column_begin = 0U,
     });
   }
   return {};

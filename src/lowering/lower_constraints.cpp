@@ -72,7 +72,8 @@ bool PlanLowerer::NeedsExplicitNotNullChecks(const BoundMutationTarget& target,
     if (column.rowid_alias || !column.not_null) {
       continue;
     }
-    if (is_update && !IsUpdateColumnEffective(column.column)) {
+    if (is_update && column.generated_kind == GeneratedColumnKind::kNone &&
+        !IsUpdateColumnEffective(column.column)) {
       continue;
     }
     has_active_not_null = true;
@@ -84,7 +85,8 @@ bool PlanLowerer::NeedsExplicitNotNullChecks(const BoundMutationTarget& target,
   if (!has_active_not_null) {
     return false;
   }
-  if (!target.check_constraints.empty()) {
+  if (target.has_virtual_columns || !target.generated_columns.empty() ||
+      !target.check_constraints.empty()) {
     return true;
   }
   // If any uniqueness check has a non-ABORT conflict action (e.g. IGNORE/ROLLBACK/FAIL/REPLACE),
@@ -300,7 +302,8 @@ LoweringResult<void> PlanLowerer::EmitConstraintFailure(ConflictAction action,
 LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& target,
                                                     ConflictAction statement_conflict,
                                                     RegisterId values_first, bool is_update,
-                                                    std::optional<Label>& skip_row) {
+                                                    std::optional<Label>& skip_row,
+                                                    bool only_generated) {
   if (!NeedsExplicitNotNullChecks(target, statement_conflict, is_update)) {
     return {};
   }
@@ -311,12 +314,16 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
       if (column.rowid_alias || !column.not_null) {
         continue;
       }
-      if (is_update && !IsUpdateColumnEffective(column.column)) {
+      const bool is_generated = column.generated_kind != GeneratedColumnKind::kNone;
+      if (only_generated != is_generated) {
+        continue;
+      }
+      if (is_update && !is_generated && !IsUpdateColumnEffective(column.column)) {
         continue;
       }
       ConflictAction action = EffectiveConflictAction(statement_conflict, column.not_null_conflict);
       if (action == ConflictAction::kReplace) {
-        if (pass == 1 || !column.has_default) {
+        if (pass == 1 || is_generated || !column.has_default) {
           action = ConflictAction::kAbort;
         }
       } else if (pass == 1) {
@@ -406,13 +413,17 @@ LoweringResult<void> PlanLowerer::EmitNotNullChecks(const BoundMutationTarget& t
 }
 
 LoweringResult<void> PlanLowerer::EmitStrictTypeChecks(const BoundMutationTarget& target,
-                                                       RegisterId first_value_register) {
+                                                       RegisterId first_value_register,
+                                                       bool skip_generated) {
   if (!target.strict) {
     return {};
   }
   for (std::size_t col_idx = 0; col_idx < target.columns.size(); ++col_idx) {
     const BoundMutationColumn& col = target.columns[col_idx];
     if (col.rowid_alias || !col.declared_type.has_value()) {
+      continue;
+    }
+    if (skip_generated && col.generated_kind != GeneratedColumnKind::kNone) {
       continue;
     }
     const std::string_view type_name = *col.declared_type;
@@ -446,6 +457,88 @@ LoweringResult<void> PlanLowerer::EmitStrictTypeChecks(const BoundMutationTarget
                                            "unable to mark STRICT type check as may-abort");
         !marked.has_value()) {
       return marked;
+    }
+  }
+  return {};
+}
+
+LoweringResult<void> PlanLowerer::EmitGeneratedColumns(const BoundMutationTarget& target,
+                                                       RegisterId values_first,
+                                                       RegisterId rowid_register,
+                                                       bool virtual_only) {
+  if (target.generated_columns.empty()) {
+    return {};
+  }
+  struct RestoreCheckBinding {
+    std::optional<CheckRegisterBinding>& slot;
+    std::optional<CheckRegisterBinding> previous;
+    ~RestoreCheckBinding() { slot = previous; }
+  };
+  const RestoreCheckBinding restore{
+      .slot = check_register_binding_,
+      .previous = std::exchange(check_register_binding_,
+                                CheckRegisterBinding{
+                                    .values_first = values_first,
+                                    .rowid_register = rowid_register,
+                                    .source_column_begin = target.check_source_column_begin,
+                                    .column_count = target.columns.size(),
+                                    .rowid_alias = target.rowid_alias,
+                                }),
+  };
+  for (const BoundGeneratedColumn& gen : target.generated_columns) {
+    if (virtual_only && gen.kind != GeneratedColumnKind::kVirtual) {
+      continue;
+    }
+    const BoundMutationColumn& col = target.columns[gen.column.value];
+    const RegisterId dest{values_first.value() + static_cast<std::uint32_t>(gen.column.value)};
+    if (auto emitted = EmitExpression(gen.expression, dest); !emitted.has_value()) {
+      return emitted;
+    }
+    if (col.affinity == TypeAffinity::kReal) {
+      if (auto applied = Append(RealStorageAffinityInstruction{.input = dest, .output = dest});
+          !applied.has_value()) {
+        return applied;
+      }
+    } else if (col.affinity != TypeAffinity::kNone && col.affinity != TypeAffinity::kBlob) {
+      if (auto applied = Append(
+              ApplyAffinityInstruction{.input = dest, .affinity = col.affinity, .output = dest});
+          !applied.has_value()) {
+        return applied;
+      }
+    }
+    if (target.strict && col.declared_type.has_value()) {
+      const std::string_view type_name = *col.declared_type;
+      StrictColumnType strict_type = StrictColumnType::kAny;
+      if (CatalogNamesEqual(type_name, "INT") || CatalogNamesEqual(type_name, "INTEGER")) {
+        strict_type = StrictColumnType::kInt;
+      } else if (CatalogNamesEqual(type_name, "REAL")) {
+        strict_type = StrictColumnType::kReal;
+      } else if (CatalogNamesEqual(type_name, "TEXT")) {
+        strict_type = StrictColumnType::kText;
+      } else if (CatalogNamesEqual(type_name, "BLOB")) {
+        strict_type = StrictColumnType::kBlob;
+      }
+      if (strict_type != StrictColumnType::kAny) {
+        auto msg_const = AddConstant(
+            SqlValue::Text("cannot store value in " + std::string{type_name} + " column " +
+                           std::string{target.table_name} + "." + std::string{col.name}));
+        if (!msg_const.has_value()) {
+          return std::unexpected(msg_const.error());
+        }
+        if (auto checked = Append(StrictTypeCheckInstruction{
+                .value = dest,
+                .message = *msg_const,
+                .type = strict_type,
+            });
+            !checked.has_value()) {
+          return checked;
+        }
+        if (auto marked = ConvertProgramResult(AssumeValue(builder_).MarkMayAbort(),
+                                               "unable to mark generated STRICT check may-abort");
+            !marked.has_value()) {
+          return marked;
+        }
+      }
     }
   }
   return {};
@@ -485,7 +578,9 @@ LoweringResult<void> PlanLowerer::EmitCheckConstraints(const BoundMutationTarget
       bool references_updated = check.references_rowid && bound_update_->changes_rowid();
       if (!references_updated) {
         for (std::size_t col_idx = 0; col_idx < check.references_column.size(); ++col_idx) {
-          if (check.references_column[col_idx] && IsUpdateColumnEffective(ColumnId{col_idx})) {
+          if (check.references_column[col_idx] &&
+              (IsUpdateColumnEffective(ColumnId{col_idx}) ||
+               target.columns[col_idx].generated_kind != GeneratedColumnKind::kNone)) {
             references_updated = true;
             break;
           }
@@ -722,25 +817,56 @@ LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) 
       !resolved.has_value()) {
     return resolved;
   }
-  if (auto not_null =
-          EmitNotNullChecks(target, conflict, AssumeValue(insert_values_first_), false, skip_row);
-      !not_null.has_value()) {
-    return not_null;
-  }
-  const bool preapply_affinity =
-      target.strict || !index_write_cursors_.empty() || !target.check_constraints.empty();
+  const bool has_generated = !target.generated_columns.empty();
+  const bool preapply_affinity = target.strict || has_generated || !index_write_cursors_.empty() ||
+                                 !target.check_constraints.empty();
   const TableRecordAffinityMode affinity_mode = preapply_affinity
                                                     ? TableRecordAffinityMode::kAffinityPreapplied
                                                     : TableRecordAffinityMode::kApplyColumnAffinity;
+  // SQLite computes generated columns (and STRICT OP_TypeCheck) right after rowid resolution,
+  // before NOT NULL ON CONFLICT REPLACE default substitution, then recomputes after REPLACE.
+  if (target.strict && has_generated) {
+    if (auto applied = EmitMutationValueAffinity(target, AssumeValue(insert_values_first_), true);
+        !applied.has_value()) {
+      return applied;
+    }
+    if (auto strict = EmitStrictTypeChecks(target, AssumeValue(insert_values_first_), true);
+        !strict.has_value()) {
+      return strict;
+    }
+    if (auto gen = EmitGeneratedColumns(target, AssumeValue(insert_values_first_),
+                                        AssumeValue(insert_rowid_register_), false);
+        !gen.has_value()) {
+      return gen;
+    }
+  }
+  if (auto not_null = EmitNotNullChecks(target, conflict, AssumeValue(insert_values_first_), false,
+                                        skip_row, false);
+      !not_null.has_value()) {
+    return not_null;
+  }
   if (preapply_affinity) {
-    if (auto applied = EmitMutationValueAffinity(target, AssumeValue(insert_values_first_));
+    if (auto applied =
+            EmitMutationValueAffinity(target, AssumeValue(insert_values_first_), has_generated);
         !applied.has_value()) {
       return applied;
     }
   }
-  if (auto strict = EmitStrictTypeChecks(target, AssumeValue(insert_values_first_));
+  if (auto strict = EmitStrictTypeChecks(target, AssumeValue(insert_values_first_), has_generated);
       !strict.has_value()) {
     return strict;
+  }
+  if (has_generated) {
+    if (auto gen = EmitGeneratedColumns(target, AssumeValue(insert_values_first_),
+                                        AssumeValue(insert_rowid_register_), false);
+        !gen.has_value()) {
+      return gen;
+    }
+    if (auto gen_nn = EmitNotNullChecks(target, conflict, AssumeValue(insert_values_first_), false,
+                                        skip_row, true);
+        !gen_nn.has_value()) {
+      return gen_nn;
+    }
   }
   if (auto checks = EmitCheckConstraints(target, conflict, AssumeValue(insert_values_first_),
                                          AssumeValue(insert_rowid_register_), false, skip_row);

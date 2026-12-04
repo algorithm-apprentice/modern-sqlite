@@ -129,6 +129,24 @@ namespace trigger_internal {
   return false;
 }
 
+[[nodiscard]] bool TableHasVirtualColumnIndex(const CatalogSnapshot& catalog, TableId table_id,
+                                              const CatalogTable& table) noexcept {
+  if (!table.has_virtual_columns) {
+    return false;
+  }
+  for (const IndexId idx_id : catalog.table_indexes(table_id)) {
+    const CatalogIndex& idx = catalog.index(idx_id);
+    for (std::size_t t = 0; t < idx.key_term_count; ++t) {
+      if (const auto* col_id = std::get_if<ColumnId>(&idx.terms[t].target);
+          col_id != nullptr && col_id->value < table.columns.size() &&
+          table.columns[col_id->value].is_virtual()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 [[nodiscard]] bool TableHasAnyTriggerFor(const CatalogSnapshot& catalog,
                                          std::string_view target_name, TriggerEvent event,
                                          bool check_instead_of,
@@ -530,21 +548,27 @@ std::expected<std::vector<SqlValue>, TriggeredExecutionFailure> TriggerExecutor:
   std::vector<SqlValue> vals;
   vals.reserve(table.columns.size());
   for (std::size_t c = 0; c < table.columns.size(); ++c) {
+    const CatalogColumn& col = table.columns[c];
     if (table.rowid_alias.has_value() && table.rowid_alias->value == c) {
       vals.push_back(SqlValue::Integer(rowid));
-    } else if (c < decoded->size()) {
-      SqlValue val = (*decoded)[c].Clone();
-      if (table.columns[c].affinity == TypeAffinity::kReal &&
-          val.type() == SqlValueType::kInteger) {
+    } else if (!col.is_virtual() && col.storage_index.has_value() &&
+               *col.storage_index < decoded->size()) {
+      SqlValue val = (*decoded)[*col.storage_index].Clone();
+      if (col.affinity == TypeAffinity::kReal && val.type() == SqlValueType::kInteger) {
         if (const auto iv = val.integer_value(); iv.has_value()) {
           val = SqlValue::Real(static_cast<double>(*iv));
         }
       }
       vals.push_back(std::move(val));
-    } else if (table.columns[c].missing_record_value != nullptr) {
-      vals.push_back(table.columns[c].missing_record_value->Clone());
+    } else if (!col.is_virtual() && col.missing_record_value != nullptr) {
+      vals.push_back(col.missing_record_value->Clone());
     } else {
       vals.emplace_back();
+    }
+  }
+  if (table.has_virtual_columns) {
+    if (auto gen = ComputeGeneratedColumnsForRow(table, vals, rowid); !gen.has_value()) {
+      return std::unexpected(std::move(gen.error()));
     }
   }
   return vals;
@@ -673,6 +697,204 @@ std::expected<SqlValue, TriggeredExecutionFailure> TriggerExecutor::EvaluateSche
   return res->rows[0][0].Clone();
 }
 
+namespace {
+[[nodiscard]] std::vector<bool> CollectGeneratedDeps(const CatalogSnapshot& catalog,
+                                                     const CatalogTable& table,
+                                                     const SchemaExpression& expr_ref) {
+  std::vector<bool> deps(table.columns.size(), false);
+  const SyntaxTree& tree = catalog.definition(expr_ref.definition);
+  std::vector<ExpressionId> stack{expr_ref.expression};
+  while (!stack.empty()) {
+    const ExpressionId id = stack.back();
+    stack.pop_back();
+    const Expression& expr = tree.expression(id);
+    std::visit(
+        [&](const auto& node) {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, IdentifierExpression>) {
+            if (node.name.parts.size() == 1U) {
+              if (auto cname = DequoteIdent(tree, node.name.parts.front()); cname.has_value()) {
+                for (std::size_t c = 0; c < table.columns.size(); ++c) {
+                  if (CatalogNamesEqual(table.columns[c].name, *cname)) {
+                    deps[c] = true;
+                    break;
+                  }
+                }
+              }
+            }
+          } else if constexpr (std::is_same_v<T, LiteralExpression>) {
+            if (node.kind == LiteralKind::kString) {
+              const std::string_view raw = SliceSpan(tree, node.token);
+              if (!raw.empty() && raw.front() == '"') {
+                if (auto cname = DequoteIdent(tree, node.token); cname.has_value()) {
+                  for (std::size_t c = 0; c < table.columns.size(); ++c) {
+                    if (CatalogNamesEqual(table.columns[c].name, *cname)) {
+                      deps[c] = true;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          } else if constexpr (std::is_same_v<T, UnaryExpression> ||
+                               std::is_same_v<T, CollateExpression> ||
+                               std::is_same_v<T, CastExpression> ||
+                               std::is_same_v<T, NullTestExpression>) {
+            stack.push_back(node.operand);
+          } else if constexpr (std::is_same_v<T, ParenthesizedExpression>) {
+            stack.push_back(node.inner);
+          } else if constexpr (std::is_same_v<T, BinaryExpression>) {
+            stack.push_back(node.left);
+            stack.push_back(node.right);
+          } else if constexpr (std::is_same_v<T, BetweenExpression>) {
+            stack.push_back(node.operand);
+            stack.push_back(node.low);
+            stack.push_back(node.high);
+          } else if constexpr (std::is_same_v<T, InExpression>) {
+            stack.push_back(node.operand);
+            for (const ExpressionId item : node.values) {
+              stack.push_back(item);
+            }
+          } else if constexpr (std::is_same_v<T, CaseExpression>) {
+            if (node.base.has_value()) {
+              stack.push_back(*node.base);
+            }
+            for (const CaseWhenClause& b : node.branches) {
+              stack.push_back(b.when);
+              stack.push_back(b.then);
+            }
+            if (node.else_expression.has_value()) {
+              stack.push_back(*node.else_expression);
+            }
+          } else if constexpr (std::is_same_v<T, FunctionCallExpression>) {
+            for (const ExpressionId arg : node.arguments) {
+              stack.push_back(arg);
+            }
+          }
+        },
+        expr.payload);
+  }
+  return deps;
+}
+}  // namespace
+
+void AppendDirtyGeneratedColumns(const CatalogSnapshot& catalog, const CatalogTable& table,
+                                 std::vector<std::string>& updated_cols) {
+  if (!table.has_generated_columns || updated_cols.empty()) {
+    return;
+  }
+  std::vector<bool> dirty(table.columns.size(), false);
+  for (std::size_t c = 0; c < table.columns.size(); ++c) {
+    for (const std::string& name : updated_cols) {
+      if (CatalogNamesEqual(table.columns[c].name, name)) {
+        dirty[c] = true;
+        break;
+      }
+    }
+  }
+  bool progress = true;
+  while (progress) {
+    progress = false;
+    for (std::size_t c = 0; c < table.columns.size(); ++c) {
+      const CatalogColumn& col = table.columns[c];
+      if (dirty[c] || !col.is_generated() || !col.generated_expression.has_value()) {
+        continue;
+      }
+      const std::vector<bool> deps =
+          CollectGeneratedDeps(catalog, table, *col.generated_expression);
+      for (std::size_t d = 0; d < deps.size(); ++d) {
+        if (deps[d] && dirty[d]) {
+          dirty[c] = true;
+          updated_cols.push_back(col.name);
+          progress = true;
+          break;
+        }
+      }
+    }
+  }
+}
+
+std::expected<void, TriggeredExecutionFailure> TriggerExecutor::ComputeGeneratedColumnsForRow(
+    const CatalogTable& table, std::vector<SqlValue>& vals, std::int64_t rowid) {
+  if (!table.has_generated_columns) {
+    return {};
+  }
+  struct GenInfo {
+    std::size_t col_idx = 0;
+    std::vector<bool> deps{};
+    bool done = false;
+  };
+  std::vector<GenInfo> gens;
+  std::vector<bool> available(table.columns.size(), true);
+  for (std::size_t c = 0; c < table.columns.size(); ++c) {
+    const CatalogColumn& col = table.columns[c];
+    if (!col.is_generated()) {
+      continue;
+    }
+    if (!col.generated_expression.has_value()) {
+      return std::unexpected(
+          MakeFailure(TriggerError(ErrorCode::kInternal, "generated column expression missing")));
+    }
+    available[c] = false;
+    gens.push_back(GenInfo{
+        .col_idx = c,
+        .deps = CollectGeneratedDeps(*ctx_.catalog, table, *col.generated_expression),
+        .done = false,
+    });
+  }
+  std::size_t remaining = gens.size();
+  while (remaining > 0U) {
+    bool progressed = false;
+    for (GenInfo& g : gens) {
+      if (g.done) {
+        continue;
+      }
+      bool ready = true;
+      for (std::size_t d = 0; d < g.deps.size(); ++d) {
+        if (g.deps[d] && !available[d]) {
+          ready = false;
+          break;
+        }
+      }
+      if (!ready) {
+        continue;
+      }
+      const CatalogColumn& col = table.columns[g.col_idx];
+      if (!col.generated_expression.has_value()) {
+        return std::unexpected(
+            MakeFailure(TriggerError(ErrorCode::kInternal, "generated column expression missing")));
+      }
+      auto computed = EvaluateSchemaExprOnCandidate(table, *col.generated_expression, vals, rowid);
+      if (!computed.has_value()) {
+        return std::unexpected(std::move(computed.error()));
+      }
+      SqlValue coerced = ApplyAffinity(std::move(*computed), col.affinity);
+      if (col.affinity == TypeAffinity::kReal && coerced.type() == SqlValueType::kInteger) {
+        if (const auto iv = coerced.integer_value(); iv.has_value()) {
+          coerced = SqlValue::Real(static_cast<double>(*iv));
+        }
+      }
+      if (g.col_idx < vals.size()) {
+        vals[g.col_idx] = std::move(coerced);
+      }
+      g.done = true;
+      available[g.col_idx] = true;
+      --remaining;
+      progressed = true;
+    }
+    if (!progressed) {
+      for (const GenInfo& g : gens) {
+        if (!g.done) {
+          return std::unexpected(MakeFailure(
+              TriggerError(ErrorCode::kGeneric,
+                           "generated column loop on \"" + table.columns[g.col_idx].name + "\"")));
+        }
+      }
+    }
+  }
+  return {};
+}
+
 // Computes conflicting rowids that ON CONFLICT REPLACE will delete (when recursive_triggers=ON
 // and table has DELETE triggers), ONLY after verifying NOT NULL, CHECK, and Phase A
 // non-REPLACE uniqueness constraints will pass.
@@ -688,18 +910,55 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
       TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kDelete, false);
   const bool need_replace_fks =
       ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
-  if (!need_replace_delete_triggers && !need_replace_fks) {
+  const bool need_replace_virtual_index =
+      TableHasVirtualColumnIndex(*ctx_.catalog, table_id, table);
+  if (!need_replace_delete_triggers && !need_replace_fks && !need_replace_virtual_index) {
     return conflict_rowids;
   }
 
-  // Step 1: Simulate NOT NULL (including ON CONFLICT REPLACE default substitution).
+  // Step 0: Pre-allocate candidate rowid if omitted/NULL so generated columns referencing IPK
+  // evaluate with the true candidate rowid.
   std::vector<SqlValue> candidate_values = CloneValues(raw_candidate_values);
+  std::int64_t effective_rowid = candidate_rowid.value_or(1);
+  if (!candidate_rowid.has_value() && table.has_generated_columns) {
+    if (const auto rref = RowIdReferenceForTable(table); rref.has_value()) {
+      const std::string max_sql = "SELECT COALESCE(MAX(" + *rref + "), 0) FROM " +
+                                  QualifiedTargetSql(*ctx_.catalog, table.name);
+      auto max_res = ExecuteSubSelect(max_sql, {}, nullptr);
+      if (!max_res.has_value()) {
+        return std::unexpected(std::move(max_res.error()));
+      }
+      std::int64_t max_rid = 0;
+      if (!max_res->rows.empty() && !max_res->rows[0].empty()) {
+        max_rid = max_res->rows[0][0].integer_value().value_or(0);
+      }
+      if (table.autoincrement && ctx_.catalog->FindTable("sqlite_sequence").has_value()) {
+        std::vector<SqlValue> seq_params;
+        seq_params.push_back(SqlValue::Text(table.name));
+        auto seq_res = ExecuteSubSelect(
+            "SELECT COALESCE(MAX(seq), 0) FROM main.sqlite_sequence WHERE name = ?1", seq_params,
+            nullptr);
+        if (seq_res.has_value() && !seq_res->rows.empty() && !seq_res->rows[0].empty()) {
+          const std::int64_t seq_val = seq_res->rows[0][0].integer_value().value_or(0);
+          if (seq_val > max_rid) {
+            max_rid = seq_val;
+          }
+        }
+      }
+      effective_rowid =
+          max_rid < std::numeric_limits<std::int64_t>::max() ? (max_rid + 1) : max_rid;
+      if (table.rowid_alias.has_value() && table.rowid_alias->value < candidate_values.size()) {
+        candidate_values[table.rowid_alias->value] = SqlValue::Integer(effective_rowid);
+      }
+    }
+  }
+  // Step 1: Verify NOT NULL on ordinary columns (with ON CONFLICT REPLACE defaults).
   for (std::size_t c = 0; c < table.columns.size(); ++c) {
     if (table.rowid_alias.has_value() && table.rowid_alias->value == c) {
       continue;
     }
     const CatalogColumn& col = table.columns[c];
-    if (!col.effective_not_null_conflict.has_value()) {
+    if (col.is_generated() || !col.effective_not_null_conflict.has_value()) {
       continue;
     }
     if (candidate_values[c].type() != SqlValueType::kNull) {
@@ -722,15 +981,31 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
     }
   }
 
-  // Step 1b: Check STRICT column types before simulating REPLACE deletes.
+  // Step 1b: Recompute generated columns and verify generated NOT NULL + STRICT types.
+  if (table.has_generated_columns) {
+    if (const auto strict_ord = CheckStrictRowTypes(table, candidate_values, true);
+        !strict_ord.has_value()) {
+      return conflict_rowids;
+    }
+    if (auto gen = ComputeGeneratedColumnsForRow(table, candidate_values, effective_rowid);
+        !gen.has_value()) {
+      return std::unexpected(std::move(gen.error()));
+    }
+    for (std::size_t c = 0; c < table.columns.size(); ++c) {
+      if (table.columns[c].is_generated() &&
+          table.columns[c].effective_not_null_conflict.has_value() &&
+          candidate_values[c].type() == SqlValueType::kNull) {
+        return conflict_rowids;
+      }
+    }
+  }
   if (const auto strict_ok = CheckStrictRowTypes(table, candidate_values); !strict_ok.has_value()) {
     return conflict_rowids;
   }
 
   // Step 2: Check CHECK constraints; if any fails, let fast-path handle without premature delete.
   for (const SchemaExpression& check : table.check_constraints) {
-    auto val =
-        EvaluateSchemaExprOnCandidate(table, check, candidate_values, candidate_rowid.value_or(-1));
+    auto val = EvaluateSchemaExprOnCandidate(table, check, candidate_values, effective_rowid);
     if (!val.has_value()) {
       return std::unexpected(std::move(val.error()));
     }
@@ -1013,6 +1288,7 @@ using trigger_internal::SliceSpan;
 using trigger_internal::TableHasAnyTriggerFor;
 using trigger_internal::TableHasForeignKeyInvolvement;
 using trigger_internal::TableHasReplaceConstraint;
+using trigger_internal::TableHasVirtualColumnIndex;
 using trigger_internal::TriggerError;
 using trigger_internal::ValidateUpsertAndReturningAtPrepare;
 
@@ -1246,8 +1522,13 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
   } else if (const auto* del = std::get_if<DeleteStatement>(&tree.statement()); del != nullptr) {
     has_upsert_or_returning = !del->returning.empty();
   }
-  if (catalog == nullptr ||
-      (catalog->triggers().empty() && !foreign_keys && !has_upsert_or_returning)) {
+  if (catalog == nullptr) {
+    return std::unique_ptr<TriggeredMutation>{};
+  }
+  const bool any_virtual_table = std::ranges::any_of(
+      catalog->tables(), [](const CatalogTable& tbl) { return tbl.has_virtual_columns; });
+  if (catalog->triggers().empty() && !foreign_keys && !has_upsert_or_returning &&
+      !any_virtual_table) {
     return std::unique_ptr<TriggeredMutation>{};
   }
   std::optional<ViewId> matched_view;
@@ -1291,7 +1572,8 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
       if ((event == TriggerEvent::kInsert || event == TriggerEvent::kUpdate) &&
           (conflict == ConflictAction::kReplace ||
            TableHasReplaceConstraint(*catalog, *table_id, table)) &&
-          TableHasAnyTriggerFor(*catalog, table.name, TriggerEvent::kDelete, false)) {
+          (TableHasAnyTriggerFor(*catalog, table.name, TriggerEvent::kDelete, false) ||
+           TableHasVirtualColumnIndex(*catalog, *table_id, table))) {
         return true;
       }
     }

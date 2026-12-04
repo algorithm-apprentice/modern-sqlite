@@ -335,6 +335,8 @@ std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept {
       return "current_time";
     case BoundExpressionKind::kRaise:
       return "raise";
+    case BoundExpressionKind::kAffinity:
+      return "affinity";
   }
   return "unknown";
 }
@@ -992,6 +994,14 @@ std::string_view BoundCreateIndex::canonical_sql() const noexcept {
 std::span<const BoundCreateIndexTerm> BoundCreateIndex::terms() const noexcept {
   return impl_ != nullptr ? std::span<const BoundCreateIndexTerm>{impl_->terms}
                           : std::span<const BoundCreateIndexTerm>{};
+}
+
+const BoundSelect* BoundCreateIndex::query_owner() const noexcept {
+  return impl_ != nullptr && impl_->query_owner.has_value() ? &*impl_->query_owner : nullptr;
+}
+
+const BoundMutationTarget* BoundCreateIndex::virtual_target() const noexcept {
+  return impl_ != nullptr && impl_->virtual_target.has_value() ? &*impl_->virtual_target : nullptr;
 }
 
 BoundAnalyze::BoundAnalyze(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}

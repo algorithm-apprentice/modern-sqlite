@@ -48,6 +48,7 @@ enum class SchemaExpressionContext : std::uint8_t {
   kCheck,
   kIndex,
   kPartialIndex,
+  kGenerated,
 };
 
 struct SchemaRow {
@@ -1115,7 +1116,8 @@ class CatalogLoader final {
           Corruption("schema expression calls a known function with invalid arity"));
     }
     const bool requires_determinism = context == SchemaExpressionContext::kIndex ||
-                                      context == SchemaExpressionContext::kPartialIndex;
+                                      context == SchemaExpressionContext::kPartialIndex ||
+                                      context == SchemaExpressionContext::kGenerated;
     if (selected != nullptr && requires_determinism && !selected->is_deterministic()) {
       return std::unexpected(
           Corruption("index schema expression calls a nondeterministic function"));
@@ -1164,9 +1166,10 @@ class CatalogLoader final {
                                   literal->kind == LiteralKind::kCurrentTime ||
                                   literal->kind == LiteralKind::kCurrentTimestamp;
         if (current_time && (context == SchemaExpressionContext::kIndex ||
-                             context == SchemaExpressionContext::kPartialIndex)) {
+                             context == SchemaExpressionContext::kPartialIndex ||
+                             context == SchemaExpressionContext::kGenerated)) {
           return std::unexpected(
-              Corruption("index schema expression uses a nondeterministic time value"));
+              Corruption("schema expression uses a nondeterministic time value"));
         }
         continue;
       }
@@ -1191,6 +1194,15 @@ class CatalogLoader final {
         }
         if (columns.contains(FoldName(*name))) {
           continue;
+        }
+        if (context == SchemaExpressionContext::kGenerated) {
+          if (internal::DefaultBooleanValue(tree, *identifier).has_value()) {
+            continue;
+          }
+          const std::string_view raw_tok = SpanText(tree, identifier->name.parts.front());
+          if (!raw_tok.empty() && raw_tok.front() == '"') {
+            continue;
+          }
         }
         const bool rowid_context = context == SchemaExpressionContext::kCheck ||
                                    context == SchemaExpressionContext::kPartialIndex;
@@ -1417,6 +1429,9 @@ class CatalogLoader final {
       primary->root_page = table.root_page;
 
       for (std::size_t column = 0; column < table.columns.size(); ++column) {
+        if (table.columns[column].generated_kind == GeneratedColumnKind::kVirtual) {
+          continue;
+        }
         const bool is_key_column =
             std::ranges::any_of(primary->terms, [column](const CatalogIndexTerm& term) {
               const auto* id = std::get_if<ColumnId>(&term.target);
@@ -1640,6 +1655,9 @@ class CatalogLoader final {
             return valid;
           }
           CatalogColumnInput& column = table.columns[column_index];
+          if (column.generated_kind != GeneratedColumnKind::kNone) {
+            return std::unexpected(Corruption("generated column cannot have a DEFAULT clause"));
+          }
           column.default_expression = SchemaExpression{
               .definition = definition, .expression = default_constraint->expression};
           const auto affinity = internal::DetermineColumnAffinity(
@@ -1691,6 +1709,25 @@ class CatalogLoader final {
           if (!table.foreign_keys.empty()) {
             table.foreign_keys.back().deferrable = def->deferrable;
           }
+        } else if (const auto* gen = std::get_if<GeneratedColumnConstraint>(&constraint.payload);
+                   gen != nullptr) {
+          CatalogColumnInput& column = table.columns[column_index];
+          if (column.generated_kind != GeneratedColumnKind::kNone ||
+              column.default_expression.has_value()) {
+            return std::unexpected(
+                Corruption("generated column conflicts with another generated or DEFAULT clause"));
+          }
+          auto valid =
+              ValidateExpression(tree, gen->expression, SchemaExpressionContext::kGenerated,
+                                 columns, !table.without_rowid);
+          if (!valid.has_value()) {
+            return valid;
+          }
+          column.generated_kind = gen->storage == GeneratedColumnStorage::kStored
+                                      ? GeneratedColumnKind::kStored
+                                      : GeneratedColumnKind::kVirtual;
+          column.generated_expression =
+              SchemaExpression{.definition = definition, .expression = gen->expression};
         }
       }
     }
