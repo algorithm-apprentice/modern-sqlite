@@ -57,10 +57,10 @@ namespace trigger_internal {
 [[nodiscard]] std::string_view SliceSpan(const SyntaxTree& tree, SourceSpan span) noexcept {
   const std::string_view src = tree.source().bytes();
   if (span.begin().value() > src.size() || span.end().value() > src.size() ||
-      span.end().value() < span.begin().value()) {
+      span.end().value() < span.begin().value() || span.length().value() == 0U) {
     return {};
   }
-  return src.substr(span.begin().value(), span.length().value());
+  return {src.data() + span.begin().value(), span.length().value()};
 }
 
 [[nodiscard]] Result<std::string> DequoteIdent(const SyntaxTree& tree, SourceSpan span) {
@@ -330,9 +330,14 @@ TriggerRowValues TriggerExecutor::MakeTableTriggerRow(const CatalogTable& table,
 TriggerRowValues TriggerExecutor::MakeViewTriggerRow(std::span<const std::string> col_names,
                                                      std::vector<SqlValue> values) const {
   TriggerRowValues row;
-  row.column_names.assign(col_names.begin(), col_names.end());
-  row.column_affinities.assign(col_names.size(), TypeAffinity::kNone);
-  row.column_collations.assign(col_names.size(), "BINARY");
+  row.column_names.reserve(col_names.size());
+  row.column_affinities.reserve(col_names.size());
+  row.column_collations.reserve(col_names.size());
+  for (const std::string& col : col_names) {
+    row.column_names.push_back(col);
+    row.column_affinities.push_back(TypeAffinity::kNone);
+    row.column_collations.emplace_back("BINARY");
+  }
   row.has_rowid = false;
   row.values = std::move(values);
   row.rowid = -1;
