@@ -1764,19 +1764,7 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
           .first_unsupported = TokenKind::kIndexed,
       },
       Case{.sql = "CREATE TABLE t AS SELECT 1", .first_unsupported = TokenKind::kAs},
-      Case{
-          .sql = "CREATE TABLE t(a REFERENCES p)",
-          .first_unsupported = TokenKind::kReferences,
-      },
       Case{.sql = "CREATE TABLE t(a AS (1))", .first_unsupported = TokenKind::kAs},
-      Case{
-          .sql = "CREATE TABLE t(a DEFERRABLE)",
-          .first_unsupported = TokenKind::kDeferrable,
-      },
-      Case{
-          .sql = "CREATE TABLE t(a NOT DEFERRABLE)",
-          .first_unsupported = TokenKind::kNot,
-      },
   };
 
   for (const Case& test_case : cases) {

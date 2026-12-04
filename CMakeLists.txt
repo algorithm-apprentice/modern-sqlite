@@ -183,6 +183,7 @@ set(
     src/session/write_session.cpp
     src/session/write_session_triggers.cpp
     src/session/write_session_triggers_steps.cpp
+    src/session/write_session_fk.cpp
     src/storage/btree/cursor.cpp
     src/storage/btree/database.cpp
     src/storage/btree/page.cpp
@@ -988,6 +989,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/read_session.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/session_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_fk.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_internal.hpp"

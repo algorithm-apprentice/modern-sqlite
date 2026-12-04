@@ -44,11 +44,17 @@ struct TriggeredExecutionContext {
   TemporaryStorageFactory* temporary_storage = nullptr;
   std::atomic<bool>* interrupted = nullptr;
   bool recursive_triggers = false;
+  bool foreign_keys = false;
+  bool defer_foreign_keys = false;
+  std::int64_t initial_deferred_fk = 0;
+  std::int64_t initial_deferred_imm_fk = 0;
 };
 
 struct TriggeredExecutionOutcome {
   std::uint64_t top_level_changes = 0;
   std::optional<std::int64_t> last_insert_rowid{};
+  std::int64_t delta_deferred_fk = 0;
+  std::int64_t delta_deferred_imm_fk = 0;
 };
 
 struct TriggeredExecutionFailure {
@@ -56,20 +62,40 @@ struct TriggeredExecutionFailure {
   VmFailureAction action = VmFailureAction::kAbort;
   std::uint64_t partial_changes = 0;
   std::optional<std::int64_t> last_insert_rowid{};
+  std::int64_t delta_deferred_fk = 0;
+  std::int64_t delta_deferred_imm_fk = 0;
+};
+
+struct TriggerPrepareOptions {
+  bool recursive_triggers = false;
+  bool foreign_keys = false;
+};
+
+struct ForeignKeyCheckViolation {
+  std::string table{};
+  std::optional<std::int64_t> rowid{};
+  std::string parent{};
+  std::int64_t fkid = 0;
 };
 
 // Returns a non-null TriggeredMutation when the statement targets a view with
-// matching INSTEAD OF triggers or a table with matching BEFORE/AFTER triggers
-// (including DELETE triggers on ON CONFLICT REPLACE when recursive_triggers is ON).
+// matching INSTEAD OF triggers, a table with matching BEFORE/AFTER triggers
+// (including DELETE triggers on ON CONFLICT REPLACE when recursive_triggers is ON),
+// or a table participating in foreign key constraints when foreign_keys is ON.
 // Returns nullptr when the statement should use the standard fast-path compiler.
 [[nodiscard]] Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
-    const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, bool recursive_triggers,
+    const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, TriggerPrepareOptions options,
     bool* schema_check = nullptr);
 
 [[nodiscard]] std::expected<TriggeredExecutionOutcome, TriggeredExecutionFailure>
 ExecuteTriggeredMutation(const TriggeredExecutionContext& context,
                          const TriggeredMutation& mutation,
                          std::span<const SqlValue> bound_parameters);
+
+[[nodiscard]] Result<std::vector<ForeignKeyCheckViolation>> ExecuteForeignKeyCheck(
+    const CatalogSnapshotPtr& catalog, std::uint64_t catalog_generation, BtreeDatabase& database,
+    const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
+    const std::optional<std::string>& target_table);
 
 }  // namespace modern_sqlite::session_detail
 

@@ -180,6 +180,28 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
   return false;
 }
 
+[[nodiscard]] constexpr bool IsValid(ForeignKeyAction value) noexcept {
+  switch (value) {
+    case ForeignKeyAction::kNoAction:
+    case ForeignKeyAction::kRestrict:
+    case ForeignKeyAction::kSetNull:
+    case ForeignKeyAction::kSetDefault:
+    case ForeignKeyAction::kCascade:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] constexpr bool IsValid(ForeignKeyDeferrable value) noexcept {
+  switch (value) {
+    case ForeignKeyDeferrable::kNone:
+    case ForeignKeyDeferrable::kDeferrableInitiallyImmediate:
+    case ForeignKeyDeferrable::kDeferrableInitiallyDeferred:
+      return true;
+  }
+  return false;
+}
+
 [[nodiscard]] constexpr bool IsValid(LimitSyntax value) noexcept {
   switch (value) {
     case LimitSyntax::kLimitOnly:
@@ -1427,6 +1449,33 @@ class Validator final {
     return {};
   }
 
+  [[nodiscard]] Status ValidateForeignKeyClause(const ForeignKeyClause& clause,
+                                                SourceSpan parent_span) {
+    const Status span_status = ValidateContainedSpan(clause.span, parent_span);
+    if (!span_status.has_value()) {
+      return span_status;
+    }
+    const Status table_status = ValidateContainedSpan(clause.parent_table, clause.span);
+    if (!table_status.has_value()) {
+      return table_status;
+    }
+    if (!IsValid(clause.on_delete) || !IsValid(clause.on_update) || !IsValid(clause.deferrable)) {
+      return Misuse("foreign-key clause attributes are invalid");
+    }
+    ByteOffset previous_end = clause.parent_table.end();
+    for (const SourceSpan col : clause.parent_columns) {
+      const Status col_status = ValidateContainedSpan(col, clause.span);
+      if (!col_status.has_value()) {
+        return col_status;
+      }
+      if (col.begin() < previous_end) {
+        return Misuse("foreign-key parent columns must be in source order");
+      }
+      previous_end = col.end();
+    }
+    return {};
+  }
+
   [[nodiscard]] Status ValidateColumnConstraint(const ColumnConstraint& constraint,
                                                 SourceSpan column_span) {
     const Status span_status = ValidateContainedSpan(constraint.span, column_span);
@@ -1475,6 +1524,15 @@ class Validator final {
             },
             [this, &constraint](const CollateColumnConstraint& collate) {
               return ValidateContainedSpan(collate.collation, constraint.span);
+            },
+            [this, &constraint](const ForeignKeyColumnConstraint& fk) {
+              return ValidateForeignKeyClause(fk.clause, constraint.span);
+            },
+            [](const DeferrableColumnConstraint& deferrable) {
+              if (!IsValid(deferrable.deferrable)) {
+                return Misuse("deferrable column constraint is invalid");
+              }
+              return Status{};
             },
         },
         constraint.payload);
@@ -1532,25 +1590,45 @@ class Validator final {
       return Misuse("table constraint variant must contain a value");
     }
 
-    return std::visit(Overloaded{
-                          [this, &constraint](const PrimaryKeyTableConstraint& primary_key) {
-                            if (!IsValid(primary_key.conflict)) {
-                              return Misuse("primary-key conflict action is invalid");
-                            }
-                            return ValidateIndexedTerms(primary_key.terms, constraint.span);
-                          },
-                          [this, &constraint](const UniqueTableConstraint& unique) {
-                            if (!IsValid(unique.conflict)) {
-                              return Misuse("unique conflict action is invalid");
-                            }
-                            return ValidateIndexedTerms(unique.terms, constraint.span);
-                          },
-                          [this, &constraint](const CheckTableConstraint& check) {
-                            return ReferenceExpression(check.expression, constraint.span,
-                                                       std::nullopt);
-                          },
-                      },
-                      constraint.payload);
+    return std::visit(
+        Overloaded{
+            [this, &constraint](const PrimaryKeyTableConstraint& primary_key) {
+              if (!IsValid(primary_key.conflict)) {
+                return Misuse("primary-key conflict action is invalid");
+              }
+              return ValidateIndexedTerms(primary_key.terms, constraint.span);
+            },
+            [this, &constraint](const UniqueTableConstraint& unique) {
+              if (!IsValid(unique.conflict)) {
+                return Misuse("unique conflict action is invalid");
+              }
+              return ValidateIndexedTerms(unique.terms, constraint.span);
+            },
+            [this, &constraint](const CheckTableConstraint& check) {
+              return ReferenceExpression(check.expression, constraint.span, std::nullopt);
+            },
+            [this, &constraint](const ForeignKeyTableConstraint& fk) {
+              if (fk.columns.empty()) {
+                return Misuse("foreign-key constraint requires at least one column");
+              }
+              ByteOffset prev = constraint.span.begin();
+              for (const SourceSpan col : fk.columns) {
+                const Status col_status = ValidateContainedSpan(col, constraint.span);
+                if (!col_status.has_value()) {
+                  return col_status;
+                }
+                if (col.begin() < prev) {
+                  return Misuse("foreign-key columns must be in source order");
+                }
+                prev = col.end();
+              }
+              if (fk.clause.span.begin() < prev) {
+                return Misuse("foreign-key REFERENCES clause must follow child columns");
+              }
+              return ValidateForeignKeyClause(fk.clause, constraint.span);
+            },
+        },
+        constraint.payload);
   }
 
   [[nodiscard]] Status ValidateCreateTable(const CreateTableStatement& table) {

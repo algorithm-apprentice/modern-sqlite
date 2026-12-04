@@ -45,6 +45,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     }
     if (const auto table_id = ctx_.catalog->FindTable(*target_name); table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
+      const bool has_fk = ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
       const bool has_ins =
           TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kInsert, false);
       const bool has_rep_del =
@@ -52,7 +53,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
           (effective_conflict == ConflictAction::kReplace ||
            TableHasReplaceConstraint(*ctx_.catalog, *table_id, table)) &&
           TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kDelete, false);
-      if (has_ins || has_rep_del) {
+      if (has_fk || has_ins || has_rep_del) {
         return PrepareTableInsertFrame(sql, tree, *ins, *table_id, effective_conflict,
                                        param_occurrences, bound_parameters, trigger_bind_ctx,
                                        is_top_level);
@@ -111,6 +112,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
           }
         }
       }
+      const bool has_fk = ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
       const bool has_upd = TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kUpdate,
                                                  false, updated_cols);
       const bool has_rep_del =
@@ -118,7 +120,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
           (effective_conflict == ConflictAction::kReplace ||
            TableHasReplaceConstraint(*ctx_.catalog, *table_id, table)) &&
           TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kDelete, false);
-      if (has_upd || has_rep_del) {
+      if (has_fk || has_upd || has_rep_del) {
         return PrepareTableUpdateFrame(sql, tree, *upd, *table_id, effective_conflict, updated_cols,
                                        param_occurrences, bound_parameters, trigger_bind_ctx,
                                        is_top_level);
@@ -151,7 +153,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     }
     if (const auto table_id = ctx_.catalog->FindTable(*target_name); table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
-      if (TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kDelete, false)) {
+      const bool has_fk = ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
+      if (has_fk ||
+          TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kDelete, false)) {
         return PrepareTableDeleteFrame(sql, tree, *del, *table_id, param_occurrences,
                                        bound_parameters, trigger_bind_ctx, is_top_level);
       }
@@ -238,6 +242,20 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableInse
       }
     }
   }
+  const bool single_row_top_level =
+      is_top_level &&
+      (std::holds_alternative<InsertValuesSource>(ins.source) ||
+       std::holds_alternative<InsertDefaultValuesSource>(ins.source)) &&
+      effective_conflict != ConflictAction::kReplace &&
+      !TableHasReplaceConstraint(*ctx_.catalog, table_id, table) &&
+      !TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kInsert, false);
+  if (ctx_.foreign_keys) {
+    auto fk_valid =
+        ValidateForeignKeysForDml(table_id, TriggerEvent::kInsert, {}, single_row_top_level);
+    if (!fk_valid.has_value()) {
+      return std::unexpected(std::move(fk_valid.error()));
+    }
+  }
   auto source = MaterializeInsertSourceRows(full_sql, tree, ins, param_occurrences,
                                             bound_parameters, trigger_bind_ctx);
   if (!source.has_value()) {
@@ -252,6 +270,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableInse
       .table_id = table_id,
       .effective_conflict = effective_conflict,
       .is_top_level = is_top_level,
+      .single_row_top_level = single_row_top_level,
       .slots = std::move(slots),
       .source_rows = std::move(source->rows),
   };
@@ -368,6 +387,12 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
       frame.outer_new_row = CloneTriggerRow(*trigger_bind_ctx->new_row);
     }
   }
+  if (ctx_.foreign_keys) {
+    auto fk_valid = ValidateForeignKeysForDml(table_id, TriggerEvent::kUpdate, updated_cols, false);
+    if (!fk_valid.has_value()) {
+      return std::unexpected(std::move(fk_valid.error()));
+    }
+  }
   frames_.push_back(std::make_unique<ExecFrame>(std::move(frame)));
   return {};
 }
@@ -381,6 +406,12 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
   if (table.without_rowid || table.strict) {
     return std::unexpected(MakeFailure(
         TriggerError(ErrorCode::kGeneric, "table shape is not supported for mutation")));
+  }
+  if (ctx_.foreign_keys) {
+    auto fk_valid = ValidateForeignKeysForDml(table_id, TriggerEvent::kDelete, {}, false);
+    if (!fk_valid.has_value()) {
+      return std::unexpected(std::move(fk_valid.error()));
+    }
   }
   std::vector<std::int64_t> rowids;
   if (const auto rowid_ref = RowIdReferenceForTable(table); rowid_ref.has_value()) {
@@ -720,6 +751,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::RunFrameLoop() {
       step_res = StepTableDelete(*td);
     } else if (auto* vd = std::get_if<ViewDmlFrame>(&top); vd != nullptr) {
       step_res = StepViewDml(*vd);
+    } else if (auto* fa = std::get_if<FkActionsFrame>(&top); fa != nullptr) {
+      step_res = StepFkActions(*fa);
     }
     if (!step_res.has_value()) {
       if (step_res.error().action == VmFailureAction::kIgnore) {
@@ -735,6 +768,10 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::RunFrameLoop() {
             frames_.pop_back();
             absorbed = true;
             break;
+          }
+          if (const auto* fa = std::get_if<FkActionsFrame>(frames_.back().get());
+              fa != nullptr && fa->depth_entered) {
+            --depth_;
           }
           frames_.pop_back();
         }
@@ -887,9 +924,12 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepDeleteRowId(
     }
     f.old_row = MakeTableTriggerRow(table, std::move(**old_vals), f.rowid);
     f.phase = DeleteRowIdFrame::Phase::kAfterBefore;
-    PushFireTriggers(table.name, TriggerTiming::kBefore, TriggerEvent::kDelete,
-                     CloneTriggerRow(*f.old_row), std::nullopt, f.outer_conflict);
-    return {};
+    if (f.fire_delete_triggers) {
+      PushFireTriggers(table.name, TriggerTiming::kBefore, TriggerEvent::kDelete,
+                       CloneTriggerRow(*f.old_row), std::nullopt, f.outer_conflict);
+      return {};
+    }
+    last_outcome_ = TriggerOutcome::kContinue;
   }
   if (f.phase == DeleteRowIdFrame::Phase::kAfterBefore) {
     if (last_outcome_ == TriggerOutcome::kIgnoreRow) {
@@ -905,6 +945,14 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepDeleteRowId(
       frames_.pop_back();
       return {};
     }
+    if (ctx_.foreign_keys) {
+      auto fk_ok =
+          CheckForeignKeysForRow(f.table_id, table, &**still_there, f.rowid, nullptr, 0, {});
+      if (!fk_ok.has_value()) {
+        return std::unexpected(std::move(fk_ok.error()));
+      }
+    }
+    TriggerRowValues actual_old_row = MakeTableTriggerRow(table, std::move(**still_there), f.rowid);
     auto deleted = DeleteRowByRowIdDirect(f.table_id, table, f.rowid);
     if (!deleted.has_value()) {
       return std::unexpected(std::move(deleted.error()));
@@ -912,12 +960,19 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepDeleteRowId(
     if (f.is_top_level) {
       top_level_changes_ += *deleted;
     }
+    f.phase = DeleteRowIdFrame::Phase::kAfterFkActions;
+    if (ctx_.foreign_keys) {
+      PushFkActions(f.table_id, TriggerEvent::kDelete, std::move(actual_old_row), std::nullopt, {});
+      return {};
+    }
+  }
+  if (f.phase == DeleteRowIdFrame::Phase::kAfterFkActions) {
     f.phase = DeleteRowIdFrame::Phase::kAfterAfter;
-    if (f.old_row.has_value()) {
+    if (f.fire_delete_triggers && f.old_row.has_value()) {
       PushFireTriggers(table.name, TriggerTiming::kAfter, TriggerEvent::kDelete,
                        CloneTriggerRow(*f.old_row), std::nullopt, f.outer_conflict);
+      return {};
     }
-    return {};
   }
   last_outcome_ = TriggerOutcome::kContinue;
   frames_.pop_back();
@@ -1019,6 +1074,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
           .rowid = f.conflict_rowids[f.conflict_index++],
           .outer_conflict = f.effective_conflict,
           .is_top_level = false,
+          .fire_delete_triggers = ctx_.recursive_triggers,
       }));
       return {};
     }
@@ -1037,6 +1093,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
           .rowid = f.conflict_rowids[f.conflict_index++],
           .outer_conflict = f.effective_conflict,
           .is_top_level = false,
+          .fire_delete_triggers = ctx_.recursive_triggers,
       }));
       return {};
     }
@@ -1088,6 +1145,13 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
     }
     std::vector<SqlValue> after_vals =
         stored->has_value() ? std::move(**stored) : CloneValues(f.new_vals);
+    if (ctx_.foreign_keys) {
+      auto fk_ok = CheckForeignKeysForRow(f.table_id, table, nullptr, 0, &after_vals,
+                                          assigned_rowid, {}, f.single_row_top_level);
+      if (!fk_ok.has_value()) {
+        return std::unexpected(std::move(fk_ok.error()));
+      }
+    }
     f.phase = TableInsertFrame::Phase::kAfterAfter;
     PushFireTriggers(table.name, TriggerTiming::kAfter, TriggerEvent::kInsert, std::nullopt,
                      MakeTableTriggerRow(table, std::move(after_vals), assigned_rowid),
@@ -1209,6 +1273,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
           .rowid = f.conflict_rowids[f.conflict_index++],
           .outer_conflict = f.effective_conflict,
           .is_top_level = false,
+          .fire_delete_triggers = ctx_.recursive_triggers,
       }));
       return {};
     }
@@ -1225,32 +1290,81 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
           .rowid = f.conflict_rowids[f.conflict_index++],
           .outer_conflict = f.effective_conflict,
           .is_top_level = false,
+          .fire_delete_triggers = ctx_.recursive_triggers,
       }));
       return {};
+    }
+    // Re-read the current row after BEFORE UPDATE triggers and any OR REPLACE conflict deletions.
+    auto cur_old = ReadTableRowByRowId(table, f.old_rowid);
+    if (!cur_old.has_value()) {
+      return std::unexpected(std::move(cur_old.error()));
+    }
+    if (!cur_old->has_value()) {
+      ++f.row_index;
+      f.phase = TableUpdateFrame::Phase::kNextRow;
+      return {};
+    }
+    std::vector<SqlValue> pre_update_old_vals = std::move(**cur_old);
+    // Preserve any non-targeted columns modified by BEFORE UPDATE triggers (do not overwrite
+    // them with stale pre-trigger snapshot values).
+    std::vector<bool> targeted(table.columns.size(), false);
+    for (const TableUpdateTarget& t : f.targets) {
+      if (t.column.has_value() && *t.column < targeted.size()) {
+        targeted[*t.column] = true;
+      }
+    }
+    for (std::size_t c = 0; c < table.columns.size(); ++c) {
+      if (!targeted[c] && c < pre_update_old_vals.size()) {
+        f.new_vals[c] = pre_update_old_vals[c].Clone();
+      }
+    }
+    const std::int64_t saved_imm = immediate_fk_violations_;
+    const std::int64_t saved_def = delta_deferred_fk_;
+    const std::int64_t saved_def_imm = delta_deferred_imm_fk_;
+    if (ctx_.foreign_keys) {
+      auto fk_old_ok = CheckForeignKeysForRow(f.table_id, table, &pre_update_old_vals, f.old_rowid,
+                                              nullptr, 0, f.updated_cols);
+      if (!fk_old_ok.has_value()) {
+        return std::unexpected(std::move(fk_old_ok.error()));
+      }
     }
     std::string upd_sql = "UPDATE ";
     upd_sql.append(ConflictPrefix(f.effective_conflict));
     upd_sql.append(QuoteIdent(table.name) + " SET ");
     std::vector<SqlValue> upd_params;
     upd_params.reserve(table.columns.size() + 1U);
+    bool first_assign = true;
     for (std::size_t c = 0; c < table.columns.size(); ++c) {
-      if (c > 0U) {
+      if (!targeted[c]) {
+        continue;
+      }
+      if (!first_assign) {
         upd_sql.append(", ");
       }
+      first_assign = false;
       upd_params.push_back(f.new_vals[c].Clone());
       upd_sql.append(QuoteIdent(table.columns[c].name) + " = ?" +
                      std::to_string(upd_params.size()));
     }
     if (!table.rowid_alias.has_value() && f.explicit_new_rowid_val.has_value()) {
+      if (!first_assign) {
+        upd_sql.append(", ");
+      }
       upd_params.push_back(f.explicit_new_rowid_val->Clone());
-      upd_sql.append(", " + rowid_ref + " = ?" + std::to_string(upd_params.size()));
+      upd_sql.append(rowid_ref + " = ?" + std::to_string(upd_params.size()));
     }
     upd_sql.append(" WHERE " + rowid_ref + " = " + std::to_string(f.old_rowid));
     auto updated = ExecuteFastPathSql(upd_sql, upd_params, nullptr, f.is_top_level);
     if (!updated.has_value()) {
+      immediate_fk_violations_ = saved_imm;
+      delta_deferred_fk_ = saved_def;
+      delta_deferred_imm_fk_ = saved_def_imm;
       return std::unexpected(std::move(updated.error()));
     }
     if (updated->changes == 0U) {
+      immediate_fk_violations_ = saved_imm;
+      delta_deferred_fk_ = saved_def;
+      delta_deferred_imm_fk_ = saved_def_imm;
       ++f.row_index;
       f.phase = TableUpdateFrame::Phase::kNextRow;
       return {};
@@ -1264,12 +1378,30 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
     }
     std::vector<SqlValue> after_vals =
         stored->has_value() ? std::move(**stored) : CloneValues(f.new_vals);
+    if (ctx_.foreign_keys) {
+      auto fk_new_ok = CheckForeignKeysForRow(f.table_id, table, nullptr, 0, &after_vals,
+                                              f.new_rowid, f.updated_cols);
+      if (!fk_new_ok.has_value()) {
+        return std::unexpected(std::move(fk_new_ok.error()));
+      }
+    }
+    f.after_new_row = MakeTableTriggerRow(table, std::move(after_vals), f.new_rowid);
+    f.phase = TableUpdateFrame::Phase::kAfterFkActions;
+    if (ctx_.foreign_keys) {
+      TriggerRowValues action_old =
+          MakeTableTriggerRow(table, std::move(pre_update_old_vals), f.old_rowid);
+      PushFkActions(f.table_id, TriggerEvent::kUpdate, std::move(action_old),
+                    CloneTriggerRow(*f.after_new_row), f.updated_cols);
+      return {};
+    }
+  }
+  if (f.phase == TableUpdateFrame::Phase::kAfterFkActions) {
     f.phase = TableUpdateFrame::Phase::kAfterAfter;
-    if (f.old_row.has_value()) {
+    if (f.old_row.has_value() && f.after_new_row.has_value()) {
       PushFireTriggers(table.name, TriggerTiming::kAfter, TriggerEvent::kUpdate,
-                       CloneTriggerRow(*f.old_row),
-                       MakeTableTriggerRow(table, std::move(after_vals), f.new_rowid),
+                       CloneTriggerRow(*f.old_row), std::move(f.after_new_row),
                        f.effective_conflict, f.updated_cols);
+      f.after_new_row.reset();
     }
     return {};
   }

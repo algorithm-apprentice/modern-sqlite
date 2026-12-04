@@ -578,10 +578,41 @@ struct CollateColumnConstraint {
   SourceSpan collation;
 };
 
+enum class ForeignKeyAction : std::uint8_t {
+  kNoAction,
+  kRestrict,
+  kSetNull,
+  kSetDefault,
+  kCascade,
+};
+
+enum class ForeignKeyDeferrable : std::uint8_t {
+  kNone,
+  kDeferrableInitiallyImmediate,
+  kDeferrableInitiallyDeferred,
+};
+
+struct ForeignKeyClause {
+  SourceSpan span;
+  SourceSpan parent_table;
+  std::vector<SourceSpan> parent_columns{};
+  ForeignKeyAction on_delete = ForeignKeyAction::kNoAction;
+  ForeignKeyAction on_update = ForeignKeyAction::kNoAction;
+  ForeignKeyDeferrable deferrable = ForeignKeyDeferrable::kNone;
+};
+
+struct ForeignKeyColumnConstraint {
+  ForeignKeyClause clause;
+};
+
+struct DeferrableColumnConstraint {
+  ForeignKeyDeferrable deferrable = ForeignKeyDeferrable::kNone;
+};
+
 using ColumnConstraintPayload =
     std::variant<PrimaryKeyColumnConstraint, NullColumnConstraint, NotNullColumnConstraint,
                  UniqueColumnConstraint, CheckColumnConstraint, DefaultColumnConstraint,
-                 CollateColumnConstraint>;
+                 CollateColumnConstraint, ForeignKeyColumnConstraint, DeferrableColumnConstraint>;
 
 struct ColumnConstraint {
   SourceSpan span;
@@ -611,8 +642,13 @@ struct CheckTableConstraint {
   ExpressionId expression;
 };
 
-using TableConstraintPayload =
-    std::variant<PrimaryKeyTableConstraint, UniqueTableConstraint, CheckTableConstraint>;
+struct ForeignKeyTableConstraint {
+  std::vector<SourceSpan> columns;
+  ForeignKeyClause clause;
+};
+
+using TableConstraintPayload = std::variant<PrimaryKeyTableConstraint, UniqueTableConstraint,
+                                            CheckTableConstraint, ForeignKeyTableConstraint>;
 
 struct TableConstraint {
   SourceSpan span;

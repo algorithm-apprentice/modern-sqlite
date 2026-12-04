@@ -33,13 +33,15 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
                                          std::string_view target_name, TriggerEvent event,
                                          bool check_instead_of,
                                          std::span<const std::string> updated_columns = {});
+[[nodiscard]] bool TableHasForeignKeyInvolvement(const CatalogSnapshot& catalog,
+                                                 const CatalogTable& table) noexcept;
 [[nodiscard]] std::vector<TriggerId> CollectMatchingTriggersLifo(
     const CatalogSnapshot& catalog, std::string_view target_name, TriggerTiming timing,
     TriggerEvent event, std::span<const std::string> updated_columns = {});
 [[nodiscard]] std::string RewriteSpanWithIndexedParams(
     std::string_view full_sql, std::span<const TriggeredParameterOccurrence> occurrences,
     SourceSpan slice);
-[[nodiscard]] std::optional<std::int64_t> LosslessRowIdValue(const SqlValue& value) noexcept;
+[[nodiscard]] std::optional<std::int64_t> LosslessRowIdValue(const SqlValue& value);
 [[nodiscard]] std::vector<SqlValue> CloneValues(std::span<const SqlValue> values);
 [[nodiscard]] TriggerRowValues CloneTriggerRow(const TriggerRowValues& src);
 
@@ -75,11 +77,12 @@ struct FireTriggersFrame {
 };
 
 struct DeleteRowIdFrame {
-  enum class Phase : std::uint8_t { kStart, kAfterBefore, kAfterAfter };
+  enum class Phase : std::uint8_t { kStart, kAfterBefore, kAfterFkActions, kAfterAfter };
   TableId table_id{};
   std::int64_t rowid = 0;
   ConflictAction outer_conflict = ConflictAction::kDefault;
   bool is_top_level = false;
+  bool fire_delete_triggers = true;
   Phase phase = Phase::kStart;
   std::optional<TriggerRowValues> old_row{};
 };
@@ -100,6 +103,7 @@ struct TableInsertFrame {
   TableId table_id{};
   ConflictAction effective_conflict = ConflictAction::kDefault;
   bool is_top_level = false;
+  bool single_row_top_level = false;
   std::vector<TableInsertTargetSlot> slots{};
   std::vector<std::vector<SqlValue>> source_rows{};
   std::size_t row_index = 0;
@@ -123,6 +127,7 @@ struct TableUpdateFrame {
     kNextRow,
     kAfterBefore,
     kReplacingConflicts,
+    kAfterFkActions,
     kAfterAfter,
   };
   TableId table_id{};
@@ -143,6 +148,7 @@ struct TableUpdateFrame {
   std::int64_t old_rowid = 0;
   std::int64_t new_rowid = 0;
   std::optional<TriggerRowValues> old_row{};
+  std::optional<TriggerRowValues> after_new_row{};
   std::vector<SqlValue> new_vals{};
   std::optional<SqlValue> explicit_new_rowid_val{};
   std::vector<std::int64_t> conflict_rowids{};
@@ -166,8 +172,19 @@ struct ViewDmlFrame {
   std::size_t row_index = 0;
 };
 
+struct FkActionsFrame {
+  TableId parent_table_id{};
+  TriggerEvent event = TriggerEvent::kDelete;
+  std::optional<TriggerRowValues> old_row{};
+  std::optional<TriggerRowValues> new_row{};
+  std::vector<std::string> updated_cols{};
+  std::size_t child_table_index = 0;
+  std::size_t fk_index = 0;
+  bool depth_entered = false;
+};
+
 using ExecFrame = std::variant<FireTriggersFrame, DeleteRowIdFrame, TableInsertFrame,
-                               TableUpdateFrame, TableDeleteFrame, ViewDmlFrame>;
+                               TableUpdateFrame, TableDeleteFrame, ViewDmlFrame, FkActionsFrame>;
 
 class TriggerExecutor final {
  public:
@@ -294,6 +311,20 @@ class TriggerExecutor final {
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepTableUpdate(TableUpdateFrame& f);
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepTableDelete(TableDeleteFrame& f);
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepViewDml(ViewDmlFrame& f);
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepFkActions(FkActionsFrame& f);
+
+  [[nodiscard]] bool IsFkCounterZero(bool is_deferred) const noexcept;
+  void AdjustFkCounter(bool is_deferred, std::int64_t delta) noexcept;
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> ValidateForeignKeysForDml(
+      TableId table_id, TriggerEvent event, std::span<const std::string> updated_cols,
+      bool is_single_row_top_level_insert);
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> CheckForeignKeysForRow(
+      TableId table_id, const CatalogTable& table, const std::vector<SqlValue>* old_vals,
+      std::int64_t old_rowid, const std::vector<SqlValue>* new_vals, std::int64_t new_rowid,
+      std::span<const std::string> updated_cols, bool skip_immediate_parent_check = false);
+  void PushFkActions(TableId parent_table_id, TriggerEvent event, TriggerRowValues old_row,
+                     std::optional<TriggerRowValues> new_row,
+                     std::span<const std::string> updated_cols);
 
   const TriggeredExecutionContext& ctx_;
   std::vector<std::unique_ptr<ExecFrame>> frames_{};
@@ -303,6 +334,9 @@ class TriggerExecutor final {
   bool pending_ignore_in_body_ = false;
   std::uint64_t top_level_changes_ = 0;
   std::optional<std::int64_t> top_level_last_insert_rowid_{};
+  std::int64_t immediate_fk_violations_ = 0;
+  std::int64_t delta_deferred_fk_ = 0;
+  std::int64_t delta_deferred_imm_fk_ = 0;
 };
 
 }  // namespace modern_sqlite::session_detail::trigger_internal
