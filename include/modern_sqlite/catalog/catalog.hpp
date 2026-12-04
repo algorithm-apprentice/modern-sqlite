@@ -162,12 +162,23 @@ struct CatalogColumnInput {
   std::shared_ptr<const SqlValue> missing_record_value{};
 };
 
+struct CatalogForeignKey {
+  std::vector<ColumnId> child_columns{};
+  std::string parent_table{};
+  std::vector<std::string> parent_columns{};
+  ForeignKeyAction on_delete = ForeignKeyAction::kNoAction;
+  ForeignKeyAction on_update = ForeignKeyAction::kNoAction;
+  ForeignKeyDeferrable deferrable = ForeignKeyDeferrable::kNone;
+  std::uint32_t fkid = 0;
+};
+
 struct CatalogTableInput {
   SchemaDefinitionId definition{};
   std::string name{};
   RootPageId root_page{};
   std::vector<CatalogColumnInput> columns{};
   std::vector<SchemaExpression> check_constraints{};
+  std::vector<CatalogForeignKey> foreign_keys{};
   std::optional<ColumnId> rowid_alias{};
   ConflictAction rowid_primary_key_conflict = ConflictAction::kDefault;
   bool without_rowid = false;
@@ -208,6 +219,7 @@ struct CatalogTable {
   RootPageId root_page{};
   std::vector<CatalogColumn> columns{};
   std::vector<SchemaExpression> check_constraints{};
+  std::vector<CatalogForeignKey> foreign_keys{};
   std::optional<ColumnId> rowid_alias{};
   ConflictAction rowid_primary_key_conflict = ConflictAction::kDefault;
   bool without_rowid = false;

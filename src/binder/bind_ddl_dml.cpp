@@ -97,7 +97,7 @@ BindStatementResult StatementBinder::RunStatement() {
     if (!pragma.has_value()) {
       return std::unexpected(std::move(pragma.error()));
     }
-    return BoundStatement{std::in_place_type<BoundPragma>, *pragma};
+    return BoundStatement{std::in_place_type<BoundPragma>, std::move(*pragma)};
   }
   if (std::holds_alternative<AnalyzeStatement>(tree_.statement())) {
     BindExpected<BoundAnalyze> analyze = RunAnalyze();
@@ -566,7 +566,9 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       }
       if (std::holds_alternative<PrimaryKeyColumnConstraint>(constraint.payload) ||
           std::holds_alternative<UniqueColumnConstraint>(constraint.payload) ||
-          std::holds_alternative<CheckColumnConstraint>(constraint.payload)) {
+          std::holds_alternative<CheckColumnConstraint>(constraint.payload) ||
+          std::holds_alternative<ForeignKeyColumnConstraint>(constraint.payload) ||
+          std::holds_alternative<DeferrableColumnConstraint>(constraint.payload)) {
         continue;
       }
       return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, constraint.span,
@@ -780,6 +782,24 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
             !ok.has_value()) {
           return std::unexpected(std::move(ok.error()));
         }
+      } else if (const auto* fk = std::get_if<ForeignKeyColumnConstraint>(&constraint.payload);
+                 fk != nullptr) {
+        auto parent_table = Dequote(fk->clause.parent_table);
+        if (!parent_table.has_value()) {
+          return std::unexpected(std::move(parent_table.error()));
+        }
+        if (!fk->clause.parent_columns.empty() && fk->clause.parent_columns.size() != 1U) {
+          return std::unexpected(BinderError(BindErrorCode::kInvalidInput, constraint.span,
+                                             "foreign key on " + column_names[col_idx] +
+                                                 " should reference only one column of table " +
+                                                 *parent_table));
+        }
+        for (const SourceSpan col_span : fk->clause.parent_columns) {
+          auto pcol = Dequote(col_span);
+          if (!pcol.has_value()) {
+            return std::unexpected(std::move(pcol.error()));
+          }
+        }
       }
     }
   }
@@ -823,6 +843,43 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       if (auto ok = ValidateCreateCheckExpression(check->expression, column_names);
           !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
+      }
+    } else if (const auto* fk = std::get_if<ForeignKeyTableConstraint>(&constraint.payload);
+               fk != nullptr) {
+      if (!fk->clause.parent_columns.empty() &&
+          fk->clause.parent_columns.size() != fk->columns.size()) {
+        return std::unexpected(
+            BinderError(BindErrorCode::kInvalidInput, constraint.span,
+                        "number of columns in foreign key does not match the number of columns in "
+                        "the referenced table"));
+      }
+      auto parent_table = Dequote(fk->clause.parent_table);
+      if (!parent_table.has_value()) {
+        return std::unexpected(std::move(parent_table.error()));
+      }
+      for (const SourceSpan col_span : fk->columns) {
+        auto col_name = Dequote(col_span);
+        if (!col_name.has_value()) {
+          return std::unexpected(std::move(col_name.error()));
+        }
+        bool found = false;
+        for (const std::string& existing : column_names) {
+          if (NamesEqual(existing, *col_name)) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          return std::unexpected(
+              BinderError(BindErrorCode::kNoSuchColumn, col_span,
+                          "unknown column \"" + *col_name + "\" in foreign key definition"));
+        }
+      }
+      for (const SourceSpan col_span : fk->clause.parent_columns) {
+        auto pcol = Dequote(col_span);
+        if (!pcol.has_value()) {
+          return std::unexpected(std::move(pcol.error()));
+        }
       }
     }
   }

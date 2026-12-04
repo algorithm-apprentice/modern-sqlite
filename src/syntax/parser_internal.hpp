@@ -363,6 +363,9 @@ class Parser final {
   [[nodiscard]] bool IsDefaultTerm(TokenKind kind) const noexcept;
   [[nodiscard]] ExpressionResult ParseDefaultValue();
   [[nodiscard]] bool IsColumnConstraintStart(TokenKind kind) const noexcept;
+  [[nodiscard]] std::expected<ForeignKeyAction, ParseError> ParseForeignKeyAction();
+  [[nodiscard]] std::expected<ForeignKeyDeferrable, ParseError> ParseDeferrableSubclause();
+  [[nodiscard]] std::expected<ForeignKeyClause, ParseError> ParseForeignKeyClause();
   [[nodiscard]] std::expected<ColumnConstraint, ParseError> ParseColumnConstraint();
   [[nodiscard]] std::expected<ColumnDefinition, ParseError> ParseColumnDefinition();
   [[nodiscard]] std::expected<IndexedTerm, ParseError> ParseIndexedTerm();

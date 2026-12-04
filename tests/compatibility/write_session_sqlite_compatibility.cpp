@@ -2865,6 +2865,313 @@ void VerifyViewsAndTriggersDifferential(const std::filesystem::path& modern_path
   }
 }
 
+void VerifyForeignKeysDifferential(const std::filesystem::path& modern_path,
+                                   const std::filesystem::path& sqlite_path,
+                                   const std::filesystem::path& sqlite_created_path) {
+  const std::vector<std::string> statements{
+      // 1. Default PRAGMA values & OFF behavior + no-op toggle inside transaction.
+      "PRAGMA foreign_keys",
+      "PRAGMA defer_foreign_keys",
+      "CREATE TABLE p(id INTEGER PRIMARY KEY, label TEXT)",
+      "CREATE TABLE c_cas(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE ON "
+      "UPDATE CASCADE)",
+      "CREATE TABLE c_null(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE SET NULL "
+      "ON UPDATE SET NULL)",
+      "CREATE TABLE c_def(id INTEGER PRIMARY KEY, pid INT DEFAULT 0 REFERENCES p(id) ON DELETE "
+      "SET DEFAULT ON UPDATE SET DEFAULT)",
+      "INSERT INTO p VALUES (0, 'zero'), (1, 'one'), (2, 'two')",
+      "INSERT INTO c_cas VALUES (10, 999)",
+      "DELETE FROM c_cas WHERE id = 10",
+      "BEGIN",
+      "PRAGMA foreign_keys = ON",
+      "PRAGMA foreign_keys",
+      "COMMIT",
+      "PRAGMA foreign_keys = ON",
+      "PRAGMA foreign_keys",
+      // 2. Basic enforcement, actions, changes() parity.
+      "INSERT INTO c_cas VALUES (10, 999)",
+      "INSERT INTO c_cas VALUES (10, 1), (11, 2)",
+      "INSERT INTO c_null VALUES (20, 1), (21, 2)",
+      "INSERT INTO c_def VALUES (30, 1), (31, 2)",
+      "UPDATE p SET label = 'ONE' WHERE id = 1",
+      "UPDATE p SET id = 100 WHERE id = 1",
+      "SELECT id, pid FROM c_cas ORDER BY id",
+      "SELECT id, pid FROM c_null ORDER BY id",
+      "SELECT id, pid FROM c_def ORDER BY id",
+      "DELETE FROM p WHERE id = 2",
+      "SELECT id, pid FROM c_cas ORDER BY id",
+      "SELECT id, pid FROM c_null ORDER BY id",
+      "SELECT id, pid FROM c_def ORDER BY id",
+      // 3. Composite keys, permuted UNIQUE index, parent collation & affinity, NULL exemption.
+      "CREATE TABLE cp(x INT, y TEXT COLLATE NOCASE, UNIQUE(y, x))",
+      "CREATE TABLE cc(id INTEGER PRIMARY KEY, a INT, b TEXT, FOREIGN KEY(a, b) REFERENCES cp(x, "
+      "y))",
+      "INSERT INTO cp VALUES (7, 'Alpha')",
+      "INSERT INTO cc VALUES (1, 7, 'ALPHA'), (2, 999, NULL), (3, NULL, 'missing')",
+      "INSERT INTO cc VALUES (4, 7, 'Beta')",
+      "SELECT id, a, b FROM cc ORDER BY id",
+      // 4. Self-referencing CASCADE & mutual cycle multi-row UPDATE & RESTRICT vs NO ACTION.
+      "CREATE TABLE tree(id INTEGER PRIMARY KEY, pid INT REFERENCES tree(id) ON DELETE CASCADE)",
+      "INSERT INTO tree VALUES (1, 1), (2, 1), (3, 2), (4, 3), (9, NULL)",
+      "DELETE FROM tree WHERE id = 1",
+      "SELECT id, pid FROM tree ORDER BY id",
+      "CREATE TABLE cyc(id INTEGER PRIMARY KEY, peer INT REFERENCES cyc(id))",
+      "INSERT INTO cyc VALUES (1, 1), (2, 1)",
+      "UPDATE cyc SET peer = 2 WHERE id = 1",
+      "UPDATE cyc SET id = id + 10, peer = peer + 10",
+      "SELECT id, peer FROM cyc ORDER BY id",
+      "CREATE TABLE p_noact(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE c_noact(pid INT REFERENCES p_noact(id) ON UPDATE NO ACTION)",
+      "INSERT INTO p_noact VALUES (1), (2)",
+      "INSERT INTO c_noact VALUES (1)",
+      "UPDATE p_noact SET id = CASE WHEN id = 1 THEN 3 ELSE 1 END",
+      "SELECT id FROM p_noact ORDER BY id",
+      "CREATE TABLE p_res(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE c_res(pid INT REFERENCES p_res(id) ON UPDATE RESTRICT)",
+      "INSERT INTO p_res VALUES (1), (2)",
+      "INSERT INTO c_res VALUES (1)",
+      "UPDATE p_res SET id = CASE WHEN id = 1 THEN 3 ELSE 1 END",
+      "SELECT id FROM p_res ORDER BY id",
+      // 5. DEFERRABLE INITIALLY DEFERRED, SAVEPOINT, PRAGMA defer_foreign_keys.
+      "CREATE TABLE pd(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE cd(id INTEGER PRIMARY KEY, pid INT REFERENCES pd(id) DEFERRABLE INITIALLY "
+      "DEFERRED)",
+      "CREATE TABLE ci(id INTEGER PRIMARY KEY, pid INT REFERENCES pd(id))",
+      "INSERT INTO cd VALUES (1, 50)",
+      "BEGIN",
+      "INSERT INTO cd VALUES (1, 50)",
+      "COMMIT",
+      "INSERT INTO pd VALUES (50)",
+      "COMMIT",
+      "SELECT id, pid FROM cd ORDER BY id",
+      "BEGIN",
+      "SAVEPOINT sp1",
+      "INSERT INTO cd VALUES (2, 60)",
+      "ROLLBACK TO sp1",
+      "RELEASE sp1",
+      "COMMIT",
+      "BEGIN",
+      "PRAGMA defer_foreign_keys = ON",
+      "PRAGMA defer_foreign_keys",
+      "INSERT INTO ci VALUES (1, 70)",
+      "COMMIT",
+      "INSERT INTO pd VALUES (70)",
+      "COMMIT",
+      "PRAGMA defer_foreign_keys",
+      "SELECT id, pid FROM ci ORDER BY id",
+      // 6. Triggers + OR REPLACE + OR IGNORE interactions.
+      "CREATE TABLE tlog(msg TEXT)",
+      "CREATE TABLE tp(id INTEGER PRIMARY KEY, v TEXT)",
+      "CREATE TABLE tc(id INTEGER PRIMARY KEY, pid INT REFERENCES tp(id) ON DELETE CASCADE)",
+      "CREATE TRIGGER tp_bd BEFORE DELETE ON tp BEGIN INSERT INTO tlog VALUES('tp_bd:'||OLD.id); "
+      "END",
+      "CREATE TRIGGER tp_ad AFTER DELETE ON tp BEGIN INSERT INTO tlog VALUES('tp_ad:'||OLD.id); "
+      "END",
+      "CREATE TRIGGER tc_bd BEFORE DELETE ON tc BEGIN INSERT INTO tlog VALUES('tc_bd:'||OLD.id); "
+      "END",
+      "CREATE TRIGGER tc_ad AFTER DELETE ON tc BEGIN INSERT INTO tlog VALUES('tc_ad:'||OLD.id); "
+      "END",
+      "INSERT INTO tp VALUES (1, 'a'), (2, 'b')",
+      "INSERT INTO tc VALUES (10, 1), (20, 2)",
+      "DELETE FROM tp WHERE id = 1",
+      "INSERT OR REPLACE INTO tp VALUES (2, 'b2')",
+      "SELECT msg FROM tlog ORDER BY rowid",
+      "SELECT id FROM tc ORDER BY id",
+      "INSERT OR IGNORE INTO tc VALUES (30, 999)",
+      // 7. PRAGMA foreign_key_check & error paths.
+      "PRAGMA foreign_keys = OFF",
+      "CREATE TABLE chk_p(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE chk_c(id INTEGER PRIMARY KEY, a INT REFERENCES chk_p(id), b INT REFERENCES "
+      "no_such_p(id))",
+      "INSERT INTO chk_p VALUES (1)",
+      "INSERT INTO chk_c VALUES (1, 1, NULL), (2, 999, 888), (3, 1, 777)",
+      "PRAGMA foreign_key_check(chk_c)",
+      "PRAGMA foreign_key_check",
+      "CREATE TABLE bad_fk(a INT, FOREIGN KEY(unknown_col) REFERENCES chk_p)",
+      "CREATE TABLE bad_cnt(a INT REFERENCES chk_p(x, y))",
+      // 8. Adversarial review regressions verified against pinned SQLite 3.54.0.
+      "PRAGMA foreign_keys = ON",
+      "CREATE TABLE adv_p(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE adv_c(id INTEGER PRIMARY KEY, pid INT REFERENCES adv_p(id))",
+      "INSERT INTO adv_p VALUES (1)",
+      "INSERT INTO adv_c VALUES (2, 1)",
+      "INSERT OR FAIL INTO adv_c VALUES (1, 999), (2, 1)",
+      "SELECT id, pid FROM adv_c ORDER BY id",
+      "CREATE TABLE adv_pk(k TEXT, PRIMARY KEY(k COLLATE NOCASE))",
+      "CREATE TABLE adv_pkc(fk TEXT REFERENCES adv_pk)",
+      "INSERT INTO adv_pk VALUES ('Hello')",
+      "INSERT INTO adv_pkc VALUES ('HELLO')",
+      "PRAGMA foreign_key_check(adv_pkc)",
+      "CREATE TABLE adv_rp(k TEXT UNIQUE)",
+      "CREATE TABLE adv_rc(fk REAL REFERENCES adv_rp(k))",
+      "INSERT INTO adv_rp VALUES ('1.0')",
+      "INSERT INTO adv_rc VALUES (1.0)",
+      "PRAGMA foreign_key_check(adv_rc)",
+      "CREATE TABLE adv_np(k INT)",
+      "CREATE TABLE adv_nc(id INTEGER PRIMARY KEY, fk INT REFERENCES adv_np(k))",
+      "DELETE FROM adv_nc",
+      "INSERT INTO adv_np VALUES (1)",
+      "CREATE VIEW adv_v AS SELECT 1 AS id",
+      "CREATE TABLE adv_vc(pid INT REFERENCES adv_v(id))",
+      "PRAGMA foreign_key_check(adv_vc)",
+      "CREATE TABLE adv_e(a INT, FOREIGN KEY(a COLLATE nocase ASC) REFERENCES adv_p(id DESC))",
+  };
+
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(modern_path.string()));
+    const Database sqlite{sqlite_path, kCreateFlags};
+
+    struct StepOutcome {
+      bool ok = false;
+      std::string error{};
+      std::vector<std::string> rows{};
+      std::uint64_t changes = 0;
+      bool autocommit = true;
+    };
+
+    const auto run_sqlite = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      sqlite3_stmt* stmt = nullptr;
+      const int prep_rc = sqlite3_prepare_v2(sqlite.get(), sql.data(), static_cast<int>(sql.size()),
+                                             &stmt, nullptr);
+      if (prep_rc != SQLITE_OK || stmt == nullptr) {
+        out.error = sqlite3_errmsg(sqlite.get());
+        if (stmt != nullptr) {
+          sqlite3_finalize(stmt);
+        }
+        out.ok = false;
+        out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+        out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+        return out;
+      }
+      const int cols = sqlite3_column_count(stmt);
+      int step_rc = SQLITE_ROW;
+      while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        std::string line;
+        for (int c = 0; c < cols; ++c) {
+          if (c > 0) {
+            line.push_back('|');
+          }
+          line.append(FormatSqliteCell(stmt, c));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      if (step_rc != SQLITE_DONE) {
+        out.error = sqlite3_errmsg(sqlite.get());
+      }
+      const int fin_rc = sqlite3_finalize(stmt);
+      out.ok = (step_rc == SQLITE_DONE && fin_rc == SQLITE_OK);
+      out.changes = static_cast<std::uint64_t>(sqlite3_changes64(sqlite.get()));
+      out.autocommit = sqlite3_get_autocommit(sqlite.get()) != 0;
+      return out;
+    };
+
+    const auto run_modern = [&](std::string_view sql) -> StepOutcome {
+      StepOutcome out;
+      auto prepared = modern.Prepare(modern_sqlite::Utf8View{sql});
+      if (!prepared.has_value() || !prepared->statement.has_value()) {
+        out.ok = false;
+        if (!prepared.has_value()) {
+          out.error = prepared.error().ToString();
+        }
+        out.changes = modern.changes();
+        out.autocommit = modern.autocommit();
+        return out;
+      }
+      bool ok = true;
+      while (true) {
+        auto step = prepared->statement->Step();
+        if (!step.has_value()) {
+          ok = false;
+          out.error = step.error().ToString();
+          break;
+        }
+        if (*step != modern_sqlite::WriteStep::kRow) {
+          break;
+        }
+        std::string line;
+        const auto row = prepared->statement->row();
+        for (std::size_t c = 0; c < row.size(); ++c) {
+          if (c > 0U) {
+            line.push_back('|');
+          }
+          line.append(FormatModernCell(row[c]));
+        }
+        out.rows.push_back(std::move(line));
+      }
+      const auto fin = prepared->statement->Finalize();
+      out.ok = ok && fin.has_value();
+      out.changes = modern.changes();
+      out.autocommit = modern.autocommit();
+      return out;
+    };
+
+    for (std::size_t idx = 0; idx < statements.size(); ++idx) {
+      const std::string& sql = statements[idx];
+      const auto modern_outcome = run_modern(sql);
+      const auto sqlite_outcome = run_sqlite(sql);
+      if (modern_outcome.ok != sqlite_outcome.ok) {
+        throw std::runtime_error{
+            "foreign-keys differential ok mismatch at #" + std::to_string(idx) + " (" + sql +
+            "): modern=" + (modern_outcome.ok ? "ok" : ("err:" + modern_outcome.error)) +
+            " sqlite=" + (sqlite_outcome.ok ? "ok" : ("err:" + sqlite_outcome.error))};
+      }
+      if (modern_outcome.autocommit != sqlite_outcome.autocommit) {
+        throw std::runtime_error{"foreign-keys differential autocommit mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + ")"};
+      }
+      if (modern_outcome.ok && modern_outcome.rows != sqlite_outcome.rows) {
+        throw std::runtime_error{"foreign-keys differential rows mismatch at #" +
+                                 std::to_string(idx) + " (" + sql + ")"};
+      }
+      const bool is_dml =
+          sql.starts_with("INSERT") || sql.starts_with("UPDATE") || sql.starts_with("DELETE");
+      if (modern_outcome.ok && is_dml && modern_outcome.changes != sqlite_outcome.changes) {
+        throw std::runtime_error{"foreign-keys differential changes mismatch at #" +
+                                 std::to_string(idx) + " (" + sql +
+                                 "): modern=" + std::to_string(modern_outcome.changes) +
+                                 " sqlite=" + std::to_string(sqlite_outcome.changes)};
+      }
+    }
+  }
+
+  // Forward interoperability: pinned SQLite opens Modern-created DB and passes integrity_check.
+  {
+    const Database sqlite{modern_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+  }
+
+  // Reverse interoperability: pinned SQLite creates tables with FKs, Modern opens & enforces them,
+  // and pinned SQLite verifies integrity_check and final state.
+  {
+    const Database sqlite{sqlite_created_path, kCreateFlags};
+    ExecuteSqlite(sqlite.get(),
+                  "PRAGMA foreign_keys = ON;"
+                  "CREATE TABLE rp(id INTEGER PRIMARY KEY);"
+                  "CREATE TABLE rc(id INTEGER PRIMARY KEY, pid INT REFERENCES rp(id) ON DELETE "
+                  "CASCADE);"
+                  "INSERT INTO rp VALUES (1), (2);"
+                  "INSERT INTO rc VALUES (10, 1), (20, 2);");
+  }
+  {
+    modern_sqlite::WriteSession modern =
+        TakeValue(modern_sqlite::WriteSession::Open(sqlite_created_path.string()));
+    ExecuteModern(modern, "PRAGMA foreign_keys = ON");
+    ExecuteModern(modern, "DELETE FROM rp WHERE id = 1");
+    ExecuteModern(modern, "INSERT INTO rc VALUES (21, 2)");
+  }
+  {
+    const Database sqlite{sqlite_created_path, kReadOnlyFlags};
+    VerifyIntegrity(sqlite.get());
+    if (QueryText(sqlite.get(),
+                  "SELECT group_concat(id||':'||pid,',') FROM (SELECT id, pid FROM "
+                  "rc ORDER BY id)") != "20:2,21:2") {
+      throw std::runtime_error{"foreign-keys reverse interop rows mismatch"};
+    }
+  }
+}
+
 constexpr std::array<std::string_view, 16> kCrashCaseIds{
     "analyze-existing-stat1",
     "implicit-insert",
@@ -2888,14 +3195,15 @@ constexpr std::array<int, 8> kPageSizes{
     512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 };
 
-constexpr std::array<std::string_view, 12> kNonPageCaseIds{
-    "analyze-stored-indexes", "concurrent-locking",    "constraints-and-insert-select",
-    "differential-trace",     "modern-created",        "real-affinity-rounding",
-    "sqlite-created",         "alternating-ownership", "unsupported-boundaries",
-    "views-and-triggers",     "wal-interop",           "window-functions",
+constexpr std::array<std::string_view, 13> kNonPageCaseIds{
+    "analyze-stored-indexes", "concurrent-locking", "constraints-and-insert-select",
+    "differential-trace",     "foreign-keys",       "modern-created",
+    "real-affinity-rounding", "sqlite-created",     "alternating-ownership",
+    "unsupported-boundaries", "views-and-triggers", "wal-interop",
+    "window-functions",
 };
 
-constexpr std::array<std::string_view, 36> kAllCaseIds{
+constexpr std::array<std::string_view, 37> kAllCaseIds{
     "alternating-ownership",
     "analyze-existing-stat1",
     "analyze-stored-indexes",
@@ -2907,6 +3215,7 @@ constexpr std::array<std::string_view, 36> kAllCaseIds{
     "differential-trace",
     "exact-rowid-move",
     "explicit-commit",
+    "foreign-keys",
     "full-dml-rollback",
     "implicit-analyze",
     "implicit-create",
@@ -3071,6 +3380,10 @@ void RunNonCrashCase(std::string_view case_id, const TemporaryDirectory& directo
     VerifyViewsAndTriggersDifferential(directory.DatabasePath("vt-modern"),
                                        directory.DatabasePath("vt-sqlite"),
                                        directory.DatabasePath("vt-reverse"));
+  } else if (case_id == "foreign-keys") {
+    VerifyForeignKeysDifferential(directory.DatabasePath("fk-modern"),
+                                  directory.DatabasePath("fk-sqlite"),
+                                  directory.DatabasePath("fk-reverse"));
   } else if (case_id == "unsupported-boundaries") {
     VerifyUnsupportedMutationBoundaries(directory.DatabasePath("unsupported-boundaries"));
   } else if (case_id == "analyze-stored-indexes") {

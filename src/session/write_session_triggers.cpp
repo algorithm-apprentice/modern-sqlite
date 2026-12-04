@@ -229,7 +229,7 @@ namespace trigger_internal {
   return out;
 }
 
-[[nodiscard]] std::optional<std::int64_t> LosslessRowIdValue(const SqlValue& value) noexcept {
+[[nodiscard]] std::optional<std::int64_t> LosslessRowIdValue(const SqlValue& value) {
   if (value.type() == SqlValueType::kInteger) {
     return value.integer_value();
   }
@@ -287,11 +287,28 @@ std::expected<TriggeredExecutionOutcome, TriggeredExecutionFailure> TriggerExecu
   }
   auto drained = RunFrameLoop();
   if (!drained.has_value()) {
-    return std::unexpected(std::move(drained.error()));
+    auto fail = std::move(drained.error());
+    if (fail.action == VmFailureAction::kFail) {
+      if (ctx_.foreign_keys && immediate_fk_violations_ != 0) {
+        return std::unexpected(
+            MakeFailure(TriggerError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"),
+                        VmFailureAction::kAbort));
+      }
+      fail.delta_deferred_fk = delta_deferred_fk_;
+      fail.delta_deferred_imm_fk = delta_deferred_imm_fk_;
+    }
+    return std::unexpected(std::move(fail));
+  }
+  if (ctx_.foreign_keys && immediate_fk_violations_ != 0) {
+    return std::unexpected(
+        MakeFailure(TriggerError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"),
+                    VmFailureAction::kAbort));
   }
   return TriggeredExecutionOutcome{
       .top_level_changes = top_level_changes_,
       .last_insert_rowid = top_level_last_insert_rowid_,
+      .delta_deferred_fk = delta_deferred_fk_,
+      .delta_deferred_imm_fk = delta_deferred_imm_fk_,
   };
 }
 
@@ -515,7 +532,14 @@ std::expected<std::vector<SqlValue>, TriggeredExecutionFailure> TriggerExecutor:
     if (table.rowid_alias.has_value() && table.rowid_alias->value == c) {
       vals.push_back(SqlValue::Integer(rowid));
     } else if (c < decoded->size()) {
-      vals.push_back((*decoded)[c].Clone());
+      SqlValue val = (*decoded)[c].Clone();
+      if (table.columns[c].affinity == TypeAffinity::kReal &&
+          val.type() == SqlValueType::kInteger) {
+        if (const auto iv = val.integer_value(); iv.has_value()) {
+          val = SqlValue::Real(static_cast<double>(*iv));
+        }
+      }
+      vals.push_back(std::move(val));
     } else if (table.columns[c].missing_record_value != nullptr) {
       vals.push_back(table.columns[c].missing_record_value->Clone());
     } else {
@@ -664,8 +688,12 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
                                               std::optional<std::int64_t> candidate_rowid,
                                               std::optional<std::int64_t> excluded_rowid) {
   std::vector<std::int64_t> conflict_rowids;
-  if (!ctx_.recursive_triggers ||
-      !TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kDelete, false)) {
+  const bool need_replace_delete_triggers =
+      ctx_.recursive_triggers &&
+      TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::kDelete, false);
+  const bool need_replace_fks =
+      ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
+  if (!need_replace_delete_triggers && !need_replace_fks) {
     return conflict_rowids;
   }
 
@@ -718,6 +746,13 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
 
   const auto rowid_ref_opt = RowIdReferenceForTable(table);
   if (!rowid_ref_opt.has_value()) {
+    if (effective_conflict == ConflictAction::kReplace ||
+        TableHasReplaceConstraint(*ctx_.catalog, table_id, table)) {
+      return std::unexpected(MakeFailure(
+          TriggerError(ErrorCode::kGeneric,
+                       "ON CONFLICT REPLACE on table shadowing rowid, _rowid_, and oid is not "
+                       "supported with triggers or foreign keys")));
+    }
     return conflict_rowids;
   }
   const std::string& rowid_ref = *rowid_ref_opt;
@@ -976,6 +1011,7 @@ using trigger_internal::QuoteIdent;
 using trigger_internal::RewriteSpanWithIndexedParams;
 using trigger_internal::SliceSpan;
 using trigger_internal::TableHasAnyTriggerFor;
+using trigger_internal::TableHasForeignKeyInvolvement;
 using trigger_internal::TableHasReplaceConstraint;
 using trigger_internal::TriggerError;
 
@@ -1197,8 +1233,10 @@ CollectParameters(const SyntaxTree& tree) {
 }  // namespace
 
 Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
-    const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, bool, bool* schema_check) {
-  if (catalog == nullptr || catalog->triggers().empty()) {
+    const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, TriggerPrepareOptions options,
+    bool* schema_check) {
+  const bool foreign_keys = options.foreign_keys;
+  if (catalog == nullptr || (catalog->triggers().empty() && !foreign_keys)) {
     return std::unique_ptr<TriggeredMutation>{};
   }
   std::optional<ViewId> matched_view;
@@ -1228,6 +1266,9 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
     }
     if (const auto table_id = catalog->FindTable(*target_name); table_id.has_value()) {
       const CatalogTable& table = catalog->table(*table_id);
+      if (foreign_keys && TableHasForeignKeyInvolvement(*catalog, table)) {
+        return true;
+      }
       if (TableHasAnyTriggerFor(*catalog, table.name, event, false, updated_cols)) {
         return true;
       }

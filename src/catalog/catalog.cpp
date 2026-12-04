@@ -177,6 +177,28 @@ template <typename Id, typename NameAt>
   return false;
 }
 
+[[nodiscard]] bool IsValid(ForeignKeyAction value) noexcept {
+  switch (value) {
+    case ForeignKeyAction::kNoAction:
+    case ForeignKeyAction::kRestrict:
+    case ForeignKeyAction::kSetNull:
+    case ForeignKeyAction::kSetDefault:
+    case ForeignKeyAction::kCascade:
+      return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool IsValid(ForeignKeyDeferrable value) noexcept {
+  switch (value) {
+    case ForeignKeyDeferrable::kNone:
+    case ForeignKeyDeferrable::kDeferrableInitiallyImmediate:
+    case ForeignKeyDeferrable::kDeferrableInitiallyDeferred:
+      return true;
+  }
+  return false;
+}
+
 [[nodiscard]] CatalogValidationError ValidationError(
     CatalogValidationCode code, CatalogObjectKind owner_kind, std::size_t owner_index,
     std::string detail, CatalogMemberKind member_kind = CatalogMemberKind::kNone,
@@ -547,6 +569,30 @@ class CatalogBuilder final {
         }
       }
 
+      for (const CatalogForeignKey& fk : input.foreign_keys) {
+        if (fk.child_columns.empty() || ContainsNull(fk.parent_table) ||
+            (!fk.parent_columns.empty() && fk.parent_columns.size() != fk.child_columns.size()) ||
+            !IsValid(fk.on_delete) || !IsValid(fk.on_update) || !IsValid(fk.deferrable)) {
+          return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
+                                         CatalogObjectKind::kTable, table_index,
+                                         "table foreign-key constraint is invalid"));
+        }
+        for (const ColumnId col_id : fk.child_columns) {
+          if (col_id.value >= columns.size()) {
+            return Failure(ValidationError(CatalogValidationCode::kInvalidReference,
+                                           CatalogObjectKind::kTable, table_index,
+                                           "foreign-key column index is out of range"));
+          }
+        }
+        for (const std::string& pcol : fk.parent_columns) {
+          if (ContainsNull(pcol)) {
+            return Failure(ValidationError(CatalogValidationCode::kInvalidString,
+                                           CatalogObjectKind::kTable, table_index,
+                                           "foreign-key parent column name is invalid"));
+          }
+        }
+      }
+
       std::vector<ColumnId> column_lookup = CreateLookup<ColumnId>(columns.size());
       for (std::size_t index = 0; index < columns.size(); ++index) {
         if (InsertLookup(
@@ -565,6 +611,7 @@ class CatalogBuilder final {
           .root_page = input.root_page,
           .columns = std::move(columns),
           .check_constraints = std::move(input.check_constraints),
+          .foreign_keys = std::move(input.foreign_keys),
           .rowid_alias = input.rowid_alias,
           .rowid_primary_key_conflict = input.rowid_primary_key_conflict,
           .without_rowid = input.without_rowid,

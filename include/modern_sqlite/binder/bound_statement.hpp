@@ -373,11 +373,15 @@ struct BoundSchemaDdl {
 
 enum class BoundPragmaKind : std::uint8_t {
   kRecursiveTriggers,
+  kForeignKeys,
+  kDeferForeignKeys,
+  kForeignKeyCheck,
 };
 
 struct BoundPragma {
   BoundPragmaKind kind = BoundPragmaKind::kRecursiveTriggers;
   std::optional<bool> bool_value{};
+  std::optional<std::string> target_name{};
 };
 
 struct TriggerRowValues {

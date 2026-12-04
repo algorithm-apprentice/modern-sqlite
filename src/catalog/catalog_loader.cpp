@@ -1659,6 +1659,38 @@ class CatalogLoader final {
               missing_record_value->has_value()
                   ? std::make_shared<const SqlValue>(std::move(**missing_record_value))
                   : nullptr;
+        } else if (const auto* fk = std::get_if<ForeignKeyColumnConstraint>(&constraint.payload);
+                   fk != nullptr) {
+          if (!fk->clause.parent_columns.empty() && fk->clause.parent_columns.size() != 1U) {
+            return std::unexpected(
+                Corruption("column foreign-key references more than one parent column"));
+          }
+          auto parent_table = DequoteSpan(tree, fk->clause.parent_table);
+          if (!parent_table.has_value()) {
+            return std::unexpected(std::move(parent_table.error()));
+          }
+          std::vector<std::string> parent_columns;
+          parent_columns.reserve(fk->clause.parent_columns.size());
+          for (const SourceSpan col_span : fk->clause.parent_columns) {
+            auto pcol = DequoteSpan(tree, col_span);
+            if (!pcol.has_value()) {
+              return std::unexpected(std::move(pcol.error()));
+            }
+            parent_columns.push_back(std::move(*pcol));
+          }
+          table.foreign_keys.push_back(CatalogForeignKey{
+              .child_columns = {ColumnId{column_index}},
+              .parent_table = std::move(*parent_table),
+              .parent_columns = std::move(parent_columns),
+              .on_delete = fk->clause.on_delete,
+              .on_update = fk->clause.on_update,
+              .deferrable = fk->clause.deferrable,
+          });
+        } else if (const auto* def = std::get_if<DeferrableColumnConstraint>(&constraint.payload);
+                   def != nullptr) {
+          if (!table.foreign_keys.empty()) {
+            table.foreign_keys.back().deferrable = def->deferrable;
+          }
         }
       }
     }
@@ -1715,7 +1747,53 @@ class CatalogLoader final {
         }
         table.check_constraints.push_back(
             SchemaExpression{.definition = definition, .expression = check->expression});
+      } else if (const auto* fk = std::get_if<ForeignKeyTableConstraint>(&constraint.payload);
+                 fk != nullptr) {
+        if (!fk->clause.parent_columns.empty() &&
+            fk->clause.parent_columns.size() != fk->columns.size()) {
+          return std::unexpected(
+              Corruption("foreign-key column count disagrees with referenced column count"));
+        }
+        std::vector<ColumnId> child_cols;
+        child_cols.reserve(fk->columns.size());
+        for (const SourceSpan col_span : fk->columns) {
+          auto col_name = DequoteSpan(tree, col_span);
+          if (!col_name.has_value()) {
+            return std::unexpected(std::move(col_name.error()));
+          }
+          const auto found = columns.find(FoldName(*col_name));
+          if (found == columns.end()) {
+            return std::unexpected(Corruption("foreign-key references unknown child column"));
+          }
+          child_cols.push_back(found->second);
+        }
+        auto parent_table = DequoteSpan(tree, fk->clause.parent_table);
+        if (!parent_table.has_value()) {
+          return std::unexpected(std::move(parent_table.error()));
+        }
+        std::vector<std::string> parent_columns;
+        parent_columns.reserve(fk->clause.parent_columns.size());
+        for (const SourceSpan col_span : fk->clause.parent_columns) {
+          auto pcol = DequoteSpan(tree, col_span);
+          if (!pcol.has_value()) {
+            return std::unexpected(std::move(pcol.error()));
+          }
+          parent_columns.push_back(std::move(*pcol));
+        }
+        table.foreign_keys.push_back(CatalogForeignKey{
+            .child_columns = std::move(child_cols),
+            .parent_table = std::move(*parent_table),
+            .parent_columns = std::move(parent_columns),
+            .on_delete = fk->clause.on_delete,
+            .on_update = fk->clause.on_update,
+            .deferrable = fk->clause.deferrable,
+        });
       }
+    }
+
+    const std::size_t fk_count = table.foreign_keys.size();
+    for (std::size_t fk_index = 0; fk_index < fk_count; ++fk_index) {
+      table.foreign_keys[fk_index].fkid = static_cast<std::uint32_t>(fk_count - 1U - fk_index);
     }
 
     if (deferred_rowid_primary.has_value()) {

@@ -1615,21 +1615,45 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
                                        "PRAGMA schema is not supported"));
   }
   const std::string_view name = parts->back();
-  if (!NamesEqual(name, "recursive_triggers")) {
+  if (NamesEqual(name, "foreign_key_check")) {
+    std::optional<std::string> target_name;
+    if (pragma.has_value && pragma.value.has_value()) {
+      auto raw = Dequote(*pragma.value);
+      std::string target = raw.has_value() ? std::move(*raw) : std::string{SpanText(*pragma.value)};
+      if (!catalog_->FindTable(target).has_value() && !catalog_->FindView(target).has_value()) {
+        return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, *pragma.value,
+                                                 "no such table: " + target));
+      }
+      target_name = std::move(target);
+    }
+    return BoundPragma{
+        .kind = BoundPragmaKind::kForeignKeyCheck,
+        .bool_value = std::nullopt,
+        .target_name = std::move(target_name),
+    };
+  }
+  BoundPragmaKind kind = BoundPragmaKind::kRecursiveTriggers;
+  if (NamesEqual(name, "recursive_triggers")) {
+    kind = BoundPragmaKind::kRecursiveTriggers;
+  } else if (NamesEqual(name, "foreign_keys")) {
+    kind = BoundPragmaKind::kForeignKeys;
+  } else if (NamesEqual(name, "defer_foreign_keys")) {
+    kind = BoundPragmaKind::kDeferForeignKeys;
+  } else {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, pragma.name.span,
                                        "PRAGMA " + std::string{name} + " is not supported"));
   }
   if (!pragma.has_value || !pragma.value.has_value()) {
-    return BoundPragma{.kind = BoundPragmaKind::kRecursiveTriggers, .bool_value = std::nullopt};
+    return BoundPragma{.kind = kind, .bool_value = std::nullopt};
   }
   const SourceSpan value_span = *pragma.value;
   auto raw = Dequote(value_span);
   const std::string_view val_text = raw.has_value() ? std::string_view{*raw} : SpanText(value_span);
   if (NamesEqual(val_text, "on") || NamesEqual(val_text, "true") || NamesEqual(val_text, "yes")) {
-    return BoundPragma{.kind = BoundPragmaKind::kRecursiveTriggers, .bool_value = true};
+    return BoundPragma{.kind = kind, .bool_value = true};
   }
   if (NamesEqual(val_text, "off") || NamesEqual(val_text, "false") || NamesEqual(val_text, "no")) {
-    return BoundPragma{.kind = BoundPragmaKind::kRecursiveTriggers, .bool_value = false};
+    return BoundPragma{.kind = kind, .bool_value = false};
   }
   // Parse optional sign + whitespace + numeric prefix (matching SQLite boolean PRAGMA rules).
   std::string cleaned;
@@ -1652,9 +1676,9 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
   const auto [ptr, ec] =
       std::from_chars(cleaned.data(), cleaned.data() + cleaned.size(), parsed_int);
   if (ec == std::errc{} && ptr != cleaned.data()) {
-    return BoundPragma{.kind = BoundPragmaKind::kRecursiveTriggers, .bool_value = parsed_int != 0};
+    return BoundPragma{.kind = kind, .bool_value = parsed_int != 0};
   }
-  return BoundPragma{.kind = BoundPragmaKind::kRecursiveTriggers, .bool_value = false};
+  return BoundPragma{.kind = kind, .bool_value = false};
 }
 
 }  // namespace modern_sqlite::binder_detail

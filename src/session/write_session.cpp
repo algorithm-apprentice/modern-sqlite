@@ -1,6 +1,5 @@
 #include "modern_sqlite/session/write_session.hpp"
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -258,8 +257,13 @@ struct WriteSession::State final {
     if (catalog == nullptr) {
       return std::unexpected(Internal("statement compilation requires a catalog"));
     }
-    auto maybe_triggered = session_detail::MaybePrepareTriggeredMutation(
-        tree, catalog, recursive_triggers, schema_check);
+    auto maybe_triggered =
+        session_detail::MaybePrepareTriggeredMutation(tree, catalog,
+                                                      session_detail::TriggerPrepareOptions{
+                                                          .recursive_triggers = recursive_triggers,
+                                                          .foreign_keys = foreign_keys,
+                                                      },
+                                                      schema_check);
     if (!maybe_triggered.has_value()) {
       return std::unexpected(std::move(maybe_triggered.error()));
     }
@@ -350,9 +354,23 @@ struct WriteSession::State final {
     }
     if (const auto* pragma = std::get_if<BoundPragma>(&*physical); pragma != nullptr) {
       output.pragma = *pragma;
-      if (!pragma->bool_value.has_value()) {
+      if (pragma->kind == BoundPragmaKind::kForeignKeyCheck) {
+        for (const char* col_name : {"table", "rowid", "parent", "fkid"}) {
+          output.pragma_columns.push_back(ResultColumnMetadata{
+              .name = col_name,
+              .declared_type = std::nullopt,
+              .affinity = TypeAffinity::kNone,
+          });
+        }
+      } else if (!pragma->bool_value.has_value()) {
+        const char* col_name = "recursive_triggers";
+        if (pragma->kind == BoundPragmaKind::kForeignKeys) {
+          col_name = "foreign_keys";
+        } else if (pragma->kind == BoundPragmaKind::kDeferForeignKeys) {
+          col_name = "defer_foreign_keys";
+        }
         output.pragma_columns.push_back(ResultColumnMetadata{
-            .name = "recursive_triggers",
+            .name = col_name,
             .declared_type = std::nullopt,
             .affinity = TypeAffinity::kNone,
         });
@@ -375,6 +393,20 @@ struct WriteSession::State final {
     return output;
   }
 
+  struct SavepointFkSnapshot {
+    std::string name{};
+    std::int64_t deferred_fk = 0;
+    std::int64_t deferred_imm_fk = 0;
+  };
+
+  void ResetTransactionForeignKeyState() noexcept {
+    explicit_transaction = false;
+    deferred_fk_violations = 0;
+    deferred_imm_fk_violations = 0;
+    defer_foreign_keys = false;
+    savepoint_fk_stack.clear();
+  }
+
   std::unique_ptr<Vfs> vfs;
   BtreeDatabase* database;
   Pager* pager;
@@ -385,9 +417,16 @@ struct WriteSession::State final {
   bool catalog_initialized = false;
   std::uint64_t catalog_generation = 0;
   std::uint64_t expired_catalog_generation = 0;
+  std::uint64_t fk_config_generation = 0;
   std::uint64_t changes = 0;
   std::int64_t last_insert_rowid = 0;
   bool recursive_triggers = false;
+  bool foreign_keys = false;
+  bool defer_foreign_keys = false;
+  bool explicit_transaction = false;
+  std::int64_t deferred_fk_violations = 0;
+  std::int64_t deferred_imm_fk_violations = 0;
+  std::vector<SavepointFkSnapshot> savepoint_fk_stack{};
   std::atomic<bool> interrupted{false};
 };
 
@@ -400,9 +439,10 @@ struct WriteStatement::Impl final {
         triggered_parameters(std::move(compiled.triggered_parameters)),
         execution(std::move(compiled.execution)),
         triggered(std::move(compiled.triggered)),
-        pragma(compiled.pragma),
+        pragma(std::move(compiled.pragma)),
         pragma_columns(std::move(compiled.pragma_columns)),
         transaction(std::move(compiled.transaction)),
+        compiled_fk_config_generation(state != nullptr ? state->fk_config_generation : 0U),
         refreshes_catalog(compiled.refreshes_catalog) {}
 
   ~Impl() { FinalizeNoThrow(); }
@@ -457,9 +497,10 @@ struct WriteStatement::Impl final {
     }
     execution = std::move(compiled->execution);
     triggered = std::move(compiled->triggered);
-    pragma = compiled->pragma;
+    pragma = std::move(compiled->pragma);
     pragma_columns = std::move(compiled->pragma_columns);
     transaction = std::move(compiled->transaction);
+    compiled_fk_config_generation = state->fk_config_generation;
     refreshes_catalog = compiled->refreshes_catalog;
     return {};
   }
@@ -500,7 +541,11 @@ struct WriteStatement::Impl final {
           !state->coordinator.statement_active() && pager_state == PagerState::kOpen) {
         return {};
       }
-      return state->coordinator.Rollback();
+      Status rolled = state->coordinator.Rollback();
+      if (state->coordinator.autocommit()) {
+        state->ResetTransactionForeignKeyState();
+      }
+      return rolled;
     }
     Status rolled_back = active_statement->Rollback(cause, mode_override);
     if (!active_statement->valid()) {
@@ -508,6 +553,13 @@ struct WriteStatement::Impl final {
         state->changes = 0;
       }
       DiscardPendingCompletion();
+    }
+    if (state->coordinator.autocommit() &&
+        (state->explicit_transaction || !state->savepoint_fk_stack.empty() ||
+         state->deferred_fk_violations != 0 || state->deferred_imm_fk_violations != 0 ||
+         mode_override == StatementRollbackMode::kTransaction ||
+         (execution != nullptr && !execution->program->read_only()) || triggered != nullptr)) {
+      state->ResetTransactionForeignKeyState();
     }
     return rolled_back;
   }
@@ -575,8 +627,14 @@ struct WriteStatement::Impl final {
       }
       return succeeded;
     }
+    const bool is_write_commit = pending_changes.has_value() || refreshes_catalog ||
+                                 triggered != nullptr ||
+                                 (execution != nullptr && !execution->program->read_only());
     if (pending_changes.has_value()) {
       state->changes = *pending_changes;
+    }
+    if (is_write_commit && state->coordinator.autocommit()) {
+      state->ResetTransactionForeignKeyState();
     }
     DiscardPendingCompletion();
     return {};
@@ -596,18 +654,81 @@ struct WriteStatement::Impl final {
             } else if (command.mode == BeginTransactionMode::kExclusive) {
               mode = TransactionMode::kExclusive;
             }
-            return state->coordinator.Begin(mode);
+            Status begun = state->coordinator.Begin(mode);
+            if (begun.has_value()) {
+              state->explicit_transaction = true;
+              state->deferred_fk_violations = 0;
+              state->deferred_imm_fk_violations = 0;
+              state->savepoint_fk_stack.clear();
+            }
+            return begun;
           } else if constexpr (std::is_same_v<T, BoundCommitTransaction>) {
-            return state->coordinator.Commit();
+            if (!state->coordinator.autocommit() &&
+                (state->deferred_fk_violations + state->deferred_imm_fk_violations) != 0) {
+              return std::unexpected(
+                  SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
+            }
+            Status committed = state->coordinator.Commit();
+            if (committed.has_value() || state->coordinator.autocommit()) {
+              state->ResetTransactionForeignKeyState();
+            }
+            return committed;
           } else if constexpr (std::is_same_v<T, BoundRollbackTransaction>) {
-            return state->coordinator.Rollback();
+            Status rolled = state->coordinator.Rollback();
+            if (rolled.has_value() || state->coordinator.autocommit()) {
+              state->ResetTransactionForeignKeyState();
+            }
+            return rolled;
           } else if constexpr (std::is_same_v<T, BoundSavepoint>) {
-            return state->coordinator.Savepoint(Utf8View{command.name});
+            Status saved = state->coordinator.Savepoint(Utf8View{command.name});
+            if (saved.has_value()) {
+              state->savepoint_fk_stack.push_back(WriteSession::State::SavepointFkSnapshot{
+                  .name = command.name,
+                  .deferred_fk = state->deferred_fk_violations,
+                  .deferred_imm_fk = state->deferred_imm_fk_violations,
+              });
+            } else if (state->coordinator.autocommit()) {
+              state->ResetTransactionForeignKeyState();
+            }
+            return saved;
           } else if constexpr (std::is_same_v<T, BoundReleaseSavepoint>) {
-            return state->coordinator.Release(Utf8View{command.name});
+            std::optional<std::size_t> match_index;
+            for (std::size_t idx = state->savepoint_fk_stack.size(); idx > 0U; --idx) {
+              if (CatalogNamesEqual(state->savepoint_fk_stack[idx - 1U].name, command.name)) {
+                match_index = idx - 1U;
+                break;
+              }
+            }
+            if (match_index.has_value() && *match_index == 0U && !state->explicit_transaction &&
+                (state->deferred_fk_violations + state->deferred_imm_fk_violations) != 0) {
+              return std::unexpected(
+                  SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
+            }
+            Status released = state->coordinator.Release(Utf8View{command.name});
+            if (released.has_value()) {
+              if (match_index.has_value()) {
+                state->savepoint_fk_stack.resize(*match_index);
+              }
+            }
+            if (state->coordinator.autocommit()) {
+              state->ResetTransactionForeignKeyState();
+            }
+            return released;
           } else {
             static_assert(std::is_same_v<T, BoundRollbackToSavepoint>);
-            return state->coordinator.RollbackTo(Utf8View{command.name});
+            Status rolled = state->coordinator.RollbackTo(Utf8View{command.name});
+            if (rolled.has_value()) {
+              for (std::size_t idx = state->savepoint_fk_stack.size(); idx > 0U; --idx) {
+                if (CatalogNamesEqual(state->savepoint_fk_stack[idx - 1U].name, command.name)) {
+                  state->deferred_fk_violations = state->savepoint_fk_stack[idx - 1U].deferred_fk;
+                  state->deferred_imm_fk_violations =
+                      state->savepoint_fk_stack[idx - 1U].deferred_imm_fk;
+                  state->savepoint_fk_stack.resize(idx);
+                  break;
+                }
+              }
+            }
+            return rolled;
           }
         },
         *transaction);
@@ -620,6 +741,9 @@ struct WriteStatement::Impl final {
   [[nodiscard]] Result<WriteStep> ContinueFailedRollback() {
     auto continued =
         active_statement.has_value() ? RollbackActiveStatement() : state->coordinator.Rollback();
+    if (state != nullptr && state->coordinator.autocommit()) {
+      state->ResetTransactionForeignKeyState();
+    }
     if (!continued.has_value()) {
       return last_error.has_value()
                  ? Result<WriteStep>{std::unexpected(CombineErrors(*last_error, continued.error(),
@@ -663,8 +787,9 @@ struct WriteStatement::Impl final {
           return Fail(std::move(cleaned.error()));
         }
         if (execution != nullptr && !state->coordinator.pending_completion().has_value() &&
-            (execution->vm.schema_expired() || execution->program->schema_version().generation <=
-                                                   state->expired_catalog_generation)) {
+            (execution->vm.schema_expired() ||
+             execution->program->schema_version().generation <= state->expired_catalog_generation ||
+             compiled_fk_config_generation != state->fk_config_generation)) {
           auto recompiled = Recompile();
           if (!recompiled.has_value()) {
             return Fail(std::move(recompiled.error()));
@@ -673,7 +798,8 @@ struct WriteStatement::Impl final {
         }
         if (triggered != nullptr && !state->coordinator.pending_completion().has_value() &&
             (!state->catalog_initialized || state->catalog == nullptr ||
-             triggered->required_catalog_version != state->catalog->version())) {
+             triggered->required_catalog_version != state->catalog->version() ||
+             compiled_fk_config_generation != state->fk_config_generation)) {
           auto recompiled = Recompile();
           if (!recompiled.has_value()) {
             return Fail(std::move(recompiled.error()));
@@ -696,12 +822,86 @@ struct WriteStatement::Impl final {
         }
       }
       if (pragma.has_value()) {
+        pragma_rows.clear();
+        pragma_row_index = 0U;
+        if (pragma->kind == BoundPragmaKind::kForeignKeyCheck) {
+          auto read_stmt = state->coordinator.BeginStatement(
+              TransactionStatementOptions{.access = StatementAccess::kRead});
+          if (!read_stmt.has_value()) {
+            return Fail(std::move(read_stmt.error()));
+          }
+          auto refreshed = session_detail::RefreshCatalogSnapshot(*state->database, state->catalog,
+                                                                  state->catalog_initialized,
+                                                                  state->catalog_generation);
+          if (!refreshed.has_value()) {
+            auto rolled_back = read_stmt->Rollback(refreshed.error().code());
+            return Fail(!rolled_back.has_value()
+                            ? CombineErrors(refreshed.error(), rolled_back.error(),
+                                            "foreign_key_check catalog refresh rollback")
+                            : std::move(refreshed.error()));
+          }
+          auto checked = session_detail::ExecuteForeignKeyCheck(
+              state->catalog, state->catalog_generation, *state->database,
+              &state->temporary_storage, &state->interrupted, pragma->target_name);
+          if (!checked.has_value()) {
+            auto rolled_back = read_stmt->Rollback(checked.error().code());
+            return Fail(!rolled_back.has_value()
+                            ? CombineErrors(checked.error(), rolled_back.error(),
+                                            "foreign_key_check rollback")
+                            : std::move(checked.error()));
+          }
+          if (auto closed = read_stmt->Succeed(); !closed.has_value()) {
+            return Fail(std::move(closed.error()));
+          }
+          pragma_rows.reserve(checked->size());
+          for (const auto& v : *checked) {
+            std::vector<SqlValue> row_vals;
+            row_vals.reserve(4U);
+            row_vals.push_back(SqlValue::Text(v.table));
+            if (v.rowid.has_value()) {
+              row_vals.push_back(SqlValue::Integer(*v.rowid));
+            } else {
+              row_vals.emplace_back();
+            }
+            row_vals.push_back(SqlValue::Text(v.parent));
+            row_vals.push_back(SqlValue::Integer(v.fkid));
+            pragma_rows.push_back(std::move(row_vals));
+          }
+          if (pragma_rows.empty()) {
+            lifecycle = StatementState::kDone;
+            return WriteStep::kDone;
+          }
+          lifecycle = StatementState::kRow;
+          return WriteStep::kRow;
+        }
         if (pragma->bool_value.has_value()) {
-          state->recursive_triggers = *pragma->bool_value;
+          if (pragma->kind == BoundPragmaKind::kRecursiveTriggers) {
+            state->recursive_triggers = *pragma->bool_value;
+          } else if (pragma->kind == BoundPragmaKind::kForeignKeys) {
+            // SQLite rule: toggling PRAGMA foreign_keys inside an active transaction is a no-op.
+            if (state->coordinator.autocommit() && state->foreign_keys != *pragma->bool_value) {
+              state->foreign_keys = *pragma->bool_value;
+              ++state->fk_config_generation;
+            }
+          } else if (pragma->kind == BoundPragmaKind::kDeferForeignKeys) {
+            state->defer_foreign_keys = *pragma->bool_value;
+            if (!*pragma->bool_value) {
+              state->deferred_fk_violations = 0;
+              state->deferred_imm_fk_violations = 0;
+            }
+            ++state->fk_config_generation;
+          }
           lifecycle = StatementState::kDone;
           return WriteStep::kDone;
         }
-        pragma_row[0] = SqlValue::Integer(state->recursive_triggers ? 1 : 0);
+        bool flag_value = state->recursive_triggers;
+        if (pragma->kind == BoundPragmaKind::kForeignKeys) {
+          flag_value = state->foreign_keys;
+        } else if (pragma->kind == BoundPragmaKind::kDeferForeignKeys) {
+          flag_value = state->defer_foreign_keys;
+        }
+        pragma_rows.emplace_back();
+        pragma_rows.back().push_back(SqlValue::Integer(flag_value ? 1 : 0));
         lifecycle = StatementState::kRow;
         return WriteStep::kRow;
       }
@@ -723,6 +923,10 @@ struct WriteStatement::Impl final {
     }
 
     if (pragma.has_value() && lifecycle == StatementState::kRow) {
+      ++pragma_row_index;
+      if (pragma_row_index < pragma_rows.size()) {
+        return WriteStep::kRow;
+      }
       lifecycle = StatementState::kDone;
       return WriteStep::kDone;
     }
@@ -800,6 +1004,10 @@ struct WriteStatement::Impl final {
         .temporary_storage = &state->temporary_storage,
         .interrupted = &state->interrupted,
         .recursive_triggers = state->recursive_triggers,
+        .foreign_keys = state->foreign_keys,
+        .defer_foreign_keys = state->defer_foreign_keys,
+        .initial_deferred_fk = state->deferred_fk_violations,
+        .initial_deferred_imm_fk = state->deferred_imm_fk_violations,
     };
     auto outcome =
         session_detail::ExecuteTriggeredMutation(exec_ctx, *triggered, triggered_parameters);
@@ -810,6 +1018,16 @@ struct WriteStatement::Impl final {
       }
       if (fail.error.code() == ErrorCode::kConstraint) {
         if (fail.action == VmFailureAction::kFail) {
+          const std::int64_t next_deferred = state->deferred_fk_violations + fail.delta_deferred_fk;
+          const std::int64_t next_deferred_imm =
+              state->deferred_imm_fk_violations + fail.delta_deferred_imm_fk;
+          if (state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
+            auto rolled = FailAndRollback(
+                SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
+            state->ResetTransactionForeignKeyState();
+            state->changes = 0;
+            return rolled;
+          }
           pending_changes = fail.partial_changes;
           success_pending = true;
           auto completed = CompletePendingSuccess();
@@ -817,15 +1035,30 @@ struct WriteStatement::Impl final {
             return Fail(
                 CombineErrors(fail.error, completed.error(), "OR FAIL statement completion"));
           }
+          if (!state->coordinator.autocommit()) {
+            state->deferred_fk_violations = next_deferred;
+            state->deferred_imm_fk_violations = next_deferred_imm;
+          }
           return Fail(fail.error);
         }
         if (fail.action == VmFailureAction::kRollback) {
           auto rolled = FailAndRollback(fail.error, StatementRollbackMode::kTransaction);
+          state->ResetTransactionForeignKeyState();
           state->changes = 0;
           return rolled;
         }
       }
       auto rolled = FailAndRollback(fail.error);
+      state->changes = 0;
+      return rolled;
+    }
+    const std::int64_t next_deferred = state->deferred_fk_violations + outcome->delta_deferred_fk;
+    const std::int64_t next_deferred_imm =
+        state->deferred_imm_fk_violations + outcome->delta_deferred_imm_fk;
+    if (state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
+      auto rolled =
+          FailAndRollback(SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
+      state->ResetTransactionForeignKeyState();
       state->changes = 0;
       return rolled;
     }
@@ -837,6 +1070,10 @@ struct WriteStatement::Impl final {
     auto completed = CompletePendingSuccess();
     if (!completed.has_value()) {
       return Fail(std::move(completed.error()));
+    }
+    if (!state->coordinator.autocommit()) {
+      state->deferred_fk_violations = next_deferred;
+      state->deferred_imm_fk_violations = next_deferred_imm;
     }
     lifecycle = StatementState::kDone;
     return WriteStep::kDone;
@@ -1017,6 +1254,8 @@ struct WriteStatement::Impl final {
     }
     lifecycle = StatementState::kReady;
     candidate_generation.reset();
+    pragma_rows.clear();
+    pragma_row_index = 0U;
     if (report_previous_error && previous.has_value()) {
       return std::unexpected(std::move(*previous));
     }
@@ -1070,6 +1309,8 @@ struct WriteStatement::Impl final {
     triggered.reset();
     pragma.reset();
     pragma_columns.clear();
+    pragma_rows.clear();
+    pragma_row_index = 0U;
     transaction.reset();
     parameter_names.clear();
     triggered_parameters.clear();
@@ -1141,6 +1382,8 @@ struct WriteStatement::Impl final {
     triggered.reset();
     pragma.reset();
     pragma_columns.clear();
+    pragma_rows.clear();
+    pragma_row_index = 0U;
     transaction.reset();
     parameter_names.clear();
     triggered_parameters.clear();
@@ -1158,12 +1401,14 @@ struct WriteStatement::Impl final {
   std::unique_ptr<session_detail::TriggeredMutation> triggered;
   std::optional<BoundPragma> pragma;
   std::vector<ResultColumnMetadata> pragma_columns;
-  std::array<SqlValue, 1> pragma_row{};
+  std::vector<std::vector<SqlValue>> pragma_rows{};
+  std::size_t pragma_row_index = 0U;
   std::optional<TransactionCommand> transaction;
   std::optional<TransactionStatement> active_statement;
   std::optional<std::uint64_t> pending_changes;
   std::optional<std::uint64_t> candidate_generation;
   std::optional<Error> last_error;
+  std::uint64_t compiled_fk_config_generation = 0;
   StatementState lifecycle = StatementState::kReady;
   bool refreshes_catalog = false;
   bool success_pending = false;
@@ -1222,8 +1467,9 @@ std::span<const SqlValue> WriteStatement::row() const noexcept {
   if (impl_->execution != nullptr) {
     return impl_->execution->vm.row();
   }
-  if (impl_->pragma.has_value() && impl_->lifecycle == StatementState::kRow) {
-    return impl_->pragma_row;
+  if (impl_->pragma.has_value() && impl_->lifecycle == StatementState::kRow &&
+      impl_->pragma_row_index < impl_->pragma_rows.size()) {
+    return impl_->pragma_rows[impl_->pragma_row_index];
   }
   return {};
 }
