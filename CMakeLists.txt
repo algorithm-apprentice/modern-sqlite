@@ -179,6 +179,9 @@ set(
     src/platform/vfs.cpp
     src/runtime/collation.cpp
     src/runtime/function_registry.cpp
+    src/runtime/json1_core.cpp
+    src/runtime/json1_functions.cpp
+    src/runtime/json1_vtab.cpp
     src/runtime/sqlite_float.cpp
     src/runtime/sql_value.cpp
     src/runtime/virtual_table.cpp
@@ -1029,6 +1032,10 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/platform/vfs.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/collation.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/function_registry.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/json1_core.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/json1_functions.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/json1_internal.hpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/json1_vtab.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sqlite_float.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sqlite_float.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sql_value.cpp"
@@ -1212,6 +1219,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_smoke_test.c"
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/in_memory_and_extensions_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/json1_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/virtual_table_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/format/record_codec_golden_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/compatibility/rollback_journal_fixture.cpp"

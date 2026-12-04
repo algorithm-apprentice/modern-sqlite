@@ -15,6 +15,7 @@
 namespace modern_sqlite {
 
 inline constexpr std::size_t kMaximumRecordFieldCount = 65'534;
+inline constexpr std::uint8_t kJsonSqlValueSubtype = static_cast<std::uint8_t>('J');
 
 enum class SqlValueType : std::uint8_t {
   kNull = 0,
@@ -81,6 +82,8 @@ class SqlValue {
   [[nodiscard]] std::optional<Utf8View> text_value() const noexcept;
   [[nodiscard]] std::optional<ByteView> blob_value() const noexcept;
   [[nodiscard]] std::size_t owned_capacity_bytes() const noexcept;
+  [[nodiscard]] std::uint8_t subtype() const noexcept;
+  void set_subtype(std::uint8_t subtype) noexcept;
 
  private:
   friend class SqlValueAccess;
@@ -94,6 +97,12 @@ class SqlValue {
   struct BorrowedBlob {
     ByteView view;
   };
+  struct JsonText {
+    Utf8View view;
+  };
+  struct BorrowedJsonText {
+    Utf8View view;
+  };
   struct SharedBytes {
     std::shared_ptr<const ByteBuffer> buffer;
   };
@@ -101,7 +110,7 @@ class SqlValue {
   using ByteStorage =
       std::variant<std::monostate, std::string, ByteBuffer, RetainedBytes, SharedBytes>;
   using LogicalValue = std::variant<std::monostate, std::int64_t, double, Utf8View, ByteView,
-                                    BorrowedText, BorrowedBlob>;
+                                    BorrowedText, BorrowedBlob, JsonText, BorrowedJsonText>;
 
   void RebindOwnedText() noexcept;
 

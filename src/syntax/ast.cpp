@@ -113,6 +113,8 @@ Overloaded(Callables...) -> Overloaded<Callables...>;
     case BinaryOperator::kBitwiseAnd:
     case BinaryOperator::kBitwiseOr:
     case BinaryOperator::kConcatenate:
+    case BinaryOperator::kJsonExtract:
+    case BinaryOperator::kJsonExtractText:
     case BinaryOperator::kLike:
     case BinaryOperator::kNotLike:
     case BinaryOperator::kGlob:

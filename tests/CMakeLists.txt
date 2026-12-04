@@ -52,6 +52,7 @@ add_executable(
   unit/session/drop_table_ctas_test.cpp
   unit/session/core_pragmas_test.cpp
   unit/session/in_memory_and_extensions_test.cpp
+  unit/session/json1_test.cpp
   unit/session/virtual_table_test.cpp
   unit/session/window_function_test.cpp
   unit/session/read_session_test.cpp
@@ -1050,7 +1051,7 @@ set_tests_properties(
   session.write_session_oom
   PROPERTIES
     LABELS unit
-    TIMEOUT 10
+    TIMEOUT ${_modern_sqlite_unit_timeout}
 )
 
 add_executable(

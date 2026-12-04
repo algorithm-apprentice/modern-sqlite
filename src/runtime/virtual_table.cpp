@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "json1_internal.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 
@@ -964,19 +965,24 @@ std::shared_ptr<VirtualTableModule> CreateGenerateSeriesModule() {
 }
 
 bool IsCoreVirtualTableModuleName(std::string_view name) noexcept {
-  return AsciiEqualNoCase(name, "generate_series");
+  return AsciiEqualNoCase(name, "generate_series") || AsciiEqualNoCase(name, "json_each") ||
+         AsciiEqualNoCase(name, "json_tree");
 }
 
 const VirtualTableRegistry& CoreVirtualTableRegistry() {
   static const VirtualTableRegistry kCore = [] {
-    const auto gs_mod = CreateGenerateSeriesModule();
-    auto gs_inst = gs_mod->Connect("main", "generate_series", {});
     std::vector<std::shared_ptr<VirtualTableModule>> mods;
-    mods.push_back(gs_mod);
     std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> epon;
-    if (gs_inst.has_value()) {
-      epon.emplace_back("generate_series", std::move(*gs_inst));
-    }
+    const auto add_core = [&](std::shared_ptr<VirtualTableModule> mod) {
+      auto inst = mod->Connect("main", mod->name(), {});
+      if (inst.has_value()) {
+        epon.emplace_back(std::string{mod->name()}, std::move(*inst));
+      }
+      mods.push_back(std::move(mod));
+    };
+    add_core(CreateGenerateSeriesModule());
+    add_core(json1::CreateJsonEachModule());
+    add_core(json1::CreateJsonTreeModule());
     return VirtualTableRegistry{std::move(mods), {}, std::move(epon)};
   }();
   return kCore;

@@ -1209,6 +1209,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t address,
   }
   if (receiver->first_destination.has_value()) {
     MoveRegisters(descriptor.first_output, *receiver->first_destination, descriptor.output_count);
+    for (std::size_t idx = 0U; idx < descriptor.output_count; ++idx) {
+      registers_[receiver->first_destination->value() + idx].set_subtype(0U);
+    }
   }
   coroutine.resume_address = InstructionAddress{program_counter_};
   coroutine.phase = CoroutinePhase::Suspended;

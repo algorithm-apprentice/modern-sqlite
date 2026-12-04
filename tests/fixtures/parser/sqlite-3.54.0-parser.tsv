@@ -70,7 +70,7 @@ not_null_operator	ok	ok	SELECT 1 NOT NULL;
 isnull_operator	ok	ok	SELECT 1 ISNULL;
 between_operator	ok	ok	SELECT 1 BETWEEN 0 AND 2;
 in_operator	ok	ok	SELECT 1 IN (1);
-json_pointer	ok	unsupported	SELECT '{}' -> 'x';
+json_pointer	ok	ok	SELECT '{}' -> 'x';
 vector_expression	semantic_error	unsupported	SELECT (1, 2);
 illegal_token	syntax_error	illegal	SELECT @;
 insert_values	ok	ok	INSERT INTO t(a,b) VALUES(1,2);

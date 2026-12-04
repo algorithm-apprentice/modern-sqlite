@@ -1103,6 +1103,12 @@ std::optional<InfixOperator> Parser::FindInfix() noexcept {
           .op = BinaryOperator::kConcatenate,
           .binding = kConcatenateBinding,
       };
+    case TokenKind::kPointer:
+      return InfixOperator{
+          .op = token.span.length().value() == 3U ? BinaryOperator::kJsonExtractText
+                                                  : BinaryOperator::kJsonExtract,
+          .binding = kConcatenateBinding,
+      };
     case TokenKind::kMatch:
       return InfixOperator{
           .op = BinaryOperator::kMatch,
@@ -1155,7 +1161,6 @@ std::optional<InfixOperator> Parser::FindInfix() noexcept {
 }
 bool Parser::IsUnsupportedInfix(TokenKind kind) const noexcept {
   switch (kind) {
-    case TokenKind::kPointer:
     case TokenKind::kEscape:
       return true;
     default:

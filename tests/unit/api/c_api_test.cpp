@@ -1066,6 +1066,30 @@ TEST(CApi, VirtualTableModuleCreateBestIndexUpdateTransactionsAndDrop) {
   ASSERT_EQ(sqlite3_exec(db, "DROP TABLE items;", nullptr, nullptr, nullptr), SQLITE_OK);
   EXPECT_EQ(store.vtab_destroyed, 1);
 
+  // Verify built-in JSON1 functions, -> / ->> operators, and json_each / json_tree via C API.
+  {
+    std::vector<std::string> out;
+    const auto cb = [](void* arg, int argc, char** argv, char**) -> int {
+      auto* vec = static_cast<std::vector<std::string>*>(arg);
+      std::string row;
+      for (int i = 0; i < argc; ++i) {
+        if (i > 0) {
+          row.push_back('|');
+        }
+        row.append(argv[i] != nullptr ? argv[i] : "NULL");
+      }
+      vec->push_back(std::move(row));
+      return 0;
+    };
+    ASSERT_EQ(sqlite3_exec(db,
+                           R"(SELECT '{"a":{"b":[10,20]}}' -> 'a' -> 'b' ->> 1,
+                            json_group_array(value) FROM json_each('[1,2,3]');)",
+                           cb, &out, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0], "20|[1,2,3]");
+  }
+
   // Drop all modules except generate_series -> invokes TestVtabModuleDestroy.
   const char* keep[] = {"generate_series", nullptr};
   ASSERT_EQ(sqlite3_drop_modules(db, keep), SQLITE_OK);

@@ -159,6 +159,7 @@ void SqlValueAccess::ShareColumnBytes(SqlValue& value, std::shared_ptr<const Byt
 
 bool SqlValueAccess::IsStaticBorrow(const SqlValue& value) noexcept {
   return std::holds_alternative<SqlValue::BorrowedText>(value.value_) ||
+         std::holds_alternative<SqlValue::BorrowedJsonText>(value.value_) ||
          std::holds_alternative<SqlValue::BorrowedBlob>(value.value_);
 }
 
@@ -178,8 +179,14 @@ void SqlValueAccess::BorrowStable(SqlValue& destination, const SqlValue& source)
       return;
     case SqlValueType::kText: {
       const Utf8View text = Text(source);
+      const std::uint8_t st = source.subtype();
       SetNull(destination);
-      destination.value_.emplace<SqlValue::BorrowedText>(SqlValue::BorrowedText{.view = text});
+      if (st == kJsonSqlValueSubtype) {
+        destination.value_.emplace<SqlValue::BorrowedJsonText>(
+            SqlValue::BorrowedJsonText{.view = text});
+      } else {
+        destination.value_.emplace<SqlValue::BorrowedText>(SqlValue::BorrowedText{.view = text});
+      }
       return;
     }
     case SqlValueType::kBlob: {
@@ -213,8 +220,14 @@ Status SqlValueAccess::Copy(SqlValue& destination, const SqlValue& source) noexc
     case SqlValueType::kReal:
       SetReal(destination, Real(source));
       return {};
-    case SqlValueType::kText:
-      return CopyText(destination, Text(source));
+    case SqlValueType::kText: {
+      const std::uint8_t st = source.subtype();
+      Status status = CopyText(destination, Text(source));
+      if (status.has_value() && st != 0U) {
+        destination.set_subtype(st);
+      }
+      return status;
+    }
     case SqlValueType::kBlob:
       return CopyBlob(destination, Blob(source));
   }
@@ -617,7 +630,11 @@ SqlValue& SqlValue::operator=(SqlValue&& other) noexcept {
 
 void SqlValue::RebindOwnedText() noexcept {
   if (const auto* text = std::get_if<std::string>(&storage_); text != nullptr) {
-    value_.emplace<Utf8View>(Utf8View{*text});
+    if (std::holds_alternative<JsonText>(value_)) {
+      value_.emplace<JsonText>(JsonText{.view = Utf8View{*text}});
+    } else {
+      value_.emplace<Utf8View>(Utf8View{*text});
+    }
   }
 }
 
@@ -651,25 +668,62 @@ SqlValue SqlValue::Blob(ByteBuffer value) noexcept {
 }
 
 SqlValue SqlValue::Clone() const {
+  SqlValue result;
   switch (type()) {
     case SqlValueType::kNull:
-      return {};
+      break;
     case SqlValueType::kInteger:
-      return Integer(SqlValueAccess::Integer(*this));
+      result = Integer(SqlValueAccess::Integer(*this));
+      break;
     case SqlValueType::kReal:
-      return Real(SqlValueAccess::Real(*this));
+      result = Real(SqlValueAccess::Real(*this));
+      break;
     case SqlValueType::kText:
-      return Text(std::string{SqlValueAccess::Text(*this).bytes()});
+      result = Text(std::string{SqlValueAccess::Text(*this).bytes()});
+      if (subtype() == kJsonSqlValueSubtype) {
+        result.set_subtype(kJsonSqlValueSubtype);
+      }
+      break;
     case SqlValueType::kBlob:
-      return Blob(ByteBuffer::CopyOf(SqlValueAccess::Blob(*this)));
+      result = Blob(ByteBuffer::CopyOf(SqlValueAccess::Blob(*this)));
+      break;
   }
-  std::terminate();
+  return result;
+}
+
+std::uint8_t SqlValue::subtype() const noexcept {
+  if (std::holds_alternative<JsonText>(value_) ||
+      std::holds_alternative<BorrowedJsonText>(value_)) {
+    return kJsonSqlValueSubtype;
+  }
+  return 0U;
+}
+
+void SqlValue::set_subtype(std::uint8_t subtype) noexcept {
+  if (subtype == kJsonSqlValueSubtype) {
+    if (const auto* text = std::get_if<Utf8View>(&value_); text != nullptr) {
+      const Utf8View view = *text;
+      value_.emplace<JsonText>(JsonText{.view = view});
+    } else if (const auto* borrowed = std::get_if<BorrowedText>(&value_); borrowed != nullptr) {
+      const Utf8View view = borrowed->view;
+      value_.emplace<BorrowedJsonText>(BorrowedJsonText{.view = view});
+    }
+  } else {
+    if (const auto* text = std::get_if<JsonText>(&value_); text != nullptr) {
+      const Utf8View view = text->view;
+      value_.emplace<Utf8View>(view);
+    } else if (const auto* borrowed = std::get_if<BorrowedJsonText>(&value_); borrowed != nullptr) {
+      const Utf8View view = borrowed->view;
+      value_.emplace<BorrowedText>(BorrowedText{.view = view});
+    }
+  }
 }
 
 SqlValueType SqlValue::type() const noexcept {
   static constexpr std::array kLogicalTypes{
-      SqlValueType::kNull, SqlValueType::kInteger, SqlValueType::kReal, SqlValueType::kText,
-      SqlValueType::kBlob, SqlValueType::kText,    SqlValueType::kBlob,
+      SqlValueType::kNull, SqlValueType::kInteger, SqlValueType::kReal,
+      SqlValueType::kText, SqlValueType::kBlob,    SqlValueType::kText,
+      SqlValueType::kBlob, SqlValueType::kText,    SqlValueType::kText,
   };
   static_assert(kLogicalTypes.size() == std::variant_size_v<LogicalValue>);
   return kLogicalTypes[value_.index()];
@@ -694,6 +748,12 @@ std::optional<Utf8View> SqlValue::text_value() const noexcept {
     return *value;
   }
   if (const auto* value = std::get_if<BorrowedText>(&value_); value != nullptr) {
+    return value->view;
+  }
+  if (const auto* value = std::get_if<JsonText>(&value_); value != nullptr) {
+    return value->view;
+  }
+  if (const auto* value = std::get_if<BorrowedJsonText>(&value_); value != nullptr) {
     return value->view;
   }
   return std::nullopt;
