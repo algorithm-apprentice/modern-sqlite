@@ -558,7 +558,11 @@ BindExpected<BoundExpressionId> StatementBinder::BindSchemaExpression(
   struct RestoreActiveVirtuals {
     std::vector<std::pair<TableId, ColumnId>>& stack;
     std::size_t saved_size;
-    ~RestoreActiveVirtuals() { stack.resize(saved_size); }
+    ~RestoreActiveVirtuals() {
+      while (stack.size() > saved_size) {
+        stack.pop_back();
+      }
+    }
   };
   const RestoreActiveVirtuals active_guard{
       .stack = active_virtual_columns_,
