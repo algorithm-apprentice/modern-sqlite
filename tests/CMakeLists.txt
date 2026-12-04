@@ -122,6 +122,7 @@ if(WIN32)
   gtest_discover_tests(
     modern_sqlite_windows_vfs_tests
     DISCOVERY_MODE PRE_TEST
+    DISCOVERY_TIMEOUT 30
     PROPERTIES
       LABELS unit
       TIMEOUT 10
@@ -138,6 +139,7 @@ if(MODERN_SQLITE_ENABLE_ASAN)
   gtest_discover_tests(
     modern_sqlite_unit_tests
     DISCOVERY_MODE PRE_TEST
+    DISCOVERY_TIMEOUT 30
     TEST_FILTER "${_modern_sqlite_sanitizer_serial_unit_filter}"
     PROPERTIES
       LABELS unit
@@ -151,6 +153,7 @@ endif()
 gtest_discover_tests(
   modern_sqlite_unit_tests
   DISCOVERY_MODE PRE_TEST
+  DISCOVERY_TIMEOUT 30
   ${_modern_sqlite_unit_discovery_filter}
   PROPERTIES
     LABELS unit
@@ -470,6 +473,7 @@ modern_sqlite_enable_clang_tidy(modern_sqlite_read_session_model_test)
 gtest_discover_tests(
   modern_sqlite_read_session_model_test
   DISCOVERY_MODE PRE_TEST
+  DISCOVERY_TIMEOUT 30
   PROPERTIES
     LABELS model
     TIMEOUT 10
@@ -495,6 +499,7 @@ modern_sqlite_enable_clang_tidy(modern_sqlite_write_session_model_test)
 gtest_discover_tests(
   modern_sqlite_write_session_model_test
   DISCOVERY_MODE PRE_TEST
+  DISCOVERY_TIMEOUT 30
   PROPERTIES
     LABELS model
     TIMEOUT 20
@@ -521,6 +526,7 @@ modern_sqlite_enable_clang_tidy(modern_sqlite_write_session_crash_test)
 gtest_discover_tests(
   modern_sqlite_write_session_crash_test
   DISCOVERY_MODE PRE_TEST
+  DISCOVERY_TIMEOUT 30
   PROPERTIES
     LABELS compatibility
     TIMEOUT 30
@@ -1311,6 +1317,7 @@ if(UNIX)
   gtest_discover_tests(
     modern_sqlite_posix_tests
     DISCOVERY_MODE PRE_TEST
+    DISCOVERY_TIMEOUT 30
     PROPERTIES
       LABELS platform
       TIMEOUT 10
@@ -1332,6 +1339,7 @@ modern_sqlite_enable_clang_tidy(modern_sqlite_instrumentation_tests)
 gtest_discover_tests(
   modern_sqlite_instrumentation_tests
   DISCOVERY_MODE PRE_TEST
+  DISCOVERY_TIMEOUT 30
   PROPERTIES
     LABELS unit
     TIMEOUT 10
@@ -1357,6 +1365,7 @@ modern_sqlite_enable_clang_tidy(modern_sqlite_instrumentation_disabled_tests)
 gtest_discover_tests(
   modern_sqlite_instrumentation_disabled_tests
   DISCOVERY_MODE PRE_TEST
+  DISCOVERY_TIMEOUT 30
   PROPERTIES
     LABELS unit
     TIMEOUT 10
@@ -1710,6 +1719,7 @@ if(TARGET modern_sqlite_benchmark_sqlite)
     gtest_discover_tests(
       modern_sqlite_btree_writer_process_tests
       DISCOVERY_MODE PRE_TEST
+      DISCOVERY_TIMEOUT 30
       PROPERTIES LABELS unit TIMEOUT 10
     )
   endif()
