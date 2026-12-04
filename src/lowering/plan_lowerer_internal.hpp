@@ -1462,6 +1462,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
                                                        RegisterId values_first, bool is_update,
                                                        std::optional<Label>& skip_row);
 
+  [[nodiscard]] LoweringResult<void> EmitStrictTypeChecks(const BoundMutationTarget& target,
+                                                          RegisterId first_value_register);
   [[nodiscard]] LoweringResult<void> EmitCheckConstraints(const BoundMutationTarget& target,
                                                           ConflictAction statement_conflict,
                                                           RegisterId values_first,

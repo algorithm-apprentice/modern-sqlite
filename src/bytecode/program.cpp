@@ -307,6 +307,8 @@ std::string_view InstructionKindName(InstructionKind kind) noexcept {
       return "store_autoincrement";
     case InstructionKind::kRaise:
       return "raise";
+    case InstructionKind::kStrictTypeCheck:
+      return "strict_type_check";
     case InstructionKind::kCheckRelationLookup:
       return "check_relation_lookup";
     case InstructionKind::CheckRelationMembership:

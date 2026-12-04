@@ -645,6 +645,47 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const RaiseInstruction& operatio
   }
   return std::unexpected(VmError(ErrorCode::kConstraint, std::move(message)));
 }
+DispatchResult Vm::Impl::Execute(std::uint32_t, const StrictTypeCheckInstruction& operation) {
+  const SqlValue& val = Register(operation.value);
+  if (val.type() == SqlValueType::kNull || operation.type == StrictColumnType::kAny) {
+    return std::nullopt;
+  }
+  bool valid = false;
+  switch (operation.type) {
+    case StrictColumnType::kInt:
+      valid = (val.type() == SqlValueType::kInteger);
+      break;
+    case StrictColumnType::kReal:
+      if (val.type() == SqlValueType::kInteger) {
+        if (const auto iv = val.integer_value(); iv.has_value()) {
+          return SetRegister(operation.value, SqlValue::Real(static_cast<double>(*iv)));
+        }
+        valid = true;
+      } else {
+        valid = (val.type() == SqlValueType::kReal);
+      }
+      break;
+    case StrictColumnType::kText:
+      valid = (val.type() == SqlValueType::kText);
+      break;
+    case StrictColumnType::kBlob:
+      valid = (val.type() == SqlValueType::kBlob);
+      break;
+    case StrictColumnType::kAny:
+      valid = true;
+      break;
+  }
+  if (valid) {
+    return std::nullopt;
+  }
+  failure_action_ = VmFailureAction::kAbort;
+  const SqlValue& msg_val = program_->constant(operation.message);
+  std::string message{"cannot store value in STRICT column"};
+  if (const auto text = msg_val.text_value(); text.has_value()) {
+    message.assign(text->bytes());
+  }
+  return std::unexpected(VmError(ErrorCode::kConstraint, std::move(message)));
+}
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CopyInstruction& operation) {
   return CopyRegister(operation.output, Register(operation.input));
 }

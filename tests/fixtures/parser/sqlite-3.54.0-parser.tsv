@@ -88,7 +88,7 @@ insert_select	ok	ok	INSERT INTO t SELECT 1,2;
 replace	ok	ok	REPLACE INTO t VALUES(1,2);
 update_from	ok	unsupported	UPDATE t SET a=source.a FROM t AS source;
 update_tuple	ok	unsupported	UPDATE t SET (a,b)=(1,2);
-delete_returning	ok	unsupported	DELETE FROM t RETURNING a;
+delete_returning	ok	ok	DELETE FROM t RETURNING a;
 begin_exclusive	ok	ok	BEGIN EXCLUSIVE;
 named_transaction	ok	unsupported	BEGIN TRANSACTION tx;
 qualified_savepoint	syntax_error	unsupported	SAVEPOINT parent.child;

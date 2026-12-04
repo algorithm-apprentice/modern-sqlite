@@ -62,9 +62,9 @@ LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
   const bool has_replace = HasAnyReplaceConflict(target, conflict, true);
   const bool multi_write =
       bound_insert_->source_query().has_value() || target.autoincrement || has_replace;
-  const bool may_abort =
-      multi_write || EffectiveConflictAction(conflict, target.rowid_primary_key_conflict) ==
-                         ConflictAction::kAbort;
+  const bool may_abort = multi_write || target.strict ||
+                         EffectiveConflictAction(conflict, target.rowid_primary_key_conflict) ==
+                             ConflictAction::kAbort;
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(ProgramStatementKind::kInsert,
                                                  ProgramTransactionAccess::kWrite, rollback_mode,
@@ -250,6 +250,7 @@ LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
               .multi_write = update.access.kind == MutationAccessKind::kTableScan || has_replace,
               .may_abort = update.access.kind != MutationAccessKind::kEmpty &&
                            (bound_update_->changes_rowid() || has_replace ||
+                            bound_update_->target().strict ||
                             !bound_update_->target().check_constraints.empty()),
           }),
       "unable to set UPDATE execution metadata");
@@ -1015,7 +1016,8 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
       return nn;
     }
   }
-  const bool preapply_affinity = !index_write_cursors_.empty() || !target.check_constraints.empty();
+  const bool preapply_affinity =
+      target.strict || !index_write_cursors_.empty() || !target.check_constraints.empty();
   const TableRecordAffinityMode affinity_mode = preapply_affinity
                                                     ? TableRecordAffinityMode::kAffinityPreapplied
                                                     : TableRecordAffinityMode::kApplyColumnAffinity;
@@ -1024,6 +1026,10 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
         !applied.has_value()) {
       return applied;
     }
+  }
+  if (auto strict = EmitStrictTypeChecks(target, AssumeValue(update_values_first_));
+      !strict.has_value()) {
+    return strict;
   }
   if (skip_row.has_value()) {
     if (auto checks = EmitCheckConstraints(target, conflict, AssumeValue(update_values_first_),

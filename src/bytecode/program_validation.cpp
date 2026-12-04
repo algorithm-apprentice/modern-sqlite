@@ -11,12 +11,12 @@ inline constexpr bool kIsControlAndValues =
     std::is_same_v<T, CompareInstruction> || std::is_same_v<T, CopyInstruction> ||
     std::is_same_v<T, CurrentTimeInstruction> || std::is_same_v<T, EncodeRecordInstruction> ||
     std::is_same_v<T, EndCoroutineInstruction> || std::is_same_v<T, HaltConstraintInstruction> ||
-    std::is_same_v<T, RaiseInstruction> || std::is_same_v<T, HaltInstruction> ||
-    std::is_same_v<T, InitCoroutineInstruction> || std::is_same_v<T, JumpIfInstruction> ||
-    std::is_same_v<T, JumpInstruction> || std::is_same_v<T, LoadConstantInstruction> ||
-    std::is_same_v<T, LoadParameterInstruction> || std::is_same_v<T, MoveInstruction> ||
-    std::is_same_v<T, MustBeIntegerInstruction> || std::is_same_v<T, OnceInstruction> ||
-    std::is_same_v<T, RealAffinityInstruction> ||
+    std::is_same_v<T, RaiseInstruction> || std::is_same_v<T, StrictTypeCheckInstruction> ||
+    std::is_same_v<T, HaltInstruction> || std::is_same_v<T, InitCoroutineInstruction> ||
+    std::is_same_v<T, JumpIfInstruction> || std::is_same_v<T, JumpInstruction> ||
+    std::is_same_v<T, LoadConstantInstruction> || std::is_same_v<T, LoadParameterInstruction> ||
+    std::is_same_v<T, MoveInstruction> || std::is_same_v<T, MustBeIntegerInstruction> ||
+    std::is_same_v<T, OnceInstruction> || std::is_same_v<T, RealAffinityInstruction> ||
     std::is_same_v<T, RealStorageAffinityInstruction> || std::is_same_v<T, ResultRowInstruction> ||
     std::is_same_v<T, ResumeCoroutineInstruction> ||
     std::is_same_v<T, ReturnSubroutineInstruction> || std::is_same_v<T, UnaryInstruction> ||
@@ -313,6 +313,16 @@ class InstructionChecker final {
         }
       }
       return CheckRegister(operation.output, index);
+    } else if constexpr (std::is_same_v<Operation, StrictTypeCheckInstruction>) {
+      if (!IsValid(operation.type)) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+      }
+      if (operation.message.value() >= input.constants.size() ||
+          input.constants[operation.message.value()].type() != SqlValueType::kText) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::kInvalidConstant, index, operation.message.value()));
+      }
+      return CheckRegister(operation.value, index);
     } else if constexpr (std::is_same_v<Operation, CallSubroutineInstruction> ||
                          std::is_same_v<Operation, ReturnSubroutineInstruction>) {
       if (operation.subroutine.value() >= input.subroutines.size()) {

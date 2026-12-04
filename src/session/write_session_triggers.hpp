@@ -13,6 +13,7 @@
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/session/read_session.hpp"
 #include "modern_sqlite/syntax/ast.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
@@ -31,6 +32,7 @@ struct TriggeredMutation {
   std::string sql{};
   std::vector<std::optional<std::string>> parameter_names{};
   std::vector<TriggeredParameterOccurrence> parameter_occurrences{};
+  std::vector<ResultColumnMetadata> returning_columns{};
   bool targets_view = false;
   bool publishes_changes = true;
   bool publishes_last_insert_rowid = false;
@@ -55,6 +57,7 @@ struct TriggeredExecutionOutcome {
   std::optional<std::int64_t> last_insert_rowid{};
   std::int64_t delta_deferred_fk = 0;
   std::int64_t delta_deferred_imm_fk = 0;
+  std::vector<std::vector<SqlValue>> returning_rows{};
 };
 
 struct TriggeredExecutionFailure {

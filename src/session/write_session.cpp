@@ -518,6 +518,8 @@ struct WriteStatement::Impl final {
     active_statement.reset();
     success_pending = false;
     pending_changes.reset();
+    pending_deferred_fk.reset();
+    pending_deferred_imm_fk.reset();
   }
 
   [[nodiscard]] Status RollbackActiveStatement(
@@ -632,6 +634,14 @@ struct WriteStatement::Impl final {
                                  (execution != nullptr && !execution->program->read_only());
     if (pending_changes.has_value()) {
       state->changes = *pending_changes;
+    }
+    if (!state->coordinator.autocommit()) {
+      if (pending_deferred_fk.has_value()) {
+        state->deferred_fk_violations = *pending_deferred_fk;
+      }
+      if (pending_deferred_imm_fk.has_value()) {
+        state->deferred_imm_fk_violations = *pending_deferred_imm_fk;
+      }
     }
     if (is_write_commit && state->coordinator.autocommit()) {
       state->ResetTransactionForeignKeyState();
@@ -931,6 +941,20 @@ struct WriteStatement::Impl final {
       return WriteStep::kDone;
     }
     if (triggered != nullptr) {
+      if (lifecycle == StatementState::kRow) {
+        ++returning_row_index;
+        if (returning_row_index < returning_rows.size()) {
+          return WriteStep::kRow;
+        }
+        if (success_pending) {
+          auto completed = CompletePendingSuccess();
+          if (!completed.has_value()) {
+            return Fail(std::move(completed.error()));
+          }
+        }
+        lifecycle = StatementState::kDone;
+        return WriteStep::kDone;
+      }
       return StepTriggered(prepared_before_entry);
     }
 
@@ -1066,14 +1090,20 @@ struct WriteStatement::Impl final {
       state->last_insert_rowid = *outcome->last_insert_rowid;
     }
     pending_changes = outcome->top_level_changes;
+    if (!state->coordinator.autocommit()) {
+      pending_deferred_fk = next_deferred;
+      pending_deferred_imm_fk = next_deferred_imm;
+    }
     success_pending = true;
+    if (!outcome->returning_rows.empty()) {
+      returning_rows = std::move(outcome->returning_rows);
+      returning_row_index = 0U;
+      lifecycle = StatementState::kRow;
+      return WriteStep::kRow;
+    }
     auto completed = CompletePendingSuccess();
     if (!completed.has_value()) {
       return Fail(std::move(completed.error()));
-    }
-    if (!state->coordinator.autocommit()) {
-      state->deferred_fk_violations = next_deferred;
-      state->deferred_imm_fk_violations = next_deferred_imm;
     }
     lifecycle = StatementState::kDone;
     return WriteStep::kDone;
@@ -1256,6 +1286,8 @@ struct WriteStatement::Impl final {
     candidate_generation.reset();
     pragma_rows.clear();
     pragma_row_index = 0U;
+    returning_rows.clear();
+    returning_row_index = 0U;
     if (report_previous_error && previous.has_value()) {
       return std::unexpected(std::move(*previous));
     }
@@ -1311,6 +1343,8 @@ struct WriteStatement::Impl final {
     pragma_columns.clear();
     pragma_rows.clear();
     pragma_row_index = 0U;
+    returning_rows.clear();
+    returning_row_index = 0U;
     transaction.reset();
     parameter_names.clear();
     triggered_parameters.clear();
@@ -1353,6 +1387,8 @@ struct WriteStatement::Impl final {
       error = Error::OutOfMemory();
       last_error = Error::OutOfMemory();
     }
+    returning_rows.clear();
+    returning_row_index = 0U;
     lifecycle = StatementState::kError;
     return error;
   }
@@ -1366,7 +1402,9 @@ struct WriteStatement::Impl final {
       if (execution != nullptr) {
         [[maybe_unused]] const Status reset = execution->vm.Reset();
       }
-      if (active_statement.has_value()) {
+      if (success_pending) {
+        [[maybe_unused]] const Status completed = CompletePendingSuccess();
+      } else if (active_statement.has_value()) {
         [[maybe_unused]] const Status rolled_back = active_statement->Rollback();
       }
     } catch (const std::bad_alloc&) {
@@ -1384,6 +1422,8 @@ struct WriteStatement::Impl final {
     pragma_columns.clear();
     pragma_rows.clear();
     pragma_row_index = 0U;
+    returning_rows.clear();
+    returning_row_index = 0U;
     transaction.reset();
     parameter_names.clear();
     triggered_parameters.clear();
@@ -1403,9 +1443,13 @@ struct WriteStatement::Impl final {
   std::vector<ResultColumnMetadata> pragma_columns;
   std::vector<std::vector<SqlValue>> pragma_rows{};
   std::size_t pragma_row_index = 0U;
+  std::vector<std::vector<SqlValue>> returning_rows{};
+  std::size_t returning_row_index = 0U;
   std::optional<TransactionCommand> transaction;
   std::optional<TransactionStatement> active_statement;
   std::optional<std::uint64_t> pending_changes;
+  std::optional<std::int64_t> pending_deferred_fk;
+  std::optional<std::int64_t> pending_deferred_imm_fk;
   std::optional<std::uint64_t> candidate_generation;
   std::optional<Error> last_error;
   std::uint64_t compiled_fk_config_generation = 0;
@@ -1454,6 +1498,9 @@ std::span<const ResultColumnMetadata> WriteStatement::result_columns() const noe
   if (impl_->execution != nullptr) {
     return impl_->execution->program->result_columns();
   }
+  if (impl_->triggered != nullptr && !impl_->triggered->returning_columns.empty()) {
+    return impl_->triggered->returning_columns;
+  }
   if (impl_->pragma.has_value() && !impl_->pragma_columns.empty()) {
     return impl_->pragma_columns;
   }
@@ -1466,6 +1513,10 @@ std::span<const SqlValue> WriteStatement::row() const noexcept {
   }
   if (impl_->execution != nullptr) {
     return impl_->execution->vm.row();
+  }
+  if (impl_->triggered != nullptr && impl_->lifecycle == StatementState::kRow &&
+      impl_->returning_row_index < impl_->returning_rows.size()) {
+    return impl_->returning_rows[impl_->returning_row_index];
   }
   if (impl_->pragma.has_value() && impl_->lifecycle == StatementState::kRow &&
       impl_->pragma_row_index < impl_->pragma_rows.size()) {

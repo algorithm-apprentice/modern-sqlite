@@ -309,6 +309,7 @@ std::expected<TriggeredExecutionOutcome, TriggeredExecutionFailure> TriggerExecu
       .last_insert_rowid = top_level_last_insert_rowid_,
       .delta_deferred_fk = delta_deferred_fk_,
       .delta_deferred_imm_fk = delta_deferred_imm_fk_,
+      .returning_rows = std::move(returning_rows_),
   };
 }
 
@@ -651,24 +652,18 @@ std::expected<SqlValue, TriggeredExecutionFailure> TriggerExecutor::EvaluateSche
   const SyntaxTree& def_tree = ctx_.catalog->definition(expr_ref.definition);
   const std::string_view expr_sql =
       SliceSpan(def_tree, def_tree.expression(expr_ref.expression).span);
-  std::string sql = "SELECT (" + std::string{expr_sql} + ") FROM (SELECT ";
-  std::vector<SqlValue> params;
-  params.reserve(table.columns.size() + 1U);
-  for (std::size_t c = 0; c < table.columns.size(); ++c) {
-    if (c > 0U) {
-      sql.append(", ");
-    }
-    params.push_back(candidate_values[c].Clone());
-    sql.append("?" + std::to_string(params.size()) + " AS " + QuoteIdent(table.columns[c].name));
-  }
-  if (!table.rowid_alias.has_value()) {
-    if (const auto rref = RowIdReferenceForTable(table); rref.has_value()) {
-      params.push_back(SqlValue::Integer(candidate_rowid));
-      sql.append(", ?" + std::to_string(params.size()) + " AS " + *rref);
-    }
-  }
-  sql.push_back(')');
-  auto res = ExecuteSubSelect(sql, params, nullptr);
+  const TriggerRowValues cand_row =
+      MakeTableTriggerRow(table, CloneValues(candidate_values), candidate_rowid);
+  const TriggerBindContext cand_ctx{
+      .old_row = nullptr,
+      .new_row = nullptr,
+      .excluded_row = nullptr,
+      .returning_row = &cand_row,
+      .returning_table_name = table.name,
+      .conflict_override = ConflictAction::kAbort,
+  };
+  const std::string sql = "SELECT (" + std::string{expr_sql} + ")";
+  auto res = ExecuteSubSelect(sql, {}, &cand_ctx);
   if (!res.has_value()) {
     return std::unexpected(std::move(res.error()));
   }
@@ -725,6 +720,11 @@ TriggerExecutor::ComputeReplaceConflictRowIds(TableId table_id, const CatalogTab
       // NOT NULL will fail or IGNORE; do NOT delete any conflicting rows prematurely.
       return conflict_rowids;
     }
+  }
+
+  // Step 1b: Check STRICT column types before simulating REPLACE deletes.
+  if (const auto strict_ok = CheckStrictRowTypes(table, candidate_values); !strict_ok.has_value()) {
+    return conflict_rowids;
   }
 
   // Step 2: Check CHECK constraints; if any fails, let fast-path handle without premature delete.
@@ -1014,6 +1014,7 @@ using trigger_internal::TableHasAnyTriggerFor;
 using trigger_internal::TableHasForeignKeyInvolvement;
 using trigger_internal::TableHasReplaceConstraint;
 using trigger_internal::TriggerError;
+using trigger_internal::ValidateUpsertAndReturningAtPrepare;
 
 [[nodiscard]] Result<
     std::pair<std::vector<std::optional<std::string>>, std::vector<TriggeredParameterOccurrence>>>
@@ -1236,10 +1237,21 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
     const SyntaxTree& tree, const CatalogSnapshotPtr& catalog, TriggerPrepareOptions options,
     bool* schema_check) {
   const bool foreign_keys = options.foreign_keys;
-  if (catalog == nullptr || (catalog->triggers().empty() && !foreign_keys)) {
+  bool has_upsert_or_returning = false;
+  if (const auto* ins = std::get_if<InsertStatement>(&tree.statement()); ins != nullptr) {
+    has_upsert_or_returning =
+        !ins->upserts.empty() || !ins->returning.empty() || ins->alias.has_value();
+  } else if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
+    has_upsert_or_returning = !upd->returning.empty();
+  } else if (const auto* del = std::get_if<DeleteStatement>(&tree.statement()); del != nullptr) {
+    has_upsert_or_returning = !del->returning.empty();
+  }
+  if (catalog == nullptr ||
+      (catalog->triggers().empty() && !foreign_keys && !has_upsert_or_returning)) {
     return std::unique_ptr<TriggeredMutation>{};
   }
   std::optional<ViewId> matched_view;
+  std::optional<TableId> matched_table;
   const auto check_target = [&](const QualifiedName& qname, TriggerEvent event,
                                 ConflictAction conflict,
                                 std::span<const std::string> updated_cols) -> Result<bool> {
@@ -1265,7 +1277,11 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
       return false;
     }
     if (const auto table_id = catalog->FindTable(*target_name); table_id.has_value()) {
+      matched_table = *table_id;
       const CatalogTable& table = catalog->table(*table_id);
+      if (has_upsert_or_returning) {
+        return true;
+      }
       if (foreign_keys && TableHasForeignKeyInvolvement(*catalog, table)) {
         return true;
       }
@@ -1331,13 +1347,43 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
   if (!matched) {
     return std::unique_ptr<TriggeredMutation>{};
   }
+  auto params = CollectParameters(tree);
+  if (!params.has_value()) {
+    return std::unexpected(std::move(params.error()));
+  }
   if (matched_view.has_value()) {
     auto valid = ValidateViewDmlAtPrepare(tree, catalog, *matched_view, schema_check);
     if (!valid.has_value()) {
       return std::unexpected(std::move(valid.error()));
     }
   } else {
-    auto reparsed = ParseOne(tree.source());
+    // Strip AS alias / ON CONFLICT / RETURNING clauses to validate base DML cleanly via binder.
+    std::string base_sql;
+    const std::string_view full = tree.source().bytes();
+    if (!has_upsert_or_returning) {
+      base_sql.assign(full);
+    } else if (const auto* ins = std::get_if<InsertStatement>(&tree.statement()); ins != nullptr) {
+      const SourceSpan src_span = std::visit([](const auto& s) { return s.span; }, ins->source);
+      if (ins->alias.has_value()) {
+        base_sql.append(full.substr(0U, ins->table.span.end().value()));
+        base_sql.push_back(' ');
+        base_sql.append(full.substr(ins->alias->end().value(),
+                                    src_span.end().value() - ins->alias->end().value()));
+      } else {
+        base_sql.assign(full.substr(0U, src_span.end().value()));
+      }
+    } else if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
+      const std::size_t base_end = upd->where.has_value()
+                                       ? tree.expression(*upd->where).span.end().value()
+                                       : upd->assignments.back().span.end().value();
+      base_sql.assign(full.substr(0U, base_end));
+    } else if (const auto* del = std::get_if<DeleteStatement>(&tree.statement()); del != nullptr) {
+      const std::size_t base_end = del->where.has_value()
+                                       ? tree.expression(*del->where).span.end().value()
+                                       : del->table.span.end().value();
+      base_sql.assign(full.substr(0U, base_end));
+    }
+    auto reparsed = ParseOne(Utf8View{base_sql});
     if (!reparsed.has_value() || !reparsed->tree.has_value()) {
       return std::unexpected(
           TriggerError(ErrorCode::kInternal, "unable to validate triggered SQL"));
@@ -1350,9 +1396,14 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
       return std::unexpected(TriggerError(bound.error().base_error_code(), bound.error().detail));
     }
   }
-  auto params = CollectParameters(tree);
-  if (!params.has_value()) {
-    return std::unexpected(std::move(params.error()));
+  std::vector<ResultColumnMetadata> returning_columns;
+  if (has_upsert_or_returning) {
+    auto validated = ValidateUpsertAndReturningAtPrepare(tree, catalog, matched_table, matched_view,
+                                                         params->second, schema_check);
+    if (!validated.has_value()) {
+      return std::unexpected(std::move(validated.error()));
+    }
+    returning_columns = std::move(*validated);
   }
   auto result = std::make_unique<TriggeredMutation>();
   result->catalog = catalog;
@@ -1360,6 +1411,7 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
   result->sql = std::string{tree.source().bytes()};
   result->parameter_names = std::move(params->first);
   result->parameter_occurrences = std::move(params->second);
+  result->returning_columns = std::move(returning_columns);
   result->targets_view = matched_view.has_value();
   result->publishes_changes = true;
   result->publishes_last_insert_rowid = publishes_last_insert_rowid;

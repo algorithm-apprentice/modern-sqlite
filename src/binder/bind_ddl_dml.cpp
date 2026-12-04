@@ -167,6 +167,10 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
   if (!target.has_value()) {
     return std::unexpected(std::move(target.error()));
   }
+  if (!insert.upserts.empty() || !insert.returning.empty()) {
+    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, insert.span,
+                                       "UPSERT and RETURNING require session execution"));
+  }
 
   auto output = std::make_unique<BoundInsert::Impl>();
   output->target = std::move(*target);
@@ -316,6 +320,10 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
   if (!target.has_value()) {
     return std::unexpected(std::move(target.error()));
   }
+  if (!update.returning.empty()) {
+    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, update.span,
+                                       "RETURNING requires session execution"));
+  }
   if (auto source = PublishMutationSource(*target); !source.has_value()) {
     return std::unexpected(std::move(source.error()));
   }
@@ -429,6 +437,10 @@ BindExpected<BoundDelete> StatementBinder::RunDelete() {
   if (!target.has_value()) {
     return std::unexpected(std::move(target.error()));
   }
+  if (!delete_statement.returning.empty()) {
+    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, delete_statement.span,
+                                       "RETURNING requires session execution"));
+  }
   if (auto source = PublishMutationSource(*target); !source.has_value()) {
     return std::unexpected(std::move(source.error()));
   }
@@ -489,7 +501,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
     return BoundCreateTable(std::move(output));
   }
 
-  if (table.temporary || table.without_rowid || table.strict) {
+  if (table.temporary || table.without_rowid) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, table.span,
                                        "CREATE TABLE shape is not supported"));
   }
@@ -528,8 +540,31 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       }
       declared_type = std::move(*decoded_type);
     }
-    const TypeAffinity affinity = DetermineTypeAffinity(
-        declared_type.has_value() ? std::optional<std::string_view>{*declared_type} : std::nullopt);
+    TypeAffinity affinity = TypeAffinity::kBlob;
+    if (table.strict) {
+      if (!declared_type.has_value()) {
+        return std::unexpected(
+            BinderError(BindErrorCode::kInvalidInput, column.name,
+                        "missing datatype for " + std::string{table_name} + "." + *column_name));
+      }
+      if (NamesEqual(*declared_type, "INT") || NamesEqual(*declared_type, "INTEGER")) {
+        affinity = TypeAffinity::kInteger;
+      } else if (NamesEqual(*declared_type, "REAL")) {
+        affinity = TypeAffinity::kReal;
+      } else if (NamesEqual(*declared_type, "TEXT")) {
+        affinity = TypeAffinity::kText;
+      } else if (NamesEqual(*declared_type, "BLOB") || NamesEqual(*declared_type, "ANY")) {
+        affinity = TypeAffinity::kBlob;
+      } else {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, *column.type_name,
+                                           "unknown datatype for " + std::string{table_name} + "." +
+                                               *column_name + ": \"" + *declared_type + "\""));
+      }
+    } else {
+      affinity = DetermineTypeAffinity(declared_type.has_value()
+                                           ? std::optional<std::string_view>{*declared_type}
+                                           : std::nullopt);
+    }
     bool not_null = false;
     std::string collation_name = "BINARY";
     std::optional<SourceSpan> default_expression;
@@ -741,6 +776,12 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
       autoincrement = has_autoinc;
       output->columns[possible_alias->value].rowid_alias = true;
       return {};
+    }
+    if (table.strict) {
+      for (const BoundCreateIndexTerm& term : terms) {
+        column_not_null[term.column.value] = true;
+        output->columns[term.column.value].not_null = true;
+      }
     }
     return add_auto_index(true, conflict, std::move(terms), span);
   };
@@ -1337,7 +1378,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
                                              "no such table: " + std::string{requested_name}));
   }
   const CatalogTable& table = catalog_->table(*table_id);
-  if (table.without_rowid || table.strict) {
+  if (table.without_rowid) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, name.span,
                                        "table shape is not supported for mutation"));
   }
@@ -1365,6 +1406,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
       .rowid_alias = table.rowid_alias,
       .rowid_primary_key_conflict = table.rowid_primary_key_conflict,
       .autoincrement = table.autoincrement,
+      .strict = table.strict,
       .sequence_root_page = sequence_root_page,
   };
   target.columns.reserve(table.columns.size());

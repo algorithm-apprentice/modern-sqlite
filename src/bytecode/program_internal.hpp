@@ -422,6 +422,18 @@ template <typename T>
   return false;
 }
 
+[[nodiscard]] inline bool IsValid(StrictColumnType type) noexcept {
+  switch (type) {
+    case StrictColumnType::kInt:
+    case StrictColumnType::kReal:
+    case StrictColumnType::kText:
+    case StrictColumnType::kBlob:
+    case StrictColumnType::kAny:
+      return true;
+  }
+  return false;
+}
+
 [[nodiscard]] inline bool IsValid(CurrentTimeKind kind) noexcept {
   switch (kind) {
     case CurrentTimeKind::kDate:

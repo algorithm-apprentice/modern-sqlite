@@ -1074,7 +1074,10 @@ class CiWorkflowPolicyTest(unittest.TestCase):
                     r"PROPERTIES(.*?)\n\)", cmake, re.DOTALL,
                 )
                 self.assertIsNotNone(properties)
-                self.assertIn("TIMEOUT 60", properties.group(1))
+                self.assertIn(
+                    "TIMEOUT ${_modern_sqlite_read_compatibility_timeout}",
+                    properties.group(1),
+                )
                 self.assertIn(
                     "${_modern_sqlite_sanitizer_serial_properties}", properties.group(1)
                 )
@@ -1124,7 +1127,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
                 for test in tests:
                     command = test["command"]
                     properties = {row["name"]: row["value"] for row in test["properties"]}
-                    self.assertEqual(60, properties["TIMEOUT"])
+                    self.assertEqual(120 if asan else 60, properties["TIMEOUT"])
                     self.assertEqual(2 if parallel else 1, properties.get("PROCESSORS", 1))
                     self.assertEqual(asan, properties.get("RUN_SERIAL", False))
                     self.assertEqual(int(parallel), command.count("--jobs"))

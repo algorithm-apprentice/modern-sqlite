@@ -669,6 +669,20 @@ struct HaltConstraintInstruction {
   ConstantId message;
 };
 
+enum class StrictColumnType : std::uint8_t {
+  kInt,
+  kReal,
+  kText,
+  kBlob,
+  kAny,
+};
+
+struct StrictTypeCheckInstruction {
+  RegisterId value;
+  ConstantId message;
+  StrictColumnType type = StrictColumnType::kAny;
+};
+
 struct RaiseInstruction {
   BytecodeConflictAction action = BytecodeConflictAction::kIgnore;
   RegisterId output;
@@ -1117,10 +1131,12 @@ using Instruction = std::variant<
     PopRelationInstruction, EvaluateWindowInstruction, CurrentTimeInstruction,
     HaltConstraintInstruction, CheckRowIdExistsInstruction, FindUniqueIndexConflictInstruction,
     DeleteConflictingRowInstruction, LoadAutoIncrementInstruction,
-    UpdateAutoIncrementMaxInstruction, StoreAutoIncrementInstruction, RaiseInstruction>;
+    UpdateAutoIncrementMaxInstruction, StoreAutoIncrementInstruction, RaiseInstruction,
+    StrictTypeCheckInstruction>;
 
 static_assert(sizeof(FindUniqueIndexConflictInstruction) <= 24);
 static_assert(sizeof(RaiseInstruction) <= 24);
+static_assert(sizeof(StrictTypeCheckInstruction) <= 24);
 static_assert(sizeof(Instruction) <= 32);
 
 enum class InstructionKind : std::uint8_t {
@@ -1240,6 +1256,7 @@ enum class InstructionKind : std::uint8_t {
   kUpdateAutoIncrementMax,
   kStoreAutoIncrement,
   kRaise,
+  kStrictTypeCheck,
 };
 
 [[nodiscard]] InstructionKind InstructionKindOf(const Instruction& instruction) noexcept;
