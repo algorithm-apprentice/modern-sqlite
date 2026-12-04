@@ -859,7 +859,7 @@ set_tests_properties(
   optimizer.physical_plan_oom_thread_domains
   PROPERTIES
     LABELS unit
-    TIMEOUT 10
+    TIMEOUT ${_modern_sqlite_unit_timeout}
     PROCESSORS 2
 )
 

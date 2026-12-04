@@ -36,7 +36,7 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
   - [x] `FROM (SELECT ...)` derived tables (materialized)
   - [x] `WITH` non-recursive & `WITH RECURSIVE` CTEs
   - [x] `CREATE VIEW` / `DROP VIEW` with lazy expansion and cycle detection
-- [ ] **2.3 Practical DML, DDL, PRAGMA & Constraints** (`implement-dml-ddl-pragma-constraints`)
+- [x] **2.3 Practical DML, DDL, PRAGMA & Constraints** (`implement-dml-ddl-pragma-constraints`)
   - [x] Multi-row `INSERT VALUES (...), (...)`, `INSERT INTO ... SELECT ...`, `CREATE TABLE AS SELECT`
   - [x] `DROP TABLE` / `DROP INDEX` with freelist reclamation
   - [x] Basic `ALTER TABLE` (`RENAME TO`, `ADD COLUMN`, `RENAME COLUMN`, `DROP COLUMN`)

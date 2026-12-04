@@ -1263,7 +1263,7 @@ class LiveIntegrityRunner final {
         if (const auto* col_id = std::get_if<ColumnId>(&pk_idx.terms[t].target);
             col_id != nullptr && col_id->value < pk_positions.size() &&
             pk_positions[col_id->value] == 0) {
-          pk_positions[col_id->value] = static_cast<std::int64_t>(t + 1U);
+          pk_positions[col_id->value] = static_cast<std::int64_t>(t) + 1;
         }
       }
     }
