@@ -1,0 +1,98 @@
+# 07: DDL, CTAS, ALTER TABLE, Views, Triggers, and Foreign Keys
+# Oracle-verified against SQLite 3.54.1
+hash-threshold 8
+
+statement ok
+PRAGMA foreign_keys = ON;
+
+statement ok
+CREATE TABLE parents(pid INTEGER PRIMARY KEY, pname TEXT);
+
+statement ok
+CREATE TABLE children(cid INTEGER PRIMARY KEY, pid INT REFERENCES parents(pid) ON DELETE CASCADE ON UPDATE CASCADE, val INT);
+
+statement ok
+CREATE TABLE audit(msg TEXT);
+
+statement ok
+CREATE TRIGGER tr_child_ins AFTER INSERT ON children WHEN NEW.val > 0 BEGIN INSERT INTO audit VALUES ('ins:' || NEW.cid || ':' || NEW.val); END;
+
+statement ok
+CREATE TRIGGER tr_child_guard BEFORE UPDATE ON children WHEN NEW.val < 0 BEGIN SELECT RAISE(ABORT, 'negative val forbidden'); END;
+
+statement ok
+INSERT INTO parents VALUES (1, 'p1'), (2, 'p2');
+
+statement ok
+INSERT INTO children VALUES (10, 1, 5), (11, 1, 0), (12, 2, 7);
+
+statement error
+INSERT INTO children VALUES (13, 999, 1);
+
+statement error
+UPDATE children SET val = -5 WHERE cid = 10;
+
+statement ok
+UPDATE parents SET pid = 20 WHERE pid = 2;
+
+statement ok
+DELETE FROM parents WHERE pid = 1;
+
+query III nosort
+SELECT cid, pid, val FROM children ORDER BY cid
+----
+12
+20
+7
+
+query T nosort
+SELECT msg FROM audit ORDER BY rowid
+----
+ins:10:5
+ins:12:7
+
+statement ok
+CREATE VIEW v_active AS SELECT p.pname, c.val FROM parents p JOIN children c ON p.pid = c.pid;
+
+query TI nosort
+SELECT pname, val FROM v_active
+----
+p2
+7
+
+statement ok
+CREATE TABLE snap AS SELECT pid, pname FROM parents;
+
+statement ok
+ALTER TABLE snap ADD COLUMN extra INT DEFAULT 7;
+
+statement ok
+ALTER TABLE snap RENAME COLUMN pname TO title;
+
+statement ok
+ALTER TABLE snap RENAME TO snap2;
+
+query ITI nosort
+SELECT pid, title, extra FROM snap2
+----
+20
+p2
+7
+
+statement ok
+ALTER TABLE snap2 DROP COLUMN extra;
+
+query IT nosort
+SELECT pid, title FROM snap2
+----
+20
+p2
+
+statement ok
+DROP VIEW v_active;
+
+statement ok
+DROP TABLE snap2;
+
+statement error
+SELECT * FROM snap2;

@@ -1,0 +1,1782 @@
+# 10: Deterministic Relational Stress Suite (sqllogictest style)
+# Oracle-verified against SQLite 3.54.1
+hash-threshold 8
+
+statement ok
+CREATE TABLE t1(a INT, b INT, c INT, d INT, e INT);
+
+statement ok
+CREATE TABLE t2(a INT, b INT, c INT, d INT, e INT);
+
+statement ok
+CREATE INDEX i1a ON t1(a);
+
+statement ok
+CREATE INDEX i1bc ON t1(b, c);
+
+statement ok
+CREATE INDEX i2a ON t2(a, d DESC);
+
+statement ok
+INSERT INTO t1 VALUES (NULL, -14, NULL, 13, -4), (NULL, 20, -11, 28, 20), (NULL, 11, -1, -13, 2), (18, 21, 27, 9, 15), (23, 17, 28, 24, 17), (-11, NULL, -12, -8, -9), (22, -3, 23, 13, 0), (-7, 15, 21, 25, -1), (11, -15, 28, 5, -10), (NULL, -10, -1, 18, -5), (4, 0, 30, 14, NULL), (-5, 14, 26, 0, 4), (29, -10, 3, 0, -6), (NULL, -11, 24, 16, NULL), (16, -9, 0, -14, 13), (NULL, NULL, 29, 29, -3), (NULL, -7, -14, 17, 9), (-1, 23, -15, -15, -1), (-8, 16, 12, 28, 28), (-9, NULL, -8, NULL, 20), (-3, 12, 17, 2, 1), (14, 26, 10, -3, 19), (26, 17, NULL, 10, 25), (NULL, 15, 5, 25, NULL), (-7, 29, 7, NULL, 9), (-3, 26, -14, 5, 8), (5, -4, 23, 6, 8), (NULL, 7, NULL, NULL, 25), (-11, NULL, -8, -15, 29), (17, 18, -8, 19, 8), (17, 1, 30, -2, 6), (NULL, -15, 6, 13, 28), (1, 26, -1, 22, NULL), (3, 28, NULL, NULL, 19), (29, -4, 24, 8, -2), (-8, 23, 28, -9, 10), (0, -14, 3, 0, -1), (-9, -10, 4, 29, -2), (24, 13, NULL, 15, 30), (20, 16, 9, NULL, -5);
+
+statement ok
+INSERT INTO t2 VALUES (15, 9, 27, NULL, -5), (-14, 29, NULL, 29, -8), (13, -10, 13, -1, 28), (-5, 22, 8, 10, NULL), (28, 2, NULL, -7, -15), (20, 25, -4, 3, 17), (NULL, 27, 29, 23, 2), (-7, 20, -10, -6, 14), (14, NULL, 16, 6, 0), (8, 8, 25, -9, 10), (NULL, NULL, 25, -12, 3), (-12, -7, -2, -9, 20), (18, 20, NULL, 9, 4), (NULL, 6, 11, 28, -8), (12, 23, 1, 7, 25), (14, NULL, NULL, 22, -13), (18, 15, 4, NULL, -8), (28, 24, NULL, -13, -5), (-12, NULL, 26, NULL, -14), (25, 12, 20, 10, -14), (-11, -4, 15, 29, 5), (21, 23, 1, -6, 30), (NULL, 12, -13, 16, 9), (NULL, 15, 15, 22, 6), (-9, 27, -12, 28, -6), (16, 3, -15, 14, -1), (-12, 20, 14, NULL, -2), (9, NULL, 9, -13, 7), (29, -10, 21, -11, NULL), (22, 30, NULL, -10, 8), (-13, 12, 19, -14, NULL), (-11, NULL, 14, 24, -8), (30, 24, 15, 26, NULL), (-12, -7, 28, NULL, 18), (-11, -14, -9, 13, NULL);
+
+statement ok
+ANALYZE;
+
+query I valuesort
+SELECT a FROM t1 WHERE coalesce(e, -1) < -4
+----
+-11
+11
+20
+29
+NULL
+
+query II rowsort
+SELECT a, c FROM t1 WHERE ((a NOT BETWEEN 3 AND 13 OR d IS NOT NULL) OR c > -10)
+----
+76 values hashing to 51f802e111bed81e58c12a045324dd13
+
+query I valuesort
+SELECT e FROM t1 WHERE NOT ((coalesce(d, 2) < 5 OR e = e))
+----
+
+query I valuesort
+SELECT DISTINCT e FROM t1 WHERE (b <= -4 OR a IN (4, -4, 18, NULL))
+----
+12 values hashing to a873c7b90727991368136ee6bad968ca
+
+query III rowsort
+SELECT DISTINCT e, b, c FROM t1 WHERE (CASE WHEN a > 0 THEN a ELSE -a END > 14 AND e >= 16)
+----
+9 values hashing to ff537f84ac13300c193667c158129a27
+
+query III rowsort
+SELECT b, d, c FROM t1 WHERE CASE WHEN e > 0 THEN e ELSE -e END > 12
+----
+39 values hashing to 6e5b3d29aa57513ef8f7ee5546def0f3
+
+query I valuesort
+SELECT DISTINCT e FROM t1 WHERE NOT (c NOT BETWEEN 3 AND 6)
+----
+-1
+-2
+-6
+28
+NULL
+
+query I valuesort
+SELECT c FROM t1 WHERE ((e >= e AND a <= -7) AND CASE WHEN b > 0 THEN b ELSE -b END > 11)
+----
+12
+21
+28
+7
+
+query II rowsort
+SELECT e, b FROM t1 WHERE (c > 22 OR e IN (18, 20, 11))
+----
+28 values hashing to aeb169ab1b802fa14b7f8495f64b3fa9
+
+query II rowsort
+SELECT a, d FROM t1 WHERE (e NOT IN (-1, 6) AND e BETWEEN -11 AND -3)
+----
+14 values hashing to 28220184953d40127b8a96a863205eac
+
+query II rowsort
+SELECT DISTINCT d, e FROM t1 WHERE CASE WHEN b > 0 THEN b ELSE -b END > 12
+----
+44 values hashing to 2298229a7446e9600d78ff952d1f303b
+
+query I valuesort
+SELECT b FROM t1 WHERE (a IS NULL AND e NOT BETWEEN -10 AND -9)
+----
+-10
+-14
+-15
+-7
+11
+20
+7
+NULL
+
+query III rowsort
+SELECT b, c, a FROM t1 WHERE (((b + e) < -7 AND CASE WHEN b > 0 THEN b ELSE -b END > 6) OR e <= e)
+----
+108 values hashing to cce0165e20e4436a9613e0416521b4c9
+
+query III rowsort
+SELECT DISTINCT d, e, b FROM t1 WHERE (e BETWEEN -7 AND 3 OR e IS NOT NULL)
+----
+108 values hashing to 77a0438f9e6e0a2d6150e7fa1a6261f8
+
+query II rowsort
+SELECT d, e FROM t1 WHERE ((e < -2 AND (d + c) = 30) OR (c + b) >= 26)
+----
+22 values hashing to a81c85399b3bd8f2cd4fdbedc9cf8e6c
+
+query III rowsort
+SELECT c, d, a FROM t1 WHERE coalesce(d, -4) >= 5
+----
+69 values hashing to 9b02c308039ae4f9ba6cafa5d55d106a
+
+query III rowsort
+SELECT d, e, a FROM t1 WHERE ((coalesce(a, 4) <> 19 AND a IS NULL) AND d IS NULL)
+----
+NULL
+25
+NULL
+
+query III rowsort
+SELECT DISTINCT d, b, a FROM t1 WHERE ((c IS NULL AND d IN (8, 8, 8, 13, NULL)) AND coalesce(a, -3) <> 0)
+----
+13
+-14
+NULL
+
+query II rowsort
+SELECT b, d FROM t1 WHERE e IN (22, 19, -6)
+----
+-10
+0
+26
+-3
+28
+NULL
+
+query II rowsort
+SELECT DISTINCT a, b FROM t1 WHERE NOT (((CASE WHEN d > 0 THEN d ELSE -d END > 8 OR (a + c) < 25) AND d >= e))
+----
+34 values hashing to 0f86c70f1121ce294360a8fb309c5b8d
+
+query I valuesort
+SELECT c FROM t1 WHERE (a IS NULL OR coalesce(c, -4) <> 20)
+----
+40 values hashing to 6ad3dab87980335870e3fadf28dd23a0
+
+query I valuesort
+SELECT DISTINCT d FROM t1 WHERE b NOT BETWEEN -10 AND -7
+----
+22 values hashing to 5e747445fed0c51de78eda556761feb0
+
+query II rowsort
+SELECT d, b FROM t1 WHERE b IN (15, 6, 13, 10)
+----
+15
+13
+25
+15
+25
+15
+
+query I valuesort
+SELECT DISTINCT d FROM t1 WHERE ((c NOT BETWEEN 5 AND 6 AND CASE WHEN a > 0 THEN a ELSE -a END > 14) AND b > e)
+----
+19
+9
+NULL
+
+query I valuesort
+SELECT b FROM t1 WHERE CASE WHEN d > 0 THEN d ELSE -d END > 9
+----
+22 values hashing to 31ea8b0feae1a2803b6508661189715d
+
+query III rowsort
+SELECT DISTINCT b, e, d FROM t1 WHERE CASE WHEN c > 0 THEN c ELSE -c END > 11
+----
+57 values hashing to b4e969ca68be3a09a39b16508781ff7a
+
+query I valuesort
+SELECT d FROM t1 WHERE ((c > b AND e <= e) OR a <> b)
+----
+29 values hashing to 1ca58f2c9ba307ab4ab45b01d9e5344f
+
+query I valuesort
+SELECT c FROM t1 WHERE ((e IS NULL AND a NOT BETWEEN -11 AND 1) AND (a + c) = -7)
+----
+
+query I valuesort
+SELECT b FROM t1 WHERE (a IS NULL AND d IN (-3, 15, 0, 13, NULL))
+----
+-14
+-15
+
+query II rowsort
+SELECT DISTINCT d, a FROM t1 WHERE ((c + d) <> 23 AND e IN (-1, 13))
+----
+-14
+16
+-15
+-1
+0
+0
+25
+-7
+
+query I valuesort
+SELECT a FROM t1 WHERE (e + a) < 6
+----
+11 values hashing to 6890be414e44bcb6079e75fe2bdd915b
+
+query I valuesort
+SELECT d FROM t1 WHERE (e <> 12 OR (e + c) <= 18)
+----
+36 values hashing to b1ec9db314f91030d8ff1189f2cd9797
+
+query I valuesort
+SELECT DISTINCT e FROM t1 WHERE ((a IN (12, 21, NULL) OR e NOT BETWEEN -11 AND -10) AND d BETWEEN 1 AND 10)
+----
+-2
+1
+15
+25
+8
+
+query I valuesort
+SELECT a FROM t1 WHERE (b + b) >= -8
+----
+26 values hashing to a74dba44e18040b8569f5e720370f70b
+
+query III rowsort
+SELECT b, d, e FROM t1 WHERE ((d IN (19, 14) AND e IS NOT NULL) AND (e + a) < -8)
+----
+
+query III rowsort
+SELECT DISTINCT c, a, d FROM t1 WHERE ((e <> 15 OR e >= 23) OR c <> d)
+----
+120 values hashing to 2daa5fb70ff923888cbeffd0adf447d7
+
+query I valuesort
+SELECT c FROM t1 WHERE ((a IS NULL AND b NOT BETWEEN -1 AND 14) AND c IN (0, -3))
+----
+
+query II rowsort
+SELECT d, b FROM t1 WHERE ((CASE WHEN e > 0 THEN e ELSE -e END > 6 OR coalesce(e, 1) = 4) AND d NOT BETWEEN 4 AND 18)
+----
+20 values hashing to dff2fd0475141f1e94c783b03bffd985
+
+query III rowsort
+SELECT DISTINCT c, b, d FROM t1 WHERE b NOT IN (-7, -7, 18)
+----
+102 values hashing to 492a1c77933d41d334b41cdcc7131540
+
+query III rowsort
+SELECT b, c, d FROM t1 WHERE (((e + c) = 14 OR c BETWEEN -9 AND -5) AND c NOT IN (6, -4))
+----
+9 values hashing to f70d0589d08501a8c15760800d069a8b
+
+query II rowsort
+SELECT a, d FROM t1 WHERE (b <= 15 OR c IN (19, 6, -4))
+----
+44 values hashing to e7550673e5f372fd381734aa4935efbd
+
+query III rowsort
+SELECT b, d, c FROM t1 WHERE (a + c) <> 15
+----
+81 values hashing to 324f86533c83d7911501ce7b7e342794
+
+query II rowsort
+SELECT d, c FROM t1 WHERE NOT ((coalesce(d, -1) <> 9 OR e BETWEEN 10 AND 14))
+----
+9
+27
+
+query III rowsort
+SELECT b, c, d FROM t1 WHERE a IS NOT NULL
+----
+90 values hashing to 9da6cb8dc4d101cb41458564bb6db485
+
+query II rowsort
+SELECT d, a FROM t1 WHERE coalesce(b, -5) <> 17
+----
+76 values hashing to 0c2ccc1f2821ee10e10f15ee5b4ad2b0
+
+query III rowsort
+SELECT DISTINCT d, b, a FROM t1 WHERE ((a + e) = -6 AND CASE WHEN c > 0 THEN c ELSE -c END > 6)
+----
+
+query II rowsort
+SELECT DISTINCT d, c FROM t1 WHERE ((b BETWEEN -7 AND 7 AND (c + a) <= 19) AND c NOT BETWEEN -7 AND 6)
+----
+
+query III rowsort
+SELECT b, c, d FROM t1 WHERE ((coalesce(b, 1) <= 8 AND b IN (9, -5, NULL)) OR (c + d) < 18)
+----
+39 values hashing to f0127421940d0af1fea632b76868d20d
+
+query III rowsort
+SELECT c, a, e FROM t1 WHERE ((a + a) = 3 OR d >= 11)
+----
+51 values hashing to 1bd8c5042921b9f65b285721f76053d3
+
+query I valuesort
+SELECT c FROM t1 WHERE (c <> e OR CASE WHEN e > 0 THEN e ELSE -e END > 14)
+----
+35 values hashing to 4249f0e2f17375852cbe34a9bbde1848
+
+query III rowsort
+SELECT b, d, c FROM t1 WHERE coalesce(e, -4) <= 11
+----
+81 values hashing to 5acc046ca5bede0fa2132356f794941a
+
+query II rowsort
+SELECT c, a FROM t1 WHERE NOT (((CASE WHEN c > 0 THEN c ELSE -c END > 12 AND (d + e) = 21) AND a >= e))
+----
+74 values hashing to 98bf654155aea875255eb10a71a9a048
+
+query II rowsort
+SELECT a, d FROM t1 WHERE ((a IN (-4, 18) OR (b + c) >= 4) OR e <> a)
+----
+68 values hashing to 90d09d39317ed963ab33840aada71dbb
+
+query II rowsort
+SELECT e, b FROM t1 WHERE ((c + a) > 6 OR (a + b) <> 11)
+----
+54 values hashing to e169106ab9b82aa0a93aac64ea5caa01
+
+query II rowsort
+SELECT a, d FROM t1 WHERE ((b + c) > 8 OR e IN (22, 22, 9, 7))
+----
+48 values hashing to ae8bdf36c80d2641344b44c6f706c7d7
+
+query II rowsort
+SELECT c, d FROM t1 WHERE a IN (8, 22, -1, -5)
+----
+-15
+-15
+23
+13
+26
+0
+
+query I valuesort
+SELECT d FROM t1 WHERE b BETWEEN -7 AND 6
+----
+-2
+13
+14
+17
+6
+8
+
+query I valuesort
+SELECT c FROM t1 WHERE ((b + d) < 0 AND b IS NOT NULL)
+----
+-1
+0
+28
+3
+3
+30
+6
+NULL
+
+query III rowsort
+SELECT e, d, a FROM t1 WHERE CASE WHEN d > 0 THEN d ELSE -d END > 9
+----
+66 values hashing to eef19a49aad2b8abe88022ad9805d129
+
+query I valuesort
+SELECT e FROM t1 WHERE NOT ((CASE WHEN b > 0 THEN b ELSE -b END > 6 OR a >= e))
+----
+8
+
+query I valuesort
+SELECT d FROM t1 WHERE a IS NULL
+----
+10 values hashing to 2833fecc9b6719b597cde53482cc9cdb
+
+query III rowsort
+SELECT a, e, d FROM t1 WHERE (a <> 1 OR e IN (4, 11, 0))
+----
+87 values hashing to 0eeb4fa47b9887accd93caa3adf7b703
+
+query I valuesort
+SELECT d FROM t1 WHERE ((a BETWEEN 10 AND 17 AND b BETWEEN -10 AND 3) AND CASE WHEN d > 0 THEN d ELSE -d END > 12)
+----
+-14
+
+query I valuesort
+SELECT b FROM t1 WHERE (e BETWEEN 3 AND 14 AND (c + b) = 10)
+----
+18
+
+query III rowsort
+SELECT b, a, e FROM t1 WHERE (CASE WHEN d > 0 THEN d ELSE -d END > 8 OR CASE WHEN d > 0 THEN d ELSE -d END > 8)
+----
+72 values hashing to 89691d894efe23278b23312e206148a6
+
+query III rowsort
+SELECT b, c, e FROM t1 WHERE e BETWEEN 7 AND 11
+----
+18 values hashing to f92c751c31060c67e924d8ac73d3c63f
+
+query II rowsort
+SELECT e, a FROM t1 WHERE (b >= -9 AND a IS NOT NULL)
+----
+46 values hashing to 9ed6bc17ab09234700f0ae019b3271dc
+
+query II rowsort
+SELECT a, b FROM t1 WHERE ((c NOT IN (-2, 9) AND (c + c) <> -2) AND (e + d) = 3)
+----
+-3
+12
+
+query II rowsort
+SELECT e, c FROM t1 WHERE c <= 4
+----
+30 values hashing to d6550b505d4bc610cf0f549a24cff96f
+
+query II rowsort
+SELECT d, b FROM t1 WHERE d IN (18, 24, 15, 11, NULL)
+----
+15
+13
+18
+-10
+24
+17
+
+query I valuesort
+SELECT DISTINCT e FROM t1 WHERE ((e BETWEEN -6 AND 6 AND c <= -2) AND CASE WHEN e > 0 THEN e ELSE -e END > 1)
+----
+
+query II rowsort
+SELECT a, b FROM t1 WHERE (coalesce(c, 0) <> 19 AND CASE WHEN b > 0 THEN b ELSE -b END > 0)
+----
+70 values hashing to c998f24f30c9cf7a78ea4db94b6e44ed
+
+query III rowsort
+SELECT DISTINCT a, c, d FROM t1 WHERE ((CASE WHEN c > 0 THEN c ELSE -c END > 12 OR e IN (12, 17, NULL)) OR (a + c) = -9)
+----
+51 values hashing to b17e7168e497a59810ee58ea249268a2
+
+query I valuesort
+SELECT a FROM t1 WHERE c IS NOT NULL
+----
+35 values hashing to bceb1c73c9926d7edea8f030bde70234
+
+query I valuesort
+SELECT DISTINCT c FROM t1 WHERE c = 23
+----
+23
+
+query III rowsort
+SELECT d, b, c FROM t1 WHERE (CASE WHEN a > 0 THEN a ELSE -a END > 11 OR b NOT IN (-10, 12))
+----
+99 values hashing to e12ddd2070ebc09921703d88ebd6986f
+
+query I valuesort
+SELECT b FROM t1 WHERE b IN (23, 18, -2)
+----
+18
+23
+23
+
+query II rowsort
+SELECT c, e FROM t1 WHERE ((CASE WHEN d > 0 THEN d ELSE -d END > 2 AND CASE WHEN c > 0 THEN c ELSE -c END > 8) OR (a + d) <> 24)
+----
+60 values hashing to 9a2e4d6ec1a7b1b35cbbf1eb941306cc
+
+query II rowsort
+SELECT e, c FROM t1 WHERE ((d NOT BETWEEN 7 AND 15 OR coalesce(d, -4) <= 8) OR e < b)
+----
+68 values hashing to b30b5452123b26dd8f744bb15004c0ed
+
+query III rowsort
+SELECT DISTINCT b, e, c FROM t1 WHERE b IS NOT NULL
+----
+108 values hashing to 3e23f4be1426ab04183621e83cc74f8e
+
+query II rowsort
+SELECT DISTINCT d, a FROM t1 WHERE NOT (b BETWEEN 5 AND 9)
+----
+68 values hashing to 15c1b7ed96b3f765530b033b656c8b0d
+
+query I valuesort
+SELECT d FROM t1 WHERE (coalesce(c, -1) > 18 AND a IS NOT NULL)
+----
+11 values hashing to 9fc4049f618212cd5d3e2cb18329343f
+
+query I valuesort
+SELECT d FROM t1 WHERE NOT (b IN (4, 1, 21, -8))
+----
+34 values hashing to 1d8b2d03133630309a5b96cd084f59da
+
+query III rowsort
+SELECT DISTINCT d, e, c FROM t1 WHERE NOT ((c IS NOT NULL AND d = 11))
+----
+111 values hashing to 429be00b62db7943e9c83963d459f9e4
+
+query III rowsort
+SELECT c, a, e FROM t1 WHERE ((c < 21 OR CASE WHEN a > 0 THEN a ELSE -a END > 5) AND CASE WHEN a > 0 THEN a ELSE -a END > 10)
+----
+45 values hashing to 86f7a657e1b78f59142a73feba041f3e
+
+query I valuesort
+SELECT b FROM t1 WHERE (e IN (1, 22, 2, 23, NULL) AND e BETWEEN 4 AND 7)
+----
+
+query II rowsort
+SELECT DISTINCT a, c FROM t1 WHERE ((d >= -10 OR (a + a) < 5) AND c > d)
+----
+32 values hashing to 588ffbf21df50b7a5f5c46cb06279054
+
+query III rowsort
+SELECT DISTINCT c, a, d FROM t1 WHERE c <> b
+----
+93 values hashing to 58af383d19ff2ed16c6ea0d4262d3a81
+
+query III rowsort
+SELECT d, a, e FROM t1 WHERE NOT (((coalesce(d, -4) = 17 OR a BETWEEN -7 AND 8) AND c <= -3))
+----
+99 values hashing to bbb976ec44c9619d797f668c41959cef
+
+query II rowsort
+SELECT DISTINCT b, a FROM t1 WHERE ((d BETWEEN -3 AND 3 OR CASE WHEN e > 0 THEN e ELSE -e END > 9) AND e BETWEEN 4 AND 12)
+----
+1
+17
+14
+-5
+23
+-8
+
+query II rowsort
+SELECT c, d FROM t1 WHERE NOT (((CASE WHEN d > 0 THEN d ELSE -d END > 1 AND coalesce(b, -2) >= 9) OR c IS NULL))
+----
+38 values hashing to d8e65acf13482fb66286d297269afa6a
+
+query II rowsort
+SELECT c, b FROM t1 WHERE NOT (a > 22)
+----
+50 values hashing to 9e23da64afe9f97dd3557bc4e2030e2d
+
+query I valuesort
+SELECT b FROM t1 WHERE ((a < 4 AND e NOT BETWEEN 0 AND 3) AND (b + c) <> 13)
+----
+9 values hashing to 90ac8afd61d43d546a0733e679a41399
+
+query III rowsort
+SELECT c, a, b FROM t1 WHERE (d NOT BETWEEN 3 AND 4 AND d NOT IN (8, 20, 23))
+----
+102 values hashing to 43ff336eb8154aac835f5cc196304da8
+
+query II rowsort
+SELECT DISTINCT c, b FROM t1 WHERE coalesce(c, 3) >= 19
+----
+26 values hashing to db6d0eb1953f7e46cf3328fdaf658b58
+
+query III rowsort
+SELECT DISTINCT a, c, b FROM t1 WHERE NOT ((coalesce(c, 2) = 20 AND a <> 23))
+----
+120 values hashing to 21702a9889c20578f33d29b1d51aa395
+
+query III rowsort
+SELECT a, d, b FROM t1 WHERE (d NOT BETWEEN -2 AND 1 OR b IN (-9, -8, 12, -3))
+----
+93 values hashing to c5f60c66739acad6b4698740cdae1740
+
+query III rowsort
+SELECT d, c, e FROM t1 WHERE (CASE WHEN c > 0 THEN c ELSE -c END > 13 AND coalesce(e, 3) > 5)
+----
+21 values hashing to e122fbbbfc42666587b896e14b0e5f82
+
+query I valuesort
+SELECT a FROM t1 WHERE NOT ((d >= 5 AND coalesce(e, 5) > -1))
+----
+20 values hashing to c1ec3461b8cd789fd91aa2393bd35e04
+
+query III rowsort
+SELECT b, e, a FROM t1 WHERE (CASE WHEN a > 0 THEN a ELSE -a END > 13 OR e BETWEEN -4 AND -2)
+----
+45 values hashing to b8ace141bdd54cbe3b68cbb09b6c2ee9
+
+query III rowsort
+SELECT d, a, b FROM t1 WHERE NOT ((d = e AND coalesce(e, 2) >= -3))
+----
+93 values hashing to 7b3b2a102634a509f98df75e7f4f3571
+
+query III rowsort
+SELECT DISTINCT a, c, d FROM t1 WHERE ((b + d) <= 7 OR d IS NOT NULL)
+----
+105 values hashing to 1a74550bb56196990350b536ed1e83f1
+
+query III rowsort
+SELECT c, d, b FROM t1 WHERE (a IS NOT NULL AND (d + a) <> 11)
+----
+72 values hashing to 25f0427d59101ddd1be73bbe2cc138b8
+
+query I valuesort
+SELECT DISTINCT d FROM t1 WHERE NOT (((CASE WHEN e > 0 THEN e ELSE -e END > 9 AND b BETWEEN -8 AND -1) OR c IS NULL))
+----
+25 values hashing to ac2aa1f5ee55e4ce70ea018e88a947cc
+
+query III rowsort
+SELECT d, e, b FROM t1 WHERE NOT ((((e + c) <> 17 OR a BETWEEN 5 AND 13) OR coalesce(e, 3) <> -1))
+----
+
+query II rowsort
+SELECT b, c FROM t1 WHERE NOT (a IN (23, 9, 10, NULL))
+----
+
+query I valuesort
+SELECT e FROM t1 WHERE ((e = d AND a = -6) AND coalesce(a, 4) <= 5)
+----
+
+query I valuesort
+SELECT e FROM t1 WHERE NOT (((a IN (-4, 7) AND coalesce(b, 2) <= 4) AND d < c))
+----
+38 values hashing to 597674c5b9b53d0779e31ea5951855ef
+
+query II rowsort
+SELECT a, d FROM t1 WHERE ((coalesce(b, 1) > 7 OR (a + d) <> -7) AND b > -6)
+----
+50 values hashing to ac3ca014a82bdbe9183b95fd8fe54ac6
+
+query I valuesort
+SELECT c FROM t1 WHERE ((c > 18 OR a IS NOT NULL) OR CASE WHEN b > 0 THEN b ELSE -b END > 11)
+----
+36 values hashing to 50eb232213d2111aa5fc9949b805f04b
+
+query III rowsort
+SELECT b, c, d FROM t1 WHERE (e IN (8, 24, 14) OR (d + d) <= 22)
+----
+57 values hashing to f8fcd1012239471695187fb4dec13bd6
+
+query I valuesort
+SELECT b FROM t1 WHERE (a BETWEEN -12 AND 3 OR a NOT IN (-9, 16))
+----
+29 values hashing to 63a4ccd446a05750e1ec779a6c224eaf
+
+query I valuesort
+SELECT b FROM t1 WHERE (d IN (19, -3, 16, NULL) OR b <> c)
+----
+31 values hashing to db14f7290f0192db6059f6da59165f29
+
+query II rowsort
+SELECT d, b FROM t1 WHERE ((b <= e OR e <= d) OR c < -5)
+----
+56 values hashing to e3bc85e5f2b58039729aef16a91ba4fe
+
+query I valuesort
+SELECT e FROM t1 WHERE (CASE WHEN d > 0 THEN d ELSE -d END > 10 OR coalesce(e, -1) < 1)
+----
+27 values hashing to 7e79a2a9985ca3b87208bc88579789dc
+
+query I valuesort
+SELECT b FROM t1 WHERE (((e + e) <> 14 AND a NOT IN (-4, 22, 3)) AND CASE WHEN e > 0 THEN e ELSE -e END > 10)
+----
+9 values hashing to 19eee8467b17047062ac61ee16e4c9e5
+
+query I valuesort
+SELECT b FROM t1 WHERE NOT (b NOT BETWEEN -10 AND -1)
+----
+-10
+-10
+-10
+-3
+-4
+-4
+-7
+-9
+
+query I valuesort
+SELECT a FROM t1 WHERE d NOT BETWEEN -11 AND -3
+----
+32 values hashing to f0da7a6f60b36706a4a9024eee028d5b
+
+query I valuesort
+SELECT a FROM t1 WHERE NOT ((a NOT BETWEEN 8 AND 13 OR coalesce(c, -5) <= -2))
+----
+11
+
+query III rowsort
+SELECT b, a, d FROM t1 WHERE ((b <> d AND d IN (2, -9, -7, 1)) AND c >= -10)
+----
+12
+-3
+2
+23
+-8
+-9
+
+query IIIIII rowsort
+SELECT a, count(*), count(e), sum(e), min(e), max(e) FROM t1 WHERE b <> 11 GROUP BY a
+----
+138 values hashing to b079100a608d5f1cfa4f82a2355ee238
+
+query IRR rowsort
+SELECT c, round(avg(d), 3), total(d) FROM t1 GROUP BY c HAVING count(*) >= 1
+----
+75 values hashing to 7a620023a9a8b2a4ee4e86d42d3c0446
+
+query III nosort
+SELECT count(*), count(DISTINCT e), sum(DISTINCT e) FROM t1 WHERE b BETWEEN 4 AND 13
+----
+4
+4
+58
+
+query II rowsort
+SELECT d, sum(b) FILTER (WHERE CASE WHEN e > 0 THEN e ELSE -e END > 1) FROM t1 GROUP BY d
+----
+54 values hashing to cb9e0c5a1bb23837ef1ff6677b079044
+
+query IIIIII rowsort
+SELECT d, count(*), count(b), sum(b), min(b), max(b) FROM t1 WHERE a IN (10, 8, 4, NULL) GROUP BY d
+----
+14
+1
+1
+0
+0
+0
+
+query IRR rowsort
+SELECT d, round(avg(c), 3), total(c) FROM t1 GROUP BY d HAVING count(*) >= 2
+----
+24 values hashing to ad2a02931b5a40d7eccadb180cfde001
+
+query III nosort
+SELECT count(*), count(DISTINCT e), sum(DISTINCT e) FROM t1 WHERE c IN (7, 14, 20)
+----
+1
+1
+9
+
+query II rowsort
+SELECT e, sum(a) FILTER (WHERE (b + b) <> 23) FROM t1 GROUP BY e
+----
+52 values hashing to 2f27adcdf3d52a4e795da99d22d3b810
+
+query IIIIII rowsort
+SELECT c, count(*), count(e), sum(e), min(e), max(e) FROM t1 WHERE a IS NULL GROUP BY c
+----
+48 values hashing to 9c5566c872bad2fd45d265bc93f18846
+
+query IRR rowsort
+SELECT e, round(avg(d), 3), total(d) FROM t1 GROUP BY e HAVING count(*) >= 1
+----
+78 values hashing to 69bf3e7e5ca4815dcbe0b8c11f3b2021
+
+query III nosort
+SELECT count(*), count(DISTINCT c), sum(DISTINCT c) FROM t1 WHERE e <= a
+----
+13
+10
+121
+
+query II rowsort
+SELECT b, sum(a) FILTER (WHERE coalesce(c, 4) <> 0) FROM t1 GROUP BY b
+----
+52 values hashing to 537e5f307354b83830b0f20515721c4a
+
+query IIIIII rowsort
+SELECT b, count(*), count(e), sum(e), min(e), max(e) FROM t1 WHERE b NOT BETWEEN -5 AND 1 GROUP BY b
+----
+126 values hashing to 9126aa47a221a276f063fd36dc934ff8
+
+query IRR rowsort
+SELECT e, round(avg(b), 3), total(b) FROM t1 GROUP BY e HAVING count(*) >= 3
+----
+9 values hashing to 0f0b834f9a5770c91c261649835f43db
+
+query III nosort
+SELECT count(*), count(DISTINCT e), sum(DISTINCT e) FROM t1 WHERE d IN (17, 1, NULL)
+----
+1
+1
+9
+
+query II rowsort
+SELECT b, sum(c) FILTER (WHERE (d + c) = 20) FROM t1 GROUP BY b
+----
+52 values hashing to 8fb9c33531b633fe170b4b82e5a86576
+
+query IIIIII rowsort
+SELECT a, count(*), count(b), sum(b), min(b), max(b) FROM t1 WHERE e < c GROUP BY a
+----
+90 values hashing to dd02026678d16302efc3f2e9b5ba6ca8
+
+query IRR rowsort
+SELECT b, round(avg(e), 3), total(e) FROM t1 GROUP BY b HAVING count(*) >= 2
+----
+30 values hashing to f3b6f4f76f12305cbd21bc8b2783f4b8
+
+query III nosort
+SELECT count(*), count(DISTINCT e), sum(DISTINCT e) FROM t1 WHERE coalesce(e, -2) <= 18
+----
+30
+19
+45
+
+query II rowsort
+SELECT d, sum(d) FILTER (WHERE a IS NULL) FROM t1 GROUP BY d
+----
+54 values hashing to 6b1bebe10a0e7823ddfd675a6083cdb7
+
+query IIIIII rowsort
+SELECT a, count(*), count(c), sum(c), min(c), max(c) FROM t1 WHERE b IS NOT NULL GROUP BY a
+----
+138 values hashing to 41547aecab93d874bc0b460305dc1da8
+
+query IRR rowsort
+SELECT b, round(avg(e), 3), total(e) FROM t1 GROUP BY b HAVING count(*) >= 1
+----
+78 values hashing to dbdd68c50453a142248162f601caf834
+
+query III nosort
+SELECT count(*), count(DISTINCT b), sum(DISTINCT b) FROM t1 WHERE (b + d) < 5
+----
+10
+7
+-40
+
+query II rowsort
+SELECT e, sum(c) FILTER (WHERE c NOT IN (-1, 9, -2)) FROM t1 GROUP BY e
+----
+52 values hashing to 6c0e60c0dc425c4dc0ed5c489222d507
+
+query IIIIII rowsort
+SELECT b, count(*), count(c), sum(c), min(c), max(c) FROM t1 WHERE b > 4 GROUP BY b
+----
+90 values hashing to 460f464556e8d0329fc8d1503a1b3f00
+
+query IRR rowsort
+SELECT c, round(avg(d), 3), total(d) FROM t1 GROUP BY c HAVING count(*) >= 2
+----
+27 values hashing to 505c4efb78a44d91bfb2a06a13a4b5e0
+
+query III nosort
+SELECT count(*), count(DISTINCT c), sum(DISTINCT c) FROM t1 WHERE coalesce(d, -5) <= -1
+----
+13
+10
+48
+
+query II rowsort
+SELECT b, sum(b) FILTER (WHERE d >= -7) FROM t1 GROUP BY b
+----
+52 values hashing to f9e129d5e4a3770e460a45281d6b49ba
+
+query IIIIII rowsort
+SELECT c, count(*), count(b), sum(b), min(b), max(b) FROM t1 WHERE CASE WHEN e > 0 THEN e ELSE -e END > 14 GROUP BY c
+----
+48 values hashing to 962042779de75dfe20f63af4bbf6f45c
+
+query IRR rowsort
+SELECT d, round(avg(d), 3), total(d) FROM t1 GROUP BY d HAVING count(*) >= 3
+----
+9 values hashing to f15563f0aca068b3c145c9ce5efd65ec
+
+query III nosort
+SELECT count(*), count(DISTINCT e), sum(DISTINCT e) FROM t1 WHERE c IS NULL
+----
+5
+4
+70
+
+query II rowsort
+SELECT a, sum(d) FILTER (WHERE a IN (14, 16, -1, 24)) FROM t1 GROUP BY a
+----
+48 values hashing to 76bf7de4dc8e1098e5f19efe9aa1cb66
+
+query IIIIII rowsort
+SELECT c, count(*), count(b), sum(b), min(b), max(b) FROM t1 WHERE (e + b) >= 15 GROUP BY c
+----
+66 values hashing to 520584acd7b9e8e0736b77ff95c8492a
+
+query IRR rowsort
+SELECT c, round(avg(a), 3), total(a) FROM t1 GROUP BY c HAVING count(*) >= 2
+----
+27 values hashing to 5fde9620f1661ad10c872a6b166c6079
+
+query III nosort
+SELECT count(*), count(DISTINCT c), sum(DISTINCT c) FROM t1 WHERE c IS NULL
+----
+5
+0
+NULL
+
+query II rowsort
+SELECT e, sum(e) FILTER (WHERE coalesce(b, 3) < 2) FROM t1 GROUP BY e
+----
+52 values hashing to 2d62775027ef1caa5166f2b055b04fc7
+
+query IIIIII rowsort
+SELECT c, count(*), count(e), sum(e), min(e), max(e) FROM t1 WHERE coalesce(a, 0) = 0 GROUP BY c
+----
+54 values hashing to 75213a14bc4d5bdbbbad5b995871270a
+
+query IRR rowsort
+SELECT a, round(avg(c), 3), total(c) FROM t1 GROUP BY a HAVING count(*) >= 1
+----
+72 values hashing to 7c005b016b22fcf64657131678c568e7
+
+query III nosort
+SELECT count(*), count(DISTINCT c), sum(DISTINCT c) FROM t1 WHERE CASE WHEN e > 0 THEN e ELSE -e END > 6
+----
+21
+12
+68
+
+query II rowsort
+SELECT a, sum(d) FILTER (WHERE (a + a) <> 6) FROM t1 GROUP BY a
+----
+48 values hashing to 895642157434fa9c1155a736e6a99eab
+
+query IIIIII rowsort
+SELECT b, count(*), count(c), sum(c), min(c), max(c) FROM t1 WHERE CASE WHEN d > 0 THEN d ELSE -d END > 3 GROUP BY b
+----
+120 values hashing to 8d9f1c46a8d0e005ec128fb389bc86b0
+
+query IRR rowsort
+SELECT a, round(avg(d), 3), total(d) FROM t1 GROUP BY a HAVING count(*) >= 3
+----
+NULL
+16.222
+146.000
+
+query III nosort
+SELECT count(*), count(DISTINCT a), sum(DISTINCT a) FROM t1 WHERE c BETWEEN 8 AND 21
+----
+5
+5
+16
+
+query II rowsort
+SELECT a, sum(e) FILTER (WHERE a IS NOT NULL) FROM t1 GROUP BY a
+----
+48 values hashing to 7dfe6939a4344f84e75bcd0f3272d10d
+
+query IIIIII rowsort
+SELECT b, count(*), count(a), sum(a), min(a), max(a) FROM t1 WHERE b <= 9 GROUP BY b
+----
+66 values hashing to 9ccaa22c32892058ac7d4a371df4adc5
+
+query IRR rowsort
+SELECT e, round(avg(e), 3), total(e) FROM t1 GROUP BY e HAVING count(*) >= 2
+----
+30 values hashing to c049d307b03c175058d26b642d274bb3
+
+query III nosort
+SELECT count(*), count(DISTINCT b), sum(DISTINCT b) FROM t1 WHERE d < b
+----
+12
+9
+116
+
+query II rowsort
+SELECT b, sum(a) FILTER (WHERE e NOT IN (20, -6, 15, 12)) FROM t1 GROUP BY b
+----
+52 values hashing to 08f2517e3cc14df99c2e0264fa197b31
+
+query IIIIII rowsort
+SELECT a, count(*), count(d), sum(d), min(d), max(d) FROM t1 WHERE e IN (17, 23, -9, 3) GROUP BY a
+----
+12 values hashing to 7bf5fbbfb370f442ae070e6d7403e8b9
+
+query IRR rowsort
+SELECT c, round(avg(b), 3), total(b) FROM t1 GROUP BY c HAVING count(*) >= 2
+----
+27 values hashing to 2a3886cf84c8076684182d6867ad47bd
+
+query III nosort
+SELECT count(*), count(DISTINCT e), sum(DISTINCT e) FROM t1 WHERE c = d
+----
+2
+2
+-4
+
+query II rowsort
+SELECT e, sum(a) FILTER (WHERE coalesce(e, -5) >= 6) FROM t1 GROUP BY e
+----
+52 values hashing to adf46f233b4e47dd273a10ed41ba5e39
+
+query IIIIII rowsort
+SELECT a, count(*), count(b), sum(b), min(b), max(b) FROM t1 WHERE e BETWEEN -7 AND 0 GROUP BY a
+----
+48 values hashing to ae8e5cf47d4ca6d954220e810a3f5c71
+
+query IRR rowsort
+SELECT c, round(avg(b), 3), total(b) FROM t1 GROUP BY c HAVING count(*) >= 3
+----
+12 values hashing to ddd46dc5e7621d56d8d5508116ac8102
+
+query III nosort
+SELECT count(*), count(DISTINCT c), sum(DISTINCT c) FROM t1 WHERE CASE WHEN a > 0 THEN a ELSE -a END > 14
+----
+11
+9
+136
+
+query II rowsort
+SELECT b, sum(a) FILTER (WHERE CASE WHEN d > 0 THEN d ELSE -d END > 1) FROM t1 GROUP BY b
+----
+52 values hashing to 3dd8098eeabe0fb0f8cc525c518703ef
+
+query IIIIII rowsort
+SELECT b, count(*), count(d), sum(d), min(d), max(d) FROM t1 WHERE c IN (16, 4, -9, 21) GROUP BY b
+----
+12 values hashing to 269ce533eb8d5a26274b678664a59f0e
+
+query IRR rowsort
+SELECT b, round(avg(d), 3), total(d) FROM t1 GROUP BY b HAVING count(*) >= 1
+----
+78 values hashing to 8c26132bda0eb587c87f45316d753fe0
+
+query III nosort
+SELECT count(*), count(DISTINCT e), sum(DISTINCT e) FROM t1 WHERE c < 19
+----
+22
+14
+106
+
+query II rowsort
+SELECT a, sum(b) FILTER (WHERE b NOT BETWEEN -7 AND -6) FROM t1 GROUP BY a
+----
+48 values hashing to 041ee7253417b29a9a4aa173ec89196c
+
+query IIIIII rowsort
+SELECT e, count(*), count(c), sum(c), min(c), max(c) FROM t1 WHERE CASE WHEN a > 0 THEN a ELSE -a END > 4 GROUP BY e
+----
+126 values hashing to 8d165b8cc18ca9f40e3010b1a95a1b68
+
+query IRR rowsort
+SELECT b, round(avg(c), 3), total(c) FROM t1 GROUP BY b HAVING count(*) >= 2
+----
+30 values hashing to 89978eb6dfbeef2bab271e761c72156a
+
+query III nosort
+SELECT count(*), count(DISTINCT d), sum(DISTINCT d) FROM t1 WHERE coalesce(a, 4) <> 11
+----
+39
+26
+216
+
+query II rowsort
+SELECT a, sum(d) FILTER (WHERE (d + e) >= 5) FROM t1 GROUP BY a
+----
+48 values hashing to c7cce0da206e54ecb2482d0229f1b975
+
+query IIIIII rowsort
+SELECT d, count(*), count(a), sum(a), min(a), max(a) FROM t1 WHERE e NOT BETWEEN -12 AND -3 GROUP BY d
+----
+132 values hashing to 643d4ccbfb916a0ba09aecb6b31b5953
+
+query IRR rowsort
+SELECT e, round(avg(e), 3), total(e) FROM t1 GROUP BY e HAVING count(*) >= 1
+----
+78 values hashing to 51c2cfa94de0c2b8a53a9be326656d48
+
+query III nosort
+SELECT count(*), count(DISTINCT e), sum(DISTINCT e) FROM t1 WHERE coalesce(b, -4) >= 12
+----
+19
+14
+180
+
+query II rowsort
+SELECT a, sum(a) FILTER (WHERE coalesce(b, -5) > 2) FROM t1 GROUP BY a
+----
+48 values hashing to 423e2af231bb2157a6e708aca45d9208
+
+query IIIIII rowsort
+SELECT d, count(*), count(a), sum(a), min(a), max(a) FROM t1 WHERE (d + b) <> 9 GROUP BY d
+----
+150 values hashing to 11bfa77fc951a1222570a12123b42265
+
+query IRR rowsort
+SELECT e, round(avg(a), 3), total(a) FROM t1 GROUP BY e HAVING count(*) >= 1
+----
+78 values hashing to b56778db3b4ff7807181de0b24d986ca
+
+query III nosort
+SELECT count(*), count(DISTINCT b), sum(DISTINCT b) FROM t1 WHERE (a + d) > 7
+----
+17
+13
+95
+
+query II rowsort
+SELECT b, sum(a) FILTER (WHERE c BETWEEN -8 AND 0) FROM t1 GROUP BY b
+----
+52 values hashing to 428b446789c41131ed55e39b37712524
+
+query IIIIII rowsort
+SELECT e, count(*), count(e), sum(e), min(e), max(e) FROM t1 WHERE (e + d) = 14 GROUP BY e
+----
+12 values hashing to c2224addf0dcba11ca2e7f1b10c7f8df
+
+query IRR rowsort
+SELECT c, round(avg(a), 3), total(a) FROM t1 GROUP BY c HAVING count(*) >= 1
+----
+75 values hashing to e744ceca2a4cdf4d44a7e1f0c9bfb08c
+
+query III nosort
+SELECT count(*), count(DISTINCT e), sum(DISTINCT e) FROM t1 WHERE b NOT BETWEEN -12 AND -3
+----
+27
+18
+174
+
+query II rowsort
+SELECT d, sum(d) FILTER (WHERE a NOT IN (7, 1, 23)) FROM t1 GROUP BY d
+----
+54 values hashing to 985685287f9e89278e3d89f8cabfa54f
+
+query IIIIII rowsort
+SELECT a, count(*), count(e), sum(e), min(e), max(e) FROM t1 WHERE c NOT IN (16, 1, 11) GROUP BY a
+----
+126 values hashing to c22b84f734f9eb905f168a2963456f26
+
+query IRR rowsort
+SELECT d, round(avg(e), 3), total(e) FROM t1 GROUP BY d HAVING count(*) >= 2
+----
+24 values hashing to 08f245d0647d83c5154b0fa11d37f848
+
+query III nosort
+SELECT count(*), count(DISTINCT c), sum(DISTINCT c) FROM t1 WHERE (b + d) < 21
+----
+20
+13
+131
+
+query II rowsort
+SELECT e, sum(b) FILTER (WHERE (b + c) < 16) FROM t1 GROUP BY e
+----
+52 values hashing to 9d2776209927a91241fe9c91e1b585d4
+
+query III rowsort
+SELECT t1.a, t1.e, t2.a FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE t1.a NOT IN (24, 20, 17, 11) AND t2.a <= t2.c
+----
+24 values hashing to 0ac17fbd8ea787ace3af2fbced3616e3
+
+query III rowsort
+SELECT t1.a, t1.a, t2.e FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND t2.c BETWEEN 9 AND 15 WHERE (t1.d + t1.b) < 4
+----
+27 values hashing to 9a604b7456ac8461a5d39e9d7ecb9050
+
+query II rowsort
+SELECT t1.a, t1.c FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.e IN (8, 5, 7))
+----
+-11
+-12
+-11
+-8
+22
+23
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.b) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE t1.c NOT IN (12, 23, 4)
+----
+62 values hashing to 3e69a318c96bcb0595db5fbf5deb4f22
+
+query II rowsort
+SELECT a, a FROM t1 WHERE e <= a UNION SELECT a, a FROM t2 WHERE c <= 21
+----
+50 values hashing to 703eb5572a8cff28896acc624a02bbf3
+
+query III rowsort
+SELECT t1.a, t1.b, t2.a FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE t1.a IS NOT NULL AND CASE WHEN t2.a > 0 THEN t2.a ELSE -t2.a END > 14
+----
+21 values hashing to 685d229a39098091169d6af23ae1aa84
+
+query III rowsort
+SELECT t1.a, t1.e, t2.a FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND t2.c NOT IN (-8, -8, 21, 25) WHERE CASE WHEN t1.a > 0 THEN t1.a ELSE -t1.a END > 0
+----
+99 values hashing to c480146bc23b066796671b783fa14058
+
+query II rowsort
+SELECT t1.a, t1.c FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b NOT BETWEEN 10 AND 20)
+----
+20 values hashing to ddc9cc7437a57c2679ab6e68cf5f88a2
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.d) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE CASE WHEN t1.e > 0 THEN t1.e ELSE -t1.e END > 8
+----
+36 values hashing to aeecd98329c45b44446bcf1da9bfce72
+
+query II rowsort
+SELECT e, e FROM t1 WHERE b IN (2, 0, -7, 10, NULL) UNION SELECT e, e FROM t2 WHERE c BETWEEN -5 AND 5
+----
+14 values hashing to ab2d11accae3098794d295e2c847766b
+
+query III rowsort
+SELECT t1.a, t1.d, t2.e FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE t1.c IS NOT NULL AND coalesce(t2.e, -5) >= 18
+----
+
+query III rowsort
+SELECT t1.a, t1.a, t2.c FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND coalesce(t2.e, 0) = 12 WHERE t1.b <> t1.a
+----
+81 values hashing to c8b5ac8da0d3caa987bef17e9d9f748c
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.c BETWEEN 3 AND 5)
+----
+18
+21
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.a) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE t1.c NOT IN (-3, -4)
+----
+70 values hashing to ce027e0005014aa54bbe4a418102de3a
+
+query II rowsort
+SELECT b, b FROM t1 WHERE d = -7 UNION ALL SELECT b, b FROM t2 WHERE a IN (24, 25, 3)
+----
+12
+12
+
+query III rowsort
+SELECT t1.a, t1.e, t2.b FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE CASE WHEN t1.d > 0 THEN t1.d ELSE -t1.d END > 11 AND CASE WHEN t2.b > 0 THEN t2.b ELSE -t2.b END > 15
+----
+9 values hashing to 3258562be42d36b9f30303d703c9b269
+
+query III rowsort
+SELECT t1.a, t1.a, t2.a FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND t2.e IS NULL WHERE t1.d NOT BETWEEN -10 AND 4
+----
+81 values hashing to 8a5a8908ccc337e4c53f583b76de3045
+
+query II rowsort
+SELECT t1.a, t1.e FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND CASE WHEN t2.a > 0 THEN t2.a ELSE -t2.a END > 12)
+----
+14 values hashing to 252e3ba51ecb190a1a1daabc757fc741
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.b) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE t1.a NOT BETWEEN 10 AND 25
+----
+40 values hashing to 5e5f468ea074be2f779a56fbfa1dfd60
+
+query II rowsort
+SELECT d, c FROM t1 WHERE e IN (13, 21) UNION SELECT d, c FROM t2 WHERE c BETWEEN -6 AND 5
+----
+12 values hashing to 5ab7419fd99cad80663b9e03268b3a65
+
+query III rowsort
+SELECT t1.a, t1.c, t2.b FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE CASE WHEN t1.d > 0 THEN t1.d ELSE -t1.d END > 3 AND t2.a IN (5, 23, 20)
+----
+
+query III rowsort
+SELECT t1.a, t1.d, t2.c FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND t2.e BETWEEN -1 AND 9 WHERE t1.e BETWEEN 3 AND 4
+----
+-5
+0
+NULL
+
+query II rowsort
+SELECT t1.a, t1.e FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b IN (1, -2, -8))
+----
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.d) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE coalesce(t1.d, -1) <= 19
+----
+64 values hashing to 3cfb369342c8b59f3de97b6c6960cfe1
+
+query II rowsort
+SELECT c, b FROM t1 WHERE (c + a) > -5 EXCEPT SELECT c, b FROM t2 WHERE c < -2
+----
+42 values hashing to 8404926977ea84da135c3ed689061246
+
+query III rowsort
+SELECT t1.a, t1.c, t2.d FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE t1.a IS NOT NULL AND t2.c = t2.e
+----
+
+query III rowsort
+SELECT t1.a, t1.b, t2.d FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND t2.d <= t2.e WHERE (t1.e + t1.b) <> 8
+----
+96 values hashing to 6f392bed63455e146e2e3962e2d9ea21
+
+query II rowsort
+SELECT t1.a, t1.c FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND (t2.a + t2.e) <= 21)
+----
+18 values hashing to 0c35179431cb3f311bcbfd7803a8f930
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.b) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE t1.d >= t1.d
+----
+70 values hashing to faa5dd2ee8c3b09fbded45d15cd575df
+
+query II rowsort
+SELECT d, b FROM t1 WHERE c > e EXCEPT SELECT d, b FROM t2 WHERE coalesce(b, 3) <> 2
+----
+34 values hashing to 5c751f2b177d486612675bad99d6bb1a
+
+query III rowsort
+SELECT t1.a, t1.c, t2.c FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE CASE WHEN t1.c > 0 THEN t1.c ELSE -t1.c END > 6 AND CASE WHEN t2.a > 0 THEN t2.a ELSE -t2.a END > 6
+----
+48 values hashing to e70f03b92ac4058b02104f181faaa576
+
+query III rowsort
+SELECT t1.a, t1.e, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND (t2.d + t2.b) <> 30 WHERE CASE WHEN t1.b > 0 THEN t1.b ELSE -t1.b END > 11
+----
+69 values hashing to 9f0f3fd057f5be0b7a32c3d5887d8c2c
+
+query II rowsort
+SELECT t1.a, t1.d FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.d NOT IN (4, -5, 13))
+----
+28 values hashing to 2559a56ef209ff9cbee147d75d90b44c
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.b) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE CASE WHEN t1.a > 0 THEN t1.a ELSE -t1.a END > 1
+----
+54 values hashing to 92d751342ea82c87b276d8f7b2fd1a2e
+
+query II rowsort
+SELECT c, b FROM t1 WHERE a BETWEEN -11 AND -3 UNION ALL SELECT c, b FROM t2 WHERE a NOT BETWEEN -2 AND 5
+----
+82 values hashing to da0ed844ec55b14a89d4f7bce2ef0a04
+
+query III rowsort
+SELECT t1.a, t1.b, t2.c FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE t1.d NOT IN (6, -8, -8, 3) AND (t2.a + t2.e) = 13
+----
+
+query III rowsort
+SELECT t1.a, t1.a, t2.c FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND CASE WHEN t2.c > 0 THEN t2.c ELSE -t2.c END > 13 WHERE CASE WHEN t1.d > 0 THEN t1.d ELSE -t1.d END > 7
+----
+84 values hashing to 345baa5561270ea290474deb95e672f0
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.e >= t2.b)
+----
+-11
+NULL
+-11
+NULL
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.a) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE t1.b IS NOT NULL
+----
+72 values hashing to 62c4a54e9b19cff32675ba3f8ad6cb46
+
+query II rowsort
+SELECT b, b FROM t1 WHERE d NOT IN (15, -9) EXCEPT SELECT b, b FROM t2 WHERE CASE WHEN a > 0 THEN a ELSE -a END > 5
+----
+26 values hashing to 14ac4d04047ac8dc524ada8b25ddf43d
+
+query III rowsort
+SELECT t1.a, t1.c, t2.c FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE t1.c IS NULL AND t2.e IN (-2, -7)
+----
+
+query III rowsort
+SELECT t1.a, t1.a, t2.a FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND t2.d IN (-7, -3, 11, -7) WHERE CASE WHEN t1.d > 0 THEN t1.d ELSE -t1.d END > 13
+----
+51 values hashing to 80eafd3a464b1250f5db448123c12dfa
+
+query II rowsort
+SELECT t1.a, t1.c FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.e IN (-9, -3))
+----
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.c) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE (t1.b + t1.a) <> 3
+----
+54 values hashing to bef8eec925bc85ed0a06dd433cc137ec
+
+query II rowsort
+SELECT b, b FROM t1 WHERE coalesce(a, -1) >= 7 UNION SELECT b, b FROM t2 WHERE e <> 16
+----
+56 values hashing to e685f3df594e14fe556755783d82c5dd
+
+query III rowsort
+SELECT t1.a, t1.d, t2.b FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE t1.a IN (11, -6, -10) AND t2.c IS NULL
+----
+
+query III rowsort
+SELECT t1.a, t1.d, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND t2.a IS NOT NULL WHERE CASE WHEN t1.b > 0 THEN t1.b ELSE -t1.b END > 5
+----
+99 values hashing to ed89c219fd8b0af2a8640cdca8b67ab4
+
+query II rowsort
+SELECT t1.a, t1.c FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND CASE WHEN t2.e > 0 THEN t2.e ELSE -t2.e END > 6)
+----
+16 values hashing to 26db593f200fd2601ec403af3edc0c8b
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.c) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE t1.a IN (12, -4)
+----
+
+query II rowsort
+SELECT a, e FROM t1 WHERE a BETWEEN -9 AND -2 INTERSECT SELECT a, e FROM t2 WHERE d BETWEEN 4 AND 17
+----
+
+query III rowsort
+SELECT t1.a, t1.e, t2.e FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE t1.b IS NOT NULL AND t2.b IN (-8, 3)
+----
+16
+13
+-1
+
+query III rowsort
+SELECT t1.a, t1.c, t2.a FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND t2.b = t2.a WHERE coalesce(t1.b, 5) < 7
+----
+57 values hashing to 20e2fddb62918f2ba6fabe632e521a27
+
+query II rowsort
+SELECT t1.a, t1.c FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND coalesce(t2.d, -1) >= 18)
+----
+10 values hashing to 3d58df9fbaee389e8d354131bd1d7784
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.e) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE (t1.e + t1.b) < 0
+----
+16 values hashing to d94ec2911028277f7ed83a8ef95e94b4
+
+query II rowsort
+SELECT a, c FROM t1 WHERE c <= b UNION SELECT a, c FROM t2 WHERE a <> c
+----
+68 values hashing to b2c30270cdb456fd6e0f892de868fa2a
+
+query III rowsort
+SELECT t1.a, t1.c, t2.c FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE CASE WHEN t1.e > 0 THEN t1.e ELSE -t1.e END > 8 AND (t2.d + t2.a) = 22
+----
+
+query III rowsort
+SELECT t1.a, t1.b, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND t2.e <= 19 WHERE t1.d <> t1.c
+----
+102 values hashing to bfdae401e732a32a58fa8dcd33cab0dd
+
+query II rowsort
+SELECT t1.a, t1.d FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.a <> -7)
+----
+24 values hashing to cf4a82feb52a39e7461dea50888fcbf0
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.a) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE t1.d BETWEEN -5 AND 3
+----
+12 values hashing to da5cd69a50db8f68a1a2c60ddc77df2b
+
+query II rowsort
+SELECT b, c FROM t1 WHERE coalesce(b, 3) <> 13 UNION SELECT b, c FROM t2 WHERE a = e
+----
+76 values hashing to 0d290351dfd03276e58d934592639ea2
+
+query III rowsort
+SELECT t1.a, t1.d, t2.e FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE CASE WHEN t1.a > 0 THEN t1.a ELSE -t1.a END > 11 AND t2.c > t2.d
+----
+9 values hashing to f746d7d7fd80e8e1c358cfb57d7ad7ff
+
+query III rowsort
+SELECT t1.a, t1.b, t2.d FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND coalesce(t2.b, 5) <= -1 WHERE CASE WHEN t1.d > 0 THEN t1.d ELSE -t1.d END > 6
+----
+84 values hashing to ed2f02fecfae6b876c882d9e41770ac5
+
+query II rowsort
+SELECT t1.a, t1.e FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.d IN (15, -6, 21, NULL))
+----
+-7
+-1
+-7
+9
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.d) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE t1.c IS NULL
+----
+10 values hashing to e671d2af69d071f1cc85faeab5befb03
+
+query II rowsort
+SELECT c, c FROM t1 WHERE d NOT IN (16, 8) UNION ALL SELECT c, c FROM t2 WHERE d NOT IN (21, 9, 7, -5)
+----
+122 values hashing to 700af136e722a9c5189a91dacb91f398
+
+query III rowsort
+SELECT t1.a, t1.c, t2.c FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE t1.c <> t1.b AND t2.b IN (14, 17, -6, -1, NULL)
+----
+
+query III rowsort
+SELECT t1.a, t1.c, t2.d FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND t2.e BETWEEN -11 AND -5 WHERE t1.c IN (-2, -8, 19, -2)
+----
+9 values hashing to 0c266d44e9cedb8d8a43f227097a86b7
+
+query II rowsort
+SELECT t1.a, t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND (t2.c + t2.d) > 21)
+----
+-11
+-11
+-11
+-11
+14
+14
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.d) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE t1.b IN (19, -10)
+----
+-9
+13
+29
+13
+NULL
+13
+
+query II rowsort
+SELECT c, a FROM t1 WHERE coalesce(b, 5) < 7 UNION ALL SELECT c, a FROM t2 WHERE e BETWEEN -4 AND -1
+----
+42 values hashing to d1a3f1b8ebc41ffe7756ef15cb90d037
+
+query III rowsort
+SELECT t1.a, t1.e, t2.c FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE CASE WHEN t1.b > 0 THEN t1.b ELSE -t1.b END > 6 AND t2.d IS NOT NULL
+----
+30 values hashing to a182a1ff075bbe27e0876c8b630a14c7
+
+query III rowsort
+SELECT t1.a, t1.e, t2.c FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND (t2.c + t2.d) = -4 WHERE coalesce(t1.e, -4) >= 13
+----
+39 values hashing to 6f3076357a165fdd172a11e31af9071a
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.d < 9)
+----
+14 values hashing to d18874c4dad6125a6773fb8263a6b5a1
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.e) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE t1.b IN (0, -9)
+----
+16
+28
+4
+28
+
+query II rowsort
+SELECT c, d FROM t1 WHERE (d + e) > 24 UNION ALL SELECT c, d FROM t2 WHERE a = e
+----
+20 values hashing to 26d25fd6c8d14529d9e91ef79532d2b4
+
+query III rowsort
+SELECT t1.a, t1.e, t2.c FROM t1 INNER JOIN t2 ON t1.a = t2.a WHERE t1.e NOT IN (21, 7, 15) AND CASE WHEN t2.e > 0 THEN t2.e ELSE -t2.e END > 1
+----
+33 values hashing to c60d7004d50a0aefea14e7090c19cfcf
+
+query III rowsort
+SELECT t1.a, t1.a, t2.e FROM t1 LEFT JOIN t2 ON t1.a = t2.a AND (t2.a + t2.e) <= 10 WHERE t1.c IS NULL
+----
+15 values hashing to 126ec059ad8a66719fb21f4cbadace5a
+
+query II rowsort
+SELECT t1.a, t1.c FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a AND t2.b IS NULL)
+----
+-11
+-12
+-11
+-8
+14
+10
+
+query II rowsort
+SELECT t1.a, (SELECT max(t2.d) FROM t2 WHERE t2.b <= t1.b) FROM t1 WHERE t1.a <= t1.a
+----
+60 values hashing to 183e412b7cb9fe487d975b76b7d24865
+
+query II rowsort
+SELECT d, a FROM t1 WHERE c <= -1 EXCEPT SELECT d, a FROM t2 WHERE a IN (1, 10, NULL)
+----
+22 values hashing to 387b1bbb865668188caceb6dc1c490da
+
+query II rowsort
+SELECT a, sum(e) OVER (PARTITION BY (c % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 94481ea84ffd1d24c111a3bec12ddd81
+
+query I valuesort
+SELECT coalesce(d, b, 0) + CASE WHEN c > 0 THEN 1 WHEN c < 0 THEN -1 ELSE 0 END FROM t1 WHERE a IS NOT NULL
+----
+30 values hashing to d4cb61d0311321cbdcdf010b5256bb8f
+
+query II rowsort
+SELECT a, sum(e) OVER (PARTITION BY (c % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 94481ea84ffd1d24c111a3bec12ddd81
+
+query I valuesort
+SELECT coalesce(e, b, 0) + CASE WHEN c > 0 THEN 1 WHEN c < 0 THEN -1 ELSE 0 END FROM t1 WHERE d >= e
+----
+17 values hashing to 55bdbe454a03c54ba52c969e6eb16940
+
+query II rowsort
+SELECT a, sum(d) OVER (PARTITION BY (b % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 28be6ae9abec9c9e2fc21787eff29222
+
+query I valuesort
+SELECT coalesce(a, d, 0) + CASE WHEN b > 0 THEN 1 WHEN b < 0 THEN -1 ELSE 0 END FROM t1 WHERE coalesce(c, 0) < 2
+----
+17 values hashing to b7f43a951a5ab2e71f6df7fafc38e63c
+
+query II rowsort
+SELECT a, sum(c) OVER (PARTITION BY (d % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to e7573def3ecc378d3036fb72c7344a5d
+
+query I valuesort
+SELECT coalesce(a, e, 0) + CASE WHEN b > 0 THEN 1 WHEN b < 0 THEN -1 ELSE 0 END FROM t1 WHERE b BETWEEN -11 AND 4
+----
+11 values hashing to 7ead6ca91d9f44fe018ca7aa702827d9
+
+query II rowsort
+SELECT a, sum(a) OVER (PARTITION BY (e % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to bd4c1175db063c9aad90c29c0e7247fb
+
+query I valuesort
+SELECT coalesce(e, a, 0) + CASE WHEN d > 0 THEN 1 WHEN d < 0 THEN -1 ELSE 0 END FROM t1 WHERE CASE WHEN d > 0 THEN d ELSE -d END > 5
+----
+27 values hashing to 4b6f6a2c8124d27b1c457ed58fbc62e3
+
+query II rowsort
+SELECT a, sum(c) OVER (PARTITION BY (b % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 274934f07f70123e19422d228dd19da0
+
+query I valuesort
+SELECT coalesce(c, e, 0) + CASE WHEN a > 0 THEN 1 WHEN a < 0 THEN -1 ELSE 0 END FROM t1 WHERE e IS NULL
+----
+0
+24
+31
+5
+
+query II rowsort
+SELECT a, sum(e) OVER (PARTITION BY (b % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to a78fd60c8740715a55a90b13908cc24d
+
+query I valuesort
+SELECT coalesce(d, b, 0) + CASE WHEN c > 0 THEN 1 WHEN c < 0 THEN -1 ELSE 0 END FROM t1 WHERE b >= e
+----
+15 values hashing to da3be583cde838b1f950adbceaca2598
+
+query II rowsort
+SELECT a, sum(a) OVER (PARTITION BY (b % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 194a19985056064487f70f9ea832d435
+
+query I valuesort
+SELECT coalesce(e, c, 0) + CASE WHEN b > 0 THEN 1 WHEN b < 0 THEN -1 ELSE 0 END FROM t1 WHERE coalesce(b, 1) >= 4
+----
+21 values hashing to 00ec6229c2d970c4496c3ff28c313507
+
+query II rowsort
+SELECT a, sum(a) OVER (PARTITION BY (d % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to a85c4307001958555f583590cf52b0a4
+
+query I valuesort
+SELECT coalesce(b, a, 0) + CASE WHEN c > 0 THEN 1 WHEN c < 0 THEN -1 ELSE 0 END FROM t1 WHERE a NOT IN (14, 18, -2, NULL)
+----
+
+query II rowsort
+SELECT a, sum(b) OVER (PARTITION BY (d % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 81f5d4c1d8a2e6daede3f9ececd48267
+
+query I valuesort
+SELECT coalesce(b, a, 0) + CASE WHEN c > 0 THEN 1 WHEN c < 0 THEN -1 ELSE 0 END FROM t1 WHERE (c + e) <= 18
+----
+17 values hashing to 5e48ea4b8979d7cb9600f1d15a6d48a1
+
+query II rowsort
+SELECT a, sum(b) OVER (PARTITION BY (e % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 83ac08533f86246ad85daafe0c7710da
+
+query I valuesort
+SELECT coalesce(c, a, 0) + CASE WHEN e > 0 THEN 1 WHEN e < 0 THEN -1 ELSE 0 END FROM t1 WHERE b IN (-4, -3, 23, NULL)
+----
+-16
+23
+23
+24
+29
+
+query II rowsort
+SELECT a, sum(d) OVER (PARTITION BY (c % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 5a92a064cb145c1b8f3f8f1ab9857033
+
+query I valuesort
+SELECT coalesce(d, b, 0) + CASE WHEN c > 0 THEN 1 WHEN c < 0 THEN -1 ELSE 0 END FROM t1 WHERE CASE WHEN a > 0 THEN a ELSE -a END > 0
+----
+29 values hashing to a95cba1182d00be5a69a1a4ce456cf0b
+
+query II rowsort
+SELECT a, sum(a) OVER (PARTITION BY (c % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 54d9c0f4edaeb92c1d8a25d076c9b2e8
+
+query I valuesort
+SELECT coalesce(c, d, 0) + CASE WHEN e > 0 THEN 1 WHEN e < 0 THEN -1 ELSE 0 END FROM t1 WHERE d IS NOT NULL
+----
+35 values hashing to 333080714f1cd863b4866cbf332c3d4f
+
+query II rowsort
+SELECT a, sum(d) OVER (PARTITION BY (c % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 5a92a064cb145c1b8f3f8f1ab9857033
+
+query I valuesort
+SELECT coalesce(a, b, 0) + CASE WHEN e > 0 THEN 1 WHEN e < 0 THEN -1 ELSE 0 END FROM t1 WHERE coalesce(b, 2) <> 14
+----
+39 values hashing to 0c9dac668eef8e89830104e7ae3f5f61
+
+query II rowsort
+SELECT a, sum(d) OVER (PARTITION BY (c % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 5a92a064cb145c1b8f3f8f1ab9857033
+
+query I valuesort
+SELECT coalesce(a, e, 0) + CASE WHEN c > 0 THEN 1 WHEN c < 0 THEN -1 ELSE 0 END FROM t1 WHERE CASE WHEN d > 0 THEN d ELSE -d END > 3
+----
+29 values hashing to b3185383b5e48cb4883c21933b37c7d6
+
+query II rowsort
+SELECT a, sum(a) OVER (PARTITION BY (c % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 54d9c0f4edaeb92c1d8a25d076c9b2e8
+
+query I valuesort
+SELECT coalesce(c, b, 0) + CASE WHEN a > 0 THEN 1 WHEN a < 0 THEN -1 ELSE 0 END FROM t1 WHERE a < b
+----
+13 values hashing to abc89bbf75021041b41b2e195c68c4ab
+
+query II rowsort
+SELECT a, sum(c) OVER (PARTITION BY (e % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 44f8ce04918ae4f1bacb70bf66255abe
+
+query I valuesort
+SELECT coalesce(b, a, 0) + CASE WHEN c > 0 THEN 1 WHEN c < 0 THEN -1 ELSE 0 END FROM t1 WHERE CASE WHEN e > 0 THEN e ELSE -e END > 4
+----
+25 values hashing to 1362fda8988e9cf7afb89fb5445bae2f
+
+query II rowsort
+SELECT a, sum(b) OVER (PARTITION BY (d % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 81f5d4c1d8a2e6daede3f9ececd48267
+
+query I valuesort
+SELECT coalesce(e, d, 0) + CASE WHEN a > 0 THEN 1 WHEN a < 0 THEN -1 ELSE 0 END FROM t1 WHERE c IN (20, 24, 20)
+----
+-1
+16
+
+query II rowsort
+SELECT a, sum(b) OVER (PARTITION BY (d % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to 81f5d4c1d8a2e6daede3f9ececd48267
+
+query I valuesort
+SELECT coalesce(c, b, 0) + CASE WHEN d > 0 THEN 1 WHEN d < 0 THEN -1 ELSE 0 END FROM t1 WHERE c >= -3
+----
+27 values hashing to 6b45102a850c567a0deba54fb6250462
+
+query II rowsort
+SELECT a, sum(a) OVER (PARTITION BY (e % 3) ORDER BY a, b, c, d, e ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a IS NOT NULL
+----
+60 values hashing to bd4c1175db063c9aad90c29c0e7247fb
+
+query I valuesort
+SELECT coalesce(e, c, 0) + CASE WHEN b > 0 THEN 1 WHEN b < 0 THEN -1 ELSE 0 END FROM t1 WHERE a >= a
+----
+30 values hashing to 648e541f31eb11c6d6e46535a1ae928c

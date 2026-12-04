@@ -498,6 +498,8 @@ TEST(Json1, AdversarialReviewRegressions) {
 
   // C8: JSON5 & UTF-8 parser fixes.
   EXPECT_EQ(QueryOne(db, "SELECT json_error_position('{\"\xF0\x9F\x98\x80\":}')"), "6");
+  EXPECT_EQ(QueryOne(db, "SELECT json_error_position('{\"\xF0\x9F\x98\x80\": }')"), "6");
+  EXPECT_EQ(QueryOne(db, "SELECT json_error_position('{\"a\": }')"), "6");
   EXPECT_EQ(QueryOne(db, "SELECT json_error_position('{\"\xF0\x9F\x98\x80\":  x}')"), "8");
   EXPECT_TRUE(ExpectQueryError(db, "SELECT json('+NaN')"));
   EXPECT_TRUE(ExpectQueryError(db, "SELECT json('-NaN')"));

@@ -1,0 +1,49 @@
+# 04: Window Functions, Frames, EXCLUDE, and Named WINDOW Clauses
+# Oracle-verified against SQLite 3.54.1
+hash-threshold 8
+
+statement ok
+CREATE TABLE w(p TEXT, k INT, v INT);
+
+statement ok
+INSERT INTO w VALUES ('a',1,10),('a',2,20),('a',2,30),('a',4,40),('b',1,5),('b',3,15),('b',5,NULL);
+
+query TIIIIII nosort
+SELECT p, k, v, row_number() OVER w1, rank() OVER w1, dense_rank() OVER w1, ntile(2) OVER w1 FROM w WINDOW w1 AS (PARTITION BY p ORDER BY k, v) ORDER BY p, k, v
+----
+49 values hashing to db02e9ada22e0f6964fae7e85180e1c0
+
+query TIRR nosort
+SELECT p, k, round(percent_rank() OVER (PARTITION BY p ORDER BY k), 3), round(cume_dist() OVER (PARTITION BY p ORDER BY k), 3) FROM w ORDER BY p, k, v
+----
+28 values hashing to 10dee44bbc412d4910a7b528f00e0bbe
+
+query TIIII nosort
+SELECT p, k, v, lag(v, 1, -1) OVER (PARTITION BY p ORDER BY k, v), lead(v, 1, -1) OVER (PARTITION BY p ORDER BY k, v) FROM w ORDER BY p, k, v
+----
+35 values hashing to af2baf0db3d376e1693d48232eb60a4b
+
+query TIIIII nosort
+SELECT p, k, v, first_value(v) OVER w1, last_value(v) OVER w1, nth_value(v, 2) OVER w1 FROM w WINDOW w1 AS (PARTITION BY p ORDER BY k, v ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) ORDER BY p, k, v
+----
+42 values hashing to f9404d7f716bf3be9c61ca5d74200bf1
+
+query TIIII nosort
+SELECT p, k, v, sum(v) OVER (PARTITION BY p ORDER BY k, v ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), sum(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w ORDER BY p, k, v
+----
+35 values hashing to 586e7c4ace2d864264c22cca95d6f178
+
+query TIII nosort
+SELECT p, k, v, sum(v) OVER (PARTITION BY p ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w ORDER BY p, k, v
+----
+28 values hashing to 2c9c80c7718aa6707fd26a1f06134496
+
+query IIII nosort
+SELECT k, v, sum(v) OVER (ORDER BY k, v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW), sum(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP) FROM w WHERE p = 'a' ORDER BY k, v
+----
+16 values hashing to 264f3823c11e02e4fd9a645bc1cd43fd
+
+query III nosort
+SELECT k, v, sum(v) FILTER (WHERE v >= 20) OVER (ORDER BY k, v) FROM w WHERE p = 'a' ORDER BY k, v
+----
+12 values hashing to 393254f6f9daf3cc07ffcff516de423f

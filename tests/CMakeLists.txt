@@ -1424,6 +1424,94 @@ set_tests_properties(
     TIMEOUT 30
 )
 
+add_library(
+  modern_sqlite_sqllogictest_lib
+  STATIC
+    sqllogictest/sqllogictest_runner.cpp
+)
+target_include_directories(
+  modern_sqlite_sqllogictest_lib
+  PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/sqllogictest"
+)
+target_link_libraries(
+  modern_sqlite_sqllogictest_lib
+  PUBLIC
+    modern_sqlite::c_api
+)
+modern_sqlite_set_project_warnings(modern_sqlite_sqllogictest_lib PRIVATE)
+modern_sqlite_enable_sanitizers(modern_sqlite_sqllogictest_lib)
+modern_sqlite_enable_clang_tidy(modern_sqlite_sqllogictest_lib)
+
+add_executable(
+  modern_sqlite_sqllogictest_runner
+  sqllogictest/sqllogictest_main.cpp
+)
+target_link_libraries(
+  modern_sqlite_sqllogictest_runner
+  PRIVATE
+    modern_sqlite_sqllogictest_lib
+)
+modern_sqlite_set_project_warnings(modern_sqlite_sqllogictest_runner PRIVATE)
+modern_sqlite_enable_sanitizers(modern_sqlite_sqllogictest_runner)
+modern_sqlite_enable_clang_tidy(modern_sqlite_sqllogictest_runner)
+
+add_executable(
+  modern_sqlite_sqllogictest_runner_test
+  sqllogictest/sqllogictest_runner_test.cpp
+)
+target_link_libraries(
+  modern_sqlite_sqllogictest_runner_test
+  PRIVATE
+    modern_sqlite_sqllogictest_lib
+    GTest::gtest_main
+)
+modern_sqlite_set_project_warnings(modern_sqlite_sqllogictest_runner_test PRIVATE)
+modern_sqlite_enable_sanitizers(modern_sqlite_sqllogictest_runner_test)
+modern_sqlite_enable_clang_tidy(modern_sqlite_sqllogictest_runner_test)
+
+add_test(
+  NAME sqllogictest.runner_unit
+  COMMAND modern_sqlite_sqllogictest_runner_test --gtest_brief=1
+)
+set_tests_properties(
+  sqllogictest.runner_unit
+  PROPERTIES
+    LABELS unit
+    TIMEOUT ${_modern_sqlite_unit_timeout}
+)
+
+set(_modern_sqlite_slt_timeout 30)
+if(MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN)
+  set(_modern_sqlite_slt_timeout 120)
+endif()
+set(_modern_sqlite_slt_corpus_files
+  01_select_expressions
+  02_joins_and_subqueries
+  03_aggregates_and_groupby
+  04_window_functions
+  05_cte_and_recursive
+  06_dml_constraints_upsert_returning
+  07_ddl_views_triggers_fk
+  08_transactions_indexes_pragmas
+  09_json1_and_tvfs
+  10_sqllogictest_random_stress
+  11_sqllogictest_multiway_and_collations
+)
+foreach(_modern_sqlite_slt_suite IN LISTS _modern_sqlite_slt_corpus_files)
+  add_test(
+    NAME sqllogictest.${_modern_sqlite_slt_suite}
+    COMMAND modern_sqlite_sqllogictest_runner --file
+      "${CMAKE_CURRENT_SOURCE_DIR}/sqllogictest/corpus/${_modern_sqlite_slt_suite}.test"
+  )
+  set_tests_properties(
+    sqllogictest.${_modern_sqlite_slt_suite}
+    PROPERTIES
+      LABELS "unit;compatibility"
+      TIMEOUT ${_modern_sqlite_slt_timeout}
+  )
+endforeach()
+
 enable_language(C)
 add_executable(
   modern_sqlite_c_api_c11_smoke_test

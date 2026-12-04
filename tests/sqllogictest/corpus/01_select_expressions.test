@@ -1,0 +1,129 @@
+# 01: Expressions, NULL 3VL, Affinities, Collations, and Scalar Functions
+# Oracle-verified against SQLite 3.54.1
+hash-threshold 8
+
+statement ok
+CREATE TABLE expr_t(id INTEGER PRIMARY KEY, i INT, r REAL, t TEXT, n ANY);
+
+statement ok
+INSERT INTO expr_t VALUES (1, 10, 2.5, 'Alpha', NULL), (2, -5, -0.5, 'alpha', 0), (3, 0, 0.0, 'BETA  ', '42'), (4, NULL, 100.25, '', 3.14), (5, 9223372036854775807, 1e-3, 'gamma_1', 'hello');
+
+query IIIIII nosort
+SELECT id, i + 1, i - 3, i * 2, i / 3, i % 3 FROM expr_t WHERE id <= 4 ORDER BY id
+----
+24 values hashing to 328175b9e631874c31b7a8a5b10776ba
+
+query RR nosort
+SELECT 9223372036854775807 + 1, -9223372036854775808 - 1
+----
+9223372036854775808.000
+-9223372036854775808.000
+
+query TTTTT nosort
+SELECT 1/0, 1.0/0.0, 1%0, NULL + 1, NULL || 'x'
+----
+NULL
+NULL
+NULL
+NULL
+NULL
+
+query IIII nosort
+SELECT id, (i > 0) AND (r > 0), (i > 0) OR (r > 0), NOT (i > 0) FROM expr_t ORDER BY id
+----
+20 values hashing to f1013507a984c31f30956059e510352c
+
+query IIIIIII nosort
+SELECT id, i IS NULL, i IS NOT NULL, i IS 0, i IS NOT 0, (i > 0) IS TRUE, (i > 0) IS FALSE FROM expr_t ORDER BY id
+----
+35 values hashing to 72ccc3ecb9df936ff75e679caae41d53
+
+query IT nosort
+SELECT id, CASE WHEN i IS NULL THEN 'nil' WHEN i > 0 THEN 'pos' WHEN i < 0 THEN 'neg' ELSE 'zero' END FROM expr_t ORDER BY id
+----
+10 values hashing to 50906bee64075912376a3ea855c6f92e
+
+query ITTI nosort
+SELECT id, IIF(i > 0, 'yes', 'no'), COALESCE(i, n, -99), NULLIF(i, 0) FROM expr_t ORDER BY id
+----
+20 values hashing to 7ce392cffde3293c4bff6ef4b71dabd6
+
+query IIIRT nosort
+SELECT id, CAST(t AS INT), CAST(r AS INT), CAST(i AS REAL), CAST(i AS TEXT) FROM expr_t ORDER BY id
+----
+25 values hashing to 25ce9459e1ee14bf9ee88492f05a47c4
+
+query I nosort
+SELECT id FROM expr_t WHERE i BETWEEN -5 AND 10 ORDER BY id
+----
+1
+2
+3
+
+query I nosort
+SELECT id FROM expr_t WHERE i NOT BETWEEN -5 AND 0 ORDER BY id
+----
+1
+5
+
+query I nosort
+SELECT id FROM expr_t WHERE i IN (10, -5, NULL) ORDER BY id
+----
+1
+2
+
+query I nosort
+SELECT id FROM expr_t WHERE i NOT IN (10, -5, NULL) ORDER BY id
+----
+
+query I nosort
+SELECT id FROM expr_t WHERE i NOT IN (10, -5) ORDER BY id
+----
+3
+5
+
+query I nosort
+SELECT id FROM expr_t WHERE t LIKE 'a%' ORDER BY id
+----
+1
+2
+
+query I nosort
+SELECT id FROM expr_t WHERE t GLOB 'a*' ORDER BY id
+----
+2
+
+query I nosort
+SELECT id FROM expr_t WHERE t = 'alpha' COLLATE BINARY ORDER BY id
+----
+2
+
+query I nosort
+SELECT id FROM expr_t WHERE t = 'alpha' COLLATE NOCASE ORDER BY id
+----
+1
+2
+
+query I nosort
+SELECT id FROM expr_t WHERE t = 'BETA' COLLATE RTRIM ORDER BY id
+----
+3
+
+query TTITTTT nosort
+SELECT lower(t), upper(t), length(t), trim(t), substr(t, 2, 3), instr(t, 'a'), replace(t, 'a', 'X') FROM expr_t ORDER BY id
+----
+35 values hashing to 931a810d0037e41e19e5bfabe8fd2c9d
+
+query IIRTT nosort
+SELECT abs(i), sign(i), round(r, 1), typeof(n), hex(X'0A1B') FROM expr_t WHERE id <= 4 ORDER BY id
+----
+20 values hashing to 3fb73861697cdff7355c2ccd9898c27c
+
+query TTTTT nosort
+SELECT unicode('A'), char(65, 66, 67), quote('a''b'), quote(NULL), quote(12)
+----
+65
+ABC
+'a''b'
+NULL
+12

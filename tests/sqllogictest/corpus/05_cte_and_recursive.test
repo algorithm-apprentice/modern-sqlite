@@ -1,0 +1,44 @@
+# 05: Common Table Expressions and WITH RECURSIVE
+# Oracle-verified against SQLite 3.54.1
+hash-threshold 8
+
+statement ok
+CREATE TABLE edges(src INT, dst INT);
+
+statement ok
+INSERT INTO edges VALUES (1,2),(2,3),(3,4),(2,5),(5,3),(4,2);
+
+query II nosort
+WITH c(x) AS (SELECT 10 UNION ALL SELECT 20) SELECT sum(x), count(*) FROM c
+----
+30
+2
+
+query I nosort
+WITH a AS MATERIALIZED (SELECT 1 AS x), b AS NOT MATERIALIZED (SELECT x + 5 AS y FROM a) SELECT y FROM b
+----
+6
+
+query I nosort
+WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 10) SELECT x FROM cnt
+----
+10 values hashing to 3b0332e02daabf31651a5a0d81ba830a
+
+query II nosort
+WITH RECURSIVE fib(n, a, b) AS (SELECT 0, 0, 1 UNION ALL SELECT n+1, b, a+b FROM fib WHERE n < 10) SELECT n, a FROM fib
+----
+22 values hashing to fc4bccb6f5150923ac7f69955cc91965
+
+query I nosort
+WITH RECURSIVE reach(node) AS (SELECT 1 UNION SELECT e.dst FROM reach r JOIN edges e ON e.src = r.node) SELECT node FROM reach ORDER BY node
+----
+1
+2
+3
+4
+5
+
+query II nosort
+WITH RECURSIVE fact(n, f) AS (SELECT 1, 1 UNION ALL SELECT n+1, f*(n+1) FROM fact WHERE n < 8) SELECT n, f FROM fact ORDER BY n
+----
+16 values hashing to c01289c03b54f23e39fc43c09289a3ea
