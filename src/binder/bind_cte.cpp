@@ -1295,6 +1295,9 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
 
 BindExpected<BoundQueryId> StatementBinder::BindSourceSubquery(
     const TableSourceDefinition& definition, const TableSource& source) {
+  if (definition.view.has_value()) {
+    return BindViewSubquery(*definition.view, source.span);
+  }
   if (definition.cte.has_value()) {
     return CteEntry(*definition.cte).recursive_ref_count == 1U
                ? BindRecursiveCteQuery(*definition.cte, source.span)

@@ -20,7 +20,7 @@ BindSelectResult StatementBinder::RunSelect() {
     return std::unexpected(std::move(bound.error()));
   }
   std::vector<BoundTableSource>{}.swap(source_scope_.table_sources);
-  return BoundSelect(std::move(impl_));
+  return BoundSelect(std::move(owned_impl_));
 }
 
 BindStatementResult StatementBinder::RunStatement() {
@@ -65,6 +65,39 @@ BindStatementResult StatementBinder::RunStatement() {
       return std::unexpected(std::move(create.error()));
     }
     return BoundStatement{std::in_place_type<BoundCreateIndex>, std::move(*create)};
+  }
+  if (std::holds_alternative<CreateViewStatement>(tree_.statement())) {
+    BindExpected<BoundSchemaDdl> view = RunCreateView();
+    if (!view.has_value()) {
+      return std::unexpected(std::move(view.error()));
+    }
+    return BoundStatement{std::in_place_type<BoundSchemaDdl>, std::move(*view)};
+  }
+  if (std::holds_alternative<CreateTriggerStatement>(tree_.statement())) {
+    BindExpected<BoundSchemaDdl> trigger = RunCreateTrigger();
+    if (!trigger.has_value()) {
+      return std::unexpected(std::move(trigger.error()));
+    }
+    return BoundStatement{std::in_place_type<BoundSchemaDdl>, std::move(*trigger)};
+  }
+  if (const auto* drop = std::get_if<DropStatement>(&tree_.statement()); drop != nullptr) {
+    if (drop->kind != DropObjectKind::kView && drop->kind != DropObjectKind::kTrigger) {
+      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, drop->span,
+                                         "DROP statement target is not supported"));
+    }
+    BindExpected<BoundSchemaDdl> ddl =
+        drop->kind == DropObjectKind::kView ? RunDropView() : RunDropTrigger();
+    if (!ddl.has_value()) {
+      return std::unexpected(std::move(ddl.error()));
+    }
+    return BoundStatement{std::in_place_type<BoundSchemaDdl>, std::move(*ddl)};
+  }
+  if (std::holds_alternative<PragmaStatement>(tree_.statement())) {
+    BindExpected<BoundPragma> pragma = RunPragma();
+    if (!pragma.has_value()) {
+      return std::unexpected(std::move(pragma.error()));
+    }
+    return BoundStatement{std::in_place_type<BoundPragma>, *pragma};
   }
   if (std::holds_alternative<AnalyzeStatement>(tree_.statement())) {
     BindExpected<BoundAnalyze> analyze = RunAnalyze();
@@ -137,7 +170,9 @@ BindExpected<BoundInsert> StatementBinder::RunInsert() {
 
   auto output = std::make_unique<BoundInsert::Impl>();
   output->target = std::move(*target);
-  output->conflict = insert.conflict;
+  output->conflict = (insert.conflict == ConflictAction::kDefault && trigger_context_ != nullptr)
+                         ? trigger_context_->conflict_override
+                         : insert.conflict;
   output->explicit_columns = !insert.columns.empty();
   if (std::holds_alternative<InsertDefaultValuesSource>(insert.source)) {
     if (!insert.columns.empty()) {
@@ -287,7 +322,9 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
 
   auto output = std::make_unique<BoundUpdate::Impl>();
   output->target = std::move(*target);
-  output->conflict = update.conflict;
+  output->conflict = (update.conflict == ConflictAction::kDefault && trigger_context_ != nullptr)
+                         ? trigger_context_->conflict_override
+                         : update.conflict;
   output->target.check_source_column_begin = 0U;
   output->target.check_source_id = source_scope_.table_sources.front().id;
   output->assignments.reserve(update.assignments.size());
@@ -442,7 +479,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   output->catalog = catalog_;
   output->table_name = std::string{table_name};
   output->if_not_exists = table.if_not_exists;
-  if (catalog_->FindTable(table_name).has_value()) {
+  if (catalog_->FindTable(table_name).has_value() || catalog_->FindView(table_name).has_value()) {
     if (!table.if_not_exists) {
       return std::unexpected(
           SchemaLookupError(BindErrorCode::kTableAlreadyExists, table.name.span,
@@ -855,10 +892,10 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
         BinderError(BindErrorCode::kObjectNameReserved, index.name.span,
                     "object name reserved for internal use: " + std::string{index_name}));
   }
-  if (catalog_->FindTable(index_name).has_value()) {
+  if (catalog_->FindTable(index_name).has_value() || catalog_->FindView(index_name).has_value()) {
     return std::unexpected(
         BinderError(BindErrorCode::kTableAlreadyExists, index.name.span,
-                    "there is already a table named " + std::string{index_name}));
+                    "there is already a table or view named " + std::string{index_name}));
   }
 
   auto output = std::make_unique<BoundCreateIndex::Impl>();
@@ -1234,6 +1271,11 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
   }
   const std::optional<TableId> table_id = catalog_->FindTable(requested_name);
   if (!table_id.has_value()) {
+    if (catalog_->FindView(requested_name).has_value()) {
+      return std::unexpected(
+          BinderError(BindErrorCode::kUnsupportedFeature, name.span,
+                      "cannot modify " + std::string{requested_name} + " because it is a view"));
+    }
     return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
                                              "no such table: " + std::string{requested_name}));
   }
@@ -1749,6 +1791,9 @@ bool StatementBinder::ValidateExpression(const Expression& expression) const noe
                tree_.expression(membership->operand).payload) &&
            std::ranges::all_of(membership->values,
                                [this](ExpressionId id) { return IdIsValid(id); });
+  }
+  if (const auto* raise = std::get_if<RaiseExpression>(&expression.payload); raise != nullptr) {
+    return !raise->message.has_value() || IdIsValid(*raise->message);
   }
   return false;
 }

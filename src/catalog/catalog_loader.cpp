@@ -927,10 +927,6 @@ class CatalogLoader final {
     if (!row.type.has_value() || !row.table_name.has_value() || !row.sql.has_value()) {
       return std::unexpected(Corruption("nonblank sqlite_schema row has NULL required fields"));
     }
-    if (EqualsAsciiCaseInsensitive(*row.type, "view") ||
-        EqualsAsciiCaseInsensitive(*row.type, "trigger")) {
-      return std::unexpected(Protocol("views and triggers are not supported"));
-    }
     auto tree = ParseDefinition(*row.sql);
     if (!tree.has_value()) {
       return std::unexpected(std::move(tree.error()));
@@ -953,7 +949,124 @@ class CatalogLoader final {
       }
       return BuildExplicitIndex(row, definition, stored_tree, *index);
     }
-    return std::unexpected(Protocol("persistent SELECT definitions are not supported"));
+    if (const auto* view = std::get_if<CreateViewStatement>(&stored_tree.statement());
+        view != nullptr) {
+      if (!EqualsAsciiCaseInsensitive(*row.type, "view")) {
+        return std::unexpected(Corruption("CREATE VIEW row has a non-view object type"));
+      }
+      return BuildView(row, definition, stored_tree, *view);
+    }
+    if (const auto* trigger = std::get_if<CreateTriggerStatement>(&stored_tree.statement());
+        trigger != nullptr) {
+      if (!EqualsAsciiCaseInsensitive(*row.type, "trigger")) {
+        return std::unexpected(Corruption("CREATE TRIGGER row has a non-trigger object type"));
+      }
+      return BuildTrigger(row, definition, stored_tree, *trigger);
+    }
+    return std::unexpected(Protocol("persistent schema definition is not supported"));
+  }
+
+  [[nodiscard]] Status BuildView(const SchemaRow& row, SchemaDefinitionId definition,
+                                 const SyntaxTree& tree, const CreateViewStatement& statement) {
+    if (statement.temporary) {
+      return std::unexpected(Corruption("persistent CREATE VIEW must not be TEMPORARY"));
+    }
+    if (row.root_page != 0U) {
+      return std::unexpected(Corruption("persistent view must have rootpage 0"));
+    }
+    if (statement.name.parts.size() != 1U) {
+      return std::unexpected(Corruption("persistent CREATE VIEW must not be schema-qualified"));
+    }
+    auto view_name = DequoteSpan(tree, statement.name.parts.front());
+    if (!view_name.has_value()) {
+      return std::unexpected(std::move(view_name.error()));
+    }
+    if (!row.table_name.has_value() || !EqualsAsciiCaseInsensitive(*view_name, row.name) ||
+        !EqualsAsciiCaseInsensitive(*view_name, *row.table_name)) {
+      return std::unexpected(Corruption("CREATE VIEW identity disagrees with sqlite_schema"));
+    }
+    for (const Expression& expr : tree.expressions()) {
+      if (std::holds_alternative<VariableExpression>(expr.payload)) {
+        return std::unexpected(Corruption("persistent view must not contain parameters"));
+      }
+    }
+    auto consumed = ConsumeObject();
+    if (!consumed.has_value()) {
+      return consumed;
+    }
+    std::vector<std::string> column_names;
+    column_names.reserve(statement.columns.size());
+    for (const SourceSpan col : statement.columns) {
+      auto decoded = DequoteSpan(tree, col);
+      if (!decoded.has_value()) {
+        return std::unexpected(std::move(decoded.error()));
+      }
+      column_names.push_back(std::move(*decoded));
+    }
+    input_.views.push_back(CatalogViewInput{
+        .definition = definition,
+        .name = std::move(*view_name),
+        .column_names = std::move(column_names),
+    });
+    return {};
+  }
+
+  [[nodiscard]] Status BuildTrigger(const SchemaRow& row, SchemaDefinitionId definition,
+                                    const SyntaxTree& tree,
+                                    const CreateTriggerStatement& statement) {
+    if (statement.temporary) {
+      return std::unexpected(Corruption("persistent CREATE TRIGGER must not be TEMPORARY"));
+    }
+    if (row.root_page != 0U) {
+      return std::unexpected(Corruption("persistent trigger must have rootpage 0"));
+    }
+    if (statement.name.parts.size() != 1U || statement.target.parts.size() != 1U) {
+      return std::unexpected(Corruption("persistent CREATE TRIGGER must not be schema-qualified"));
+    }
+    auto trigger_name = DequoteSpan(tree, statement.name.parts.front());
+    if (!trigger_name.has_value()) {
+      return std::unexpected(std::move(trigger_name.error()));
+    }
+    auto target_name = DequoteSpan(tree, statement.target.parts.front());
+    if (!target_name.has_value()) {
+      return std::unexpected(std::move(target_name.error()));
+    }
+    if (!row.table_name.has_value() || !EqualsAsciiCaseInsensitive(*trigger_name, row.name) ||
+        !EqualsAsciiCaseInsensitive(*target_name, *row.table_name)) {
+      return std::unexpected(Corruption("CREATE TRIGGER identity disagrees with sqlite_schema"));
+    }
+    for (const Expression& expr : tree.expressions()) {
+      if (std::holds_alternative<VariableExpression>(expr.payload)) {
+        return std::unexpected(Corruption("persistent trigger must not contain parameters"));
+      }
+    }
+    auto consumed = ConsumeObject();
+    if (!consumed.has_value()) {
+      return consumed;
+    }
+    std::vector<std::string> update_columns;
+    update_columns.reserve(statement.update_columns.size());
+    for (const SourceSpan col : statement.update_columns) {
+      auto decoded = DequoteSpan(tree, col);
+      if (!decoded.has_value()) {
+        return std::unexpected(std::move(decoded.error()));
+      }
+      update_columns.push_back(std::move(*decoded));
+    }
+    std::optional<SchemaExpression> when_expr;
+    if (statement.when.has_value()) {
+      when_expr = SchemaExpression{.definition = definition, .expression = *statement.when};
+    }
+    input_.triggers.push_back(CatalogTriggerInput{
+        .definition = definition,
+        .name = std::move(*trigger_name),
+        .target_name = std::move(*target_name),
+        .timing = statement.timing,
+        .event = statement.event,
+        .update_columns = std::move(update_columns),
+        .when_expression = when_expr,
+    });
+    return {};
   }
 
   [[nodiscard]] Result<ColumnId> ResolveColumn(

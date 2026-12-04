@@ -572,6 +572,20 @@ StatementBinder::BindingStepResult StatementBinder::BeginBinding(BindingFrame& f
           return DescendBinding(payload.inner, frame.scope);
         } else if constexpr (std::is_same_v<Payload, InExpression>) {
           return BeginMembershipBinding(frame, payload, expression.span);
+        } else if constexpr (std::is_same_v<Payload, RaiseExpression>) {
+          if (trigger_context_ == nullptr) {
+            return CompleteBinding(
+                RejectExpression(BindErrorCode::kUnsupportedFeature, expression.span,
+                                 "RAISE() may only be used within a trigger-program"));
+          }
+          if (payload.message.has_value()) {
+            frame.phase = BindingPhase::RaiseMessage;
+            return DescendBinding(*payload.message, frame.scope);
+          }
+          if (!CanProduceBindingValue(frame)) {
+            return CompleteNameBindingWithoutValue();
+          }
+          return CompleteBinding(FinishRaiseBinding(payload, expression.span, std::nullopt));
         } else {
           return CompleteBinding(BindUnsupportedExpression(id, frame.scope));
         }
@@ -852,6 +866,14 @@ StatementBinder::BindingStepResult StatementBinder::ResumeBinding(
       return CompleteBinding(
           FinishCaseBinding(case_expr, expression.span, std::move(frame.arguments)));
     }
+    case BindingPhase::RaiseMessage: {
+      if (!CanProduceBindingValue(frame)) {
+        return CompleteNameBindingWithoutValue();
+      }
+      assert(child != nullptr);
+      return CompleteBinding(FinishRaiseBinding(std::get<RaiseExpression>(expression.payload),
+                                                expression.span, *child));
+    }
     case BindingPhase::MembershipOperand: {
       if (child != nullptr) {
         frame.left = *child;
@@ -931,7 +953,7 @@ BindExpected<BoundExpressionId> StatementBinder::BindUnsupportedExpression(Expre
 
 BindExpected<BoundExpressionId> StatementBinder::AppendLiteralToken(
     const LiteralExpression& literal, SourceSpan span, ExpressionProperties properties) {
-  const auto owned = Slice(impl_->syntax.source(), literal.token);
+  const auto owned = Slice(tree_.source(), literal.token);
   if (!owned.has_value()) {
     return RejectExpression(BindErrorCode::kInternalInvariant, literal.token,
                             "literal token is outside its bound source owner");
@@ -997,6 +1019,10 @@ BindExpected<BoundExpressionId> StatementBinder::BindLiteral(const LiteralExpres
   auto value = MaterializeLiteralValue(literal.kind, token, literal.token);
   if (!value.has_value()) {
     return std::unexpected(std::move(value.error()));
+  }
+  if (detached_syntax_tree_ &&
+      (literal.kind == LiteralKind::kInteger || literal.kind == LiteralKind::kReal)) {
+    return AppendLiteralToken(literal, span, properties);
   }
   const bool numeric = literal.kind == LiteralKind::kInteger || literal.kind == LiteralKind::kReal;
   return AppendExpression(
@@ -1956,6 +1982,25 @@ BindExpected<BoundCollationId> StatementBinder::SelectComparisonCollation(
     return std::unexpected(std::move(required.error()));
   }
   return *selected;
+}
+
+BindExpected<BoundExpressionId> StatementBinder::FinishRaiseBinding(
+    const RaiseExpression& raise, SourceSpan span, std::optional<BoundExpressionId> message) {
+  ExpressionProperties properties;
+  if (message.has_value()) {
+    const ExpressionProperties child_props = Properties(*message);
+    properties.has_subquery_flag = child_props.has_subquery_flag;
+    properties.has_function_flag = child_props.has_function_flag;
+    properties.contains_aggregate = child_props.contains_aggregate;
+    properties.references_aggregate = child_props.references_aggregate;
+    properties.contains_window = child_props.contains_window;
+  }
+  return AppendExpression(span,
+                          BoundRaiseExpression{
+                              .action = raise.action,
+                              .message = message,
+                          },
+                          properties, ExpressionFlagSource::Syntax);
 }
 
 BindExpected<BoundCollationId> StatementBinder::SelectFunctionCollation(

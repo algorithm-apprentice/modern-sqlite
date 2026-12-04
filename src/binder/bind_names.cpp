@@ -51,32 +51,110 @@ BindExpected<BoundExpressionId> StatementBinder::BindIdentifier(
     }
     return NoSuchColumn(identifier.name.span);
   }
-  if (parts->size() < 2U || parts->size() > 3U || !scope.source_columns) {
+  if (parts->size() < 2U || parts->size() > 3U) {
     return NoSuchColumn(identifier.name.span);
   }
-  const SourceQualification qualification{
-      .schema =
-          parts->size() == 3U ? std::optional<std::string_view>{parts->front()} : std::nullopt,
-      .name = (*parts)[parts->size() - 2U],
-  };
-  const NameScopeView current = CurrentNameScope(scope);
-  auto resolved = ResolveNameInScope(parts->back(), identifier.name.span, qualification, current,
-                                     scope.aggregates);
-  if (!resolved.has_value()) {
-    return std::unexpected(std::move(resolved.error()));
+  if (scope.source_columns) {
+    const SourceQualification qualification{
+        .schema =
+            parts->size() == 3U ? std::optional<std::string_view>{parts->front()} : std::nullopt,
+        .name = (*parts)[parts->size() - 2U],
+    };
+    const NameScopeView current = CurrentNameScope(scope);
+    auto resolved = ResolveNameInScope(parts->back(), identifier.name.span, qualification, current,
+                                       scope.aggregates);
+    if (!resolved.has_value()) {
+      return std::unexpected(std::move(resolved.error()));
+    }
+    if (resolved->has_value()) {
+      return **resolved;
+    }
+    auto outer = ResolveOuterSourceName(parts->back(), identifier.name.span, qualification,
+                                        VisibleOuterNames(current), scope.aggregates);
+    if (!outer.has_value()) {
+      return std::unexpected(std::move(outer.error()));
+    }
+    if (outer->has_value()) {
+      return **outer;
+    }
   }
-  if (resolved->has_value()) {
-    return **resolved;
-  }
-  auto outer = ResolveOuterSourceName(parts->back(), identifier.name.span, qualification,
-                                      VisibleOuterNames(current), scope.aggregates);
-  if (!outer.has_value()) {
-    return std::unexpected(std::move(outer.error()));
-  }
-  if (outer->has_value()) {
-    return **outer;
+  if (parts->size() == 2U && trigger_context_ != nullptr) {
+    auto trigger_col = ResolveTriggerColumn(*parts, identifier.name.span);
+    if (!trigger_col.has_value()) {
+      return std::unexpected(std::move(trigger_col.error()));
+    }
+    if (trigger_col->has_value()) {
+      return **trigger_col;
+    }
   }
   return NoSuchColumn(identifier.name.span);
+}
+
+BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveTriggerColumn(
+    const DecodedNameParts& qualified_parts, SourceSpan span) {
+  if (trigger_context_ == nullptr || qualified_parts.size() != 2U) {
+    return std::optional<BoundExpressionId>{};
+  }
+  const std::string_view qualifier = qualified_parts[0];
+  const std::string_view column = qualified_parts[1];
+  const TriggerRowValues* row = nullptr;
+  if (NamesEqual(qualifier, "NEW")) {
+    if (trigger_context_->new_row == nullptr) {
+      return std::optional<BoundExpressionId>{};
+    }
+    row = trigger_context_->new_row;
+  } else if (NamesEqual(qualifier, "OLD")) {
+    if (trigger_context_->old_row == nullptr) {
+      return std::optional<BoundExpressionId>{};
+    }
+    row = trigger_context_->old_row;
+  } else {
+    return std::optional<BoundExpressionId>{};
+  }
+  for (std::size_t index = 0; index < row->column_names.size(); ++index) {
+    if (NamesEqual(row->column_names[index], column)) {
+      const bool is_rowid_alias = row->rowid_alias.has_value() && *row->rowid_alias == index;
+      const std::string_view collation_name =
+          is_rowid_alias ? std::string_view{"BINARY"}
+                         : (index < row->column_collations.size()
+                                ? std::string_view{row->column_collations[index]}
+                                : std::string_view{"BINARY"});
+      auto collation = InternOptionalCollation(collation_name, span);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      const TypeAffinity affinity = index < row->column_affinities.size()
+                                        ? row->column_affinities[index]
+                                        : TypeAffinity::kNone;
+      const SqlValue value = index < row->values.size() ? row->values[index].Clone() : SqlValue{};
+      auto expr = AppendExpression(span, BoundLiteralExpression{.value = value.Clone()},
+                                   ExpressionProperties{
+                                       .affinity = affinity,
+                                       .collation = *collation,
+                                       .explicit_collation = false,
+                                   },
+                                   ExpressionFlagSource::Syntax);
+      if (!expr.has_value()) {
+        return std::unexpected(std::move(expr.error()));
+      }
+      return std::optional{*expr};
+    }
+  }
+  if (row->has_rowid && IsRowIdName(column)) {
+    auto expr =
+        AppendExpression(span, BoundLiteralExpression{.value = SqlValue::Integer(row->rowid)},
+                         ExpressionProperties{
+                             .affinity = TypeAffinity::kInteger,
+                             .collation = std::nullopt,
+                             .explicit_collation = false,
+                         },
+                         ExpressionFlagSource::Syntax);
+    if (!expr.has_value()) {
+      return std::unexpected(std::move(expr.error()));
+    }
+    return std::optional{*expr};
+  }
+  return std::optional<BoundExpressionId>{};
 }
 
 BindExpected<BoundExpressionId> StatementBinder::BindExpressionTemplateCopy(

@@ -632,6 +632,11 @@ struct PhysicalCreateIndexMutation {
   MutationAtomicity atomicity = MutationAtomicity::kStatement;
 };
 
+struct PhysicalSchemaDdlMutation {
+  bool no_op = false;
+  MutationAtomicity atomicity = MutationAtomicity::kStatement;
+};
+
 struct PhysicalAnalyzeMutation {
   bool creates_stat1 = false;
   MutationAtomicity atomicity = MutationAtomicity::kStatement;
@@ -639,7 +644,8 @@ struct PhysicalAnalyzeMutation {
 
 using PhysicalMutationPayload =
     std::variant<PhysicalInsertMutation, PhysicalUpdateMutation, PhysicalDeleteMutation,
-                 PhysicalCreateTableMutation, PhysicalCreateIndexMutation, PhysicalAnalyzeMutation>;
+                 PhysicalCreateTableMutation, PhysicalCreateIndexMutation,
+                 PhysicalSchemaDdlMutation, PhysicalAnalyzeMutation>;
 
 class PhysicalMutationPlan final {
  public:
@@ -666,9 +672,9 @@ class PhysicalMutationPlan final {
 };
 
 using PhysicalStatementPlan =
-    std::variant<PhysicalPlan, PhysicalMutationPlan, BoundBeginTransaction, BoundCommitTransaction,
-                 BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint,
-                 BoundRollbackToSavepoint>;
+    std::variant<PhysicalPlan, PhysicalMutationPlan, BoundPragma, BoundBeginTransaction,
+                 BoundCommitTransaction, BoundRollbackTransaction, BoundSavepoint,
+                 BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
 using OptimizeLogicalStatementPlanResult = std::expected<PhysicalStatementPlan, OptimizerError>;
 

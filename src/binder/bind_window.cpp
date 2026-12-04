@@ -1374,7 +1374,8 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
                         std::is_same_v<Payload, BoundScalarCallExpression> ||
                         std::is_same_v<Payload, BoundCoalesceExpression> ||
                         std::is_same_v<Payload, BoundConditionalExpression> ||
-                        std::is_same_v<Payload, BoundInExpression>) {
+                        std::is_same_v<Payload, BoundInExpression> ||
+                        std::is_same_v<Payload, BoundRaiseExpression>) {
             cloned_payload.emplace(node);
           }
         },
@@ -1437,6 +1438,11 @@ BindExpected<void> StatementBinder::RewriteWindowSelectCore(
             }
             if (node.else_expression.has_value()) {
               return rewrite_child(*node.else_expression);
+            }
+            return {};
+          } else if constexpr (std::is_same_v<Payload, BoundRaiseExpression>) {
+            if (node.message.has_value()) {
+              return rewrite_child(*node.message);
             }
             return {};
           } else if constexpr (std::is_same_v<Payload, BoundScalarCallExpression> ||

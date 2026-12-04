@@ -1,0 +1,310 @@
+#ifndef MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_TRIGGERS_INTERNAL_HPP_
+#define MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_TRIGGERS_INTERNAL_HPP_
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#include "modern_sqlite/binder/bound_statement.hpp"
+#include "write_session_triggers.hpp"
+
+namespace modern_sqlite::session_detail::trigger_internal {
+
+inline constexpr std::size_t kMaxTriggerDepth = 1000U;
+
+[[nodiscard]] Error TriggerError(ErrorCode code, std::string message);
+[[nodiscard]] std::string QuoteIdent(std::string_view name);
+[[nodiscard]] std::string QualifiedTargetSql(const CatalogSnapshot& catalog, std::string_view name);
+[[nodiscard]] std::string_view SliceSpan(const SyntaxTree& tree, SourceSpan span) noexcept;
+[[nodiscard]] Result<std::string> DequoteIdent(const SyntaxTree& tree, SourceSpan span);
+[[nodiscard]] bool IsRowIdAliasName(std::string_view name) noexcept;
+[[nodiscard]] std::string_view ConflictPrefix(ConflictAction action) noexcept;
+[[nodiscard]] std::optional<std::string> RowIdReferenceForTable(const CatalogTable& table);
+[[nodiscard]] bool TableHasReplaceConstraint(const CatalogSnapshot& catalog, TableId table_id,
+                                             const CatalogTable& table) noexcept;
+[[nodiscard]] bool TableHasAnyTriggerFor(const CatalogSnapshot& catalog,
+                                         std::string_view target_name, TriggerEvent event,
+                                         bool check_instead_of,
+                                         std::span<const std::string> updated_columns = {});
+[[nodiscard]] std::vector<TriggerId> CollectMatchingTriggersLifo(
+    const CatalogSnapshot& catalog, std::string_view target_name, TriggerTiming timing,
+    TriggerEvent event, std::span<const std::string> updated_columns = {});
+[[nodiscard]] std::string RewriteSpanWithIndexedParams(
+    std::string_view full_sql, std::span<const TriggeredParameterOccurrence> occurrences,
+    SourceSpan slice);
+[[nodiscard]] std::optional<std::int64_t> LosslessRowIdValue(const SqlValue& value) noexcept;
+[[nodiscard]] std::vector<SqlValue> CloneValues(std::span<const SqlValue> values);
+[[nodiscard]] TriggerRowValues CloneTriggerRow(const TriggerRowValues& src);
+
+struct SubQueryResult {
+  std::vector<std::vector<SqlValue>> rows{};
+  std::vector<std::string> column_names{};
+};
+
+struct SubDmlResult {
+  std::uint64_t changes = 0;
+  std::optional<std::int64_t> last_insert_rowid{};
+};
+
+struct MaterializedInsertSource {
+  std::vector<std::vector<SqlValue>> rows{};
+  std::size_t column_count = 0;
+};
+
+enum class TriggerOutcome : std::uint8_t {
+  kContinue,
+  kIgnoreRow,
+};
+
+// Explicit heap-allocated continuation frames eliminate C++ recursion even at depth 1,000.
+struct FireTriggersFrame {
+  std::vector<TriggerId> matched{};
+  std::size_t trig_index = 0;
+  std::size_t stmt_index = 0;
+  bool trig_active = false;
+  std::optional<TriggerRowValues> old_row{};
+  std::optional<TriggerRowValues> new_row{};
+  ConflictAction outer_conflict = ConflictAction::kDefault;
+};
+
+struct DeleteRowIdFrame {
+  enum class Phase : std::uint8_t { kStart, kAfterBefore, kAfterAfter };
+  TableId table_id{};
+  std::int64_t rowid = 0;
+  ConflictAction outer_conflict = ConflictAction::kDefault;
+  bool is_top_level = false;
+  Phase phase = Phase::kStart;
+  std::optional<TriggerRowValues> old_row{};
+};
+
+struct TableInsertTargetSlot {
+  std::optional<std::size_t> column{};
+  bool is_rowid = false;
+  bool effective = true;
+};
+
+struct TableInsertFrame {
+  enum class Phase : std::uint8_t {
+    kNextRow,
+    kAfterBefore,
+    kReplacingConflicts,
+    kAfterAfter,
+  };
+  TableId table_id{};
+  ConflictAction effective_conflict = ConflictAction::kDefault;
+  bool is_top_level = false;
+  std::vector<TableInsertTargetSlot> slots{};
+  std::vector<std::vector<SqlValue>> source_rows{};
+  std::size_t row_index = 0;
+  Phase phase = Phase::kNextRow;
+  // Per-row state:
+  std::vector<SqlValue> new_vals{};
+  std::optional<SqlValue> explicit_rowid_val{};
+  std::optional<std::int64_t> explicit_rowid_int{};
+  std::vector<std::int64_t> conflict_rowids{};
+  std::size_t conflict_index = 0;
+};
+
+struct TableUpdateTarget {
+  std::optional<std::size_t> column{};
+  bool is_rowid = false;
+  SourceSpan expr_span{};
+};
+
+struct TableUpdateFrame {
+  enum class Phase : std::uint8_t {
+    kNextRow,
+    kAfterBefore,
+    kReplacingConflicts,
+    kAfterAfter,
+  };
+  TableId table_id{};
+  ConflictAction effective_conflict = ConflictAction::kDefault;
+  bool is_top_level = false;
+  std::vector<std::string> updated_cols{};
+  std::vector<TableUpdateTarget> targets{};
+  std::vector<std::int64_t> matched_rowids{};
+  std::string eval_prefix{};  // "WITH ... SELECT <exprs> FROM main.<table> WHERE <rid> = "
+  std::vector<SqlValue> bound_parameters{};
+  std::optional<TriggerRowValues> outer_old_row{};
+  std::optional<TriggerRowValues> outer_new_row{};
+  ConflictAction outer_conflict_override = ConflictAction::kDefault;
+  bool has_outer_trigger_ctx = false;
+  std::size_t row_index = 0;
+  Phase phase = Phase::kNextRow;
+  // Per-row state:
+  std::int64_t old_rowid = 0;
+  std::int64_t new_rowid = 0;
+  std::optional<TriggerRowValues> old_row{};
+  std::vector<SqlValue> new_vals{};
+  std::optional<SqlValue> explicit_new_rowid_val{};
+  std::vector<std::int64_t> conflict_rowids{};
+  std::size_t conflict_index = 0;
+};
+
+struct TableDeleteFrame {
+  TableId table_id{};
+  bool is_top_level = false;
+  std::vector<std::int64_t> matched_rowids{};
+  std::size_t row_index = 0;
+};
+
+struct ViewDmlFrame {
+  std::string view_name{};
+  TriggerEvent event = TriggerEvent::kInsert;
+  ConflictAction effective_conflict = ConflictAction::kDefault;
+  std::vector<std::string> updated_cols{};
+  std::vector<std::optional<TriggerRowValues>> old_rows{};
+  std::vector<std::optional<TriggerRowValues>> new_rows{};
+  std::size_t row_index = 0;
+};
+
+using ExecFrame = std::variant<FireTriggersFrame, DeleteRowIdFrame, TableInsertFrame,
+                               TableUpdateFrame, TableDeleteFrame, ViewDmlFrame>;
+
+class TriggerExecutor final {
+ public:
+  explicit TriggerExecutor(const TriggeredExecutionContext& context) noexcept : ctx_(context) {}
+
+  [[nodiscard]] std::expected<TriggeredExecutionOutcome, TriggeredExecutionFailure> RunTopLevel(
+      const TriggeredMutation& mutation, std::span<const SqlValue> bound_parameters);
+
+ private:
+  [[nodiscard]] TriggeredExecutionFailure MakeFailure(
+      Error err, VmFailureAction action = VmFailureAction::kAbort,
+      std::optional<std::uint64_t> override_changes = std::nullopt,
+      std::optional<std::int64_t> override_lid = std::nullopt) const;
+
+  [[nodiscard]] TriggerRowValues MakeTableTriggerRow(const CatalogTable& table,
+                                                     std::vector<SqlValue> values,
+                                                     std::int64_t rowid) const;
+
+  [[nodiscard]] TriggerRowValues MakeViewTriggerRow(std::span<const std::string> col_names,
+                                                    std::vector<SqlValue> values) const;
+
+  [[nodiscard]] std::expected<SubQueryResult, TriggeredExecutionFailure> ExecuteSubSelect(
+      std::string_view sql, std::span<const SqlValue> params,
+      const TriggerBindContext* trigger_bind_ctx);
+
+  [[nodiscard]] std::expected<SubDmlResult, TriggeredExecutionFailure> ExecuteFastPathDml(
+      SyntaxTree tree, std::span<const SqlValue> params,
+      const TriggerBindContext* trigger_bind_ctx = nullptr, bool is_top_level = false);
+
+  [[nodiscard]] std::expected<SubDmlResult, TriggeredExecutionFailure> ExecuteFastPathSql(
+      std::string_view sql, std::span<const SqlValue> params,
+      const TriggerBindContext* trigger_bind_ctx = nullptr, bool is_top_level = false);
+
+  [[nodiscard]] std::expected<std::vector<SqlValue>, TriggeredExecutionFailure> DecodeTablePayload(
+      const CatalogTable& table, std::int64_t rowid, ByteView payload);
+
+  [[nodiscard]] std::expected<std::optional<std::vector<SqlValue>>, TriggeredExecutionFailure>
+  ReadTableRowByRowId(const CatalogTable& table, std::int64_t rowid);
+
+  [[nodiscard]] std::expected<std::uint64_t, TriggeredExecutionFailure> DeleteRowByRowIdDirect(
+      TableId table_id, const CatalogTable& table, std::int64_t rowid);
+
+  [[nodiscard]] std::expected<SqlValue, TriggeredExecutionFailure> EvaluateColumnDefault(
+      const CatalogColumn& col);
+
+  [[nodiscard]] std::expected<SqlValue, TriggeredExecutionFailure> EvaluateSchemaExprOnCandidate(
+      const CatalogTable& table, const SchemaExpression& expr_ref,
+      std::span<const SqlValue> candidate_values, std::int64_t candidate_rowid);
+
+  [[nodiscard]] std::expected<std::vector<std::int64_t>, TriggeredExecutionFailure>
+  ComputeReplaceConflictRowIds(TableId table_id, const CatalogTable& table,
+                               ConflictAction effective_conflict,
+                               std::span<const SqlValue> raw_candidate_values,
+                               std::optional<std::int64_t> candidate_rowid,
+                               std::optional<std::int64_t> excluded_rowid);
+
+  [[nodiscard]] std::expected<MaterializedInsertSource, TriggeredExecutionFailure>
+  MaterializeInsertSourceRows(std::string_view full_sql, const SyntaxTree& tree,
+                              const InsertStatement& ins,
+                              std::span<const TriggeredParameterOccurrence> param_occurrences,
+                              std::span<const SqlValue> bound_parameters,
+                              const TriggerBindContext* trigger_bind_ctx);
+
+  [[nodiscard]] std::expected<std::vector<std::string>, TriggeredExecutionFailure> ProbeViewColumns(
+      const CatalogView& view);
+
+  [[nodiscard]] std::expected<std::string, TriggeredExecutionFailure> ResolveTargetName(
+      const SyntaxTree& tree, const QualifiedName& qname, bool inside_trigger) const;
+
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PushDmlFrame(
+      std::string_view sql, SyntaxTree tree,
+      std::span<const TriggeredParameterOccurrence> param_occurrences,
+      std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
+      bool is_top_level);
+
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PrepareTableInsertFrame(
+      std::string_view full_sql, const SyntaxTree& tree, const InsertStatement& ins,
+      TableId table_id, ConflictAction effective_conflict,
+      std::span<const TriggeredParameterOccurrence> param_occurrences,
+      std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
+      bool is_top_level);
+
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PrepareTableUpdateFrame(
+      std::string_view full_sql, const SyntaxTree& tree, const UpdateStatement& upd,
+      TableId table_id, ConflictAction effective_conflict,
+      std::span<const std::string> updated_cols,
+      std::span<const TriggeredParameterOccurrence> param_occurrences,
+      std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
+      bool is_top_level);
+
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PrepareTableDeleteFrame(
+      std::string_view full_sql, const SyntaxTree& tree, const DeleteStatement& del,
+      TableId table_id, std::span<const TriggeredParameterOccurrence> param_occurrences,
+      std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
+      bool is_top_level);
+
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PrepareViewInsertFrame(
+      std::string_view full_sql, const SyntaxTree& tree, const InsertStatement& ins, ViewId view_id,
+      ConflictAction effective_conflict,
+      std::span<const TriggeredParameterOccurrence> param_occurrences,
+      std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx);
+
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PrepareViewUpdateFrame(
+      std::string_view full_sql, const SyntaxTree& tree, const UpdateStatement& upd, ViewId view_id,
+      ConflictAction effective_conflict, std::span<const std::string> updated_cols,
+      std::span<const TriggeredParameterOccurrence> param_occurrences,
+      std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx);
+
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PrepareViewDeleteFrame(
+      std::string_view full_sql, const SyntaxTree& tree, const DeleteStatement& del, ViewId view_id,
+      std::span<const TriggeredParameterOccurrence> param_occurrences,
+      std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx);
+
+  void PushFireTriggers(std::string_view target_name, TriggerTiming timing, TriggerEvent event,
+                        std::optional<TriggerRowValues> old_row,
+                        std::optional<TriggerRowValues> new_row, ConflictAction outer_conflict,
+                        std::span<const std::string> updated_columns = {});
+
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> RunFrameLoop();
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepFireTriggers(
+      FireTriggersFrame& f);
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepDeleteRowId(DeleteRowIdFrame& f);
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepTableInsert(TableInsertFrame& f);
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepTableUpdate(TableUpdateFrame& f);
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepTableDelete(TableDeleteFrame& f);
+  [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepViewDml(ViewDmlFrame& f);
+
+  const TriggeredExecutionContext& ctx_;
+  std::vector<std::unique_ptr<ExecFrame>> frames_{};
+  std::vector<TriggerId> active_triggers_{};
+  std::size_t depth_ = 0;
+  TriggerOutcome last_outcome_ = TriggerOutcome::kContinue;
+  bool pending_ignore_in_body_ = false;
+  std::uint64_t top_level_changes_ = 0;
+  std::optional<std::int64_t> top_level_last_insert_rowid_{};
+};
+
+}  // namespace modern_sqlite::session_detail::trigger_internal
+
+#endif  // MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_TRIGGERS_INTERNAL_HPP_

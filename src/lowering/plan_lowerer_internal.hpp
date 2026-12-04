@@ -339,6 +339,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LowerPlanResult RunCreateIndex(const PhysicalCreateIndexMutation& create);
 
+  [[nodiscard]] LowerPlanResult RunSchemaDdl(const PhysicalSchemaDdlMutation& ddl);
+
   [[nodiscard]] LowerPlanResult RunAnalyze(const PhysicalAnalyzeMutation& analyze);
 
   struct IndexNullScan {
@@ -1005,6 +1007,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     UnaryOperand,
     GeneralUnaryOperand,
     CastOperand,
+    RaiseMessage,
     BetweenOperand,
     BetweenLow,
     BetweenHigh,
@@ -2290,6 +2293,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
   const BoundUpdate* bound_update_ = nullptr;
   const BoundCreateTable* bound_create_ = nullptr;
   const BoundCreateIndex* bound_create_index_ = nullptr;
+  const BoundSchemaDdl* bound_schema_ddl_ = nullptr;
   const BoundAnalyze* bound_analyze_ = nullptr;
   std::span<const BoundExpression> expressions_;
   std::span<const BoundParameter> parameters_;

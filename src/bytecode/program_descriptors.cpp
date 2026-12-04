@@ -383,8 +383,9 @@ ProgramResult<void> CheckExecutionMetadata(const ProgramInput& input) {
   const bool is_delete = input.statement_kind == ProgramStatementKind::kDelete;
   const bool is_create_table = input.statement_kind == ProgramStatementKind::kCreateTable;
   const bool is_create_index = input.statement_kind == ProgramStatementKind::kCreateIndex;
+  const bool is_schema_ddl = input.statement_kind == ProgramStatementKind::kSchemaDdl;
   const bool is_analyze = input.statement_kind == ProgramStatementKind::kAnalyze;
-  const bool read_ddl = (is_create_table || is_create_index) &&
+  const bool read_ddl = (is_create_table || is_create_index || is_schema_ddl) &&
                         input.transaction_access == ProgramTransactionAccess::kRead;
   const bool mutation_results_valid =
       (is_select && !input.mutation_result.publishes_changes &&
@@ -393,7 +394,7 @@ ProgramResult<void> CheckExecutionMetadata(const ProgramInput& input) {
        input.mutation_result.publishes_last_insert_rowid) ||
       ((is_update || is_delete) && input.mutation_result.publishes_changes &&
        !input.mutation_result.publishes_last_insert_rowid) ||
-      ((is_create_table || is_create_index || is_analyze) &&
+      ((is_create_table || is_create_index || is_schema_ddl || is_analyze) &&
        !input.mutation_result.publishes_changes &&
        !input.mutation_result.publishes_last_insert_rowid);
   if ((is_select && input.transaction_access != ProgramTransactionAccess::kRead) ||

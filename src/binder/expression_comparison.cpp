@@ -912,6 +912,16 @@ NativeExpressionComparison::CompareBoundNode(BoundEquivalenceFrame& frame) const
       current_time != nullptr) {
     return current_time->kind == std::get<BoundCurrentTimeExpression>(right.payload).kind;
   }
+  if (const auto* raise = std::get_if<BoundRaiseExpression>(&left.payload); raise != nullptr) {
+    const auto& other = std::get<BoundRaiseExpression>(right.payload);
+    if (raise->action != other.action || raise->message.has_value() != other.message.has_value()) {
+      return false;
+    }
+    if (!raise->message.has_value()) {
+      return true;
+    }
+    return EquivalenceChild<BoundExpressionId>{.left = *raise->message, .right = *other.message};
+  }
   if (const auto* unary = std::get_if<BoundUnaryExpression>(&left.payload); unary != nullptr) {
     const auto& other = std::get<BoundUnaryExpression>(right.payload);
     if (unary->operation != other.operation) {

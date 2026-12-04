@@ -11,11 +11,12 @@ inline constexpr bool kIsControlAndValues =
     std::is_same_v<T, CompareInstruction> || std::is_same_v<T, CopyInstruction> ||
     std::is_same_v<T, CurrentTimeInstruction> || std::is_same_v<T, EncodeRecordInstruction> ||
     std::is_same_v<T, EndCoroutineInstruction> || std::is_same_v<T, HaltConstraintInstruction> ||
-    std::is_same_v<T, HaltInstruction> || std::is_same_v<T, InitCoroutineInstruction> ||
-    std::is_same_v<T, JumpIfInstruction> || std::is_same_v<T, JumpInstruction> ||
-    std::is_same_v<T, LoadConstantInstruction> || std::is_same_v<T, LoadParameterInstruction> ||
-    std::is_same_v<T, MoveInstruction> || std::is_same_v<T, MustBeIntegerInstruction> ||
-    std::is_same_v<T, OnceInstruction> || std::is_same_v<T, RealAffinityInstruction> ||
+    std::is_same_v<T, RaiseInstruction> || std::is_same_v<T, HaltInstruction> ||
+    std::is_same_v<T, InitCoroutineInstruction> || std::is_same_v<T, JumpIfInstruction> ||
+    std::is_same_v<T, JumpInstruction> || std::is_same_v<T, LoadConstantInstruction> ||
+    std::is_same_v<T, LoadParameterInstruction> || std::is_same_v<T, MoveInstruction> ||
+    std::is_same_v<T, MustBeIntegerInstruction> || std::is_same_v<T, OnceInstruction> ||
+    std::is_same_v<T, RealAffinityInstruction> ||
     std::is_same_v<T, RealStorageAffinityInstruction> || std::is_same_v<T, ResultRowInstruction> ||
     std::is_same_v<T, ResumeCoroutineInstruction> ||
     std::is_same_v<T, ReturnSubroutineInstruction> || std::is_same_v<T, UnaryInstruction> ||
@@ -286,7 +287,7 @@ class InstructionChecker final {
           input.statement_kind != ProgramStatementKind::kDelete) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
       }
-      if (!IsValid(operation.action)) {
+      if (!IsValid(operation.action) || operation.action == BytecodeConflictAction::kIgnore) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
       }
       if (operation.message.value() >= input.constants.size() ||
@@ -295,6 +296,23 @@ class InstructionChecker final {
             ErrorAt(ProgramErrorCode::kInvalidConstant, index, operation.message.value()));
       }
       return {};
+    } else if constexpr (std::is_same_v<Operation, RaiseInstruction>) {
+      if (!IsValid(operation.action)) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidEnumValue, index));
+      }
+      if (operation.action == BytecodeConflictAction::kIgnore) {
+        if (operation.message.has_value()) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRegister, index));
+        }
+      } else {
+        if (!operation.message.has_value()) {
+          return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidRegister, index));
+        }
+        if (auto result = CheckRegister(*operation.message, index); !result) {
+          return result;
+        }
+      }
+      return CheckRegister(operation.output, index);
     } else if constexpr (std::is_same_v<Operation, CallSubroutineInstruction> ||
                          std::is_same_v<Operation, ReturnSubroutineInstruction>) {
       if (operation.subroutine.value() >= input.subroutines.size()) {
@@ -496,7 +514,8 @@ class InstructionChecker final {
       return {};
     } else if constexpr (std::is_same_v<Operation, OpenMutationCursorInstruction>) {
       if (input.statement_kind != ProgramStatementKind::kDelete &&
-          input.statement_kind != ProgramStatementKind::kUpdate) {
+          input.statement_kind != ProgramStatementKind::kUpdate &&
+          input.statement_kind != ProgramStatementKind::kSchemaDdl) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
       }
       if (input.transaction_access != ProgramTransactionAccess::kWrite) {
@@ -693,6 +712,7 @@ class InstructionChecker final {
       if (input.statement_kind != ProgramStatementKind::kInsert &&
           input.statement_kind != ProgramStatementKind::kCreateTable &&
           input.statement_kind != ProgramStatementKind::kCreateIndex &&
+          input.statement_kind != ProgramStatementKind::kSchemaDdl &&
           input.statement_kind != ProgramStatementKind::kAnalyze) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
       }
@@ -852,6 +872,7 @@ class InstructionChecker final {
           input.statement_kind != ProgramStatementKind::kUpdate &&
           input.statement_kind != ProgramStatementKind::kCreateTable &&
           input.statement_kind != ProgramStatementKind::kCreateIndex &&
+          input.statement_kind != ProgramStatementKind::kSchemaDdl &&
           input.statement_kind != ProgramStatementKind::kAnalyze) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
       }
@@ -937,6 +958,7 @@ class InstructionChecker final {
       if (input.statement_kind != ProgramStatementKind::kInsert &&
           input.statement_kind != ProgramStatementKind::kCreateTable &&
           input.statement_kind != ProgramStatementKind::kCreateIndex &&
+          input.statement_kind != ProgramStatementKind::kSchemaDdl &&
           input.statement_kind != ProgramStatementKind::kAnalyze) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
       }
@@ -966,7 +988,8 @@ class InstructionChecker final {
       }
       return CheckRegister(operation.rowid, index);
     } else if constexpr (std::is_same_v<Operation, DeleteCurrentTableInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kDelete) {
+      if (input.statement_kind != ProgramStatementKind::kDelete &&
+          input.statement_kind != ProgramStatementKind::kSchemaDdl) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
       }
       if (auto result = CheckCursor(operation.cursor, index); !result) {
@@ -1009,7 +1032,8 @@ class InstructionChecker final {
       }
       return CheckRegister(operation.record, index);
     } else if constexpr (std::is_same_v<Operation, EnsureDatabaseInitializedInstruction>) {
-      if (input.statement_kind != ProgramStatementKind::kCreateTable ||
+      if ((input.statement_kind != ProgramStatementKind::kCreateTable &&
+           input.statement_kind != ProgramStatementKind::kSchemaDdl) ||
           input.transaction_access != ProgramTransactionAccess::kWrite) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));
       }
@@ -1098,6 +1122,7 @@ class InstructionChecker final {
     } else if constexpr (std::is_same_v<Operation, IncrementSchemaCookieInstruction>) {
       if ((input.statement_kind != ProgramStatementKind::kCreateTable &&
            input.statement_kind != ProgramStatementKind::kCreateIndex &&
+           input.statement_kind != ProgramStatementKind::kSchemaDdl &&
            input.statement_kind != ProgramStatementKind::kAnalyze) ||
           input.transaction_access != ProgramTransactionAccess::kWrite) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidExecutionMetadata, index));

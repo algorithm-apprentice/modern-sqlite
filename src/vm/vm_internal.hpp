@@ -616,6 +616,8 @@ struct Vm::Impl {
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,
                                                   const HaltConstraintInstruction& operation);
 
+  [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const RaiseInstruction& operation);
+
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t, const CopyInstruction& operation);
 
   [[nodiscard]] vm_detail::DispatchResult Execute(std::uint32_t,

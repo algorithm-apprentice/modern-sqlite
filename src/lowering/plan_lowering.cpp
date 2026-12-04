@@ -98,6 +98,7 @@ PlanLowerer::PlanLowerer(const PhysicalMutationPlan& plan, ProgramLimits limits,
   }
   bound_create_ = std::get_if<BoundCreateTable>(&plan.logical_plan().bound_statement());
   bound_create_index_ = std::get_if<BoundCreateIndex>(&plan.logical_plan().bound_statement());
+  bound_schema_ddl_ = std::get_if<BoundSchemaDdl>(&plan.logical_plan().bound_statement());
   bound_analyze_ = std::get_if<BoundAnalyze>(&plan.logical_plan().bound_statement());
 }
 

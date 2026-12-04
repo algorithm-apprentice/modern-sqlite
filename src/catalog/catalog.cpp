@@ -28,8 +28,12 @@ struct CatalogBuildData {
   std::vector<SyntaxTree> definitions;
   std::vector<CatalogTable> tables;
   std::vector<CatalogIndex> indexes;
+  std::vector<CatalogView> views;
+  std::vector<CatalogTrigger> triggers;
   std::vector<TableId> table_lookup;
   std::vector<IndexId> index_lookup;
+  std::vector<ViewId> view_lookup;
+  std::vector<TriggerId> trigger_lookup;
   std::vector<std::vector<ColumnId>> column_lookups;
   std::vector<std::vector<IndexId>> table_indexes;
   std::vector<std::optional<IndexId>> primary_key_indexes;
@@ -267,6 +271,12 @@ class CatalogBuilder final {
     if (auto status = BuildIndexes(); !status.has_value()) {
       return std::unexpected(std::move(status.error()));
     }
+    if (auto status = BuildViews(); !status.has_value()) {
+      return std::unexpected(std::move(status.error()));
+    }
+    if (auto status = BuildTriggers(); !status.has_value()) {
+      return std::unexpected(std::move(status.error()));
+    }
     if (auto status = ValidateObjectNames(); !status.has_value()) {
       return std::unexpected(std::move(status.error()));
     }
@@ -286,8 +296,12 @@ class CatalogBuilder final {
         .definitions = std::move(input_.definitions),
         .tables = std::move(tables_),
         .indexes = std::move(indexes_),
+        .views = std::move(views_),
+        .triggers = std::move(triggers_),
         .table_lookup = std::move(table_lookup_),
         .index_lookup = std::move(index_lookup_),
+        .view_lookup = std::move(view_lookup_),
+        .trigger_lookup = std::move(trigger_lookup_),
         .column_lookups = std::move(column_lookups_),
         .table_indexes = std::move(table_indexes_),
         .primary_key_indexes = std::move(primary_key_indexes_),
@@ -712,6 +726,119 @@ class CatalogBuilder final {
     return Success();
   }
 
+  [[nodiscard]] ValidationStatus BuildViews() {
+    views_.reserve(input_.views.size());
+    for (std::size_t index = 0; index < input_.views.size(); ++index) {
+      CatalogViewInput& input = input_.views[index];
+      if (input.definition.value >= input_.definitions.size()) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidReference,
+                                       CatalogObjectKind::kView, index,
+                                       "view schema definition reference is out of range"));
+      }
+      if (!std::holds_alternative<CreateViewStatement>(
+              input_.definitions[input.definition.value].statement())) {
+        return Failure(ValidationError(CatalogValidationCode::kDefinitionMismatch,
+                                       CatalogObjectKind::kView, index,
+                                       "catalog view requires a CREATE VIEW definition"));
+      }
+      if (definition_owner_counts_[input.definition.value] != 0U) {
+        return Failure(
+            ValidationError(CatalogValidationCode::kDefinitionMismatch, CatalogObjectKind::kView,
+                            index, "schema definition has more than one primary catalog owner"));
+      }
+      definition_owner_counts_[input.definition.value] = 1U;
+      if (input.name.empty() || ContainsNull(input.name)) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
+                                       CatalogObjectKind::kView, index, "view name is invalid"));
+      }
+      for (const std::string& col : input.column_names) {
+        if (col.empty() || ContainsNull(col)) {
+          return Failure(ValidationError(CatalogValidationCode::kInvalidString,
+                                         CatalogObjectKind::kView, index,
+                                         "view column name is invalid"));
+        }
+      }
+      views_.push_back(CatalogView{
+          .definition = input.definition,
+          .name = std::move(input.name),
+          .column_names = std::move(input.column_names),
+      });
+    }
+    return Success();
+  }
+
+  [[nodiscard]] ValidationStatus BuildTriggers() {
+    triggers_.reserve(input_.triggers.size());
+    for (std::size_t index = 0; index < input_.triggers.size(); ++index) {
+      CatalogTriggerInput& input = input_.triggers[index];
+      if (input.definition.value >= input_.definitions.size()) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidReference,
+                                       CatalogObjectKind::kTrigger, index,
+                                       "trigger schema definition reference is out of range"));
+      }
+      if (!std::holds_alternative<CreateTriggerStatement>(
+              input_.definitions[input.definition.value].statement())) {
+        return Failure(ValidationError(CatalogValidationCode::kDefinitionMismatch,
+                                       CatalogObjectKind::kTrigger, index,
+                                       "catalog trigger requires a CREATE TRIGGER definition"));
+      }
+      if (definition_owner_counts_[input.definition.value] != 0U) {
+        return Failure(
+            ValidationError(CatalogValidationCode::kDefinitionMismatch, CatalogObjectKind::kTrigger,
+                            index, "schema definition has more than one primary catalog owner"));
+      }
+      definition_owner_counts_[input.definition.value] = 1U;
+      if (input.name.empty() || ContainsNull(input.name)) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
+                                       CatalogObjectKind::kTrigger, index,
+                                       "trigger name is invalid"));
+      }
+      if (input.target_name.empty() || ContainsNull(input.target_name)) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidString,
+                                       CatalogObjectKind::kTrigger, index,
+                                       "trigger target table name is invalid"));
+      }
+      if ((input.timing != TriggerTiming::kBefore && input.timing != TriggerTiming::kAfter &&
+           input.timing != TriggerTiming::kInsteadOf) ||
+          (input.event != TriggerEvent::kInsert && input.event != TriggerEvent::kDelete &&
+           input.event != TriggerEvent::kUpdate)) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
+                                       CatalogObjectKind::kTrigger, index,
+                                       "trigger timing or event is invalid"));
+      }
+      if (!input.update_columns.empty() && input.event != TriggerEvent::kUpdate) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
+                                       CatalogObjectKind::kTrigger, index,
+                                       "trigger UPDATE OF columns require an UPDATE event"));
+      }
+      for (const std::string& col : input.update_columns) {
+        if (col.empty() || ContainsNull(col)) {
+          return Failure(ValidationError(CatalogValidationCode::kInvalidString,
+                                         CatalogObjectKind::kTrigger, index,
+                                         "trigger UPDATE OF column name is invalid"));
+        }
+      }
+      if (input.when_expression.has_value()) {
+        if (auto status =
+                ValidateExpression(*input.when_expression, input.definition,
+                                   CatalogObjectKind::kTrigger, index, CatalogMemberKind::kNone, 0);
+            !status.has_value()) {
+          return status;
+        }
+      }
+      triggers_.push_back(CatalogTrigger{
+          .definition = input.definition,
+          .name = std::move(input.name),
+          .target_name = std::move(input.target_name),
+          .timing = input.timing,
+          .event = input.event,
+          .update_columns = std::move(input.update_columns),
+          .when_expression = input.when_expression,
+      });
+    }
+    return Success();
+  }
+
   [[nodiscard]] ValidationStatus ValidateObjectNames() {
     table_lookup_ = CreateLookup<TableId>(tables_.size());
     for (std::size_t index = 0; index < tables_.size(); ++index) {
@@ -735,6 +862,36 @@ class CatalogBuilder final {
       }
     }
 
+    view_lookup_ = CreateLookup<ViewId>(views_.size());
+    for (std::size_t index = 0; index < views_.size(); ++index) {
+      if (InsertLookup(view_lookup_, ViewId{index}, views_[index].name,
+                       [this](ViewId id) -> std::string_view { return views_[id.value].name; })
+              .has_value()) {
+        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                       CatalogObjectKind::kView, index,
+                                       "schema contains duplicate view names"));
+      }
+      if (FindLookup(std::span<const TableId>{table_lookup_}, views_[index].name,
+                     [this](TableId id) -> std::string_view { return tables_[id.value].name; })
+              .has_value()) {
+        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                       CatalogObjectKind::kView, index,
+                                       "table and view names share the schema namespace"));
+      }
+    }
+
+    trigger_lookup_ = CreateLookup<TriggerId>(triggers_.size());
+    for (std::size_t index = 0; index < triggers_.size(); ++index) {
+      if (InsertLookup(
+              trigger_lookup_, TriggerId{index}, triggers_[index].name,
+              [this](TriggerId id) -> std::string_view { return triggers_[id.value].name; })
+              .has_value()) {
+        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                       CatalogObjectKind::kTrigger, index,
+                                       "schema contains duplicate trigger names"));
+      }
+    }
+
     for (std::size_t index = 0; index < indexes_.size(); ++index) {
       if (FindLookup(std::span<const TableId>{table_lookup_}, indexes_[index].name,
                      [this](TableId id) -> std::string_view { return tables_[id.value].name; })
@@ -742,6 +899,13 @@ class CatalogBuilder final {
         return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
                                        CatalogObjectKind::kIndex, index,
                                        "table and index names share the schema namespace"));
+      }
+      if (FindLookup(std::span<const ViewId>{view_lookup_}, indexes_[index].name,
+                     [this](ViewId id) -> std::string_view { return views_[id.value].name; })
+              .has_value()) {
+        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                       CatalogObjectKind::kIndex, index,
+                                       "view and index names share the schema namespace"));
       }
     }
     return Success();
@@ -1051,8 +1215,12 @@ class CatalogBuilder final {
   std::vector<std::size_t> definition_owner_counts_;
   std::vector<CatalogTable> tables_;
   std::vector<CatalogIndex> indexes_;
+  std::vector<CatalogView> views_;
+  std::vector<CatalogTrigger> triggers_;
   std::vector<TableId> table_lookup_;
   std::vector<IndexId> index_lookup_;
+  std::vector<ViewId> view_lookup_;
+  std::vector<TriggerId> trigger_lookup_;
   std::vector<std::vector<ColumnId>> column_lookups_;
   std::vector<std::vector<IndexId>> table_indexes_;
   std::vector<std::optional<IndexId>> primary_key_indexes_;
@@ -1107,18 +1275,21 @@ CatalogSnapshotResult CatalogSnapshot::Create(CatalogInput input) {
   CatalogBuildData data = std::move(*result);
   std::shared_ptr<CatalogSnapshot> snapshot{new CatalogSnapshot(
       std::move(data.schema_name), data.version, std::move(data.definitions),
-      std::move(data.tables), std::move(data.indexes), std::move(data.table_lookup),
-      std::move(data.index_lookup), std::move(data.column_lookups), std::move(data.table_indexes),
-      std::move(data.primary_key_indexes))};
+      std::move(data.tables), std::move(data.indexes), std::move(data.views),
+      std::move(data.triggers), std::move(data.table_lookup), std::move(data.index_lookup),
+      std::move(data.view_lookup), std::move(data.trigger_lookup), std::move(data.column_lookups),
+      std::move(data.table_indexes), std::move(data.primary_key_indexes))};
   return CatalogSnapshotPtr{std::move(snapshot)};
 }
 
 CatalogSnapshot::CatalogSnapshot(std::string schema_name, CatalogVersion version,
                                  std::vector<SyntaxTree> definitions,
                                  std::vector<CatalogTable> tables,
-                                 std::vector<CatalogIndex> indexes,
+                                 std::vector<CatalogIndex> indexes, std::vector<CatalogView> views,
+                                 std::vector<CatalogTrigger> triggers,
                                  std::vector<TableId> table_lookup,
-                                 std::vector<IndexId> index_lookup,
+                                 std::vector<IndexId> index_lookup, std::vector<ViewId> view_lookup,
+                                 std::vector<TriggerId> trigger_lookup,
                                  std::vector<std::vector<ColumnId>> column_lookups,
                                  std::vector<std::vector<IndexId>> table_indexes,
                                  std::vector<std::optional<IndexId>> primary_key_indexes) noexcept
@@ -1127,8 +1298,12 @@ CatalogSnapshot::CatalogSnapshot(std::string schema_name, CatalogVersion version
       definitions_(std::move(definitions)),
       tables_(std::move(tables)),
       indexes_(std::move(indexes)),
+      views_(std::move(views)),
+      triggers_(std::move(triggers)),
       table_lookup_(std::move(table_lookup)),
       index_lookup_(std::move(index_lookup)),
+      view_lookup_(std::move(view_lookup)),
+      trigger_lookup_(std::move(trigger_lookup)),
       column_lookups_(std::move(column_lookups)),
       table_indexes_(std::move(table_indexes)),
       primary_key_indexes_(std::move(primary_key_indexes)) {}
@@ -1158,6 +1333,16 @@ const CatalogIndex& CatalogSnapshot::index(IndexId id) const noexcept {
   return indexes_[id.value];
 }
 
+const CatalogView& CatalogSnapshot::view(ViewId id) const noexcept {
+  assert(id.value < views_.size());
+  return views_[id.value];
+}
+
+const CatalogTrigger& CatalogSnapshot::trigger(TriggerId id) const noexcept {
+  assert(id.value < triggers_.size());
+  return triggers_[id.value];
+}
+
 std::span<const IndexId> CatalogSnapshot::table_indexes(TableId table_id) const noexcept {
   assert(table_id.value < table_indexes_.size());
   return table_indexes_[table_id.value];
@@ -1176,6 +1361,16 @@ std::optional<TableId> CatalogSnapshot::FindTable(std::string_view name) const n
 std::optional<IndexId> CatalogSnapshot::FindIndex(std::string_view name) const noexcept {
   return FindLookup(std::span<const IndexId>{index_lookup_}, name,
                     [this](IndexId id) -> std::string_view { return indexes_[id.value].name; });
+}
+
+std::optional<ViewId> CatalogSnapshot::FindView(std::string_view name) const noexcept {
+  return FindLookup(std::span<const ViewId>{view_lookup_}, name,
+                    [this](ViewId id) -> std::string_view { return views_[id.value].name; });
+}
+
+std::optional<TriggerId> CatalogSnapshot::FindTrigger(std::string_view name) const noexcept {
+  return FindLookup(std::span<const TriggerId>{trigger_lookup_}, name,
+                    [this](TriggerId id) -> std::string_view { return triggers_[id.value].name; });
 }
 
 std::optional<ColumnId> CatalogSnapshot::FindColumn(TableId table_id,

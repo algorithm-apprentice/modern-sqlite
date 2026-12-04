@@ -347,6 +347,8 @@ BindExpected<void> StatementBinder::NormalizeExpressionConstruction(ExpressionId
         } else if constexpr (std::is_same_v<Payload, InExpression>) {
           return child_has_subquery(payload.operand) ||
                  std::ranges::any_of(payload.values, child_has_subquery);
+        } else if constexpr (std::is_same_v<Payload, RaiseExpression>) {
+          return payload.message.has_value() && child_has_subquery(*payload.message);
         } else {
           return false;
         }
@@ -557,11 +559,11 @@ BindExpected<void> StatementBinder::ConstructValuesRow(NativeValuesConstruction&
     // Admitted pre-resolution constant syntax has no CAST/column affinity.
     coroutine = constant_row(construction.current_row, ParserConstantMode::Normal);
     if (coroutine) {
-      if (next_values_producer_id_ == std::numeric_limits<std::uint32_t>::max()) {
+      if (*next_values_producer_id_ == std::numeric_limits<std::uint32_t>::max()) {
         return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, core.span,
                                            "native VALUES producer ID overflow"));
       }
-      producer = BoundValuesProducerId{next_values_producer_id_++};
+      producer = BoundValuesProducerId{(*next_values_producer_id_)++};
       if (auto prepared = PrepareConstructionValuesRow(core, construction.current_row, *producer);
           !prepared.has_value()) {
         return prepared;

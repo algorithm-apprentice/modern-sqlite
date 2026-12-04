@@ -333,6 +333,8 @@ std::string_view BoundExpressionKindName(BoundExpressionKind kind) noexcept {
       return "case";
     case BoundExpressionKind::kCurrentTime:
       return "current_time";
+    case BoundExpressionKind::kRaise:
+      return "raise";
   }
   return "unknown";
 }
@@ -393,6 +395,14 @@ std::string_view BindErrorCodeName(BindErrorCode code) noexcept {
       return "table_already_exists";
     case BindErrorCode::kIndexAlreadyExists:
       return "index_already_exists";
+    case BindErrorCode::kViewAlreadyExists:
+      return "view_already_exists";
+    case BindErrorCode::kTriggerAlreadyExists:
+      return "trigger_already_exists";
+    case BindErrorCode::kNoSuchView:
+      return "no_such_view";
+    case BindErrorCode::kNoSuchTrigger:
+      return "no_such_trigger";
     case BindErrorCode::kObjectNameReserved:
       return "object_name_reserved";
     case BindErrorCode::kIndexedTableUnsupported:
@@ -445,6 +455,10 @@ ErrorCode BindError::base_error_code() const noexcept {
     case BindErrorCode::kDuplicateColumn:
     case BindErrorCode::kTableAlreadyExists:
     case BindErrorCode::kIndexAlreadyExists:
+    case BindErrorCode::kViewAlreadyExists:
+    case BindErrorCode::kTriggerAlreadyExists:
+    case BindErrorCode::kNoSuchView:
+    case BindErrorCode::kNoSuchTrigger:
     case BindErrorCode::kObjectNameReserved:
       return ErrorCode::kGeneric;
   }
@@ -1045,8 +1059,10 @@ const BoundSelect* BoundStatementQueryOwner(const BoundStatement& statement) noe
 }
 
 BindStatementResult BindStatement(SyntaxTree tree, CatalogSnapshotPtr catalog,
-                                  BindEnvironment environment, BindOptions options) {
-  binder_detail::StatementBinder binder(std::move(tree), std::move(catalog), environment, options);
+                                  BindEnvironment environment, BindOptions options,
+                                  const TriggerBindContext* trigger_context) {
+  binder_detail::StatementBinder binder(std::move(tree), std::move(catalog), environment, options,
+                                        trigger_context);
   BindStatementResult result = binder.RunStatement();
   if (!result.has_value()) {
     result.error().requires_schema_check = binder.requires_schema_check();

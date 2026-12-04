@@ -31,11 +31,11 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
   - [x] `IS NULL` / `IS NOT NULL` (plus `ISNULL` / `NOTNULL` / `NOT NULL`)
   - [x] `LIKE` / `NOT LIKE` / `GLOB` / `NOT GLOB`
   - [x] Core scalar functions: `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `SUBSTR`/`SUBSTRING`, `TRIM`/`LTRIM`/`RTRIM`, `UPPER`/`LOWER`, `REPLACE`, `INSTR`, `ROUND`, `HEX`, `QUOTE`, `ZEROBLOB`, `UNICODE`, `CHAR`, `OCTET_LENGTH`, `LIKE`, `GLOB`, `TYPEOF`, `LIKELY`/`UNLIKELY` (`PRINTF`/`FORMAT` optional follow-up)
-- [ ] **2.2 Subqueries, CTEs & Views** (`implement-subqueries-cte-views`)
+- [x] **2.2 Subqueries, CTEs & Views** (`implement-subqueries-cte-views`)
   - [x] `IN (SELECT ...)` / `NOT IN (SELECT ...)` (uncorrelated cached & correlated, `VALUES`, compounds, DML)
   - [x] `FROM (SELECT ...)` derived tables (materialized)
   - [x] `WITH` non-recursive & `WITH RECURSIVE` CTEs
-  - [ ] `CREATE VIEW` / `DROP VIEW` with lazy expansion and cycle detection
+  - [x] `CREATE VIEW` / `DROP VIEW` with lazy expansion and cycle detection
 - [ ] **2.3 Practical DML, DDL, PRAGMA & Constraints** (`implement-dml-ddl-pragma-constraints`)
   - [ ] ~~Multi-row `INSERT VALUES (...), (...)`, `INSERT INTO ... SELECT ...`~~ [x], `CREATE TABLE AS SELECT`
   - [ ] `DROP TABLE` / `DROP INDEX` with freelist reclamation
@@ -52,6 +52,6 @@ concurrency, and a usable `sqlite3.h` C API tested against `sqllogictest`.
 - [ ] **4.2 `sqllogictest` integration**: run large real-world SQL suites against pinned SQLite to surface genuine P0 semantic bugs quickly
 
 ### Phase 5: Remaining Advanced SQL, Performance & V1.0 Hardening
-- [ ] **5.1 Advanced SQL completion** (`implement-triggers-fk-windows`): `FOREIGN KEY` constraints & actions, `CREATE/DROP TRIGGER` (`BEFORE`/`AFTER`/`INSTEAD OF`, `OLD`/`NEW`, `RAISE`), ~~Window functions~~ [x] (`OVER`, `WINDOW`, `PARTITION BY`/`ORDER BY`, `ROWS`/`RANGE`/`GROUPS`, `EXCLUDE`, `FILTER`, all 11 built-in window functions + all aggregate window functions), `UPSERT`, `RETURNING`, generated columns, `STRICT`
+- [ ] **5.1 Advanced SQL completion** (`implement-triggers-fk-windows`): `FOREIGN KEY` constraints & actions, ~~`CREATE/DROP TRIGGER`~~ [x] (`BEFORE`/`AFTER`/`INSTEAD OF`, `OLD`/`NEW`, `RAISE`, `PRAGMA recursive_triggers`), ~~Window functions~~ [x] (`OVER`, `WINDOW`, `PARTITION BY`/`ORDER BY`, `ROWS`/`RANGE`/`GROUPS`, `EXCLUDE`, `FILTER`, all 11 built-in window functions + all aggregate window functions), `UPSERT`, `RETURNING`, generated columns, `STRICT`
 - [ ] **5.2 Optional extensions** (`implement-extensions`): virtual table contract & selected built-in extensions
 - [ ] **5.3 Performance sprint & V1.0 release hardening** (`harden-engine`): profile-driven optimization of major benchmark gaps, full multi-compiler sanitizer/fuzz/crash/`sqllogictest` verification

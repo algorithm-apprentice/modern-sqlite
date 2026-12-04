@@ -112,6 +112,8 @@ class WriteSession final {
       CheckpointMode mode = CheckpointMode::kPassive);
   void SetWalAutoCheckpoint(std::uint32_t frame_threshold) noexcept;
   [[nodiscard]] std::uint32_t wal_auto_checkpoint() const noexcept;
+  void SetRecursiveTriggers(bool enabled) noexcept;
+  [[nodiscard]] bool recursive_triggers() const noexcept;
 
  private:
   friend class WriteStatement;

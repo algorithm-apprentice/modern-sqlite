@@ -610,7 +610,7 @@ TEST(CatalogLoaderValidationTest, RejectsKnownFunctionsWithInvalidArity) {
   EXPECT_EQ(ErrorCode::kCorruption, result.error().code());
 }
 
-TEST(CatalogLoaderValidationTest, RejectsUnsupportedPersistentObjects) {
+TEST(CatalogLoaderValidationTest, LoadsPersistentViewsAndTriggersFromPinnedFixture) {
   NativeVfs vfs;
   std::unique_ptr<BtreeDatabase> pager_database =
       TakeValue(BtreeDatabase::Open(vfs, UnsupportedFixturePath().string()));
@@ -618,8 +618,16 @@ TEST(CatalogLoaderValidationTest, RejectsUnsupportedPersistentObjects) {
   TakeStatus(pager->BeginRead());
 
   const Result<CatalogSnapshotPtr> result = LoadCatalog(*pager_database);
-  ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(ErrorCode::kProtocol, result.error().code());
+  ASSERT_TRUE(result.has_value()) << result.error().ToString();
+  const CatalogSnapshot& catalog = **result;
+  EXPECT_EQ(1U, catalog.views().size());
+  EXPECT_TRUE(catalog.FindView("alpha_view").has_value());
+  EXPECT_EQ(1U, catalog.triggers().size());
+  ASSERT_TRUE(catalog.FindTrigger("alpha_trigger").has_value());
+  const CatalogTrigger& trig = catalog.trigger(*catalog.FindTrigger("alpha_trigger"));
+  EXPECT_EQ("alpha", trig.target_name);
+  EXPECT_EQ(TriggerTiming::kAfter, trig.timing);
+  EXPECT_EQ(TriggerEvent::kInsert, trig.event);
 }
 
 TEST(CatalogLoaderReloadTest, DetectsASchemaCookieChangeAcrossSnapshots) {

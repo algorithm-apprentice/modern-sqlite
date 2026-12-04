@@ -325,13 +325,18 @@ struct LogicalCreateIndexMutation {
   bool no_op = false;
 };
 
+struct LogicalSchemaDdlMutation {
+  bool no_op = false;
+};
+
 struct LogicalAnalyzeMutation {
   bool creates_stat1 = false;
 };
 
 using LogicalMutationPayload =
     std::variant<LogicalInsertMutation, LogicalUpdateMutation, LogicalDeleteMutation,
-                 LogicalCreateTableMutation, LogicalCreateIndexMutation, LogicalAnalyzeMutation>;
+                 LogicalCreateTableMutation, LogicalCreateIndexMutation, LogicalSchemaDdlMutation,
+                 LogicalAnalyzeMutation>;
 
 enum class LogicalMutationKind : std::uint8_t {
   kInsert,
@@ -339,6 +344,7 @@ enum class LogicalMutationKind : std::uint8_t {
   kDelete,
   kCreateTable,
   kCreateIndex,
+  kSchemaDdl,
   kAnalyze,
 };
 
@@ -371,9 +377,9 @@ class LogicalMutationPlan final {
 };
 
 using LogicalStatementPlan =
-    std::variant<LogicalPlan, LogicalMutationPlan, BoundBeginTransaction, BoundCommitTransaction,
-                 BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint,
-                 BoundRollbackToSavepoint>;
+    std::variant<LogicalPlan, LogicalMutationPlan, BoundPragma, BoundBeginTransaction,
+                 BoundCommitTransaction, BoundRollbackTransaction, BoundSavepoint,
+                 BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
 using BuildLogicalStatementPlanResult = std::expected<LogicalStatementPlan, LogicalPlanError>;
 

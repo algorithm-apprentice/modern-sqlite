@@ -353,6 +353,49 @@ class BoundAnalyze final {
   std::unique_ptr<Impl> impl_;
 };
 
+enum class BoundSchemaDdlKind : std::uint8_t {
+  kCreateView,
+  kDropView,
+  kCreateTrigger,
+  kDropTrigger,
+};
+
+struct BoundSchemaDdl {
+  CatalogSnapshotPtr catalog{};
+  CatalogVersion required_catalog_version{};
+  BoundSchemaDdlKind kind = BoundSchemaDdlKind::kCreateView;
+  std::string object_type{};
+  std::string object_name{};
+  std::string target_name{};
+  std::string canonical_sql{};
+  bool no_op = false;
+};
+
+enum class BoundPragmaKind : std::uint8_t {
+  kRecursiveTriggers,
+};
+
+struct BoundPragma {
+  BoundPragmaKind kind = BoundPragmaKind::kRecursiveTriggers;
+  std::optional<bool> bool_value{};
+};
+
+struct TriggerRowValues {
+  std::vector<std::string> column_names{};
+  std::vector<TypeAffinity> column_affinities{};
+  std::vector<std::string> column_collations{};
+  std::optional<std::size_t> rowid_alias{};
+  bool has_rowid = true;
+  std::vector<SqlValue> values{};
+  std::int64_t rowid = -1;
+};
+
+struct TriggerBindContext {
+  const TriggerRowValues* old_row = nullptr;
+  const TriggerRowValues* new_row = nullptr;
+  ConflictAction conflict_override = ConflictAction::kDefault;
+};
+
 struct BoundBeginTransaction {
   BeginTransactionMode mode = BeginTransactionMode::kDeferred;
 };
@@ -377,9 +420,9 @@ struct BoundRollbackToSavepoint {
 
 using BoundStatement =
     std::variant<BoundSelect, BoundInsert, BoundUpdate, BoundDelete, BoundCreateTable,
-                 BoundCreateIndex, BoundAnalyze, BoundBeginTransaction, BoundCommitTransaction,
-                 BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint,
-                 BoundRollbackToSavepoint>;
+                 BoundCreateIndex, BoundSchemaDdl, BoundPragma, BoundAnalyze, BoundBeginTransaction,
+                 BoundCommitTransaction, BoundRollbackTransaction, BoundSavepoint,
+                 BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
 using BindStatementResult = std::expected<BoundStatement, BindError>;
 
@@ -387,7 +430,8 @@ using BindStatementResult = std::expected<BoundStatement, BindError>;
 
 [[nodiscard]] BindStatementResult BindStatement(
     SyntaxTree tree, CatalogSnapshotPtr catalog,
-    BindEnvironment environment = BindEnvironment::Core(), BindOptions options = {});
+    BindEnvironment environment = BindEnvironment::Core(), BindOptions options = {},
+    const TriggerBindContext* trigger_context = nullptr);
 
 }  // namespace modern_sqlite
 

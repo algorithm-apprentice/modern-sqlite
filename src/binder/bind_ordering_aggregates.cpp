@@ -1244,7 +1244,14 @@ BindExpected<BoundExpressionId> StatementBinder::BindOrderByResultReference(
 }
 
 NativeExpressionComparison StatementBinder::NativeComparison() const noexcept {
-  return impl_->NativeComparison(pending_aggregates_);
+  return NativeExpressionComparison{NativeExpressionComparisonView{
+      .syntax = tree_,
+      .expressions = impl_->expressions,
+      .origins = impl_->expression_origins,
+      .source_columns = impl_->source_columns,
+      .aggregate_invocations = impl_->aggregate_invocations,
+      .pending_aggregates = pending_aggregates_,
+  }};
 }
 
 BindExpected<bool> StatementBinder::NativeExpressionsEquivalent(BoundExpressionId left_id,

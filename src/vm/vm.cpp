@@ -607,11 +607,41 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const HaltConstraintInstruction&
     case BytecodeConflictAction::kFail:
       failure_action_ = VmFailureAction::kFail;
       break;
+    case BytecodeConflictAction::kIgnore:
+      failure_action_ = VmFailureAction::kIgnore;
+      break;
   }
   const SqlValue& msg_val = program_->constant(operation.message);
   std::string message{"constraint failed"};
   if (const auto text = msg_val.text_value(); text.has_value()) {
     message.assign(text->bytes());
+  }
+  return std::unexpected(VmError(ErrorCode::kConstraint, std::move(message)));
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const RaiseInstruction& operation) {
+  switch (operation.action) {
+    case BytecodeConflictAction::kIgnore:
+      failure_action_ = VmFailureAction::kIgnore;
+      return std::unexpected(VmError(ErrorCode::kConstraint, "RAISE(IGNORE)"));
+    case BytecodeConflictAction::kAbort:
+      failure_action_ = VmFailureAction::kAbort;
+      break;
+    case BytecodeConflictAction::kRollback:
+      failure_action_ = VmFailureAction::kRollback;
+      break;
+    case BytecodeConflictAction::kFail:
+      failure_action_ = VmFailureAction::kFail;
+      break;
+  }
+  std::string message{"constraint failed"};
+  if (operation.message.has_value()) {
+    const SqlValue& raw = Register(*operation.message);
+    if (raw.type() != SqlValueType::kNull) {
+      const SqlValue text_val = CastValue(raw.Clone(), CastTarget::kText);
+      if (const auto text = text_val.text_value(); text.has_value()) {
+        message.assign(text->bytes());
+      }
+    }
   }
   return std::unexpected(VmError(ErrorCode::kConstraint, std::move(message)));
 }

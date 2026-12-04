@@ -1176,6 +1176,18 @@ class LogicalStatementPlanBuilder final {
       };
       return Mutation(std::move(bound_statement), mutation);
     }
+    if (const auto* ddl = std::get_if<BoundSchemaDdl>(&bound_statement); ddl != nullptr) {
+      const LogicalSchemaDdlMutation mutation{
+          .no_op = ddl->no_op,
+      };
+      return Mutation(std::move(bound_statement), mutation);
+    }
+    if (std::holds_alternative<BoundPragma>(bound_statement)) {
+      return LogicalStatementPlan{
+          std::in_place_type<BoundPragma>,
+          std::get<BoundPragma>(std::move(bound_statement)),
+      };
+    }
     if (const auto* analyze = std::get_if<BoundAnalyze>(&bound_statement); analyze != nullptr) {
       const LogicalAnalyzeMutation mutation{
           .creates_stat1 = !analyze->stat1_root_page().has_value(),
@@ -1284,6 +1296,8 @@ std::string_view LogicalMutationKindName(LogicalMutationKind kind) noexcept {
       return "create_table";
     case LogicalMutationKind::kCreateIndex:
       return "create_index";
+    case LogicalMutationKind::kSchemaDdl:
+      return "schema_ddl";
     case LogicalMutationKind::kAnalyze:
       return "analyze";
   }

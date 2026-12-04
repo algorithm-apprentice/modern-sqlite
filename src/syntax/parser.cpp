@@ -761,21 +761,31 @@ ExpressionResult Parser::ParsePrefix(ExpressionOptions options, std::size_t recu
   if (token.kind == TokenKind::kExists) {
     return ParseSubquery(SubqueryKind::kExists, recursion_depth);
   }
-  if (token.kind == TokenKind::kCast && Peek(1).kind == TokenKind::kLeftParenthesis) {
-    return ParseCastExpression(recursion_depth);
-  }
-  if (token.kind == TokenKind::kCase) {
-    return ParseCaseExpression(recursion_depth);
+  if (token.kind == TokenKind::kCast || token.kind == TokenKind::kCase ||
+      token.kind == TokenKind::kRaise) {
+    return ParseSpecialPrefix(token, recursion_depth);
   }
   const bool reserved = token.kind == TokenKind::kIllegal ||
                         token.kind == TokenKind::kCurrentTimeKeyword ||
-                        token.kind == TokenKind::kSelect || token.kind == TokenKind::kValues ||
-                        token.kind == TokenKind::kCast || token.kind == TokenKind::kRaise;
+                        token.kind == TokenKind::kSelect || token.kind == TokenKind::kValues;
   if (!reserved && IsNameToken(token.kind, NameClass::kIdj) &&
       Peek(1).kind == TokenKind::kLeftParenthesis) {
     return ParseFunctionCall(recursion_depth);
   }
   return ParseNonrecursivePrefix(token, options);
+}
+ExpressionResult Parser::ParseSpecialPrefix(Token token, std::size_t recursion_depth) {
+  if (token.kind == TokenKind::kCase) {
+    return ParseCaseExpression(recursion_depth);
+  }
+  if (token.kind == TokenKind::kCast && Peek(1).kind == TokenKind::kLeftParenthesis) {
+    return ParseCastExpression(recursion_depth);
+  }
+  if (token.kind == TokenKind::kRaise && Peek(1).kind == TokenKind::kLeftParenthesis) {
+    return ParseRaiseExpression(recursion_depth);
+  }
+  static_cast<void>(Consume());
+  return std::unexpected(Unexpected(Peek(), ParseExpectation::kExpression));
 }
 ExpressionResult Parser::ParseNonrecursivePrefix(Token token, ExpressionOptions options) {
   if (token.kind == TokenKind::kIllegal) {
@@ -785,13 +795,8 @@ ExpressionResult Parser::ParseNonrecursivePrefix(Token token, ExpressionOptions 
   if (token.kind == TokenKind::kCurrentTimeKeyword) {
     return ParseLiteral();
   }
-  if (token.kind == TokenKind::kSelect || token.kind == TokenKind::kValues ||
-      (token.kind == TokenKind::kRaise && Peek(1).kind == TokenKind::kLeftParenthesis)) {
+  if (token.kind == TokenKind::kSelect || token.kind == TokenKind::kValues) {
     return std::unexpected(Unsupported(token));
-  }
-  if (token.kind == TokenKind::kCast || token.kind == TokenKind::kRaise) {
-    static_cast<void>(Consume());
-    return std::unexpected(Unexpected(Peek(), ParseExpectation::kExpression));
   }
   if (IsNameToken(token.kind, NameClass::kNm) && Peek(1).kind == TokenKind::kDot) {
     return ParseQualifiedOrWildcard(options);
@@ -890,6 +895,54 @@ ExpressionResult Parser::ParseCastExpression(std::size_t recursion_depth) {
                               .type_name = **type_name,
                           },
                           Depth(*operand) + 1U, cast_keyword);
+}
+ExpressionResult Parser::ParseRaiseExpression(std::size_t recursion_depth) {
+  if (recursion_depth >= RemainingParserDepth()) {
+    return ParserDepthFailure(Peek());
+  }
+  const Token raise_keyword = Consume();
+  TokenResult left = Expect(TokenKind::kLeftParenthesis, ParseExpectation::kExpression);
+  if (!left.has_value()) {
+    return std::unexpected(left.error());
+  }
+  const Token action_token = Peek();
+  RaiseAction action = RaiseAction::kIgnore;
+  if (action_token.kind == TokenKind::kIgnore) {
+    static_cast<void>(Consume());
+    action = RaiseAction::kIgnore;
+  } else if (action_token.kind == TokenKind::kRollback) {
+    static_cast<void>(Consume());
+    action = RaiseAction::kRollback;
+  } else if (action_token.kind == TokenKind::kAbort) {
+    static_cast<void>(Consume());
+    action = RaiseAction::kAbort;
+  } else if (action_token.kind == TokenKind::kFail) {
+    static_cast<void>(Consume());
+    action = RaiseAction::kFail;
+  } else {
+    return std::unexpected(Unexpected(action_token, ParseExpectation::kExpression));
+  }
+  std::optional<ExpressionId> message;
+  std::size_t depth = 1U;
+  if (action != RaiseAction::kIgnore) {
+    TokenResult comma = Expect(TokenKind::kComma, ParseExpectation::kExpression);
+    if (!comma.has_value()) {
+      return std::unexpected(comma.error());
+    }
+    ExpressionResult parsed_message = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
+    if (!parsed_message.has_value()) {
+      return std::unexpected(parsed_message.error());
+    }
+    depth = Depth(*parsed_message) + 1U;
+    message = *parsed_message;
+  }
+  TokenResult right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kRightParenthesis);
+  if (!right.has_value()) {
+    return std::unexpected(right.error());
+  }
+  return AppendExpression(MakeSpan(raise_keyword.span.begin(), right->span.end()),
+                          RaiseExpression{.action = action, .message = message}, depth,
+                          raise_keyword);
 }
 ExpressionResult Parser::ParseUnaryPrefix(Token token, std::size_t recursion_depth) {
   if (recursion_depth >= RemainingParserDepth()) {
@@ -1465,6 +1518,12 @@ StatementResult Parser::ParseStatement() {
   }
   if (token.kind == TokenKind::kCreate) {
     return ParseCreate();
+  }
+  if (token.kind == TokenKind::kDrop) {
+    return ParseDrop();
+  }
+  if (token.kind == TokenKind::kPragma) {
+    return ParsePragma();
   }
   if (token.kind == TokenKind::kInsert || token.kind == TokenKind::kReplace) {
     return ParseInsert();

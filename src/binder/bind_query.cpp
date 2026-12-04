@@ -823,7 +823,7 @@ BindingArenaCheckpoint StatementBinder::SaveBindingArena() const noexcept {
       .source_columns = impl_->source_columns.size(),
       .aggregate_invocations = impl_->aggregate_invocations.size(),
       .registered_collations = impl_->registered_collations.size(),
-      .next_source = next_source_id_,
+      .next_source = *next_source_id_,
       .captures = ActiveQuery().captures.size(),
       .active_windows = active_windows_.size(),
   };
@@ -858,7 +858,7 @@ void StatementBinder::RestoreBindingArena(const BindingArenaCheckpoint& checkpoi
     impl_->aggregate_invocations.pop_back();
   }
   impl_->registered_collations.resize(checkpoint.registered_collations);
-  next_source_id_ = checkpoint.next_source;
+  *next_source_id_ = checkpoint.next_source;
   if (!preserve_capture_dependencies) {
     ActiveQuery().captures.resize(checkpoint.captures);
   } else {

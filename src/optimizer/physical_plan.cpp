@@ -883,6 +883,12 @@ class PhysicalStatementPlanBuilder final {
     if (std::holds_alternative<LogicalMutationPlan>(logical_plan)) {
       return BuildMutation(std::get<LogicalMutationPlan>(std::move(logical_plan)), options);
     }
+    if (std::holds_alternative<BoundPragma>(logical_plan)) {
+      return PhysicalStatementPlan{
+          std::in_place_type<BoundPragma>,
+          std::get<BoundPragma>(std::move(logical_plan)),
+      };
+    }
     if (std::holds_alternative<BoundBeginTransaction>(logical_plan)) {
       return PhysicalStatementPlan{
           std::in_place_type<BoundBeginTransaction>,
@@ -1006,6 +1012,11 @@ class PhysicalStatementPlanBuilder final {
                create_index != nullptr) {
       payload = PhysicalCreateIndexMutation{
           .no_op = create_index->no_op(),
+          .atomicity = MutationAtomicity::kStatement,
+      };
+    } else if (const auto* ddl = std::get_if<BoundSchemaDdl>(&statement); ddl != nullptr) {
+      payload = PhysicalSchemaDdlMutation{
+          .no_op = ddl->no_op,
           .atomicity = MutationAtomicity::kStatement,
       };
     } else {
