@@ -40,8 +40,8 @@ inline constexpr bool kIsCursorOp =
     std::is_same_v<T, CallColumnScalarInstruction> ||
     std::is_same_v<T, CheckIndexRangeInstruction> || std::is_same_v<T, ClearRowIdListInstruction> ||
     std::is_same_v<T, CloseCursorInstruction> || std::is_same_v<T, CloseWriteCursorInstruction> ||
-    std::is_same_v<T, LastInstruction> || std::is_same_v<T, NextInstruction> ||
-    std::is_same_v<T, NextRelationPrefixInstruction> ||
+    std::is_same_v<T, FilterVirtualCursorInstruction> || std::is_same_v<T, LastInstruction> ||
+    std::is_same_v<T, NextInstruction> || std::is_same_v<T, NextRelationPrefixInstruction> ||
     std::is_same_v<T, NextRowIdListInstruction> || std::is_same_v<T, NullRowInstruction> ||
     std::is_same_v<T, OpenMutationCursorInstruction> ||
     std::is_same_v<T, OpenReadCursorInstruction> || std::is_same_v<T, OpenWriteCursorInstruction> ||
@@ -942,6 +942,22 @@ ProgramResult<void> ProgramAnalyzer::TransferCursorOp(const Operation& operation
     SetCursorStateOf(operation.cursor,
                      operation.enabled ? CursorState::kPositioned : CursorState::kUnpositioned);
     return Fallthrough();
+  } else if constexpr (std::is_same_v<Operation, FilterVirtualCursorInstruction>) {
+    if (auto result = RequireOpen(operation.cursor); !result) {
+      return result;
+    }
+    for (std::uint32_t i = 0U; i < operation.argument_count; ++i) {
+      if (auto result = RequireInitialized(RegisterId{operation.first_argument.value() + i});
+          !result) {
+        return result;
+      }
+    }
+    SetCursorStateOf(operation.cursor, CursorState::kPositioned);
+    if (auto result = Fallthrough(); !result) {
+      return result;
+    }
+    SetCursorStateOf(operation.cursor, CursorState::kUnpositioned);
+    return MergeState(operation.empty_target.value(), state);
   } else if constexpr (std::is_same_v<Operation, RewindInstruction>) {
     if (auto result = RequireOpen(operation.cursor); !result) {
       return result;

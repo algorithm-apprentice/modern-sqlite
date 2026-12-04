@@ -418,10 +418,91 @@ StatementResult Parser::ParseCreate() {
   if (ConsumeIf(TokenKind::kIndex)) {
     return ParseCreateIndex(create_keyword, unique);
   }
-  if (!unique && Peek().kind == TokenKind::kVirtual) {
-    return std::unexpected(Unsupported(Peek()));
+  if (!unique && ConsumeIf(TokenKind::kVirtual)) {
+    return ParseCreateVirtualTable(create_keyword);
   }
   return std::unexpected(Unexpected(Peek(), ParseExpectation::kStatement));
+}
+
+StatementResult Parser::ParseCreateVirtualTable(Token create_keyword) {
+  auto table_kw = Expect(TokenKind::kTable, ParseExpectation::kStatement);
+  if (!table_kw.has_value()) {
+    return std::unexpected(table_kw.error());
+  }
+  auto if_not_exists = ParseIfNotExists();
+  if (!if_not_exists.has_value()) {
+    return std::unexpected(if_not_exists.error());
+  }
+  auto table_name = ParseQualifiedName(2U, NameClass::kNm);
+  if (!table_name.has_value()) {
+    return std::unexpected(table_name.error());
+  }
+  auto using_kw = Expect(TokenKind::kUsing, ParseExpectation::kStatement);
+  if (!using_kw.has_value()) {
+    return std::unexpected(using_kw.error());
+  }
+  auto module_name = ParseNameToken(NameClass::kNm);
+  if (!module_name.has_value()) {
+    return std::unexpected(module_name.error());
+  }
+
+  ByteOffset end = module_name->span.end();
+  std::vector<SourceSpan> module_arguments;
+  if (ConsumeIf(TokenKind::kLeftParenthesis)) {
+    if (Peek().kind == TokenKind::kRightParenthesis) {
+      end = Consume().span.end();
+    } else {
+      int depth = 1;
+      std::optional<ByteOffset> arg_begin;
+      ByteOffset arg_end{};
+      while (true) {
+        const Token tok = Peek();
+        if (tok.kind == TokenKind::kEndOfInput || tok.kind == TokenKind::kSemicolon) {
+          return std::unexpected(Unexpected(tok, ParseExpectation::kRightParenthesis));
+        }
+        if (tok.kind == TokenKind::kRightParenthesis && depth == 1) {
+          if (arg_begin.has_value()) {
+            module_arguments.push_back(MakeSpan(*arg_begin, arg_end));
+          } else {
+            module_arguments.emplace_back();
+          }
+          end = Consume().span.end();
+          break;
+        }
+        if (tok.kind == TokenKind::kComma && depth == 1) {
+          if (module_arguments.size() >= options_.maximum_columns) {
+            return std::unexpected(ResourceLimit(tok));
+          }
+          if (arg_begin.has_value()) {
+            module_arguments.push_back(MakeSpan(*arg_begin, arg_end));
+          } else {
+            module_arguments.emplace_back();
+          }
+          arg_begin.reset();
+          static_cast<void>(Consume());
+          continue;
+        }
+        if (tok.kind == TokenKind::kLeftParenthesis) {
+          ++depth;
+        } else if (tok.kind == TokenKind::kRightParenthesis) {
+          --depth;
+        }
+        const Token consumed = Consume();
+        if (!arg_begin.has_value()) {
+          arg_begin = consumed.span.begin();
+        }
+        arg_end = consumed.span.end();
+      }
+    }
+  }
+
+  return CreateVirtualTableStatement{
+      .span = MakeSpan(create_keyword.span.begin(), end),
+      .if_not_exists = *if_not_exists,
+      .name = std::move(*table_name),
+      .module_name = module_name->span,
+      .module_arguments = std::move(module_arguments),
+  };
 }
 
 }  // namespace modern_sqlite::syntax_detail

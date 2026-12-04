@@ -179,8 +179,11 @@ class PhysicalPlanBuilder final {
             !invocations[source.subquery->value()].has_value()) {
           invocations[source.subquery->value()] = outer_loops;
         }
-        if (source.on.has_value()) {
-          valid &= record(*source.on, active);
+        for (const BoundVirtualArgument& arg : source.virtual_arguments) {
+          valid &= record(arg.expression, active);
+        }
+        if (const std::optional<BoundExpressionId> on_expr = source.on; on_expr.has_value()) {
+          valid &= record(*on_expr, active);
         }
       }
       if (core->aggregate.has_value()) {
@@ -665,6 +668,10 @@ class PhysicalPlanBuilder final {
                     return scan;
                   }
                 }
+                std::optional<PhysicalVirtualTablePlan> vtab_plan;
+                if (aggregate.selected_access.has_value()) {
+                  vtab_plan = aggregate.access_candidates[*aggregate.selected_access].virtual_table;
+                }
                 return PhysicalTableScanNode{
                     .core_index = node.core_index,
                     .source = aggregate.source.id,
@@ -673,6 +680,7 @@ class PhysicalPlanBuilder final {
                     .subquery = aggregate.source.subquery,
                     .root_page = aggregate.source.root_page,
                     .direction = aggregate.direction,
+                    .virtual_table = std::move(vtab_plan),
                 };
               }
               if (nonjoined_plans[node.core_index].has_value()) {
@@ -906,6 +914,12 @@ class PhysicalStatementPlanBuilder final {
               .query_plan = std::move(query_plan),
               .no_op = ctas.no_op,
           },
+      };
+    }
+    if (std::holds_alternative<BoundCreateVirtualTable>(logical_plan)) {
+      return PhysicalStatementPlan{
+          std::in_place_type<BoundCreateVirtualTable>,
+          std::get<BoundCreateVirtualTable>(std::move(logical_plan)),
       };
     }
     if (std::holds_alternative<BoundDropObject>(logical_plan)) {
@@ -1415,6 +1429,9 @@ namespace {
   }
   if (source_kind == BoundSourceKind::kRecursiveWorkingTable) {
     return "RECURSIVE";
+  }
+  if (source_kind == BoundSourceKind::kVirtualTable) {
+    return "VIRTUAL";
   }
   return plan.logical_plan().bound_select().catalog()->table(table.value_or(TableId{})).name;
 }

@@ -28,8 +28,8 @@ inline constexpr bool kIsCursorInstructions =
     std::is_same_v<T, CallColumnScalarInstruction> ||
     std::is_same_v<T, CheckIndexRangeInstruction> || std::is_same_v<T, ClearRowIdListInstruction> ||
     std::is_same_v<T, CloseCursorInstruction> || std::is_same_v<T, CloseWriteCursorInstruction> ||
-    std::is_same_v<T, LastInstruction> || std::is_same_v<T, NextInstruction> ||
-    std::is_same_v<T, NextRelationPrefixInstruction> ||
+    std::is_same_v<T, FilterVirtualCursorInstruction> || std::is_same_v<T, LastInstruction> ||
+    std::is_same_v<T, NextInstruction> || std::is_same_v<T, NextRelationPrefixInstruction> ||
     std::is_same_v<T, NextRowIdListInstruction> || std::is_same_v<T, NullRowInstruction> ||
     std::is_same_v<T, OpenMutationCursorInstruction> ||
     std::is_same_v<T, OpenReadCursorInstruction> || std::is_same_v<T, OpenWriteCursorInstruction> ||
@@ -550,11 +550,33 @@ class InstructionChecker final {
       return ProgramResult<void>{};
     } else if constexpr (std::is_same_v<Operation, CloseWriteCursorInstruction>) {
       return CheckWriteCursor(operation.cursor, index);
+    } else if constexpr (std::is_same_v<Operation, FilterVirtualCursorInstruction>) {
+      if (auto result = CheckCursor(operation.cursor, index); !result) {
+        return result;
+      }
+      if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kVirtualTable) {
+        return std::unexpected(
+            ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
+      }
+      if (operation.has_idx_str) {
+        if (auto result = CheckSymbol(operation.idx_str, index); !result) {
+          return result;
+        }
+      }
+      if (operation.argument_count > 0U) {
+        if (operation.first_argument.value() > input.register_count ||
+            operation.argument_count > input.register_count - operation.first_argument.value()) {
+          return std::unexpected(
+              ErrorAt(ProgramErrorCode::kInvalidRegister, index, operation.first_argument.value()));
+        }
+      }
+      return CheckTarget(operation.empty_target, index);
     } else if constexpr (std::is_same_v<Operation, RewindInstruction>) {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralIndex) {
+      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralIndex ||
+          input.cursors[operation.cursor.value()].storage == CursorStorageKind::kVirtualTable) {
         return std::unexpected(
             ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
       }
@@ -572,7 +594,8 @@ class InstructionChecker final {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralIndex) {
+      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralIndex ||
+          input.cursors[operation.cursor.value()].storage == CursorStorageKind::kVirtualTable) {
         return std::unexpected(
             ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
       }
@@ -581,7 +604,8 @@ class InstructionChecker final {
       if (auto result = CheckCursor(operation.cursor, index); !result) {
         return result;
       }
-      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralIndex) {
+      if (input.cursors[operation.cursor.value()].storage == CursorStorageKind::kEphemeralIndex ||
+          input.cursors[operation.cursor.value()].storage == CursorStorageKind::kVirtualTable) {
         return std::unexpected(
             ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor, index, operation.cursor.value()));
       }
@@ -706,7 +730,8 @@ class InstructionChecker final {
         return result;
       }
       if (input.cursors[operation.cursor.value()].storage != CursorStorageKind::kRowIdTable &&
-          input.cursors[operation.cursor.value()].storage != CursorStorageKind::kEphemeralTable) {
+          input.cursors[operation.cursor.value()].storage != CursorStorageKind::kEphemeralTable &&
+          input.cursors[operation.cursor.value()].storage != CursorStorageKind::kVirtualTable) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kRowIdOperationRequiresRowIdTable, index,
                                        operation.cursor.value()));
       }

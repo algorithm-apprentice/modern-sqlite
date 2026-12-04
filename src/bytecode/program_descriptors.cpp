@@ -187,9 +187,11 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
   clone.requires_database_snapshot =
       input.requires_database_snapshot ||
       input.transaction_access == ProgramTransactionAccess::kWrite ||
-      std::ranges::any_of(
-          input.cursors,
-          [](const ReadCursorDescriptor& cursor) { return !IsEphemeralCursor(cursor.storage); }) ||
+      std::ranges::any_of(input.cursors,
+                          [](const ReadCursorDescriptor& cursor) {
+                            return !IsEphemeralCursor(cursor.storage) &&
+                                   cursor.storage != CursorStorageKind::kVirtualTable;
+                          }) ||
       !input.write_cursors.empty();
 
   clone.constants.reserve(input.constants.size());
@@ -213,6 +215,7 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
                                                           cursor.index_columns.end()),
         .relation = cursor.relation,
         .index_key_field_count = cursor.index_key_field_count,
+        .virtual_table = cursor.virtual_table,
     });
   }
 
@@ -463,7 +466,9 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
   for (std::size_t cursor_index = 0; cursor_index < input.cursors.size(); ++cursor_index) {
     const auto& cursor = input.cursors[cursor_index];
     const bool ephemeral = IsEphemeralCursor(cursor.storage);
-    if (ephemeral ? cursor.root_page.value() != 0U : cursor.root_page.value() == 0U) {
+    const bool virtual_table = cursor.storage == CursorStorageKind::kVirtualTable;
+    if ((ephemeral || virtual_table) ? cursor.root_page.value() != 0U
+                                     : cursor.root_page.value() == 0U) {
       return std::unexpected(
           ErrorAt(ProgramErrorCode::kInvalidRootPage, ProgramError::kNoInstruction, cursor_index));
     }
@@ -483,9 +488,18 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
                                      ProgramError::kNoInstruction, cursor_index));
     }
 
-    if (ephemeral) {
-      if (!cursor.relation.has_value() || cursor.relation->value() >= input.relations.size() ||
-          !cursor.index_columns.empty()) {
+    if (virtual_table) {
+      const bool valid_vtab = cursor.virtual_table.has_value() && !cursor.relation.has_value() &&
+                              cursor.index_columns.empty() &&
+                              cursor.virtual_table->table_name.value() < input.symbols.size() &&
+                              cursor.virtual_table->module_name.value() < input.symbols.size();
+      if (!valid_vtab) {
+        return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
+                                       ProgramError::kNoInstruction, cursor_index));
+      }
+    } else if (ephemeral) {
+      if (cursor.virtual_table.has_value() || !cursor.relation.has_value() ||
+          cursor.relation->value() >= input.relations.size() || !cursor.index_columns.empty()) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
@@ -500,7 +514,7 @@ ProgramResult<void> CheckDescriptors(const ProgramInput& input) {
         return std::unexpected(ErrorAt(ProgramErrorCode::kInvalidCursorDescriptor,
                                        ProgramError::kNoInstruction, cursor_index));
       }
-    } else if (cursor.relation.has_value() ||
+    } else if (cursor.virtual_table.has_value() || cursor.relation.has_value() ||
                (cursor.storage == CursorStorageKind::kRowIdTable
                     ? !cursor.index_columns.empty()
                     : cursor.index_columns.size() != cursor.record_field_count)) {

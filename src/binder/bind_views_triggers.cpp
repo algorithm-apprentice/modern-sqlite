@@ -178,7 +178,8 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateView() {
         SchemaLookupError(BindErrorCode::kViewAlreadyExists, view.name.span,
                           "there is already an index named " + std::string{view_name}));
   }
-  if (catalog_->FindTable(view_name).has_value() || catalog_->FindView(view_name).has_value()) {
+  if (catalog_->FindTable(view_name).has_value() || catalog_->FindView(view_name).has_value() ||
+      catalog_->FindVirtualTable(view_name).has_value()) {
     if (!view.if_not_exists) {
       return std::unexpected(
           SchemaLookupError(BindErrorCode::kViewAlreadyExists, view.name.span,
@@ -801,6 +802,7 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
                             "object name reserved for internal use: " + *new_name));
     }
     if (catalog_->FindTable(*new_name).has_value() || catalog_->FindView(*new_name).has_value() ||
+        catalog_->FindVirtualTable(*new_name).has_value() ||
         catalog_->FindIndex(*new_name).has_value()) {
       return std::unexpected(SchemaLookupError(
           BindErrorCode::kTableAlreadyExists, rename_tbl->new_name,
@@ -1586,6 +1588,23 @@ BindExpected<BoundDropObject> StatementBinder::RunDropTable() {
   }
   const std::optional<TableId> existing = catalog_->FindTable(table_name);
   if (!existing.has_value()) {
+    if (const auto existing_vtab = catalog_->FindVirtualTable(table_name);
+        existing_vtab.has_value()) {
+      if (!environment_.allow_virtual_tables()) {
+        return std::unexpected(
+            BinderError(BindErrorCode::kUnsupportedFeature, drop.name.span,
+                        "unsafe use of virtual table \"" + std::string{table_name} + "\""));
+      }
+      const CatalogVirtualTable& cvtab = catalog_->virtual_table(*existing_vtab);
+      return BoundDropObject{
+          .catalog = catalog_,
+          .required_catalog_version = catalog_->version(),
+          .object_name = cvtab.name,
+          .virtual_table_id = existing_vtab,
+          .kind = BoundDropObjectKind::kTable,
+          .is_virtual_table = true,
+      };
+    }
     if (!drop.if_exists) {
       return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, drop.name.span,
                                                "no such table: " + std::string{table_name}));
@@ -1680,6 +1699,100 @@ BindExpected<BoundDropObject> StatementBinder::RunDropIndex() {
   };
 }
 
+BindExpected<BoundCreateVirtualTable> StatementBinder::RunCreateVirtualTable() {
+  const auto& vtab = std::get<CreateVirtualTableStatement>(tree_.statement());
+  if (auto env = ValidateEnvironment(); !env.has_value()) {
+    return std::unexpected(std::move(env.error()));
+  }
+  BindExpected<DecodedNameParts> parts = NameParts(vtab.name);
+  if (!parts.has_value()) {
+    return std::unexpected(std::move(parts.error()));
+  }
+  if (parts->empty() || parts->size() > 2U ||
+      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
+    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, vtab.name.span,
+                                       "only the main schema is writable"));
+  }
+  const std::string_view table_name = parts->back();
+  if (HasSqlitePrefix(table_name)) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kObjectNameReserved, vtab.name.span,
+                    "object name reserved for internal use: " + std::string{table_name}));
+  }
+  auto module_name = Dequote(vtab.module_name);
+  if (!module_name.has_value()) {
+    return std::unexpected(std::move(module_name.error()));
+  }
+  if (catalog_->FindIndex(table_name).has_value()) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kTableAlreadyExists, vtab.name.span,
+                    "there is already an index named " + std::string{table_name}));
+  }
+  const bool exists = catalog_->FindTable(table_name).has_value() ||
+                      catalog_->FindView(table_name).has_value() ||
+                      catalog_->FindVirtualTable(table_name).has_value();
+  if (exists) {
+    if (!vtab.if_not_exists) {
+      return std::unexpected(BinderError(BindErrorCode::kTableAlreadyExists, vtab.name.span,
+                                         "table " + std::string{table_name} + " already exists"));
+    }
+    return BoundCreateVirtualTable{
+        .catalog = catalog_,
+        .required_catalog_version = catalog_->version(),
+        .if_not_exists = true,
+        .no_op = true,
+        .table_name = std::string{table_name},
+        .module_name = std::move(*module_name),
+    };
+  }
+  std::vector<std::string> args;
+  args.reserve(vtab.module_arguments.size());
+  for (const SourceSpan arg_span : vtab.module_arguments) {
+    if (arg_span.empty()) {
+      args.emplace_back();
+    } else {
+      args.emplace_back(SpanText(arg_span));
+    }
+  }
+  const auto quote_ident = [](std::string_view name) {
+    std::string out;
+    out.reserve(name.size() + 2U);
+    out.push_back('"');
+    for (const char ch : name) {
+      if (ch == '"') {
+        out.push_back('"');
+      }
+      out.push_back(ch);
+    }
+    out.push_back('"');
+    return out;
+  };
+  std::string canonical_sql = "CREATE VIRTUAL TABLE ";
+  canonical_sql.append(quote_ident(table_name));
+  canonical_sql.append(" USING ");
+  canonical_sql.append(quote_ident(*module_name));
+  if (!args.empty()) {
+    canonical_sql.push_back('(');
+    for (std::size_t i = 0U; i < args.size(); ++i) {
+      if (i > 0U) {
+        canonical_sql.append(", ");
+      }
+      canonical_sql.append(args[i]);
+    }
+    canonical_sql.push_back(')');
+  }
+  return BoundCreateVirtualTable{
+      .catalog = catalog_,
+      .required_catalog_version = catalog_->version(),
+      .if_not_exists = vtab.if_not_exists,
+      .no_op = false,
+      .table_name = std::string{table_name},
+      .module_name = std::move(*module_name),
+      .module_arguments = std::move(args),
+      .canonical_sql = std::move(canonical_sql),
+  };
+}
+
 BindExpected<BoundCreateTableAsSelect> StatementBinder::RunCreateTableAsSelect() {
   const auto& table = std::get<CreateTableStatement>(tree_.statement());
   BindExpected<void> initialized = InitializeCommon();
@@ -1710,7 +1823,8 @@ BindExpected<BoundCreateTableAsSelect> StatementBinder::RunCreateTableAsSelect()
   for (const BoundParameter& param : impl_->parameters) {
     param_names.push_back(param.name);
   }
-  if (catalog_->FindTable(table_name).has_value() || catalog_->FindView(table_name).has_value()) {
+  if (catalog_->FindTable(table_name).has_value() || catalog_->FindView(table_name).has_value() ||
+      catalog_->FindVirtualTable(table_name).has_value()) {
     if (!table.if_not_exists) {
       const char* kind_label = catalog_->FindView(table_name).has_value() ? "view" : "table";
       return std::unexpected(SchemaLookupError(

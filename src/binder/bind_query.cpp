@@ -351,6 +351,9 @@ BindExpected<void> StatementBinder::FinalizeQueryCaptures() {
             }
           }
         }
+        for (const BoundVirtualArgument& arg : source.virtual_arguments) {
+          consume(arg.expression);
+        }
         if (const auto on = source.on; on.has_value()) {
           consume(*on);
         }
@@ -1435,6 +1438,53 @@ BindExpected<void> StatementBinder::BindSelectCoreBody(const SelectCore& core,
     return joined;
   }
   RegisterActiveSourceCollations();
+  for (std::size_t index = 0; index < core.from.size(); ++index) {
+    const TableSource& from_src = core.from[index];
+    if (!from_src.is_table_function || from_src.function_arguments.empty()) {
+      continue;
+    }
+    const auto& vcols = prepared.sources[index].definition.virtual_columns;
+    std::vector<std::size_t> hidden_indices;
+    for (std::size_t c = 0; c < vcols.size(); ++c) {
+      if (vcols[c].hidden) {
+        hidden_indices.push_back(c);
+      }
+    }
+    if (from_src.function_arguments.size() > hidden_indices.size()) {
+      return std::unexpected(BinderError(BindErrorCode::kWrongFunctionArity, from_src.name.span,
+                                         "too many arguments on table-valued function"));
+    }
+    const bool allow_prefix_sources = !SourceJoinPreservesRight(from_src.join);
+    auto saved_states = std::move(source_scope_.states);
+    auto saved_sources = std::move(source_scope_.table_sources);
+    if (allow_prefix_sources) {
+      source_scope_.states.assign(saved_states.begin(),
+                                  saved_states.begin() + static_cast<std::ptrdiff_t>(index));
+      source_scope_.table_sources.assign(
+          saved_sources.begin(), saved_sources.begin() + static_cast<std::ptrdiff_t>(index));
+    }
+    std::vector<BoundVirtualArgument> bound_args;
+    bound_args.reserve(from_src.function_arguments.size());
+    BindExpected<void> arg_status{};
+    for (std::size_t arg_i = 0; arg_i < from_src.function_arguments.size(); ++arg_i) {
+      auto bound_expr = BindExpression(from_src.function_arguments[arg_i],
+                                       BindScope{.source_columns = true, .result_aliases = false});
+      if (!bound_expr.has_value()) {
+        arg_status = std::unexpected(std::move(bound_expr.error()));
+        break;
+      }
+      bound_args.push_back(BoundVirtualArgument{
+          .column_index = hidden_indices[arg_i],
+          .expression = *bound_expr,
+      });
+    }
+    source_scope_.states = std::move(saved_states);
+    source_scope_.table_sources = std::move(saved_sources);
+    if (!arg_status.has_value()) {
+      return arg_status;
+    }
+    source_scope_.table_sources[index].virtual_arguments = std::move(bound_args);
+  }
   if (auto windows = PrepareNamedWindows(core); !windows.has_value()) {
     return windows;
   }
@@ -1660,11 +1710,14 @@ BindExpected<void> StatementBinder::BindValuesQueryCore(const ValuesCore& core) 
 
 BindExpected<void> StatementBinder::BindValuesAfterNameError(
     const ValuesCore& core, std::span<const BoundValuesChunk> chunks) {
-  assert(ordinary_names_ != nullptr);
-  assert(ordinary_names_->error.has_value());
+  if (ordinary_names_ == nullptr || !ordinary_names_->error.has_value()) {
+    return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, core.span,
+                                       "VALUES missing inherited name error"));
+  }
+  const BindError inherited_error = *ordinary_names_->error;
   if (!chunks.empty() && chunks.back().schedule == BoundValuesEvaluationSchedule::kProducerEager) {
     ordinary_names_->aborted = true;
-    return std::unexpected(*ordinary_names_->error);
+    return std::unexpected(inherited_error);
   }
   const std::size_t row = chunks.empty() ? 0U : chunks.back().row_begin;
   auto first =
@@ -1886,7 +1939,9 @@ BindExpected<void> StatementBinder::RequireSetCompoundCollations(SourceSpan span
           BoundCompoundSplit(std::span<const CompoundOperator>{query.compound_operators}.subspan(
                                  current.first, current.last - current.first),
                              merge);
-      assert(split.has_value());
+      if (!split.has_value()) {
+        continue;
+      }
       const std::size_t middle = current.first + *split;
       if (middle < current.last) {
         pending.push_back(Range{.first = middle,

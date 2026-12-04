@@ -392,6 +392,9 @@ struct TableSource {
   QualifiedName name{};
   std::optional<SelectQueryId> subquery{};
   std::optional<SourceSpan> subquery_span{};
+  bool is_table_function = false;
+  std::optional<SourceSpan> function_span{};
+  std::vector<ExpressionId> function_arguments{};
   std::optional<SourceSpan> alias{};
   SourceJoinKind join = SourceJoinKind::kFirst;
   std::optional<SourceSpan> join_span{};
@@ -492,6 +495,11 @@ template <typename ExpressionHeight>
           if constexpr (std::is_same_v<Core, SelectCore>) {
             for (const ResultColumn& result : value.result_columns) {
               include(result.expression);
+            }
+            for (const TableSource& source : value.from) {
+              for (const ExpressionId arg : source.function_arguments) {
+                include(arg);
+              }
             }
             if (value.where.has_value()) {
               include(*value.where);
@@ -888,13 +896,21 @@ struct AlterTableStatement {
   AlterTableAction action;
 };
 
+struct CreateVirtualTableStatement {
+  SourceSpan span;
+  bool if_not_exists = false;
+  QualifiedName name;
+  SourceSpan module_name;
+  std::vector<SourceSpan> module_arguments{};
+};
+
 using Statement =
     std::variant<SelectStatement, CreateTableStatement, CreateIndexStatement, CreateViewStatement,
-                 CreateTriggerStatement, DropStatement, PragmaStatement, AlterTableStatement,
-                 AnalyzeStatement, InsertStatement, UpdateStatement, DeleteStatement,
-                 BeginTransactionStatement, CommitTransactionStatement,
-                 RollbackTransactionStatement, SavepointStatement, ReleaseSavepointStatement,
-                 RollbackToSavepointStatement>;
+                 CreateTriggerStatement, CreateVirtualTableStatement, DropStatement,
+                 PragmaStatement, AlterTableStatement, AnalyzeStatement, InsertStatement,
+                 UpdateStatement, DeleteStatement, BeginTransactionStatement,
+                 CommitTransactionStatement, RollbackTransactionStatement, SavepointStatement,
+                 ReleaseSavepointStatement, RollbackToSavepointStatement>;
 
 class SyntaxTree final {
  public:

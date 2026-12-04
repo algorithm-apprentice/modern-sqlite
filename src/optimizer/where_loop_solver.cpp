@@ -1,3 +1,4 @@
+#include "modern_sqlite/runtime/virtual_table.hpp"
 #include "physical_plan_internal.hpp"
 
 namespace modern_sqlite::optimizer_detail {
@@ -271,6 +272,16 @@ class WhereLoopBuilder final {
       if (loop.published.kind == PhysicalAccessKind::kAutomaticIndex) {
         if (auto finalized = CompleteAutomatic(loop, ready); !finalized.has_value()) {
           return std::unexpected(std::move(finalized.error()));
+        }
+      }
+      if (core_.table_sources[loop.source_position].kind == BoundSourceKind::kVirtualTable) {
+        if (auto finalized = CompleteVirtualTable(loop, ready); !finalized.has_value()) {
+          return std::unexpected(std::move(finalized.error()));
+        }
+        if (core_.table_sources.size() == 1U && loop.virtual_table.has_value() &&
+            loop.virtual_table->order_by_consumed && !order_terms_.empty()) {
+          plan_.ordered_prefix = static_cast<std::uint8_t>(
+              std::min<std::size_t>(order_terms_.size(), std::numeric_limits<std::uint8_t>::max()));
         }
       }
       ready |= SourceBit(loop.source_position);
@@ -1124,11 +1135,96 @@ class WhereLoopBuilder final {
     if (!AddAutomatic(position, source, prerequisites)) {
       return false;
     }
+    SourceMask scan_prereqs = prerequisites;
+    if (declaration.kind == BoundSourceKind::kVirtualTable) {
+      const auto joins = plan_.JoinKinds(core_.table_sources.size());
+      if (SourceJoinPreservesRight(joins[position]) && declaration.virtual_without_rowid) {
+        error_ = OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+                                  "RIGHT JOIN is not supported on WITHOUT ROWID virtual tables");
+        return false;
+      }
+      auto visitor = [&](BoundSourceId dep) {
+        if (const auto dep_pos = SourcePosition(core_.table_sources, dep);
+            dep_pos.has_value() && *dep_pos != position) {
+          scan_prereqs |= SourceBit(*dep_pos);
+        }
+      };
+      for (const BoundVirtualArgument& arg : declaration.virtual_arguments) {
+        static_cast<void>(VisitExpressionSources(bound_, arg.expression, visitor));
+      }
+
+      // Collect prerequisite masks from WHERE/ON constraints that reference other sources so
+      // BestIndex costs & SQLITE_CONSTRAINT can steer join order (H4).
+      std::vector<SourceMask> candidate_masks;
+      candidate_masks.push_back(scan_prereqs);
+      const bool outer_right =
+          SourceJoinPreservesLeft(joins[position]) || SourceJoinPreservesRight(joins[position]);
+      SourceMask combined_mask = scan_prereqs;
+      for (const ReadPredicateTerm& term : terms_) {
+        if (outer_right ? (!term.on_source.has_value() || *term.on_source != declaration.id)
+                        : term.outer_on) {
+          continue;
+        }
+        const SourceMask other_deps = term.prerequisites & ~SourceBit(position);
+        if (other_deps != 0U && (term.prerequisites & SourceBit(position)) != 0U) {
+          const SourceMask with_term = scan_prereqs | other_deps;
+          combined_mask |= other_deps;
+          if (!std::ranges::contains(candidate_masks, with_term)) {
+            candidate_masks.push_back(with_term);
+          }
+        }
+      }
+      if (!std::ranges::contains(candidate_masks, combined_mask)) {
+        candidate_masks.push_back(combined_mask);
+      }
+
+      bool inserted_any = false;
+      std::optional<OptimizerError> last_vtab_err;
+      for (const SourceMask cand_prereqs : candidate_masks) {
+        auto probed = ProbeVirtualTable(cand_prereqs, false, position);
+        if (!probed.has_value()) {
+          if (probed.error().code == OptimizerErrorCode::kInvalidInput) {
+            last_vtab_err = probed.error();
+            continue;
+          }
+          error_ = std::move(probed.error());
+          return false;
+        }
+        const auto est_rows = probed->plan.estimated_rows > 0
+                                  ? static_cast<std::uint64_t>(probed->plan.estimated_rows)
+                                  : 1ULL;
+        const LogEst run_cost = probed->plan.estimated_cost > 0.0
+                                    ? ToLogEst(static_cast<std::uint64_t>(
+                                          std::min<double>(probed->plan.estimated_cost, 1e15)))
+                                    : LogEst{0};
+        ReadAccessCandidate vcand{
+            .published =
+                AccessPathCandidate{.kind = PhysicalAccessKind::kTableScan,
+                                    .cost = AccessPathCost{.setup_log_est = 0,
+                                                           .run_log_est = run_cost,
+                                                           .output_log_est = ToLogEst(est_rows)}},
+            .payload = std::move(*probed),
+            .source_position = position,
+            .prerequisites = cand_prereqs,
+            .sort_index = order_candidates_ ? 1U : 0U,
+        };
+        if (!InsertWhereLoop(plan_, vcand, budget_)) {
+          return false;
+        }
+        inserted_any = true;
+      }
+      if (!inserted_any) {
+        error_ = last_vtab_err.value_or(OptimizerFailure(
+            OptimizerErrorCode::kInvalidInput, "virtual table BestIndex found no usable plan"));
+        return false;
+      }
+      return true;
+    }
     ReadAccessCandidate scan{
         .published = AccessPathCandidate{.kind = PhysicalAccessKind::kTableScan,
                                          .cost = ScanCost(source.estimated_rows)},
         .source_position = position,
-        .prerequisites = prerequisites,
+        .prerequisites = scan_prereqs,
         .sort_index = order_candidates_ ? 1U : 0U,
     };
     AdjustOutput(scan, ToLogEst(source.estimated_rows));
@@ -1172,6 +1268,263 @@ class WhereLoopBuilder final {
       }
       return AddIndexTerms(loop, source, PrefixEstimate(index, source, 0U));
     });
+  }
+
+  [[nodiscard]] std::expected<VirtualTableCandidatePlan, OptimizerError> ProbeVirtualTable(
+      SourceMask ready, bool allow_order_by, std::size_t source_position) {
+    const BoundTableSource& decl = core_.table_sources[source_position];
+    const auto joins = plan_.JoinKinds(core_.table_sources.size());
+    const VirtualTableRegistry* reg =
+        options_.virtual_tables != nullptr ? options_.virtual_tables : &CoreVirtualTableRegistry();
+    const std::shared_ptr<VirtualTable> vtab =
+        decl.virtual_eponymous ? reg->FindEponymousTable(decl.virtual_module_name)
+                               : reg->FindConnectedTable(decl.virtual_table_name);
+    if (vtab == nullptr) {
+      return std::unexpected(
+          OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+                           "virtual table instance is unavailable during planning"));
+    }
+
+    VirtualTableIndexInfo info;
+    struct ConstraintBinding {
+      std::optional<BoundExpressionId> expr{};
+      std::optional<std::size_t> term_index{};
+    };
+    std::vector<ConstraintBinding> bindings;
+
+    const auto expr_usable = [&](BoundExpressionId expr) -> bool {
+      bool ok = true;
+      auto visitor = [&](BoundSourceId dep) {
+        if (dep == decl.id) {
+          ok = false;
+          return;
+        }
+        if (const auto dep_pos = SourcePosition(core_.table_sources, dep); dep_pos.has_value()) {
+          if ((ready & SourceBit(*dep_pos)) == 0U) {
+            ok = false;
+          }
+        }
+      };
+      const bool walked = VisitExpressionSources(bound_, expr, visitor);
+      return walked && ok;
+    };
+
+    const auto extract_vtab_col = [&](BoundExpressionId expr) -> std::optional<int> {
+      const BoundExpressionId inner = TransparentPredicateId(bound_, expr);
+      const auto& payload = bound_.expression(inner).payload;
+      if (const auto* col = std::get_if<BoundColumnExpression>(&payload); col != nullptr) {
+        const auto& sc = bound_.source_columns()[col->column.value()];
+        if (sc.source == decl.id) {
+          return static_cast<int>(col->column.value() - decl.source_column_begin);
+        }
+      }
+      if (const auto* rid = std::get_if<BoundRowIdExpression>(&payload);
+          rid != nullptr && rid->source == decl.id) {
+        return -1;
+      }
+      return std::nullopt;
+    };
+
+    for (const BoundVirtualArgument& arg : decl.virtual_arguments) {
+      info.constraints.push_back(VirtualTableConstraint{
+          .column = static_cast<int>(arg.column_index),
+          .op = VirtualTableConstraintOp::kEq,
+          .usable = expr_usable(arg.expression),
+          .collation_name = "BINARY",
+      });
+      bindings.push_back(ConstraintBinding{.expr = arg.expression, .term_index = std::nullopt});
+    }
+
+    const auto map_comp = [](SqlComparison cmp) -> std::optional<VirtualTableConstraintOp> {
+      switch (cmp) {
+        case SqlComparison::kEqual:
+          return VirtualTableConstraintOp::kEq;
+        case SqlComparison::kNotEqual:
+          return VirtualTableConstraintOp::kNe;
+        case SqlComparison::kLess:
+          return VirtualTableConstraintOp::kLt;
+        case SqlComparison::kLessEqual:
+          return VirtualTableConstraintOp::kLe;
+        case SqlComparison::kGreater:
+          return VirtualTableConstraintOp::kGt;
+        case SqlComparison::kGreaterEqual:
+          return VirtualTableConstraintOp::kGe;
+        case SqlComparison::kIs:
+          return VirtualTableConstraintOp::kIs;
+        case SqlComparison::kIsNot:
+          return VirtualTableConstraintOp::kIsNot;
+      }
+      return std::nullopt;
+    };
+
+    const bool outer_right = SourceJoinPreservesLeft(joins[source_position]) ||
+                             SourceJoinPreservesRight(joins[source_position]);
+
+    for (std::size_t ti = 0U; ti < terms_.size(); ++ti) {
+      const ReadPredicateTerm& term = terms_[ti];
+      if (outer_right) {
+        if (!term.on_source.has_value() || *term.on_source != decl.id) {
+          continue;
+        }
+      } else if (term.outer_on) {
+        continue;
+      }
+      const BoundExpressionId pred = TransparentPredicateId(bound_, term.predicate);
+      const auto& payload = bound_.expression(pred).payload;
+      if (const auto* cmp = std::get_if<BoundComparisonExpression>(&payload); cmp != nullptr) {
+        const std::string coll_name =
+            cmp->collation.value() < bound_.collations().size()
+                ? std::string{bound_.collations()[cmp->collation.value()].name}
+                : std::string{"BINARY"};
+        const auto left_col = extract_vtab_col(cmp->left);
+        const auto right_col = extract_vtab_col(cmp->right);
+        if (left_col.has_value() && !right_col.has_value()) {
+          std::optional<VirtualTableConstraintOp> op = map_comp(cmp->comparison);
+          if (cmp->comparison == SqlComparison::kIs && IsNullLiteral(bound_, cmp->right)) {
+            op = VirtualTableConstraintOp::kIsNull;
+          } else if (cmp->comparison == SqlComparison::kIsNot &&
+                     IsNullLiteral(bound_, cmp->right)) {
+            op = VirtualTableConstraintOp::kIsNotNull;
+          }
+          if (op.has_value()) {
+            info.constraints.push_back(VirtualTableConstraint{
+                .column = *left_col,
+                .op = *op,
+                .usable = expr_usable(cmp->right),
+                .collation_name = coll_name,
+            });
+            bindings.push_back(ConstraintBinding{.expr = cmp->right, .term_index = ti});
+          }
+        } else if (right_col.has_value() && !left_col.has_value()) {
+          std::optional<VirtualTableConstraintOp> op = map_comp(ReverseComparison(cmp->comparison));
+          if (cmp->comparison == SqlComparison::kIs && IsNullLiteral(bound_, cmp->left)) {
+            op = VirtualTableConstraintOp::kIsNull;
+          } else if (cmp->comparison == SqlComparison::kIsNot && IsNullLiteral(bound_, cmp->left)) {
+            op = VirtualTableConstraintOp::kIsNotNull;
+          }
+          if (op.has_value()) {
+            info.constraints.push_back(VirtualTableConstraint{
+                .column = *right_col,
+                .op = *op,
+                .usable = expr_usable(cmp->left),
+                .collation_name = coll_name,
+            });
+            bindings.push_back(ConstraintBinding{.expr = cmp->left, .term_index = ti});
+          }
+        }
+      }
+    }
+
+    if (allow_order_by && core_.table_sources.size() == 1U && !order_terms_.empty()) {
+      std::vector<VirtualTableOrderBy> vorder;
+      vorder.reserve(order_terms_.size());
+      bool eligible = true;
+      for (const BoundOrderingTerm& oterm : order_terms_) {
+        const auto col = extract_vtab_col(oterm.expression);
+        const bool default_nulls = (oterm.order == SortOrder::kDescending &&
+                                    oterm.null_placement == BoundNullPlacement::kLast) ||
+                                   (oterm.order != SortOrder::kDescending &&
+                                    oterm.null_placement == BoundNullPlacement::kFirst);
+        const bool binary_coll =
+            oterm.collation.value() < bound_.collations().size() &&
+            CatalogNamesEqual(bound_.collations()[oterm.collation.value()].name, "BINARY");
+        if (!col.has_value() || *col < 0 || !default_nulls || !binary_coll) {
+          eligible = false;
+          break;
+        }
+        vorder.push_back(VirtualTableOrderBy{
+            .column = *col,
+            .desc = oterm.order == SortOrder::kDescending,
+        });
+      }
+      if (eligible) {
+        info.order_by = std::move(vorder);
+      }
+    }
+
+    info.constraint_usage.resize(info.constraints.size());
+    if (auto st = vtab->BestIndex(info); !st.has_value()) {
+      return std::unexpected(
+          OptimizerFailure(OptimizerErrorCode::kInvalidInput, st.error().message()));
+    }
+
+    int max_argv = 0;
+    const auto max_allowed = static_cast<int>(bindings.size());
+    for (std::size_t i = 0U; i < info.constraint_usage.size() && i < bindings.size(); ++i) {
+      const int argv_idx = info.constraint_usage[i].argv_index;
+      if (argv_idx < 0 || argv_idx > max_allowed) {
+        return std::unexpected(
+            OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+                             "virtual table BestIndex returned out-of-range argvIndex"));
+      }
+      if (argv_idx > max_argv) {
+        max_argv = argv_idx;
+      }
+    }
+    std::vector<BoundExpressionId> filter_args(static_cast<std::size_t>(max_argv),
+                                               BoundExpressionId{0});
+    std::vector<bool> assigned(static_cast<std::size_t>(max_argv), false);
+    std::vector<bool> selected_terms(terms_.size(), false);
+    for (std::size_t i = 0U; i < info.constraint_usage.size() && i < bindings.size(); ++i) {
+      const auto& usage = info.constraint_usage[i];
+      if (usage.argv_index > 0) {
+        const auto& bound_expr = bindings[i].expr;
+        if (!info.constraints[i].usable || !bound_expr.has_value()) {
+          return std::unexpected(
+              OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+                               "virtual table BestIndex selected an unusable constraint"));
+        }
+        const auto slot = static_cast<std::size_t>(usage.argv_index - 1);
+        if (assigned[slot]) {
+          return std::unexpected(
+              OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+                               "virtual table BestIndex assigned duplicate argvIndex slots"));
+        }
+        filter_args[slot] = *bound_expr;
+        assigned[slot] = true;
+      }
+      if (usage.omit && info.constraints[i].usable) {
+        if (const std::optional<std::size_t> term_index = bindings[i].term_index;
+            term_index.has_value()) {
+          selected_terms[*term_index] = true;
+        }
+      }
+    }
+    for (const bool ok : assigned) {
+      if (!ok) {
+        return std::unexpected(
+            OptimizerFailure(OptimizerErrorCode::kInvalidInput,
+                             "virtual table BestIndex produced non-contiguous argvIndex slots"));
+      }
+    }
+
+    const bool consumed_order = !info.order_by.empty() && info.order_by_consumed;
+    return VirtualTableCandidatePlan{
+        .plan =
+            PhysicalVirtualTablePlan{
+                .table_name = std::string{decl.virtual_table_name},
+                .module_name = std::string{decl.virtual_module_name},
+                .eponymous = decl.virtual_eponymous,
+                .idx_num = info.idx_num,
+                .idx_str = std::move(info.idx_str),
+                .filter_arguments = std::move(filter_args),
+                .order_by_consumed = consumed_order,
+                .estimated_cost = info.estimated_cost,
+                .estimated_rows = info.estimated_rows,
+            },
+        .selected_terms = std::move(selected_terms),
+    };
+  }
+
+  [[nodiscard]] std::expected<void, OptimizerError> CompleteVirtualTable(ReadAccessCandidate& loop,
+                                                                         SourceMask ready) {
+    auto probed = ProbeVirtualTable(ready, core_.table_sources.size() == 1U, loop.source_position);
+    if (!probed.has_value()) {
+      return std::unexpected(std::move(probed.error()));
+    }
+    loop.virtual_table = probed->plan;
+    loop.payload = std::move(*probed);
+    return {};
   }
 
   [[nodiscard]] std::expected<void, OptimizerError> CompleteAutomatic(ReadAccessCandidate& loop,
@@ -1444,6 +1797,7 @@ PhysicalNodePayload BuildNonjoinedAccessLeaf(const NonjoinedCoreAccessAnalysis& 
       .subquery = analysis.source.subquery,
       .root_page = analysis.source.root_page,
       .direction = analysis.direction,
+      .virtual_table = selected.virtual_table,
   };
 }
 
@@ -1541,6 +1895,7 @@ std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
       .subquery = source.subquery,
       .root_page = source.root_page,
       .direction = selected.direction,
+      .virtual_table = selected.virtual_table,
   };
 }
 

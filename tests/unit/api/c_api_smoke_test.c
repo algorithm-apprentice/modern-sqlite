@@ -148,6 +148,24 @@ int main(void) {
     return 1;
   }
 
+  /* Verify generate_series TVF and C11 virtual table struct definitions compile & run. */
+  {
+    sqlite3_stmt* gs = NULL;
+    sqlite3_module dummy_mod;
+    memset(&dummy_mod, 0, sizeof(dummy_mod));
+    (void)dummy_mod.iVersion;
+    rc = sqlite3_prepare_v2(db, "SELECT SUM(value) FROM generate_series(1, 10)", -1, &gs, NULL);
+    if (check_rc(rc, SQLITE_OK, "prepare generate_series") ||
+        check_rc(sqlite3_step(gs), SQLITE_ROW, "step generate_series") ||
+        sqlite3_column_int(gs, 0) != 55) {
+      fprintf(stderr, "generate_series C11 smoke mismatch\n");
+      sqlite3_finalize(gs);
+      sqlite3_close(db);
+      return 1;
+    }
+    sqlite3_finalize(gs);
+  }
+
   rc = sqlite3_close_v2(db);
   if (check_rc(rc, SQLITE_OK, "sqlite3_close_v2")) {
     return 1;

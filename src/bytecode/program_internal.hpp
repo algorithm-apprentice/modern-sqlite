@@ -220,6 +220,7 @@ template <typename T>
     case CursorStorageKind::kIndex:
     case CursorStorageKind::kEphemeralIndex:
     case CursorStorageKind::kEphemeralTable:
+    case CursorStorageKind::kVirtualTable:
       return true;
   }
   return false;

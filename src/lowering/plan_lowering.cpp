@@ -252,7 +252,8 @@ bool PlanLowerer::RequiresReadSnapshot() const noexcept {
   const bool has_persistent_source =
       std::ranges::any_of(bound_select_->table_sources(), [](const BoundTableSource& source) {
         return source.kind != BoundSourceKind::kSubquery &&
-               source.kind != BoundSourceKind::kRecursiveWorkingTable;
+               source.kind != BoundSourceKind::kRecursiveWorkingTable &&
+               source.kind != BoundSourceKind::kVirtualTable;
       });
   return streaming_requires_snapshot_ || (!streaming_query_ && has_persistent_source);
 }

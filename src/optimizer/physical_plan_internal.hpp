@@ -206,8 +206,14 @@ struct AutomaticCandidatePlan {
   std::vector<bool> selected_terms{};
 };
 
-using ReadAccessPayload = std::variant<std::monostate, RowIdCandidatePlan, RowIdRangeCandidatePlan,
-                                       IndexCandidatePlan, AutomaticCandidatePlan>;
+struct VirtualTableCandidatePlan {
+  PhysicalVirtualTablePlan plan{};
+  std::vector<bool> selected_terms{};
+};
+
+using ReadAccessPayload =
+    std::variant<std::monostate, RowIdCandidatePlan, RowIdRangeCandidatePlan, IndexCandidatePlan,
+                 AutomaticCandidatePlan, VirtualTableCandidatePlan>;
 
 struct ReadAccessCandidate {
   AccessPathCandidate published{};
@@ -218,6 +224,7 @@ struct ReadAccessCandidate {
   std::size_t sort_index = 0;
   bool transitive = false;
   PhysicalScanDirection direction = PhysicalScanDirection::kForward;
+  std::optional<PhysicalVirtualTablePlan> virtual_table{};
 };
 
 [[nodiscard]] std::uint64_t DerivedTableRowSize(const CatalogTable& table) noexcept;
@@ -829,7 +836,8 @@ void VisitLoopTerms(const ReadAccessCandidate& loop, Visitor&& visitor) {
           visitor(payload.selected_term);
         } else if constexpr (std::is_same_v<Payload, RowIdRangeCandidatePlan> ||
                              std::is_same_v<Payload, IndexCandidatePlan> ||
-                             std::is_same_v<Payload, AutomaticCandidatePlan>) {
+                             std::is_same_v<Payload, AutomaticCandidatePlan> ||
+                             std::is_same_v<Payload, VirtualTableCandidatePlan>) {
           for (std::size_t term = 0; term < payload.selected_terms.size(); ++term) {
             if (payload.selected_terms[term]) {
               visitor(term);

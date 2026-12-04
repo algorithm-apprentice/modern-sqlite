@@ -211,6 +211,242 @@ Status SessionRegistrationTable::RemoveCollation(std::string_view name) try {
   return std::unexpected(Error::OutOfMemory());
 }
 
+Status SessionRegistrationTable::RegisterModule(std::shared_ptr<VirtualTableModule> module) try {
+  if (module == nullptr || module->name().empty()) {
+    return std::unexpected(
+        Error::Create(ErrorCode::kMisuse, "virtual table module requires a non-empty name"));
+  }
+  const std::string mod_name{module->name()};
+
+  auto next_modules = custom_modules_;
+  auto next_removed = removed_core_modules_;
+  auto next_epon = eponymous_tables_;
+  auto next_connected = connected_tables_;
+  std::erase_if(next_modules, [&](const std::shared_ptr<VirtualTableModule>& existing) {
+    return CatalogNamesEqual(existing->name(), mod_name);
+  });
+  std::erase_if(next_removed,
+                [&](const std::string& removed) { return CatalogNamesEqual(removed, mod_name); });
+  std::erase_if(next_epon,
+                [&](const auto& entry) { return CatalogNamesEqual(entry.first, mod_name); });
+  // Disconnect any tables previously bound to an older module of the same name.
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
+    return CatalogNamesEqual(entry.module_name, mod_name);
+  });
+
+  next_modules.push_back(std::move(module));
+
+  custom_modules_.swap(next_modules);
+  removed_core_modules_.swap(next_removed);
+  eponymous_tables_.swap(next_epon);
+  connected_tables_.swap(next_connected);
+  if (auto st = RebuildSnapshot(); !st.has_value()) {
+    custom_modules_.swap(next_modules);
+    removed_core_modules_.swap(next_removed);
+    eponymous_tables_.swap(next_epon);
+    connected_tables_.swap(next_connected);
+    return st;
+  }
+  return {};
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
+Status SessionRegistrationTable::RemoveModule(std::string_view name) try {
+  if (name.empty()) {
+    return std::unexpected(Error::Create(ErrorCode::kMisuse, "module name cannot be empty"));
+  }
+  auto next_modules = custom_modules_;
+  auto next_removed = removed_core_modules_;
+  auto next_epon = eponymous_tables_;
+  auto next_connected = connected_tables_;
+
+  std::erase_if(next_modules, [&](const std::shared_ptr<VirtualTableModule>& existing) {
+    return CatalogNamesEqual(existing->name(), name);
+  });
+  std::erase_if(next_epon, [&](const auto& entry) { return CatalogNamesEqual(entry.first, name); });
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
+    return CatalogNamesEqual(entry.module_name, name);
+  });
+  if (CoreVirtualTableRegistry().FindModule(name) != nullptr &&
+      !std::ranges::any_of(next_removed,
+                           [&](const std::string& r) { return CatalogNamesEqual(r, name); })) {
+    next_removed.emplace_back(name);
+  }
+
+  custom_modules_.swap(next_modules);
+  removed_core_modules_.swap(next_removed);
+  eponymous_tables_.swap(next_epon);
+  connected_tables_.swap(next_connected);
+  if (auto st = RebuildSnapshot(); !st.has_value()) {
+    custom_modules_.swap(next_modules);
+    removed_core_modules_.swap(next_removed);
+    eponymous_tables_.swap(next_epon);
+    connected_tables_.swap(next_connected);
+    return st;
+  }
+  return {};
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
+Status SessionRegistrationTable::DropModules(std::span<const std::string_view> keep_names) try {
+  const auto should_keep = [&](std::string_view name) {
+    return std::ranges::any_of(
+        keep_names, [&](std::string_view keep) { return CatalogNamesEqual(name, keep); });
+  };
+  auto next_modules = custom_modules_;
+  auto next_removed = removed_core_modules_;
+  auto next_epon = eponymous_tables_;
+  auto next_connected = connected_tables_;
+
+  std::erase_if(next_modules, [&](const std::shared_ptr<VirtualTableModule>& existing) {
+    return !should_keep(existing->name());
+  });
+  std::erase_if(next_epon, [&](const auto& entry) { return !should_keep(entry.first); });
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
+    return !should_keep(entry.module_name);
+  });
+  for (const auto& core_mod : CoreVirtualTableRegistry().modules()) {
+    if (!should_keep(core_mod->name()) &&
+        !std::ranges::any_of(next_removed, [&](const std::string& r) {
+          return CatalogNamesEqual(r, core_mod->name());
+        })) {
+      next_removed.emplace_back(core_mod->name());
+    }
+  }
+
+  custom_modules_.swap(next_modules);
+  removed_core_modules_.swap(next_removed);
+  eponymous_tables_.swap(next_epon);
+  connected_tables_.swap(next_connected);
+  if (auto st = RebuildSnapshot(); !st.has_value()) {
+    custom_modules_.swap(next_modules);
+    removed_core_modules_.swap(next_removed);
+    eponymous_tables_.swap(next_epon);
+    connected_tables_.swap(next_connected);
+    return st;
+  }
+  return {};
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
+Status SessionRegistrationTable::SetConnectedVirtualTable(
+    std::string table_name, std::string module_name, std::vector<std::string> module_arguments,
+    std::shared_ptr<VirtualTable> instance) try {
+  auto next_connected = connected_tables_;
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
+    return CatalogNamesEqual(entry.table_name, table_name);
+  });
+  next_connected.push_back(ConnectedVirtualTableEntry{
+      .table_name = std::move(table_name),
+      .module_name = std::move(module_name),
+      .module_arguments = std::move(module_arguments),
+      .instance = std::move(instance),
+  });
+  connected_tables_.swap(next_connected);
+  if (auto st = RebuildSnapshot(); !st.has_value()) {
+    connected_tables_.swap(next_connected);
+    return st;
+  }
+  return {};
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
+Status SessionRegistrationTable::RemoveConnectedVirtualTable(std::string_view table_name) try {
+  auto next_connected = connected_tables_;
+  const std::size_t before = next_connected.size();
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
+    return CatalogNamesEqual(entry.table_name, table_name);
+  });
+  if (next_connected.size() == before) {
+    return {};
+  }
+  connected_tables_.swap(next_connected);
+  if (auto st = RebuildSnapshot(); !st.has_value()) {
+    connected_tables_.swap(next_connected);
+    return st;
+  }
+  return {};
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
+std::shared_ptr<VirtualTableModule> SessionRegistrationTable::FindModule(
+    std::string_view name) const {
+  return snapshot_->virtual_table_registry()->FindModule(name);
+}
+
+std::shared_ptr<VirtualTable> SessionRegistrationTable::FindConnectedVirtualTable(
+    std::string_view table_name) const {
+  return snapshot_->virtual_table_registry()->FindConnectedTable(table_name);
+}
+
+Status SessionRegistrationTable::SyncConnectedVirtualTables(const CatalogSnapshot& catalog) try {
+  auto next_connected = connected_tables_;
+  bool changed = false;
+
+  // Drop connected entries whose name, module, or arguments no longer match catalog.
+  const std::size_t before = next_connected.size();
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
+    const auto id = catalog.FindVirtualTable(entry.table_name);
+    if (!id.has_value()) {
+      return true;
+    }
+    const CatalogVirtualTable& cvtab = catalog.virtual_table(*id);
+    return !CatalogNamesEqual(entry.module_name, cvtab.module_name) ||
+           entry.module_arguments != cvtab.module_arguments;
+  });
+  if (next_connected.size() != before) {
+    changed = true;
+  }
+
+  // Best-effort connect catalog virtual tables whose module is registered; if an individual
+  // table's Connect fails, skip caching it so unrelated tables and DROP TABLE still function.
+  for (const CatalogVirtualTable& cvtab : catalog.virtual_tables()) {
+    const bool already =
+        std::ranges::any_of(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
+          return CatalogNamesEqual(entry.table_name, cvtab.name);
+        });
+    if (already) {
+      continue;
+    }
+    const auto mod = FindModule(cvtab.module_name);
+    if (mod == nullptr) {
+      continue;
+    }
+    std::vector<std::string_view> arg_views;
+    arg_views.reserve(cvtab.module_arguments.size());
+    for (const std::string& arg : cvtab.module_arguments) {
+      arg_views.emplace_back(arg);
+    }
+    auto inst = mod->Connect("main", cvtab.name, arg_views);
+    if (!inst.has_value()) {
+      continue;
+    }
+    next_connected.push_back(ConnectedVirtualTableEntry{
+        .table_name = cvtab.name,
+        .module_name = cvtab.module_name,
+        .module_arguments = cvtab.module_arguments,
+        .instance = std::move(*inst),
+    });
+    changed = true;
+  }
+  if (!changed) {
+    return {};
+  }
+  connected_tables_.swap(next_connected);
+  if (auto st = RebuildSnapshot(); !st.has_value()) {
+    connected_tables_.swap(next_connected);
+    return st;
+  }
+  return {};
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
 Status SessionRegistrationTable::RebuildSnapshot() try {
   auto next = std::make_shared<SessionRegistrationSnapshot>();
   next->generation = next_generation_++;
@@ -305,6 +541,37 @@ Status SessionRegistrationTable::RebuildSnapshot() try {
   for (const std::shared_ptr<Collation>& c : next->owned_collations) {
     next->collations.push_back(c.get());
   }
+
+  // Build VirtualTableRegistry snapshot: core modules (unless overridden/removed) + custom modules
+  // + connected virtual tables + eponymous tables.
+  const auto& core_vtabs = CoreVirtualTableRegistry();
+  const auto has_custom_mod = [&](std::string_view name) {
+    return std::ranges::any_of(custom_modules_, [&](const std::shared_ptr<VirtualTableModule>& m) {
+      return CatalogNamesEqual(m->name(), name);
+    });
+  };
+  const auto is_removed_core_mod = [&](std::string_view name) {
+    return std::ranges::any_of(removed_core_modules_,
+                               [&](const std::string& r) { return CatalogNamesEqual(r, name); });
+  };
+  std::vector<std::shared_ptr<VirtualTableModule>> all_mods;
+  std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> all_epon;
+  for (const auto& core_mod : core_vtabs.modules()) {
+    if (!has_custom_mod(core_mod->name()) && !is_removed_core_mod(core_mod->name())) {
+      all_mods.push_back(core_mod);
+      if (auto inst = core_vtabs.FindEponymousTable(core_mod->name()); inst != nullptr) {
+        all_epon.emplace_back(std::string{core_mod->name()}, std::move(inst));
+      }
+    }
+  }
+  for (const auto& cm : custom_modules_) {
+    all_mods.push_back(cm);
+  }
+  for (const auto& ep : eponymous_tables_) {
+    all_epon.push_back(ep);
+  }
+  next->virtual_tables = std::make_shared<VirtualTableRegistry>(
+      std::move(all_mods), connected_tables_, std::move(all_epon));
 
   snapshot_ = std::move(next);
   return {};

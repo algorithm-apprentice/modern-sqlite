@@ -35,6 +35,7 @@
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/syntax/ast.hpp"
 #include "modern_sqlite/syntax/lexer.hpp"
 #include "modern_sqlite/text/text.hpp"
@@ -204,6 +205,11 @@ struct TableSourceDefinition {
   std::optional<SelectQueryId> subquery{};
   std::optional<CteRef> cte{};
   std::optional<ViewId> view{};
+  std::optional<VirtualTableId> virtual_table{};
+  std::string virtual_module_name{};
+  bool virtual_eponymous = false;
+  bool virtual_without_rowid = false;
+  std::vector<VirtualTableColumnSpec> virtual_columns{};
   std::string_view name;
   std::optional<std::string> alias;
   std::vector<std::string> subquery_columns{};
@@ -216,6 +222,8 @@ struct SourceState {
   std::optional<TableId> table;
   bool schema_table = false;
   bool subquery = false;
+  bool virtual_table = false;
+  bool virtual_without_rowid = false;
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
 };
@@ -878,6 +886,8 @@ class StatementBinder final {
   [[nodiscard]] BindExpected<BoundDropObject> RunDropTable();
 
   [[nodiscard]] BindExpected<BoundDropObject> RunDropIndex();
+
+  [[nodiscard]] BindExpected<BoundCreateVirtualTable> RunCreateVirtualTable();
 
   [[nodiscard]] BindExpected<BoundSchemaDdl> RunCreateView();
 
@@ -1562,6 +1572,8 @@ class StatementBinder final {
                                                     std::size_t column) const noexcept;
 
   [[nodiscard]] static bool PreparedColumnIsMerged(const PreparedTableSource& source,
+                                                   std::size_t column) noexcept;
+  [[nodiscard]] static bool PreparedColumnIsHidden(const PreparedTableSource& source,
                                                    std::size_t column) noexcept;
 
   [[nodiscard]] std::optional<PreparedColumnPosition> FindVisibleLeftColumn(

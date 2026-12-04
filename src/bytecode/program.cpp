@@ -309,6 +309,8 @@ std::string_view InstructionKindName(InstructionKind kind) noexcept {
       return "raise";
     case InstructionKind::kStrictTypeCheck:
       return "strict_type_check";
+    case InstructionKind::kFilterVirtualCursor:
+      return "filter_virtual_cursor";
     case InstructionKind::kCheckRelationLookup:
       return "check_relation_lookup";
     case InstructionKind::CheckRelationMembership:
@@ -738,7 +740,9 @@ ProgramResult<CursorId> ProgramBuilder::AddCursor(ReadCursorDescriptor cursor) {
   try {
     ReserveBuilderAppend(input_.cursors);
     input_.cursors.push_back(std::move(cursor));
-    input_.requires_database_snapshot |= !IsEphemeralCursor(input_.cursors.back().storage);
+    input_.requires_database_snapshot |=
+        (!IsEphemeralCursor(input_.cursors.back().storage) &&
+         input_.cursors.back().storage != CursorStorageKind::kVirtualTable);
   } catch (...) {
     owned_bytes_ -= bytes;
     throw;
@@ -1165,6 +1169,7 @@ ProgramResult<InstructionAddress> ProgramBuilder::Append(Instruction instruction
   }
   switch (InstructionKindOf(instruction)) {
     case InstructionKind::kRewind:
+    case InstructionKind::kFilterVirtualCursor:
     case InstructionKind::kNext:
     case InstructionKind::kLast:
     case InstructionKind::kPrevious:
@@ -1207,6 +1212,23 @@ ProgramResult<InstructionAddress> ProgramBuilder::EmitRewind(CursorId cursor, La
     return std::unexpected(checked.error());
   }
   return AppendPending(PendingRewind{.cursor = cursor, .target = empty_target});
+}
+
+ProgramResult<InstructionAddress> ProgramBuilder::EmitFilterVirtualCursor(
+    CursorId cursor, std::int32_t idx_num, std::optional<SymbolId> idx_str,
+    RegisterId first_argument, std::uint16_t argument_count, Label empty_target) {
+  if (auto checked = CheckLabel(empty_target); !checked) {
+    return std::unexpected(checked.error());
+  }
+  return AppendPending(PendingFilterVirtualCursor{
+      .cursor = cursor,
+      .idx_num = idx_num,
+      .idx_str = idx_str.value_or(SymbolId{0}),
+      .has_idx_str = idx_str.has_value(),
+      .first_argument = first_argument,
+      .argument_count = argument_count,
+      .target = empty_target,
+  });
 }
 
 ProgramResult<InstructionAddress> ProgramBuilder::EmitNext(CursorId cursor, Label next_target) {
@@ -1598,6 +1620,16 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
             return RewindInstruction{
                 .cursor = operation.cursor,
                 .empty_target = target(operation.target),
+            };
+          } else if constexpr (std::is_same_v<Operation, PendingFilterVirtualCursor>) {
+            return FilterVirtualCursorInstruction{
+                .cursor = operation.cursor,
+                .idx_num = operation.idx_num,
+                .idx_str = operation.idx_str,
+                .first_argument = operation.first_argument,
+                .empty_target = target(operation.target),
+                .argument_count = operation.argument_count,
+                .has_idx_str = operation.has_idx_str,
             };
           } else if constexpr (std::is_same_v<Operation, PendingNext>) {
             return NextInstruction{

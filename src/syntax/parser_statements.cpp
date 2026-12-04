@@ -39,6 +39,9 @@ std::expected<TableSource, ParseError> Parser::ParseTableSource() {
   QualifiedName name;
   std::optional<SelectQueryId> subquery;
   std::optional<SourceSpan> subquery_span;
+  bool is_table_function = false;
+  std::optional<SourceSpan> function_span;
+  std::vector<ExpressionId> function_arguments;
   SourceSpan target_span;
   if (Peek().kind == TokenKind::kLeftParenthesis) {
     const Token left = Peek();
@@ -69,10 +72,32 @@ std::expected<TableSource, ParseError> Parser::ParseTableSource() {
     if (!parsed_name.has_value()) {
       return std::unexpected(parsed_name.error());
     }
-    if (Peek().kind == TokenKind::kLeftParenthesis) {
-      return std::unexpected(Unsupported(Peek()));
+    if (ConsumeIf(TokenKind::kLeftParenthesis)) {
+      is_table_function = true;
+      if (Peek().kind != TokenKind::kRightParenthesis) {
+        while (true) {
+          if (function_arguments.size() >= options_.maximum_columns) {
+            return std::unexpected(ResourceLimit(Peek()));
+          }
+          auto arg = ParseGeneralExpression();
+          if (!arg.has_value()) {
+            return std::unexpected(arg.error());
+          }
+          function_arguments.push_back(*arg);
+          if (!ConsumeIf(TokenKind::kComma)) {
+            break;
+          }
+        }
+      }
+      auto right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kCommaOrRightParenthesis);
+      if (!right.has_value()) {
+        return std::unexpected(right.error());
+      }
+      function_span = MakeSpan(parsed_name->span.begin(), right->span.end());
+      target_span = *function_span;
+    } else {
+      target_span = parsed_name->span;
     }
-    target_span = parsed_name->span;
     name = std::move(*parsed_name);
   }
   auto alias = ParseOptionalAlias();
@@ -124,6 +149,9 @@ std::expected<TableSource, ParseError> Parser::ParseTableSource() {
       .name = std::move(name),
       .subquery = subquery,
       .subquery_span = subquery_span,
+      .is_table_function = is_table_function,
+      .function_span = function_span,
+      .function_arguments = std::move(function_arguments),
       .alias = *alias,
       .on = on,
       .using_clause = std::move(using_clause),

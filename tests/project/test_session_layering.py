@@ -24,6 +24,7 @@ class SessionLayeringTest(unittest.TestCase):
                 "modern_sqlite/runtime/collation.hpp",
                 "modern_sqlite/runtime/function_registry.hpp",
                 "modern_sqlite/runtime/sql_value.hpp",
+                "modern_sqlite/runtime/virtual_table.hpp",
                 "modern_sqlite/temporary_storage/temporary_storage.hpp",
                 "modern_sqlite/text/text.hpp",
             },

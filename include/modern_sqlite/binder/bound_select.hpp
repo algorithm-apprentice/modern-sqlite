@@ -27,6 +27,7 @@ namespace modern_sqlite {
 
 class Collation;
 class FunctionRegistry;
+class VirtualTableRegistry;
 enum class ColumnArgumentUse : std::uint8_t;
 namespace binder_detail {
 class StatementBinder;
@@ -72,6 +73,7 @@ enum class BoundSourceKind : std::uint8_t {
   kSchemaTable,
   kSubquery,
   kRecursiveWorkingTable,
+  kVirtualTable,
 };
 
 enum class BoundUnaryOperation : std::uint8_t {
@@ -107,11 +109,22 @@ enum class BoundTruthHint : std::uint8_t {
   kAlwaysTrue,
 };
 
+struct BoundVirtualArgument {
+  std::size_t column_index = 0;
+  BoundExpressionId expression{0};
+};
+
 struct BoundTableSource {
   BoundSourceId id{0};
   BoundSourceKind kind = BoundSourceKind::kCatalogTable;
   std::optional<TableId> table{};
   std::optional<BoundQueryId> subquery{};
+  std::optional<VirtualTableId> virtual_table{};
+  std::string_view virtual_table_name{};
+  std::string_view virtual_module_name{};
+  bool virtual_eponymous = false;
+  bool virtual_without_rowid = false;
+  std::vector<BoundVirtualArgument> virtual_arguments{};
   SourceSpan span{};
   SourceJoinKind join = SourceJoinKind::kFirst;
   std::size_t source_column_begin = 0;
@@ -130,6 +143,7 @@ struct BoundSourceColumn {
   std::optional<TableId> catalog_table{};
   std::size_t source_column_begin = 0;
   bool source_nullable = false;
+  bool hidden = false;
   // A direct link to the visible USING/NATURAL representative in this core.
   std::optional<BoundSourceColumnId> merged_into{};
   std::optional<BoundExpressionId> joined_value{};
@@ -988,10 +1002,14 @@ struct BindOptions {
 class BindEnvironment final {
  public:
   BindEnvironment(const FunctionRegistry& functions, std::span<const Collation* const> collations,
-                  std::uint64_t registration_generation) noexcept
+                  std::uint64_t registration_generation,
+                  const VirtualTableRegistry* virtual_tables = nullptr,
+                  bool allow_virtual_tables = true) noexcept
       : functions_(&functions),
         collations_(collations),
-        registration_generation_(registration_generation) {}
+        registration_generation_(registration_generation),
+        virtual_tables_(virtual_tables),
+        allow_virtual_tables_(allow_virtual_tables) {}
 
   [[nodiscard]] static BindEnvironment Core() noexcept;
   [[nodiscard]] const FunctionRegistry& functions() const noexcept { return *functions_; }
@@ -1001,11 +1019,21 @@ class BindEnvironment final {
   [[nodiscard]] std::uint64_t registration_generation() const noexcept {
     return registration_generation_;
   }
+  [[nodiscard]] const VirtualTableRegistry* virtual_tables() const noexcept {
+    return virtual_tables_;
+  }
+  [[nodiscard]] bool allow_virtual_tables() const noexcept { return allow_virtual_tables_; }
+  [[nodiscard]] BindEnvironment WithAllowVirtualTables(bool allow) const noexcept {
+    return BindEnvironment{*functions_, collations_, registration_generation_, virtual_tables_,
+                           allow};
+  }
 
  private:
   const FunctionRegistry* functions_;
   std::span<const Collation* const> collations_;
   std::uint64_t registration_generation_;
+  const VirtualTableRegistry* virtual_tables_;
+  bool allow_virtual_tables_;
 };
 
 class BoundSelect final {

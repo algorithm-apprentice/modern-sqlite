@@ -104,6 +104,7 @@ enum class CursorStorageKind : std::uint8_t {
   kIndex,
   kEphemeralIndex,
   kEphemeralTable,
+  kVirtualTable,
 };
 
 enum class WriteCursorStorageKind : std::uint8_t {
@@ -362,6 +363,12 @@ struct ConflictDeleteDescriptor {
   std::vector<ConflictDeleteIndexEntry> indexes{};
 };
 
+struct VirtualTableCursorInfo {
+  SymbolId table_name;
+  SymbolId module_name;
+  bool eponymous = false;
+};
+
 struct ReadCursorDescriptor {
   RootPageNumber root_page;
   CursorStorageKind storage;
@@ -370,6 +377,7 @@ struct ReadCursorDescriptor {
   std::vector<IndexColumnMetadata> index_columns;
   std::optional<RelationId> relation{};
   std::uint32_t index_key_field_count = 0;
+  std::optional<VirtualTableCursorInfo> virtual_table{};
 };
 
 struct WriteColumnDescriptor {
@@ -1098,6 +1106,16 @@ struct EvaluateWindowInstruction {
   std::uint32_t bound_count = 0;
 };
 
+struct FilterVirtualCursorInstruction {
+  CursorId cursor;
+  std::int32_t idx_num = 0;
+  SymbolId idx_str;
+  RegisterId first_argument;
+  InstructionAddress empty_target;
+  std::uint16_t argument_count = 0;
+  bool has_idx_str = false;
+};
+
 using Instruction = std::variant<
     HaltInstruction, LoadConstantInstruction, LoadParameterInstruction, CopyInstruction,
     UnaryInstruction, BinaryInstruction, ApplyAffinityInstruction, MustBeIntegerInstruction,
@@ -1135,11 +1153,12 @@ using Instruction = std::variant<
     HaltConstraintInstruction, CheckRowIdExistsInstruction, FindUniqueIndexConflictInstruction,
     DeleteConflictingRowInstruction, LoadAutoIncrementInstruction,
     UpdateAutoIncrementMaxInstruction, StoreAutoIncrementInstruction, RaiseInstruction,
-    StrictTypeCheckInstruction>;
+    StrictTypeCheckInstruction, FilterVirtualCursorInstruction>;
 
 static_assert(sizeof(FindUniqueIndexConflictInstruction) <= 24);
 static_assert(sizeof(RaiseInstruction) <= 24);
 static_assert(sizeof(StrictTypeCheckInstruction) <= 24);
+static_assert(sizeof(FilterVirtualCursorInstruction) <= 24);
 static_assert(sizeof(Instruction) <= 32);
 
 enum class InstructionKind : std::uint8_t {
@@ -1260,6 +1279,7 @@ enum class InstructionKind : std::uint8_t {
   kStoreAutoIncrement,
   kRaise,
   kStrictTypeCheck,
+  kFilterVirtualCursor,
 };
 
 [[nodiscard]] InstructionKind InstructionKindOf(const Instruction& instruction) noexcept;
@@ -1607,6 +1627,9 @@ class ProgramBuilder final {
 
   [[nodiscard]] ProgramResult<InstructionAddress> Append(Instruction instruction);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitRewind(CursorId cursor, Label empty_target);
+  [[nodiscard]] ProgramResult<InstructionAddress> EmitFilterVirtualCursor(
+      CursorId cursor, std::int32_t idx_num, std::optional<SymbolId> idx_str,
+      RegisterId first_argument, std::uint16_t argument_count, Label empty_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitNext(CursorId cursor, Label next_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitLast(CursorId cursor, Label empty_target);
   [[nodiscard]] ProgramResult<InstructionAddress> EmitPrevious(CursorId cursor,
@@ -1687,6 +1710,15 @@ class ProgramBuilder final {
  private:
   struct PendingRewind {
     CursorId cursor;
+    Label target;
+  };
+  struct PendingFilterVirtualCursor {
+    CursorId cursor;
+    std::int32_t idx_num = 0;
+    SymbolId idx_str;
+    bool has_idx_str = false;
+    RegisterId first_argument;
+    std::uint16_t argument_count = 0;
     Label target;
   };
   struct PendingNext {
@@ -1855,15 +1887,17 @@ class ProgramBuilder final {
     CoroutineKind kind;
   };
 
-  using PendingInstruction = std::variant<
-      Instruction, PendingRewind, PendingNext, PendingLast, PendingPrevious, PendingRewindRowIdList,
-      PendingNextRowIdList, PendingRewindSorter, PendingNextSorter, PendingCheckTopN,
-      PendingRewindTopN, PendingNextTopN, PendingInsertRelation, PendingContainsRelation,
-      PendingRewindRelation, PendingNextRelation, PendingPopRelation, PendingSeekRowId,
-      PendingSeekIndex, PendingCheckIndexRange, PendingDeleteCurrentTable, PendingCheckRowIdExists,
-      PendingFindUniqueIndexConflict, PendingJump, PendingJumpIf, PendingCheckRelationLookup,
-      PendingSeekRelationPrefix, PendingNextRelationPrefix, PendingResumeCoroutine,
-      PendingCheckRelationMembership, PendingProbeRelationMembership, PendingOnce>;
+  using PendingInstruction =
+      std::variant<Instruction, PendingRewind, PendingFilterVirtualCursor, PendingNext, PendingLast,
+                   PendingPrevious, PendingRewindRowIdList, PendingNextRowIdList,
+                   PendingRewindSorter, PendingNextSorter, PendingCheckTopN, PendingRewindTopN,
+                   PendingNextTopN, PendingInsertRelation, PendingContainsRelation,
+                   PendingRewindRelation, PendingNextRelation, PendingPopRelation, PendingSeekRowId,
+                   PendingSeekIndex, PendingCheckIndexRange, PendingDeleteCurrentTable,
+                   PendingCheckRowIdExists, PendingFindUniqueIndexConflict, PendingJump,
+                   PendingJumpIf, PendingCheckRelationLookup, PendingSeekRelationPrefix,
+                   PendingNextRelationPrefix, PendingResumeCoroutine,
+                   PendingCheckRelationMembership, PendingProbeRelationMembership, PendingOnce>;
 
   ProgramBuilder(std::uint64_t owner, SchemaVersionRequirement schema_version,
                  ProgramResourceCounts resources, ProgramLimits limits) noexcept;

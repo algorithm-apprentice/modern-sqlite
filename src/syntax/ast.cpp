@@ -307,6 +307,9 @@ class Validator final {
             [this](const CreateTriggerStatement& trigger) {
               return ValidateCreateTrigger(trigger);
             },
+            [this](const CreateVirtualTableStatement& vtab) {
+              return ValidateCreateVirtualTable(vtab);
+            },
             [this](const DropStatement& drop) { return ValidateDrop(drop); },
             [this](const PragmaStatement& pragma) { return ValidatePragma(pragma); },
             [this](const AlterTableStatement& alter) { return ValidateAlterTable(alter); },
@@ -971,7 +974,8 @@ class Validator final {
     ByteOffset target_end{};
     if (const auto subquery = source.subquery; subquery.has_value()) {
       if (!source.name.parts.empty() || !source.name.span.empty() ||
-          !source.subquery_span.has_value()) {
+          !source.subquery_span.has_value() || source.is_table_function ||
+          source.function_span.has_value() || !source.function_arguments.empty()) {
         return Misuse("subquery table source must specify only a subquery and its span");
       }
       const SourceSpan subquery_span = *source.subquery_span;
@@ -1006,7 +1010,31 @@ class Validator final {
       if (!name_status.has_value()) {
         return name_status;
       }
-      target_end = source.name.span.end();
+      if (source.is_table_function) {
+        if (!source.function_span.has_value()) {
+          return Misuse("table-valued function source must specify a function span");
+        }
+        const Status fn_span_status = ValidateContainedSpan(*source.function_span, source.span);
+        if (!fn_span_status.has_value()) {
+          return fn_span_status;
+        }
+        if (source.function_span->begin() != source.name.span.begin() ||
+            source.function_span->end() <= source.name.span.end()) {
+          return Misuse("table-valued function span must contain its name and argument list");
+        }
+        for (const ExpressionId arg : source.function_arguments) {
+          const Status arg_status = ReferenceExpression(arg, *source.function_span, std::nullopt);
+          if (!arg_status.has_value()) {
+            return arg_status;
+          }
+        }
+        target_end = source.function_span->end();
+      } else {
+        if (source.function_span.has_value() || !source.function_arguments.empty()) {
+          return Misuse("non-function table source must not specify function arguments");
+        }
+        target_end = source.name.span.end();
+      }
     }
     const Status alias_status = ValidateOptionalSpan(source.alias, source.span);
     if (!alias_status.has_value()) {
@@ -1757,6 +1785,38 @@ class Validator final {
     const Status status = ValidateSelect(query);
     --nested_query_depth_;
     return status;
+  }
+
+  [[nodiscard]] Status ValidateCreateVirtualTable(const CreateVirtualTableStatement& vtab) {
+    const Status root_status = ValidateRootSpan(vtab.span);
+    if (!root_status.has_value()) {
+      return root_status;
+    }
+    const Status name_status = ValidateName(vtab.name, vtab.span, 2U);
+    if (!name_status.has_value()) {
+      return name_status;
+    }
+    const Status module_status = ValidateContainedSpan(vtab.module_name, vtab.span);
+    if (!module_status.has_value()) {
+      return module_status;
+    }
+    if (vtab.module_name.begin() < vtab.name.span.end()) {
+      return Misuse("CREATE VIRTUAL TABLE module name must follow table name");
+    }
+    ByteOffset previous_end = vtab.module_name.end();
+    for (const SourceSpan arg : vtab.module_arguments) {
+      if (!arg.empty()) {
+        const Status arg_status = ValidateContainedSpan(arg, vtab.span);
+        if (!arg_status.has_value()) {
+          return arg_status;
+        }
+        if (arg.begin() < previous_end) {
+          return Misuse("CREATE VIRTUAL TABLE arguments must be in source order");
+        }
+        previous_end = arg.end();
+      }
+    }
+    return {};
   }
 
   [[nodiscard]] Status ValidateCreateTrigger(const CreateTriggerStatement& trigger) {

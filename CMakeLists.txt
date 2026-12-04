@@ -181,6 +181,7 @@ set(
     src/runtime/function_registry.cpp
     src/runtime/sqlite_float.cpp
     src/runtime/sql_value.cpp
+    src/runtime/virtual_table.cpp
     src/session/read_session.cpp
     src/session/session_registrations.cpp
     src/session/write_session.cpp
@@ -192,6 +193,7 @@ set(
     src/session/write_session_triggers_steps.cpp
     src/session/write_session_fk.cpp
     src/session/write_session_upsert_returning.cpp
+    src/session/write_session_vtab.cpp
     src/storage/btree/cursor.cpp
     src/storage/btree/database.cpp
     src/storage/btree/page.cpp
@@ -867,6 +869,7 @@ add_library(
   STATIC
     src/api/sqlite3_c_api.cpp
     src/api/sqlite3_c_api_util.cpp
+    src/api/sqlite3_c_api_vtab.cpp
 )
 add_library(modern_sqlite::c_api ALIAS modern_sqlite_c_api)
 target_include_directories(
@@ -933,6 +936,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/collation.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/function_registry.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/sql_value.hpp"
+  "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/virtual_table.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/session/read_session.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/session/write_session.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/storage/btree/cursor.hpp"
@@ -957,6 +961,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_util.cpp"
+  "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_vtab.cpp"
   "${PROJECT_SOURCE_DIR}/src/base/bytes.cpp"
   "${PROJECT_SOURCE_DIR}/src/base/coding.cpp"
   "${PROJECT_SOURCE_DIR}/src/base/result.cpp"
@@ -1028,6 +1033,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/runtime/sqlite_float.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sql_value.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sql_value_access.hpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/virtual_table.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/read_session.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/session_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/session_registrations.cpp"
@@ -1037,6 +1043,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter_rewrite.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_ddl_steps.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_drop_ctas.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_drop_ctas.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma.cpp"
@@ -1047,6 +1054,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_triggers_steps.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_upsert_returning.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_vtab.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_vtab.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor_search.hpp"
   "${PROJECT_SOURCE_DIR}/src/storage/btree/cursor_state.hpp"
@@ -1203,6 +1212,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_smoke_test.c"
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/in_memory_and_extensions_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/virtual_table_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/format/record_codec_golden_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/compatibility/rollback_journal_fixture.cpp"
   "${PROJECT_SOURCE_DIR}/tests/compatibility/btree_writer_crash_compatibility.cpp"

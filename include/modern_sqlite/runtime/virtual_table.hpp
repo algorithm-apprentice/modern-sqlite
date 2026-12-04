@@ -1,0 +1,219 @@
+#ifndef MODERN_SQLITE_RUNTIME_VIRTUAL_TABLE_HPP_
+#define MODERN_SQLITE_RUNTIME_VIRTUAL_TABLE_HPP_
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "modern_sqlite/base/result.hpp"
+#include "modern_sqlite/runtime/sql_value.hpp"
+
+namespace modern_sqlite {
+
+enum class VirtualTableConstraintOp : std::uint8_t {
+  kEq = 2U,
+  kGt = 4U,
+  kLe = 8U,
+  kLt = 16U,
+  kGe = 32U,
+  kMatch = 64U,
+  kLike = 65U,
+  kGlob = 66U,
+  kRegexp = 67U,
+  kNe = 68U,
+  kIsNot = 69U,
+  kIsNotNull = 70U,
+  kIsNull = 71U,
+  kIs = 72U,
+  kLimit = 73U,
+  kOffset = 74U,
+  kFunction = 150U,
+};
+
+constexpr std::uint32_t kVirtualTableScanUnique = 1U;
+
+struct VirtualTableConstraint {
+  int column = -1;
+  VirtualTableConstraintOp op = VirtualTableConstraintOp::kEq;
+  bool usable = true;
+  std::string collation_name{};
+};
+
+struct VirtualTableOrderBy {
+  int column = -1;
+  bool desc = false;
+};
+
+struct VirtualTableConstraintUsage {
+  int argv_index = 0;
+  bool omit = false;
+};
+
+struct VirtualTableIndexInfo {
+  std::vector<VirtualTableConstraint> constraints{};
+  std::vector<VirtualTableOrderBy> order_by{};
+  std::vector<VirtualTableConstraintUsage> constraint_usage{};
+  int idx_num = 0;
+  std::string idx_str{};
+  bool order_by_consumed = false;
+  double estimated_cost = 1'000'000.0;
+  std::int64_t estimated_rows = 1'000'000;
+  std::uint32_t idx_flags = 0U;
+  std::uint64_t col_used = ~std::uint64_t{0U};
+};
+
+struct VirtualTableColumnSpec {
+  std::string name{};
+  std::optional<std::string> declared_type{};
+  std::string collation_name{"BINARY"};
+  bool hidden = false;
+};
+
+struct VirtualTableSchema {
+  std::vector<VirtualTableColumnSpec> columns{};
+  bool without_rowid = false;
+};
+
+enum class VirtualTableConflictAction : std::uint8_t {
+  kRollback = 1U,
+  kIgnore = 2U,
+  kFail = 3U,
+  kAbort = 4U,
+  kReplace = 5U,
+};
+
+struct VirtualTableUpdateRequest {
+  enum class Kind : std::uint8_t {
+    kDelete,
+    kInsert,
+    kUpdate,
+  };
+
+  Kind kind = Kind::kInsert;
+  std::optional<std::int64_t> old_rowid{};
+  std::optional<std::int64_t> new_rowid{};
+  std::vector<SqlValue> column_values{};
+  VirtualTableConflictAction on_conflict = VirtualTableConflictAction::kAbort;
+};
+
+class VirtualTableCursor {
+ public:
+  VirtualTableCursor() = default;
+  VirtualTableCursor(const VirtualTableCursor&) = delete;
+  VirtualTableCursor& operator=(const VirtualTableCursor&) = delete;
+  VirtualTableCursor(VirtualTableCursor&&) = delete;
+  VirtualTableCursor& operator=(VirtualTableCursor&&) = delete;
+  virtual ~VirtualTableCursor() = default;
+
+  [[nodiscard]] virtual Status Filter(int idx_num, std::string_view idx_str,
+                                      std::span<const SqlValue> args) = 0;
+  [[nodiscard]] virtual Status Next() = 0;
+  [[nodiscard]] virtual bool Eof() const noexcept = 0;
+  [[nodiscard]] virtual Result<SqlValue> Column(std::size_t column_index) = 0;
+  [[nodiscard]] virtual Result<std::int64_t> Rowid() = 0;
+};
+
+class VirtualTable {
+ public:
+  VirtualTable() = default;
+  VirtualTable(const VirtualTable&) = delete;
+  VirtualTable& operator=(const VirtualTable&) = delete;
+  VirtualTable(VirtualTable&&) = delete;
+  VirtualTable& operator=(VirtualTable&&) = delete;
+  virtual ~VirtualTable() = default;
+
+  [[nodiscard]] virtual const VirtualTableSchema& schema() const noexcept = 0;
+  [[nodiscard]] virtual Status BestIndex(VirtualTableIndexInfo& info) = 0;
+  [[nodiscard]] virtual Result<std::unique_ptr<VirtualTableCursor>> OpenCursor() = 0;
+  [[nodiscard]] virtual bool has_open_cursors() const noexcept { return false; }
+
+  [[nodiscard]] virtual bool supports_update() const noexcept { return false; }
+  [[nodiscard]] virtual Result<std::int64_t> Update(const VirtualTableUpdateRequest&) {
+    return std::unexpected(Error::Create(ErrorCode::kReadOnly, "virtual table is read-only"));
+  }
+  [[nodiscard]] virtual Status Begin() { return {}; }
+  [[nodiscard]] virtual Status Sync() { return {}; }
+  [[nodiscard]] virtual Status Commit() { return {}; }
+  [[nodiscard]] virtual Status Rollback() { return {}; }
+  [[nodiscard]] virtual Status Rename(std::string_view) {
+    return std::unexpected(
+        Error::Create(ErrorCode::kGeneric, "virtual table does not support RENAME"));
+  }
+  [[nodiscard]] virtual Status Destroy() { return {}; }
+};
+
+class VirtualTableModule {
+ public:
+  VirtualTableModule() = default;
+  VirtualTableModule(const VirtualTableModule&) = delete;
+  VirtualTableModule& operator=(const VirtualTableModule&) = delete;
+  VirtualTableModule(VirtualTableModule&&) = delete;
+  VirtualTableModule& operator=(VirtualTableModule&&) = delete;
+  virtual ~VirtualTableModule() = default;
+
+  [[nodiscard]] virtual std::string_view name() const noexcept = 0;
+  [[nodiscard]] virtual bool supports_create() const noexcept { return true; }
+  [[nodiscard]] virtual bool is_eponymous() const noexcept { return false; }
+
+  [[nodiscard]] virtual Result<std::shared_ptr<VirtualTable>> Create(
+      std::string_view db_name, std::string_view table_name,
+      std::span<const std::string_view> args) = 0;
+  [[nodiscard]] virtual Result<std::shared_ptr<VirtualTable>> Connect(
+      std::string_view db_name, std::string_view table_name,
+      std::span<const std::string_view> args) = 0;
+};
+
+// Parses a virtual table's declared CREATE TABLE(...) schema SQL into column specs.
+[[nodiscard]] Result<VirtualTableSchema> ParseVirtualTableSchemaSql(std::string_view sql);
+
+struct ConnectedVirtualTableEntry {
+  std::string table_name{};
+  std::string module_name{};
+  std::vector<std::string> module_arguments{};
+  std::shared_ptr<VirtualTable> instance{};
+};
+
+class VirtualTableRegistry final {
+ public:
+  VirtualTableRegistry() = default;
+  VirtualTableRegistry(
+      std::vector<std::shared_ptr<VirtualTableModule>> modules,
+      std::vector<ConnectedVirtualTableEntry> connected_tables,
+      std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> eponymous_tables = {});
+
+  [[nodiscard]] std::shared_ptr<VirtualTableModule> FindModule(std::string_view name) const;
+  [[nodiscard]] std::shared_ptr<VirtualTable> FindConnectedTable(std::string_view table_name) const;
+  [[nodiscard]] std::shared_ptr<VirtualTable> FindEponymousTable(
+      std::string_view module_name) const;
+
+  [[nodiscard]] std::span<const std::shared_ptr<VirtualTableModule>> modules() const noexcept {
+    return modules_;
+  }
+  [[nodiscard]] std::span<const ConnectedVirtualTableEntry> connected_tables() const noexcept {
+    return connected_tables_;
+  }
+
+ private:
+  std::vector<std::shared_ptr<VirtualTableModule>> modules_{};
+  std::vector<ConnectedVirtualTableEntry> connected_tables_{};
+  mutable std::mutex eponymous_mutex_{};
+  mutable std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> eponymous_tables_{};
+};
+
+// Built-in core virtual table modules (e.g., generate_series).
+[[nodiscard]] bool IsCoreVirtualTableModuleName(std::string_view name) noexcept;
+[[nodiscard]] const VirtualTableRegistry& CoreVirtualTableRegistry();
+
+// Creates the built-in generate_series eponymous virtual table module.
+[[nodiscard]] std::shared_ptr<VirtualTableModule> CreateGenerateSeriesModule();
+
+}  // namespace modern_sqlite
+
+#endif  // MODERN_SQLITE_RUNTIME_VIRTUAL_TABLE_HPP_

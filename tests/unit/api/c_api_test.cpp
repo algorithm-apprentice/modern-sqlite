@@ -757,4 +757,323 @@ TEST(CApi, AdversarialReviewRegressions) {
   }
 }
 
+struct CVtabTestStore {
+  std::vector<std::pair<sqlite3_int64, std::string>> rows{};
+  std::vector<std::pair<sqlite3_int64, std::string>> backup{};
+  sqlite3_int64 next_rowid = 1;
+  int module_destroyed = 0;
+  int vtab_destroyed = 0;
+  int last_conflict_mode = 0;
+  int filter_eq_hits = 0;
+};
+
+struct CVtabHandle {
+  sqlite3_vtab base{};
+  CVtabTestStore* store = nullptr;
+  sqlite3* db = nullptr;
+};
+
+struct CVtabCursorHandle {
+  sqlite3_vtab_cursor base{};
+  std::vector<std::pair<sqlite3_int64, std::string>> snapshot{};
+  std::size_t pos = 0U;
+};
+
+int TestVtabConnect(sqlite3* db, void* pAux, int, const char* const*, sqlite3_vtab** ppVTab,
+                    char**) {
+  if (const int rc = sqlite3_declare_vtab(db, "CREATE TABLE x(label TEXT)"); rc != SQLITE_OK) {
+    return rc;
+  }
+  auto* v = new CVtabHandle();
+  v->store = static_cast<CVtabTestStore*>(pAux);
+  v->db = db;
+  *ppVTab = &v->base;
+  return SQLITE_OK;
+}
+
+int TestVtabBestIndex(sqlite3_vtab*, sqlite3_index_info* info) {
+  for (int i = 0; i < info->nConstraint; ++i) {
+    if (info->aConstraint[i].usable && info->aConstraint[i].iColumn == 0 &&
+        info->aConstraint[i].op == SQLITE_INDEX_CONSTRAINT_EQ) {
+      info->idxNum = 1;
+      info->idxStr = sqlite3_mprintf("eq_label");
+      info->needToFreeIdxStr = 1;
+      info->aConstraintUsage[i].argvIndex = 1;
+      info->estimatedCost = 5.0;
+      info->estimatedRows = 1;
+      return SQLITE_OK;
+    }
+  }
+  info->idxNum = 0;
+  return SQLITE_OK;
+}
+
+int TestVtabDisconnect(sqlite3_vtab* pVTab) {
+  delete reinterpret_cast<CVtabHandle*>(pVTab);
+  return SQLITE_OK;
+}
+
+int TestVtabDestroy(sqlite3_vtab* pVTab) {
+  auto* v = reinterpret_cast<CVtabHandle*>(pVTab);
+  if (v->store != nullptr) {
+    ++v->store->vtab_destroyed;
+    v->store->rows.clear();
+  }
+  delete v;
+  return SQLITE_OK;
+}
+
+int TestVtabOpen(sqlite3_vtab*, sqlite3_vtab_cursor** ppCursor) {
+  auto* c = new CVtabCursorHandle();
+  *ppCursor = &c->base;
+  return SQLITE_OK;
+}
+
+int TestVtabClose(sqlite3_vtab_cursor* pCursor) {
+  delete reinterpret_cast<CVtabCursorHandle*>(pCursor);
+  return SQLITE_OK;
+}
+
+int TestVtabFilter(sqlite3_vtab_cursor* pCursor, int idxNum, const char* idxStr, int argc,
+                   sqlite3_value** argv) {
+  auto* c = reinterpret_cast<CVtabCursorHandle*>(pCursor);
+  auto* v = reinterpret_cast<CVtabHandle*>(pCursor->pVtab);
+  c->snapshot.clear();
+  c->pos = 0U;
+  std::string wanted;
+  bool filter_eq = false;
+  if (idxNum == 1 && idxStr != nullptr && std::strcmp(idxStr, "eq_label") == 0 && argc == 1) {
+    filter_eq = true;
+    ++v->store->filter_eq_hits;
+    const unsigned char* txt = sqlite3_value_text(argv[0]);
+    if (txt != nullptr) {
+      wanted.assign(reinterpret_cast<const char*>(txt));
+    }
+  }
+  for (const auto& entry : v->store->rows) {
+    if (filter_eq && entry.second != wanted) {
+      continue;
+    }
+    c->snapshot.push_back(entry);
+  }
+  return SQLITE_OK;
+}
+
+int TestVtabNext(sqlite3_vtab_cursor* pCursor) {
+  auto* c = reinterpret_cast<CVtabCursorHandle*>(pCursor);
+  ++c->pos;
+  return SQLITE_OK;
+}
+
+int TestVtabEof(sqlite3_vtab_cursor* pCursor) {
+  const auto* c = reinterpret_cast<const CVtabCursorHandle*>(pCursor);
+  return c->pos >= c->snapshot.size() ? 1 : 0;
+}
+
+int TestVtabColumn(sqlite3_vtab_cursor* pCursor, sqlite3_context* ctx, int iCol) {
+  const auto* c = reinterpret_cast<const CVtabCursorHandle*>(pCursor);
+  if (iCol == 0) {
+    const std::string& label = c->snapshot[c->pos].second;
+    sqlite3_result_text(ctx, label.c_str(), static_cast<int>(label.size()), SQLITE_TRANSIENT);
+  } else {
+    sqlite3_result_null(ctx);
+  }
+  return SQLITE_OK;
+}
+
+int TestVtabRowid(sqlite3_vtab_cursor* pCursor, sqlite3_int64* pRowid) {
+  const auto* c = reinterpret_cast<const CVtabCursorHandle*>(pCursor);
+  *pRowid = c->snapshot[c->pos].first;
+  return SQLITE_OK;
+}
+
+int TestVtabUpdate(sqlite3_vtab* pVTab, int argc, sqlite3_value** argv, sqlite3_int64* pRowid) {
+  auto* v = reinterpret_cast<CVtabHandle*>(pVTab);
+  v->store->last_conflict_mode = sqlite3_vtab_on_conflict(v->db);
+  if (argc == 1) {
+    const sqlite3_int64 rid = sqlite3_value_int64(argv[0]);
+    std::erase_if(v->store->rows, [rid](const auto& p) { return p.first == rid; });
+    return SQLITE_OK;
+  }
+  const unsigned char* txt = sqlite3_value_text(argv[2]);
+  const std::string label = txt != nullptr ? std::string{reinterpret_cast<const char*>(txt)} : "";
+  if (sqlite3_value_type(argv[0]) == SQLITE_NULL) {
+    const sqlite3_int64 rid = sqlite3_value_type(argv[1]) == SQLITE_NULL
+                                  ? v->store->next_rowid++
+                                  : sqlite3_value_int64(argv[1]);
+    v->store->rows.emplace_back(rid, label);
+    *pRowid = rid;
+    return SQLITE_OK;
+  }
+  const sqlite3_int64 old_rid = sqlite3_value_int64(argv[0]);
+  for (auto& entry : v->store->rows) {
+    if (entry.first == old_rid) {
+      entry.second = label;
+      break;
+    }
+  }
+  return SQLITE_OK;
+}
+
+int TestVtabBegin(sqlite3_vtab* pVTab) {
+  auto* v = reinterpret_cast<CVtabHandle*>(pVTab);
+  v->store->backup = v->store->rows;
+  return SQLITE_OK;
+}
+
+int TestVtabRollback(sqlite3_vtab* pVTab) {
+  auto* v = reinterpret_cast<CVtabHandle*>(pVTab);
+  v->store->rows = v->store->backup;
+  return SQLITE_OK;
+}
+
+void TestVtabModuleDestroy(void* pAux) {
+  auto* store = static_cast<CVtabTestStore*>(pAux);
+  ++store->module_destroyed;
+}
+
+TEST(CApi, VirtualTableModuleCreateBestIndexUpdateTransactionsAndDrop) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+
+  // Built-in generate_series works out of the box via C API.
+  {
+    char** tbl = nullptr;
+    int nrows = 0;
+    int ncols = 0;
+    ASSERT_EQ(sqlite3_get_table(db, "SELECT value FROM generate_series(2, 8, 3);", &tbl, &nrows,
+                                &ncols, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(nrows, 3);
+    EXPECT_STREQ(tbl[1], "2");
+    EXPECT_STREQ(tbl[2], "5");
+    EXPECT_STREQ(tbl[3], "8");
+    sqlite3_free_table(tbl);
+  }
+
+  CVtabTestStore store;
+  sqlite3_module mod{};
+  mod.iVersion = 1;
+  mod.xCreate = TestVtabConnect;
+  mod.xConnect = TestVtabConnect;
+  mod.xBestIndex = TestVtabBestIndex;
+  mod.xDisconnect = TestVtabDisconnect;
+  mod.xDestroy = TestVtabDestroy;
+  mod.xOpen = TestVtabOpen;
+  mod.xClose = TestVtabClose;
+  mod.xFilter = TestVtabFilter;
+  mod.xNext = TestVtabNext;
+  mod.xEof = TestVtabEof;
+  mod.xColumn = TestVtabColumn;
+  mod.xRowid = TestVtabRowid;
+  mod.xUpdate = TestVtabUpdate;
+  mod.xBegin = TestVtabBegin;
+  mod.xRollback = TestVtabRollback;
+
+  ASSERT_EQ(sqlite3_create_module_v2(db, "c_items", &mod, &store, TestVtabModuleDestroy),
+            SQLITE_OK);
+  ASSERT_EQ(
+      sqlite3_exec(db, "CREATE VIRTUAL TABLE items USING c_items;", nullptr, nullptr, nullptr),
+      SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "INSERT OR REPLACE INTO items VALUES ('one'), ('two');", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(store.last_conflict_mode, SQLITE_REPLACE);
+
+  {
+    char** tbl = nullptr;
+    int nrows = 0;
+    int ncols = 0;
+    ASSERT_EQ(sqlite3_get_table(db, "SELECT rowid, label FROM items WHERE label = 'two';", &tbl,
+                                &nrows, &ncols, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(nrows, 1);
+    EXPECT_STREQ(tbl[2], "2");
+    EXPECT_STREQ(tbl[3], "two");
+    EXPECT_GT(store.filter_eq_hits, 0);
+    sqlite3_free_table(tbl);
+  }
+
+  ASSERT_EQ(sqlite3_exec(db, "UPDATE items SET label = 'TWO' WHERE label = 'two';", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "BEGIN; DELETE FROM items; ROLLBACK;", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(store.rows.size(), 2U);
+
+  // C2: DROP TABLE while a cursor is open on items must fail with SQLITE_LOCKED (no UAF!).
+  {
+    sqlite3_stmt* open_stmt = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT label FROM items;", -1, &open_stmt, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(open_stmt), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_exec(db, "DROP TABLE items;", nullptr, nullptr, nullptr), SQLITE_LOCKED);
+    EXPECT_EQ(store.vtab_destroyed, 0);
+    EXPECT_EQ(sqlite3_step(open_stmt), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_finalize(open_stmt), SQLITE_OK);
+  }
+
+  // C6: Module with xCreate == xConnect requiring arguments must register cleanly without
+  // failing on 0-arg eager xConnect!
+  {
+    sqlite3_module req_arg_mod = mod;
+    req_arg_mod.xCreate = [](sqlite3* d, void* aux, int argc, const char* const*, sqlite3_vtab** pp,
+                             char**) -> int {
+      if (argc < 4) {
+        return SQLITE_ERROR;
+      }
+      if (const int rc = sqlite3_declare_vtab(d, "CREATE TABLE x(label TEXT)"); rc != SQLITE_OK) {
+        return rc;
+      }
+      // C1: Allocate with garbage bytes to verify engine zeroes zErrMsg & nRef.
+      auto* raw = static_cast<CVtabHandle*>(sqlite3_malloc(static_cast<int>(sizeof(CVtabHandle))));
+      std::memset(static_cast<void*>(raw), 0xAB, sizeof(CVtabHandle));
+      raw->store = static_cast<CVtabTestStore*>(aux);
+      raw->db = d;
+      *pp = &raw->base;
+      return SQLITE_OK;
+    };
+    req_arg_mod.xConnect = req_arg_mod.xCreate;
+    req_arg_mod.xDisconnect = [](sqlite3_vtab* v) -> int {
+      sqlite3_free(v);
+      return SQLITE_OK;
+    };
+    req_arg_mod.xDestroy = req_arg_mod.xDisconnect;
+    ASSERT_EQ(sqlite3_create_module_v2(db, "req_arg", &req_arg_mod, &store, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "CREATE VIRTUAL TABLE ra USING req_arg(my_arg);", nullptr, nullptr,
+                           nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "DROP TABLE ra;", nullptr, nullptr, nullptr), SQLITE_OK);
+  }
+
+  // M2: SQLITE_PREPARE_NO_VTAB must reject virtual table / TVF references cleanly.
+  {
+    sqlite3_stmt* blocked = nullptr;
+    EXPECT_NE(sqlite3_prepare_v3(db, "SELECT value FROM generate_series(1, 3);", -1,
+                                 SQLITE_PREPARE_NO_VTAB, &blocked, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(blocked, nullptr);
+    EXPECT_NE(sqlite3_prepare_v3(db, "SELECT * FROM items;", -1, SQLITE_PREPARE_NO_VTAB, &blocked,
+                                 nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(blocked, nullptr);
+    EXPECT_NE(sqlite3_prepare_v3(db, "INSERT INTO items VALUES ('x');", -1, SQLITE_PREPARE_NO_VTAB,
+                                 &blocked, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(blocked, nullptr);
+  }
+
+  ASSERT_EQ(sqlite3_exec(db, "DROP TABLE items;", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_EQ(store.vtab_destroyed, 1);
+
+  // Drop all modules except generate_series -> invokes TestVtabModuleDestroy.
+  const char* keep[] = {"generate_series", nullptr};
+  ASSERT_EQ(sqlite3_drop_modules(db, keep), SQLITE_OK);
+  EXPECT_EQ(store.module_destroyed, 1);
+  EXPECT_EQ(sqlite3_exec(db, "SELECT value FROM generate_series(1, 2);", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
 }  // namespace

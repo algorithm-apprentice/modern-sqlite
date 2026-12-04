@@ -770,6 +770,9 @@ Result<std::pair<ByteView, ByteCount>> Vm::Impl::BorrowRecordPayload(RuntimeCurs
           }
           const ByteView encoded = record->encoded();
           return std::pair{encoded, ByteCount{encoded.size()}};
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<VirtualTableCursor>>) {
+          return std::unexpected(
+              VmError(ErrorCode::kInternal, "record payload read used a virtual table cursor"));
         } else {
           auto payload = cursor.payload();
           if (!payload.has_value()) {

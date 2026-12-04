@@ -381,6 +381,7 @@ class Parser final {
   [[nodiscard]] StatementResult ParseCreateIndex(Token create_keyword, bool unique);
   [[nodiscard]] StatementResult ParseCreateView(Token create_keyword, bool temporary);
   [[nodiscard]] StatementResult ParseCreateTrigger(Token create_keyword, bool temporary);
+  [[nodiscard]] StatementResult ParseCreateVirtualTable(Token create_keyword);
   [[nodiscard]] std::expected<bool, ParseError> ParseIfExists();
   [[nodiscard]] StatementResult ParseDrop();
   [[nodiscard]] StatementResult ParsePragma();

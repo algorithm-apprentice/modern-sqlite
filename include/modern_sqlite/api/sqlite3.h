@@ -303,6 +303,126 @@ SQLITE_API char* sqlite3_mprintf(const char* fmt, ...);
 SQLITE_API char* sqlite3_vsnprintf(int n, char* buf, const char* fmt, va_list ap);
 SQLITE_API char* sqlite3_snprintf(int n, char* buf, const char* fmt, ...);
 
+/* Virtual table conflict resolution modes (SQLITE_ABORT = 4 is defined above). */
+#define SQLITE_ROLLBACK 1
+#define SQLITE_IGNORE 2
+#define SQLITE_FAIL 3
+#define SQLITE_REPLACE 5
+
+/* Virtual table index constraint operators. */
+#define SQLITE_INDEX_CONSTRAINT_EQ 2
+#define SQLITE_INDEX_CONSTRAINT_GT 4
+#define SQLITE_INDEX_CONSTRAINT_LE 8
+#define SQLITE_INDEX_CONSTRAINT_LT 16
+#define SQLITE_INDEX_CONSTRAINT_GE 32
+#define SQLITE_INDEX_CONSTRAINT_MATCH 64
+#define SQLITE_INDEX_CONSTRAINT_LIKE 65
+#define SQLITE_INDEX_CONSTRAINT_GLOB 66
+#define SQLITE_INDEX_CONSTRAINT_REGEXP 67
+#define SQLITE_INDEX_CONSTRAINT_NE 68
+#define SQLITE_INDEX_CONSTRAINT_ISNOT 69
+#define SQLITE_INDEX_CONSTRAINT_ISNOTNULL 70
+#define SQLITE_INDEX_CONSTRAINT_ISNULL 71
+#define SQLITE_INDEX_CONSTRAINT_IS 72
+#define SQLITE_INDEX_CONSTRAINT_LIMIT 73
+#define SQLITE_INDEX_CONSTRAINT_OFFSET 74
+#define SQLITE_INDEX_CONSTRAINT_FUNCTION 150
+#define SQLITE_INDEX_SCAN_UNIQUE 1
+
+typedef struct sqlite3_vtab sqlite3_vtab;
+typedef struct sqlite3_vtab_cursor sqlite3_vtab_cursor;
+typedef struct sqlite3_index_info sqlite3_index_info;
+typedef struct sqlite3_module sqlite3_module;
+
+typedef struct sqlite3_index_constraint {
+  int iColumn;
+  unsigned char op;
+  unsigned char usable;
+  int iTermOffset;
+} sqlite3_index_constraint;
+
+typedef struct sqlite3_index_orderby {
+  int iColumn;
+  unsigned char desc;
+} sqlite3_index_orderby;
+
+typedef struct sqlite3_index_constraint_usage {
+  int argvIndex;
+  unsigned char omit;
+} sqlite3_index_constraint_usage;
+
+struct sqlite3_index_info {
+#ifdef __cplusplus
+  using sqlite3_index_constraint = ::sqlite3_index_constraint;
+  using sqlite3_index_orderby = ::sqlite3_index_orderby;
+  using sqlite3_index_constraint_usage = ::sqlite3_index_constraint_usage;
+#endif
+  int nConstraint;
+  sqlite3_index_constraint* aConstraint;
+  int nOrderBy;
+  sqlite3_index_orderby* aOrderBy;
+  sqlite3_index_constraint_usage* aConstraintUsage;
+  int idxNum;
+  char* idxStr;
+  int needToFreeIdxStr;
+  int orderByConsumed;
+  double estimatedCost;
+  sqlite3_int64 estimatedRows;
+  int idxFlags;
+  sqlite3_uint64 colUsed;
+};
+
+struct sqlite3_vtab {
+  const sqlite3_module* pModule;
+  int nRef;
+  char* zErrMsg;
+};
+
+struct sqlite3_vtab_cursor {
+  sqlite3_vtab* pVtab;
+};
+
+struct sqlite3_module {
+  int iVersion;
+  int (*xCreate)(sqlite3*, void* pAux, int argc, const char* const* argv, sqlite3_vtab** ppVTab,
+                 char** pzErr);
+  int (*xConnect)(sqlite3*, void* pAux, int argc, const char* const* argv, sqlite3_vtab** ppVTab,
+                  char** pzErr);
+  int (*xBestIndex)(sqlite3_vtab* pVTab, sqlite3_index_info* pIdxInfo);
+  int (*xDisconnect)(sqlite3_vtab* pVTab);
+  int (*xDestroy)(sqlite3_vtab* pVTab);
+  int (*xOpen)(sqlite3_vtab* pVTab, sqlite3_vtab_cursor** ppCursor);
+  int (*xClose)(sqlite3_vtab_cursor* pCursor);
+  int (*xFilter)(sqlite3_vtab_cursor* pCursor, int idxNum, const char* idxStr, int argc,
+                 sqlite3_value** argv);
+  int (*xNext)(sqlite3_vtab_cursor* pCursor);
+  int (*xEof)(sqlite3_vtab_cursor* pCursor);
+  int (*xColumn)(sqlite3_vtab_cursor* pCursor, sqlite3_context* pCtx, int iCol);
+  int (*xRowid)(sqlite3_vtab_cursor* pCursor, sqlite3_int64* pRowid);
+  int (*xUpdate)(sqlite3_vtab* pVTab, int argc, sqlite3_value** argv, sqlite3_int64* pRowid);
+  int (*xBegin)(sqlite3_vtab* pVTab);
+  int (*xSync)(sqlite3_vtab* pVTab);
+  int (*xCommit)(sqlite3_vtab* pVTab);
+  int (*xRollback)(sqlite3_vtab* pVTab);
+  int (*xFindFunction)(sqlite3_vtab* pVTab, int nArg, const char* zName,
+                       void (**pxFunc)(sqlite3_context*, int, sqlite3_value**), void** ppArg);
+  int (*xRename)(sqlite3_vtab* pVTab, const char* zNew);
+  int (*xSavepoint)(sqlite3_vtab* pVTab, int iSavepoint);
+  int (*xRelease)(sqlite3_vtab* pVTab, int iSavepoint);
+  int (*xRollbackTo)(sqlite3_vtab* pVTab, int iSavepoint);
+  int (*xShadowName)(const char* zName);
+  int (*xIntegrity)(sqlite3_vtab* pVTab, const char* zSchema, const char* zTabName, int mFlags,
+                    char** pzErr);
+};
+
+SQLITE_API int sqlite3_create_module(sqlite3* db, const char* zName, const sqlite3_module* p,
+                                     void* pClientData);
+SQLITE_API int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sqlite3_module* p,
+                                        void* pClientData, void (*xDestroy)(void*));
+SQLITE_API int sqlite3_drop_modules(sqlite3* db, const char** azKeep);
+SQLITE_API int sqlite3_declare_vtab(sqlite3* db, const char* zSQL);
+SQLITE_API int sqlite3_vtab_on_conflict(sqlite3* db);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

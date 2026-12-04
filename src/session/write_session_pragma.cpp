@@ -1313,6 +1313,38 @@ class LiveIntegrityRunner final {
       }
       rows.push_back(std::move(row));
     }
+    return rows;
+  }
+
+  const VirtualTableRegistry* vreg = registrations != nullptr
+                                         ? registrations->virtual_table_registry()
+                                         : &CoreVirtualTableRegistry();
+  std::shared_ptr<VirtualTable> vtab_inst;
+  if (const auto vtid = catalog->FindVirtualTable(target_name); vtid.has_value()) {
+    vtab_inst = vreg->FindConnectedTable(catalog->virtual_table(*vtid).name);
+  } else {
+    vtab_inst = vreg->FindEponymousTable(target_name);
+  }
+  if (vtab_inst != nullptr) {
+    const auto& vcols = vtab_inst->schema().columns;
+    std::int64_t cid = 0;
+    for (const VirtualTableColumnSpec& col : vcols) {
+      if (col.hidden && !xinfo) {
+        continue;
+      }
+      std::vector<SqlValue> row;
+      row.reserve(xinfo ? 7U : 6U);
+      row.push_back(SqlValue::Integer(cid++));
+      row.push_back(SqlValue::Text(col.name));
+      row.push_back(SqlValue::Text(col.declared_type.value_or(std::string{})));
+      row.push_back(SqlValue::Integer(0));
+      row.emplace_back();
+      row.push_back(SqlValue::Integer(0));
+      if (xinfo) {
+        row.push_back(SqlValue::Integer(col.hidden ? 1 : 0));
+      }
+      rows.push_back(std::move(row));
+    }
   }
   return rows;
 }
@@ -1469,6 +1501,33 @@ class LiveIntegrityRunner final {
     row.push_back(SqlValue::Text("view"));
     row.push_back(SqlValue::Integer(ncol));
     row.push_back(SqlValue::Integer(0));
+    row.push_back(SqlValue::Integer(0));
+    rows.push_back(std::move(row));
+  }
+  const VirtualTableRegistry* vreg = registrations != nullptr
+                                         ? registrations->virtual_table_registry()
+                                         : &CoreVirtualTableRegistry();
+  for (const CatalogVirtualTable& cvtab : catalog->virtual_tables()) {
+    if (!matches(cvtab.name)) {
+      continue;
+    }
+    std::int64_t ncol = 0;
+    std::int64_t wr = 0;
+    if (const auto inst = vreg->FindConnectedTable(cvtab.name); inst != nullptr) {
+      for (const VirtualTableColumnSpec& col : inst->schema().columns) {
+        if (!col.hidden) {
+          ++ncol;
+        }
+      }
+      wr = inst->schema().without_rowid ? 1 : 0;
+    }
+    std::vector<SqlValue> row;
+    row.reserve(6U);
+    row.push_back(SqlValue::Text("main"));
+    row.push_back(SqlValue::Text(cvtab.name));
+    row.push_back(SqlValue::Text("virtual"));
+    row.push_back(SqlValue::Integer(ncol));
+    row.push_back(SqlValue::Integer(wr));
     row.push_back(SqlValue::Integer(0));
     rows.push_back(std::move(row));
   }

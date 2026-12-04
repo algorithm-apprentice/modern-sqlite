@@ -344,7 +344,26 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
   }
 
   DropExecutionOutcome outcome{};
-  if (drop.kind == BoundDropObjectKind::kTable) {
+  if (drop.kind == BoundDropObjectKind::kTable && drop.is_virtual_table) {
+    const VirtualTableRegistry* reg = ctx.registrations != nullptr
+                                          ? ctx.registrations->virtual_table_registry()
+                                          : &CoreVirtualTableRegistry();
+    const auto vtab = reg->FindConnectedTable(drop.object_name);
+    if (vtab == nullptr) {
+      std::string mod_name;
+      if (drop.virtual_table_id.has_value()) {
+        mod_name = ctx.current_catalog->virtual_table(*drop.virtual_table_id).module_name;
+      }
+      return std::unexpected(
+          DdlError(ErrorCode::kGeneric, mod_name.empty()
+                                            ? "no such module for virtual table " + drop.object_name
+                                            : "no such module: " + mod_name));
+    }
+    if (vtab->has_open_cursors()) {
+      return std::unexpected(
+          DdlError(ErrorCode::kLocked, "database table is locked: " + drop.object_name));
+    }
+  } else if (drop.kind == BoundDropObjectKind::kTable) {
     auto fk_res = RunForeignKeyDropTableDelete(drop, ctx);
     if (!fk_res.has_value()) {
       return std::unexpected(std::move(fk_res.error()));

@@ -289,10 +289,21 @@ class GlobalAggregateAccessEmitter final {
     if (!advance.has_value()) {
       return std::unexpected(std::move(advance.error()));
     }
-    auto rewound = ConvertProgramResult(builder_->EmitRewind(AssumeValue(cursor_), *exhausted),
-                                        "unable to emit global aggregate table rewind");
-    if (!rewound.has_value()) {
-      return std::unexpected(std::move(rewound.error()));
+    if (table_scan_ != nullptr && table_scan_->source_kind == BoundSourceKind::kVirtualTable) {
+      if (!table_scan_->virtual_table.has_value()) {
+        return std::unexpected(InternalFailure("virtual table scan missing BestIndex plan"));
+      }
+      if (auto filtered = services_.EmitVirtualTableFilter(AssumeValue(cursor_),
+                                                           *table_scan_->virtual_table, *exhausted);
+          !filtered.has_value()) {
+        return filtered;
+      }
+    } else {
+      auto rewound = ConvertProgramResult(builder_->EmitRewind(AssumeValue(cursor_), *exhausted),
+                                          "unable to emit global aggregate table rewind");
+      if (!rewound.has_value()) {
+        return std::unexpected(std::move(rewound.error()));
+      }
     }
     if (auto bound = BindLabel(*row); !bound.has_value()) {
       return bound;
@@ -417,11 +428,11 @@ class GlobalAggregateAccessEmitter final {
         return std::unexpected(std::move(sought.error()));
       }
     } else {
-      ProgramResult<InstructionAddress> positioned =
+      const ProgramResult<InstructionAddress> positioned =
           traversal.reverse ? builder_->EmitLast(AssumeValue(cursor_), *unpositioned)
                             : builder_->EmitRewind(AssumeValue(cursor_), *unpositioned);
       auto rewound = ConvertProgramResult(
-          std::move(positioned), "unable to emit global aggregate rowid range positioning");
+          positioned, "unable to emit global aggregate rowid range positioning");
       if (!rewound.has_value()) {
         return std::unexpected(std::move(rewound.error()));
       }
@@ -481,11 +492,11 @@ class GlobalAggregateAccessEmitter final {
       if (auto bound = BindLabel(*advance); !bound.has_value()) {
         return bound;
       }
-      ProgramResult<InstructionAddress> advanced =
+      const ProgramResult<InstructionAddress> advanced =
           traversal.reverse ? builder_->EmitPrevious(AssumeValue(cursor_), *row)
                             : builder_->EmitNext(AssumeValue(cursor_), *row);
-      auto next = ConvertProgramResult(std::move(advanced),
-                                       "unable to emit global aggregate rowid range advance");
+      auto next =
+          ConvertProgramResult(advanced, "unable to emit global aggregate rowid range advance");
       if (!next.has_value()) {
         return std::unexpected(std::move(next.error()));
       }
@@ -1862,14 +1873,25 @@ class GlobalAggregateAccessEmitter final {
       }
       advance = *label;
     }
-    LoweringResult<InstructionAddress> positioned =
-        table_scan_->direction == PhysicalScanDirection::kForward
-            ? ConvertProgramResult(builder_->EmitRewind(cursor, *exhausted),
-                                   "unable to emit indexed MIN/MAX table rewind")
-            : ConvertProgramResult(builder_->EmitLast(cursor, *exhausted),
-                                   "unable to emit indexed MIN/MAX table last");
-    if (!positioned.has_value()) {
-      return std::unexpected(std::move(positioned.error()));
+    if (table_scan_->source_kind == BoundSourceKind::kVirtualTable) {
+      if (!table_scan_->virtual_table.has_value()) {
+        return std::unexpected(InternalFailure("virtual table scan missing BestIndex plan"));
+      }
+      if (auto filtered =
+              services_.EmitVirtualTableFilter(cursor, *table_scan_->virtual_table, *exhausted);
+          !filtered.has_value()) {
+        return filtered;
+      }
+    } else {
+      LoweringResult<InstructionAddress> positioned =
+          table_scan_->direction == PhysicalScanDirection::kForward
+              ? ConvertProgramResult(builder_->EmitRewind(cursor, *exhausted),
+                                     "unable to emit indexed MIN/MAX table rewind")
+              : ConvertProgramResult(builder_->EmitLast(cursor, *exhausted),
+                                     "unable to emit indexed MIN/MAX table last");
+      if (!positioned.has_value()) {
+        return std::unexpected(std::move(positioned.error()));
+      }
     }
     if (auto bound = BindLabel(*row); !bound.has_value()) {
       return bound;
@@ -1893,7 +1915,8 @@ class GlobalAggregateAccessEmitter final {
         return bound;
       }
       LoweringResult<InstructionAddress> advanced =
-          table_scan_->direction == PhysicalScanDirection::kForward
+          (table_scan_->source_kind == BoundSourceKind::kVirtualTable ||
+           table_scan_->direction == PhysicalScanDirection::kForward)
               ? ConvertProgramResult(builder_->EmitNext(cursor, *row),
                                      "unable to emit indexed MIN/MAX table next")
               : ConvertProgramResult(builder_->EmitPrevious(cursor, *row),

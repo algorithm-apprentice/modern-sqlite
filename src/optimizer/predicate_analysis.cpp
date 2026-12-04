@@ -724,6 +724,19 @@ SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTab
         .rowid_eligible = true,
     };
   }
+  if (source.kind == BoundSourceKind::kVirtualTable) {
+    return SourceInfo{
+        .single_row = false,
+        .id = source.id,
+        .source_kind = BoundSourceKind::kVirtualTable,
+        .table = std::nullopt,
+        .subquery = std::nullopt,
+        .root_page = RootPageId{},
+        .estimated_rows = kDefaultEstimatedRows,
+        .estimated_row_size = 1,
+        .rowid_eligible = false,
+    };
+  }
   if (source.kind == BoundSourceKind::kSubquery ||
       source.kind == BoundSourceKind::kRecursiveWorkingTable) {
     return SourceInfo{
@@ -986,8 +999,12 @@ RequiredSourceValues DiscoverRequiredSourceValues(const BoundQueryView& bound_se
   }
   if (joined) {
     for (const BoundTableSource& source : select_core->table_sources) {
-      if (source.on.has_value()) {
-        MarkRequiredSourceValues(bound_select, source_id, *source.on, &required_columns,
+      for (const BoundVirtualArgument& arg : source.virtual_arguments) {
+        MarkRequiredSourceValues(bound_select, source_id, arg.expression, &required_columns,
+                                 &required_rowid);
+      }
+      if (const std::optional<BoundExpressionId> on_expr = source.on; on_expr.has_value()) {
+        MarkRequiredSourceValues(bound_select, source_id, *on_expr, &required_columns,
                                  &required_rowid);
       }
     }
@@ -1341,7 +1358,8 @@ std::optional<LoopColumnReference> LoopColumnOf(const BoundQueryView& bound,
     column =
         (declaration.kind == BoundSourceKind::kSchemaTable ||
          declaration.kind == BoundSourceKind::kSubquery ||
-         declaration.kind == BoundSourceKind::kRecursiveWorkingTable)
+         declaration.kind == BoundSourceKind::kRecursiveWorkingTable ||
+         declaration.kind == BoundSourceKind::kVirtualTable)
             ? std::optional{ColumnId{identity->column->value() - declaration.source_column_begin}}
             : bound_column.catalog_column;
     if (!column.has_value()) {

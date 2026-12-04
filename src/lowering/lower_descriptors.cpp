@@ -1172,6 +1172,39 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       source_cursor_fields_[active_source_column_begin_ + index] =
           CursorFieldId{static_cast<std::uint32_t>(index)};
     }
+  } else if (source_kind == BoundSourceKind::kVirtualTable) {
+    if (table_scan_ == nullptr || !table_scan_->virtual_table.has_value() ||
+        active_columns.empty() || active_columns.size() > kMaximumRecordFieldCount) {
+      return std::unexpected(InternalFailure("virtual table cursor shape is invalid"));
+    }
+    const PhysicalVirtualTablePlan& vplan = *table_scan_->virtual_table;
+    auto table_sym = SymbolForName(vplan.table_name);
+    if (!table_sym.has_value()) {
+      return std::unexpected(std::move(table_sym.error()));
+    }
+    auto mod_sym = SymbolForName(vplan.module_name);
+    if (!mod_sym.has_value()) {
+      return std::unexpected(std::move(mod_sym.error()));
+    }
+    descriptor.root_page = RootPageNumber(0);
+    descriptor.storage = CursorStorageKind::kVirtualTable;
+    descriptor.virtual_table = VirtualTableCursorInfo{
+        .table_name = *table_sym,
+        .module_name = *mod_sym,
+        .eponymous = vplan.eponymous,
+    };
+    descriptor.record_field_count = static_cast<std::uint32_t>(active_columns.size());
+    descriptor.fields.reserve(active_columns.size());
+    for (std::size_t index = 0; index < active_columns.size(); ++index) {
+      descriptor.fields.push_back(CursorFieldSource{
+          .kind = CursorFieldSourceKind::kRecordField,
+          .record_field = static_cast<std::uint32_t>(index),
+      });
+      source_field_real_affinity_[active_source_column_begin_ + index] =
+          active_columns[index].affinity == TypeAffinity::kReal;
+      source_cursor_fields_[active_source_column_begin_ + index] =
+          CursorFieldId{static_cast<std::uint32_t>(index)};
+    }
   } else if (source_kind == BoundSourceKind::kSchemaTable) {
     constexpr std::uint32_t kSchemaFieldCount = 5;
     if (active_columns.size() != kSchemaFieldCount) {
