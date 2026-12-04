@@ -1188,6 +1188,12 @@ class LogicalStatementPlanBuilder final {
           std::get<BoundPragma>(std::move(bound_statement)),
       };
     }
+    if (std::holds_alternative<BoundAlterTable>(bound_statement)) {
+      return LogicalStatementPlan{
+          std::in_place_type<BoundAlterTable>,
+          std::get<BoundAlterTable>(std::move(bound_statement)),
+      };
+    }
     if (const auto* analyze = std::get_if<BoundAnalyze>(&bound_statement); analyze != nullptr) {
       const LogicalAnalyzeMutation mutation{
           .creates_stat1 = !analyze->stat1_root_page().has_value(),

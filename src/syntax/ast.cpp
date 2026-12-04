@@ -309,6 +309,7 @@ class Validator final {
             },
             [this](const DropStatement& drop) { return ValidateDrop(drop); },
             [this](const PragmaStatement& pragma) { return ValidatePragma(pragma); },
+            [this](const AlterTableStatement& alter) { return ValidateAlterTable(alter); },
             [this](const AnalyzeStatement& analyze) { return ValidateAnalyze(analyze); },
             [this](const InsertStatement& insert) { return ValidateInsert(insert); },
             [this](const UpdateStatement& update) { return ValidateUpdate(update); },
@@ -1885,6 +1886,69 @@ class Validator final {
       return Misuse("PRAGMA name must end a value-free PRAGMA statement");
     }
     return {};
+  }
+
+  [[nodiscard]] Status ValidateAlterTable(const AlterTableStatement& alter) {
+    const Status root_status = ValidateRootSpan(alter.span);
+    if (!root_status.has_value()) {
+      return root_status;
+    }
+    const Status table_status = ValidateName(alter.table, alter.span, 2U);
+    if (!table_status.has_value()) {
+      return table_status;
+    }
+    if (alter.action.valueless_by_exception()) {
+      return Misuse("ALTER TABLE action must contain a value");
+    }
+    return std::visit(
+        Overloaded{
+            [&](const AlterTableRenameTable& rename) -> Status {
+              const Status name_status = ValidateContainedSpan(rename.new_name, alter.span);
+              if (!name_status.has_value()) {
+                return name_status;
+              }
+              if (rename.new_name.begin() < alter.table.span.end()) {
+                return Misuse("ALTER TABLE RENAME TO name must follow table name");
+              }
+              return {};
+            },
+            [&](const AlterTableRenameColumn& rename) -> Status {
+              const Status old_status = ValidateContainedSpan(rename.old_name, alter.span);
+              if (!old_status.has_value()) {
+                return old_status;
+              }
+              const Status new_status = ValidateContainedSpan(rename.new_name, alter.span);
+              if (!new_status.has_value()) {
+                return new_status;
+              }
+              if (rename.old_name.begin() < alter.table.span.end() ||
+                  rename.new_name.begin() < rename.old_name.end()) {
+                return Misuse("ALTER TABLE RENAME COLUMN spans must be in source order");
+              }
+              return {};
+            },
+            [&](const AlterTableAddColumn& add) -> Status {
+              const Status col_status = ValidateColumn(add.column, alter.span);
+              if (!col_status.has_value()) {
+                return col_status;
+              }
+              if (add.column.span.begin() < alter.table.span.end()) {
+                return Misuse("ALTER TABLE ADD COLUMN definition must follow table name");
+              }
+              return {};
+            },
+            [&](const AlterTableDropColumn& drop) -> Status {
+              const Status col_status = ValidateContainedSpan(drop.column_name, alter.span);
+              if (!col_status.has_value()) {
+                return col_status;
+              }
+              if (drop.column_name.begin() < alter.table.span.end()) {
+                return Misuse("ALTER TABLE DROP COLUMN name must follow table name");
+              }
+              return {};
+            },
+        },
+        alter.action);
   }
 
   [[nodiscard]] Status ValidateAnalyze(const AnalyzeStatement& analyze) {

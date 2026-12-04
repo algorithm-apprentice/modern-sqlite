@@ -2071,6 +2071,33 @@ BindExpected<SqlValue> StatementBinder::MaterializeSyntaxConstantLeaf(const Synt
       return SqlValue::Integer(*boolean ? 1 : 0);
     }
   }
+  if (const auto* cast = std::get_if<CastExpression>(&expression.payload); cast != nullptr) {
+    auto inner = MaterializeSyntaxConstant(tree, cast->operand, origin);
+    if (!inner.has_value()) {
+      return std::unexpected(std::move(inner.error()));
+    }
+    const TypeAffinity target_aff = DetermineTypeAffinity(SpanText(tree, cast->type_name));
+    CastTarget cast_target = CastTarget::kNumeric;
+    switch (target_aff) {
+      case TypeAffinity::kInteger:
+        cast_target = CastTarget::kInteger;
+        break;
+      case TypeAffinity::kReal:
+        cast_target = CastTarget::kReal;
+        break;
+      case TypeAffinity::kText:
+        cast_target = CastTarget::kText;
+        break;
+      case TypeAffinity::kBlob:
+      case TypeAffinity::kNone:
+        cast_target = CastTarget::kBlob;
+        break;
+      case TypeAffinity::kNumeric:
+        cast_target = CastTarget::kNumeric;
+        break;
+    }
+    return CastValue(std::move(*inner), cast_target);
+  }
   return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, expression.span,
                                      "default value must be a constant literal"));
 }

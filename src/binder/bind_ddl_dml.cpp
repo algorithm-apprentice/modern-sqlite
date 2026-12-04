@@ -99,6 +99,13 @@ BindStatementResult StatementBinder::RunStatement() {
     }
     return BoundStatement{std::in_place_type<BoundPragma>, std::move(*pragma)};
   }
+  if (std::holds_alternative<AlterTableStatement>(tree_.statement())) {
+    BindExpected<BoundAlterTable> alter = RunAlterTable();
+    if (!alter.has_value()) {
+      return std::unexpected(std::move(alter.error()));
+    }
+    return BoundStatement{std::in_place_type<BoundAlterTable>, std::move(*alter)};
+  }
   if (std::holds_alternative<AnalyzeStatement>(tree_.statement())) {
     BindExpected<BoundAnalyze> analyze = RunAnalyze();
     if (!analyze.has_value()) {

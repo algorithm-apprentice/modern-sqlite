@@ -672,9 +672,9 @@ class PhysicalMutationPlan final {
 };
 
 using PhysicalStatementPlan =
-    std::variant<PhysicalPlan, PhysicalMutationPlan, BoundPragma, BoundBeginTransaction,
-                 BoundCommitTransaction, BoundRollbackTransaction, BoundSavepoint,
-                 BoundReleaseSavepoint, BoundRollbackToSavepoint>;
+    std::variant<PhysicalPlan, PhysicalMutationPlan, BoundPragma, BoundAlterTable,
+                 BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
+                 BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
 using OptimizeLogicalStatementPlanResult = std::expected<PhysicalStatementPlan, OptimizerError>;
 

@@ -48,6 +48,7 @@ add_executable(
   unit/session/foreign_keys_test.cpp
   unit/session/upsert_returning_strict_test.cpp
   unit/session/generated_columns_test.cpp
+  unit/session/alter_table_test.cpp
   unit/session/window_function_test.cpp
   unit/session/read_session_test.cpp
   unit/session/write_session_test.cpp

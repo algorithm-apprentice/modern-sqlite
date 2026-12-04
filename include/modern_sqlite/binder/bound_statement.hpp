@@ -398,6 +398,37 @@ struct BoundPragma {
   std::optional<std::string> target_name{};
 };
 
+enum class BoundAlterTableKind : std::uint8_t {
+  kRenameTable,
+  kRenameColumn,
+  kAddColumn,
+  kDropColumn,
+};
+
+struct BoundAlterTable {
+  CatalogSnapshotPtr catalog{};
+  CatalogVersion required_catalog_version{};
+  BoundAlterTableKind kind = BoundAlterTableKind::kRenameTable;
+  TableId table_id{};
+  std::string table_name{};
+  std::string new_table_name{};
+  bool quote_new_table_name = false;
+  std::size_t old_column_index = 0U;
+  std::string old_column_name{};
+  std::string new_column_name{};
+  bool quote_new_column_name = false;
+  std::string column_def_sql{};
+  std::string added_column_name{};
+  bool add_requires_empty_table = false;
+  std::string add_non_empty_error{};
+  bool add_fk_non_null_default = false;
+  bool add_needs_row_check = false;
+  std::size_t drop_column_index = 0U;
+  std::string drop_column_name{};
+  bool drop_is_virtual = false;
+  std::optional<std::uint32_t> drop_storage_index{};
+};
+
 struct TriggerRowValues {
   std::vector<std::string> column_names{};
   std::vector<TypeAffinity> column_affinities{};
@@ -441,9 +472,9 @@ struct BoundRollbackToSavepoint {
 
 using BoundStatement =
     std::variant<BoundSelect, BoundInsert, BoundUpdate, BoundDelete, BoundCreateTable,
-                 BoundCreateIndex, BoundSchemaDdl, BoundPragma, BoundAnalyze, BoundBeginTransaction,
-                 BoundCommitTransaction, BoundRollbackTransaction, BoundSavepoint,
-                 BoundReleaseSavepoint, BoundRollbackToSavepoint>;
+                 BoundCreateIndex, BoundSchemaDdl, BoundPragma, BoundAlterTable, BoundAnalyze,
+                 BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
+                 BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
 using BindStatementResult = std::expected<BoundStatement, BindError>;
 

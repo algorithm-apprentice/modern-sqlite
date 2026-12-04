@@ -1478,7 +1478,6 @@ bool Parser::IsUnsupportedStatementStart(TokenKind kind) const noexcept {
     case TokenKind::kDetach:
     case TokenKind::kVacuum:
     case TokenKind::kReindex:
-    case TokenKind::kAlter:
     case TokenKind::kDrop:
       return true;
     default:
@@ -1524,6 +1523,9 @@ StatementResult Parser::ParseStatement() {
   }
   if (token.kind == TokenKind::kPragma) {
     return ParsePragma();
+  }
+  if (token.kind == TokenKind::kAlter) {
+    return ParseAlter();
   }
   if (token.kind == TokenKind::kInsert || token.kind == TokenKind::kReplace) {
     return ParseInsert();

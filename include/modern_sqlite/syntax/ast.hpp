@@ -861,12 +861,39 @@ struct PragmaStatement {
   bool is_call_syntax = false;
 };
 
+struct AlterTableRenameTable {
+  SourceSpan new_name;
+};
+
+struct AlterTableRenameColumn {
+  SourceSpan old_name;
+  SourceSpan new_name;
+};
+
+struct AlterTableAddColumn {
+  ColumnDefinition column;
+};
+
+struct AlterTableDropColumn {
+  SourceSpan column_name;
+};
+
+using AlterTableAction = std::variant<AlterTableRenameTable, AlterTableRenameColumn,
+                                      AlterTableAddColumn, AlterTableDropColumn>;
+
+struct AlterTableStatement {
+  SourceSpan span;
+  QualifiedName table;
+  AlterTableAction action;
+};
+
 using Statement =
     std::variant<SelectStatement, CreateTableStatement, CreateIndexStatement, CreateViewStatement,
-                 CreateTriggerStatement, DropStatement, PragmaStatement, AnalyzeStatement,
-                 InsertStatement, UpdateStatement, DeleteStatement, BeginTransactionStatement,
-                 CommitTransactionStatement, RollbackTransactionStatement, SavepointStatement,
-                 ReleaseSavepointStatement, RollbackToSavepointStatement>;
+                 CreateTriggerStatement, DropStatement, PragmaStatement, AlterTableStatement,
+                 AnalyzeStatement, InsertStatement, UpdateStatement, DeleteStatement,
+                 BeginTransactionStatement, CommitTransactionStatement,
+                 RollbackTransactionStatement, SavepointStatement, ReleaseSavepointStatement,
+                 RollbackToSavepointStatement>;
 
 class SyntaxTree final {
  public:

@@ -513,4 +513,380 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
   return BoundPragma{.kind = kind, .bool_value = false};
 }
 
+BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
+  const auto& alter = std::get<AlterTableStatement>(tree_.statement());
+  if (auto env = ValidateEnvironment(); !env.has_value()) {
+    return std::unexpected(std::move(env.error()));
+  }
+  for (const Expression& expr : tree_.expressions()) {
+    if (std::holds_alternative<VariableExpression>(expr.payload)) {
+      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, expr.span,
+                                         "parameters are not allowed in ALTER TABLE"));
+    }
+  }
+  BindExpected<DecodedNameParts> parts = NameParts(alter.table);
+  if (!parts.has_value()) {
+    return std::unexpected(std::move(parts.error()));
+  }
+  if (parts->empty() || parts->size() > 2U ||
+      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
+    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, alter.table.span,
+                                       "only the main schema is writable"));
+  }
+  const std::string_view table_req = parts->back();
+  if (catalog_->FindView(table_req).has_value()) {
+    return std::unexpected(
+        SchemaLookupError(BindErrorCode::kInvalidInput, alter.table.span,
+                          "view " + std::string{table_req} + " may not be altered"));
+  }
+  const std::optional<TableId> table_id = catalog_->FindTable(table_req);
+  if (!table_id.has_value()) {
+    return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, alter.table.span,
+                                             "no such table: " + std::string{table_req}));
+  }
+  const CatalogTable& table = catalog_->table(*table_id);
+  if (HasSqlitePrefix(table.name)) {
+    return std::unexpected(BinderError(BindErrorCode::kInvalidInput, alter.table.span,
+                                       "table " + table.name + " may not be altered"));
+  }
+
+  const auto is_quoted_span = [&](SourceSpan span) -> bool {
+    const std::string_view raw = SpanText(span);
+    return !raw.empty() &&
+           (raw.front() == '"' || raw.front() == '\'' || raw.front() == '`' || raw.front() == '[');
+  };
+
+  if (const auto* rename_tbl = std::get_if<AlterTableRenameTable>(&alter.action);
+      rename_tbl != nullptr) {
+    auto new_name = Dequote(rename_tbl->new_name);
+    if (!new_name.has_value()) {
+      return std::unexpected(std::move(new_name.error()));
+    }
+    if (HasSqlitePrefix(*new_name)) {
+      return std::unexpected(
+          SchemaLookupError(BindErrorCode::kObjectNameReserved, rename_tbl->new_name,
+                            "object name reserved for internal use: " + *new_name));
+    }
+    if (catalog_->FindTable(*new_name).has_value() || catalog_->FindView(*new_name).has_value() ||
+        catalog_->FindIndex(*new_name).has_value()) {
+      return std::unexpected(SchemaLookupError(
+          BindErrorCode::kTableAlreadyExists, rename_tbl->new_name,
+          "there is already another table or index with this name: " + *new_name));
+    }
+    return BoundAlterTable{
+        .catalog = catalog_,
+        .required_catalog_version = catalog_->version(),
+        .kind = BoundAlterTableKind::kRenameTable,
+        .table_id = *table_id,
+        .table_name = table.name,
+        .new_table_name = std::move(*new_name),
+        .quote_new_table_name = is_quoted_span(rename_tbl->new_name),
+    };
+  }
+
+  if (const auto* rename_col = std::get_if<AlterTableRenameColumn>(&alter.action);
+      rename_col != nullptr) {
+    auto old_name = Dequote(rename_col->old_name);
+    if (!old_name.has_value()) {
+      return std::unexpected(std::move(old_name.error()));
+    }
+    auto new_name = Dequote(rename_col->new_name);
+    if (!new_name.has_value()) {
+      return std::unexpected(std::move(new_name.error()));
+    }
+    const std::optional<ColumnId> col_id = catalog_->FindColumn(*table_id, *old_name);
+    if (!col_id.has_value()) {
+      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchColumn, rename_col->old_name,
+                                               "no such column: \"" + *old_name + "\""));
+    }
+    if (!table.without_rowid) {
+      if (IsRowIdName(*old_name)) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, rename_col->old_name,
+                                           "cannot rename from rowid alias: " + *old_name));
+      }
+      if (IsRowIdName(*new_name)) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, rename_col->new_name,
+                                           "cannot rename to rowid alias: " + *new_name));
+      }
+    }
+    for (std::size_t c = 0; c < table.columns.size(); ++c) {
+      if (c != col_id->value && NamesEqual(table.columns[c].name, *new_name)) {
+        return std::unexpected(SchemaLookupError(BindErrorCode::kDuplicateColumn,
+                                                 rename_col->new_name,
+                                                 "duplicate column name: " + *new_name));
+      }
+    }
+    return BoundAlterTable{
+        .catalog = catalog_,
+        .required_catalog_version = catalog_->version(),
+        .kind = BoundAlterTableKind::kRenameColumn,
+        .table_id = *table_id,
+        .table_name = table.name,
+        .old_column_index = col_id->value,
+        .old_column_name = table.columns[col_id->value].name,
+        .new_column_name = std::move(*new_name),
+        .quote_new_column_name = is_quoted_span(rename_col->new_name),
+    };
+  }
+
+  if (const auto* add_col = std::get_if<AlterTableAddColumn>(&alter.action); add_col != nullptr) {
+    const ColumnDefinition& column = add_col->column;
+    auto col_name = Dequote(column.name);
+    if (!col_name.has_value()) {
+      return std::unexpected(std::move(col_name.error()));
+    }
+    if (catalog_->FindColumn(*table_id, *col_name).has_value()) {
+      return std::unexpected(SchemaLookupError(BindErrorCode::kDuplicateColumn, column.name,
+                                               "duplicate column name: " + *col_name));
+    }
+    if (!table.without_rowid && IsRowIdName(*col_name)) {
+      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, column.name,
+                                         "cannot add rowid alias: " + *col_name));
+    }
+    std::optional<std::string> declared_type;
+    if (column.type_name.has_value()) {
+      auto raw_type = Dequote(*column.type_name);
+      declared_type =
+          raw_type.has_value() ? std::move(*raw_type) : std::string{SpanText(*column.type_name)};
+    }
+    if (table.strict) {
+      if (!declared_type.has_value()) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, column.name,
+                                           "missing datatype for " + table.name + "." + *col_name));
+      }
+      if (!NamesEqual(*declared_type, "INT") && !NamesEqual(*declared_type, "INTEGER") &&
+          !NamesEqual(*declared_type, "REAL") && !NamesEqual(*declared_type, "TEXT") &&
+          !NamesEqual(*declared_type, "BLOB") && !NamesEqual(*declared_type, "ANY")) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, *column.type_name,
+                                           "unknown datatype for " + table.name + "." + *col_name +
+                                               ": \"" + *declared_type + "\""));
+      }
+    }
+
+    std::vector<std::string> all_column_names;
+    all_column_names.reserve(table.columns.size() + 1U);
+    for (const CatalogColumn& existing : table.columns) {
+      all_column_names.push_back(existing.name);
+    }
+    all_column_names.push_back(*col_name);
+
+    bool has_not_null = false;
+    bool has_references = false;
+    bool has_check = false;
+    bool has_generated = false;
+    bool generated_stored = false;
+    std::optional<ExpressionId> generated_expr;
+    std::optional<ExpressionId> default_expr;
+    for (const ColumnConstraint& constraint : column.constraints) {
+      if (std::holds_alternative<PrimaryKeyColumnConstraint>(constraint.payload)) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, constraint.span,
+                                           "Cannot add a PRIMARY KEY column"));
+      }
+      if (std::holds_alternative<UniqueColumnConstraint>(constraint.payload)) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, constraint.span,
+                                           "Cannot add a UNIQUE column"));
+      }
+      if (std::holds_alternative<NotNullColumnConstraint>(constraint.payload)) {
+        has_not_null = true;
+      } else if (const auto* collate = std::get_if<CollateColumnConstraint>(&constraint.payload);
+                 collate != nullptr) {
+        auto coll_name = Dequote(collate->collation);
+        if (!coll_name.has_value()) {
+          return std::unexpected(std::move(coll_name.error()));
+        }
+        if (auto coll = InternCollation(*coll_name, collate->collation); !coll.has_value()) {
+          return std::unexpected(std::move(coll.error()));
+        }
+      } else if (const auto* def = std::get_if<DefaultColumnConstraint>(&constraint.payload);
+                 def != nullptr) {
+        if (auto ok = ValidateCreateDefault(def->expression, *col_name); !ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+        default_expr = def->expression;
+      } else if (const auto* check = std::get_if<CheckColumnConstraint>(&constraint.payload);
+                 check != nullptr) {
+        if (auto ok = ValidateCreateCheckExpression(check->expression, all_column_names);
+            !ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+        has_check = true;
+      } else if (const auto* gen = std::get_if<GeneratedColumnConstraint>(&constraint.payload);
+                 gen != nullptr) {
+        if (has_generated) {
+          return std::unexpected(BinderError(BindErrorCode::kInvalidInput, constraint.span,
+                                             "multiple generated column constraints"));
+        }
+        has_generated = true;
+        generated_stored = gen->storage == GeneratedColumnStorage::kStored;
+        generated_expr = gen->expression;
+      } else if (std::holds_alternative<ForeignKeyColumnConstraint>(constraint.payload)) {
+        has_references = true;
+      }
+    }
+
+    bool requires_empty = false;
+    std::string non_empty_error;
+    bool fk_non_null_default = false;
+    bool needs_row_check = has_check || table.strict;
+
+    if (has_generated) {
+      if (default_expr.has_value()) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, column.span,
+                                           "cannot use DEFAULT on a generated column"));
+      }
+      if (auto ok = ValidateCreateGeneratedExpression(*generated_expr, all_column_names);
+          !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+      // Check for direct self-reference to the newly added column.
+      std::vector<ExpressionId> worklist{*generated_expr};
+      while (!worklist.empty()) {
+        const ExpressionId cur_id = worklist.back();
+        worklist.pop_back();
+        const Expression& cur_expr = tree_.expression(cur_id);
+        if (const auto* ident = std::get_if<IdentifierExpression>(&cur_expr.payload);
+            ident != nullptr && ident->name.parts.size() == 1U) {
+          if (auto ref_name = Dequote(ident->name.parts.front());
+              ref_name.has_value() && NamesEqual(*ref_name, *col_name)) {
+            return std::unexpected(BinderError(BindErrorCode::kInvalidInput, cur_expr.span,
+                                               "generated column loop on \"" + *col_name + "\""));
+          }
+          continue;
+        }
+        if (const auto* lit = std::get_if<LiteralExpression>(&cur_expr.payload); lit != nullptr) {
+          const std::string_view tok = SpanText(lit->token);
+          if (lit->kind == LiteralKind::kString && !tok.empty() && tok.front() == '"') {
+            if (auto ref_name = Dequote(lit->token);
+                ref_name.has_value() && NamesEqual(*ref_name, *col_name)) {
+              return std::unexpected(BinderError(BindErrorCode::kInvalidInput, cur_expr.span,
+                                                 "generated column loop on \"" + *col_name + "\""));
+            }
+          }
+          continue;
+        }
+        for (std::size_t child_idx = 0U;; ++child_idx) {
+          const auto child = SourceExpressionChild(cur_id, child_idx);
+          if (!child.has_value()) {
+            break;
+          }
+          worklist.push_back(*child);
+        }
+      }
+      if (generated_stored) {
+        requires_empty = true;
+        non_empty_error = "cannot add a STORED column";
+      }
+      if (has_not_null) {
+        needs_row_check = true;
+      }
+    } else {
+      bool default_is_null = true;
+      bool default_is_constant = true;
+      if (default_expr.has_value()) {
+        auto materialized =
+            MaterializeSyntaxConstant(tree_, *default_expr, ConstantSyntaxOrigin::Statement);
+        if (!materialized.has_value()) {
+          default_is_constant = false;
+          default_is_null = false;
+        } else {
+          default_is_null = (materialized->type() == SqlValueType::kNull);
+        }
+      }
+      if (has_references && !default_is_null) {
+        fk_non_null_default = true;
+      }
+      if (has_not_null && default_is_null) {
+        requires_empty = true;
+        non_empty_error = "Cannot add a NOT NULL column with default value NULL";
+      } else if (!default_is_constant) {
+        requires_empty = true;
+        non_empty_error = "Cannot add a column with non-constant default";
+      }
+    }
+
+    std::string_view col_sql = SpanText(column.span);
+    while (!col_sql.empty() &&
+           (col_sql.back() == ' ' || col_sql.back() == '\t' || col_sql.back() == '\n' ||
+            col_sql.back() == '\r' || col_sql.back() == ';')) {
+      col_sql.remove_suffix(1U);
+    }
+
+    return BoundAlterTable{
+        .catalog = catalog_,
+        .required_catalog_version = catalog_->version(),
+        .kind = BoundAlterTableKind::kAddColumn,
+        .table_id = *table_id,
+        .table_name = table.name,
+        .column_def_sql = std::string{col_sql},
+        .added_column_name = std::move(*col_name),
+        .add_requires_empty_table = requires_empty,
+        .add_non_empty_error = std::move(non_empty_error),
+        .add_fk_non_null_default = fk_non_null_default,
+        .add_needs_row_check = needs_row_check,
+    };
+  }
+
+  const auto& drop_col = std::get<AlterTableDropColumn>(alter.action);
+  auto col_name = Dequote(drop_col.column_name);
+  if (!col_name.has_value()) {
+    return std::unexpected(std::move(col_name.error()));
+  }
+  const std::optional<ColumnId> col_id = catalog_->FindColumn(*table_id, *col_name);
+  if (!col_id.has_value()) {
+    return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchColumn, drop_col.column_name,
+                                             "no such column: \"" + *col_name + "\""));
+  }
+  if (!table.without_rowid && IsRowIdName(*col_name)) {
+    return std::unexpected(BinderError(BindErrorCode::kInvalidInput, drop_col.column_name,
+                                       "cannot drop rowid alias: " + *col_name));
+  }
+  if (table.columns.size() <= 1U) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kInvalidInput, drop_col.column_name,
+                    "cannot drop column \"" + *col_name + "\": no other columns exist"));
+  }
+  if (table.rowid_alias.has_value() && *table.rowid_alias == *col_id) {
+    return std::unexpected(BinderError(BindErrorCode::kInvalidInput, drop_col.column_name,
+                                       "cannot drop PRIMARY KEY column: \"" + *col_name + "\""));
+  }
+  if (const auto pk_idx_id = catalog_->primary_key_index(*table_id); pk_idx_id.has_value()) {
+    const CatalogIndex& pk_idx = catalog_->index(*pk_idx_id);
+    for (std::size_t t = 0; t < pk_idx.key_term_count; ++t) {
+      if (const auto* cid = std::get_if<ColumnId>(&pk_idx.terms[t].target);
+          cid != nullptr && *cid == *col_id) {
+        return std::unexpected(
+            BinderError(BindErrorCode::kInvalidInput, drop_col.column_name,
+                        "cannot drop PRIMARY KEY column: \"" + *col_name + "\""));
+      }
+    }
+  }
+  for (const IndexId idx_id : catalog_->table_indexes(*table_id)) {
+    const CatalogIndex& idx = catalog_->index(idx_id);
+    for (std::size_t t = 0; t < idx.key_term_count; ++t) {
+      if (const auto* cid = std::get_if<ColumnId>(&idx.terms[t].target);
+          cid != nullptr && *cid == *col_id) {
+        if (idx.unique && HasSqlitePrefix(idx.name)) {
+          return std::unexpected(BinderError(BindErrorCode::kInvalidInput, drop_col.column_name,
+                                             "cannot drop UNIQUE column: \"" + *col_name + "\""));
+        }
+        return std::unexpected(BinderError(
+            BindErrorCode::kInvalidInput, drop_col.column_name,
+            "error in index " + idx.name + " after drop column: no such column: " + *col_name));
+      }
+    }
+  }
+  const CatalogColumn& target_col = table.columns[col_id->value];
+  return BoundAlterTable{
+      .catalog = catalog_,
+      .required_catalog_version = catalog_->version(),
+      .kind = BoundAlterTableKind::kDropColumn,
+      .table_id = *table_id,
+      .table_name = table.name,
+      .drop_column_index = col_id->value,
+      .drop_column_name = target_col.name,
+      .drop_is_virtual = target_col.is_virtual(),
+      .drop_storage_index = target_col.storage_index,
+  };
+}
+
 }  // namespace modern_sqlite::binder_detail

@@ -889,6 +889,12 @@ class PhysicalStatementPlanBuilder final {
           std::get<BoundPragma>(std::move(logical_plan)),
       };
     }
+    if (std::holds_alternative<BoundAlterTable>(logical_plan)) {
+      return PhysicalStatementPlan{
+          std::in_place_type<BoundAlterTable>,
+          std::get<BoundAlterTable>(std::move(logical_plan)),
+      };
+    }
     if (std::holds_alternative<BoundBeginTransaction>(logical_plan)) {
       return PhysicalStatementPlan{
           std::in_place_type<BoundBeginTransaction>,
