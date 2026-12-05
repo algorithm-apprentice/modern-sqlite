@@ -761,7 +761,9 @@ Status RecordColumnLayout::Prepare(std::size_t field_count) noexcept try {
   if (field_count > kMaximumRecordFieldCount) {
     return std::unexpected(Misuse("column layout field count exceeds the structural limit"));
   }
-  fields_.resize(field_count);
+  if (fields_.size() != field_count) {
+    fields_.resize(field_count);
+  }
   Invalidate();
   return {};
 } catch (const std::bad_alloc&) {

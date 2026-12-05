@@ -267,32 +267,57 @@ Result<BtreePageSearchResult> BtreePageView::SearchRowid(std::int64_t rowid) con
     if (offset < cell_content_offset_ || offset > max_offset) {
       return std::unexpected(Corruption("B-tree cell offset is outside the content area"));
     }
-    const ByteView cell_bytes = page_.subspan(offset, usable_size - offset);
+    const std::byte* const cell_ptr = page_.data() + offset;
+    const std::size_t cell_avail = usable_size - offset;
     std::size_t cursor = 0U;
     if (!leaf) {
-      const PageNumber child{Load32(cell_bytes, 0U)};
+      const PageNumber child{Load32(ByteView{cell_ptr, cell_avail}, 0U)};
       if (!IsValidPageReference(child, geometry_)) {
         return std::unexpected(Corruption("B-tree interior cell has an invalid left child"));
       }
       cursor = 4U;
     } else {
-      const auto decoded_payload = DecodeSqliteVarintFast(cell_bytes);
-      if (!decoded_payload.has_value()) {
+      const auto p0 = std::to_integer<std::uint8_t>(cell_ptr[0]);
+      if (p0 < 0x80U) {
+        cursor = 1U;
+      } else {
+        const auto decoded_payload = DecodeSqliteVarintFast(ByteView{cell_ptr, cell_avail});
+        if (!decoded_payload.has_value()) {
+          return std::unexpected(Corruption("B-tree cell varint is truncated"));
+        }
+        if (decoded_payload->value > kMaximumPayloadSize) {
+          return std::unexpected(Corruption("B-tree cell payload size exceeds SQLite's limit"));
+        }
+        cursor = decoded_payload->bytes_consumed.value();
+      }
+    }
+    if (cursor >= cell_avail) {
+      return std::unexpected(Corruption("B-tree cell varint is truncated"));
+    }
+    std::int64_t key = 0;
+    const auto r0 = std::to_integer<std::uint8_t>(cell_ptr[cursor]);
+    if (r0 < 0x80U) {
+      key = static_cast<std::int64_t>(r0);
+    } else if (cursor + 1U < cell_avail &&
+               std::to_integer<std::uint8_t>(cell_ptr[cursor + 1U]) < 0x80U) {
+      key = static_cast<std::int64_t>(
+          ((static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) |
+           static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(cell_ptr[cursor + 1U]))));
+    } else if (cursor + 2U < cell_avail &&
+               std::to_integer<std::uint8_t>(cell_ptr[cursor + 2U]) < 0x80U) {
+      key = static_cast<std::int64_t>(
+          ((static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
+           (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(cell_ptr[cursor + 1U]) & 0x7FU)
+            << 7U) |
+           static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(cell_ptr[cursor + 2U]))));
+    } else {
+      const auto decoded_rowid =
+          DecodeSqliteVarintFast(ByteView{cell_ptr + cursor, cell_avail - cursor});
+      if (!decoded_rowid.has_value()) {
         return std::unexpected(Corruption("B-tree cell varint is truncated"));
       }
-      if (decoded_payload->value > kMaximumPayloadSize) {
-        return std::unexpected(Corruption("B-tree cell payload size exceeds SQLite's limit"));
-      }
-      cursor = decoded_payload->bytes_consumed.value();
+      key = std::bit_cast<std::int64_t>(decoded_rowid->value);
     }
-    if (cursor >= cell_bytes.size()) {
-      return std::unexpected(Corruption("B-tree cell varint is truncated"));
-    }
-    const auto decoded_rowid = DecodeSqliteVarintFast(cell_bytes.subspan(cursor));
-    if (!decoded_rowid.has_value()) {
-      return std::unexpected(Corruption("B-tree cell varint is truncated"));
-    }
-    const auto key = std::bit_cast<std::int64_t>(decoded_rowid->value);
     MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, 1);
     int comparison = 0;
     if (key < rowid) {
@@ -317,6 +342,65 @@ Result<BtreePageSearchResult> BtreePageView::SearchRowid(std::int64_t rowid) con
     }
     index = (lower + upper) / 2;
   }
+}
+
+bool BtreePageView::TryDecodeLeafLocalCell(std::size_t index, ByteView& local_payload_out,
+                                           std::int64_t* rowid_out) const noexcept {
+  if (!is_leaf() || index >= cell_count_) {
+    return false;
+  }
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const std::size_t offset = Load16(page_, cell_pointer_array_offset_ + index * 2U);
+  if (offset < cell_content_offset_ || offset > usable_size - 4U) {
+    return false;
+  }
+  const std::byte* const ptr = page_.data() + offset;
+  const std::size_t avail = usable_size - offset;
+  std::size_t cursor = 0U;
+  std::size_t payload_size = 0U;
+  const auto b0 = std::to_integer<std::uint8_t>(ptr[0]);
+  if (b0 < 0x80U) {
+    payload_size = b0;
+    cursor = 1U;
+  } else {
+    const auto decoded = DecodeSqliteVarintFast(ByteView{ptr, avail});
+    if (!decoded.has_value() || decoded->value > kMaximumPayloadSize) {
+      return false;
+    }
+    payload_size = static_cast<std::size_t>(decoded->value);
+    cursor = decoded->bytes_consumed.value();
+  }
+  if (type_ == BtreePageType::kLeafTable) {
+    if (cursor >= avail) {
+      return false;
+    }
+    const auto r0 = std::to_integer<std::uint8_t>(ptr[cursor]);
+    if (r0 < 0x80U) {
+      if (rowid_out != nullptr) {
+        *rowid_out = static_cast<std::int64_t>(r0);
+      }
+      ++cursor;
+    } else {
+      const auto decoded_rid = DecodeSqliteVarintFast(ByteView{ptr + cursor, avail - cursor});
+      if (!decoded_rid.has_value()) {
+        return false;
+      }
+      if (rowid_out != nullptr) {
+        *rowid_out = std::bit_cast<std::int64_t>(decoded_rid->value);
+      }
+      cursor += decoded_rid->bytes_consumed.value();
+    }
+    if (payload_size > geometry_.maximum_table_leaf_local_payload().value()) {
+      return false;
+    }
+  } else if (payload_size > geometry_.maximum_index_local_payload().value()) {
+    return false;
+  }
+  if (cursor > avail || payload_size > avail - cursor) {
+    return false;
+  }
+  local_payload_out = ByteView{ptr + cursor, payload_size};
+  return true;
 }
 
 Result<ByteCount> BtreePageView::cell_offset(std::size_t index) const {

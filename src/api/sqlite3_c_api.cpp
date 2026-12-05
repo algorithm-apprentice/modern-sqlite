@@ -355,9 +355,13 @@ void PopulateStatementMetadata(sqlite3_stmt& stmt) {
   }
 }
 
-void RefreshRowValues(sqlite3_stmt& stmt) {
+void EnsureRowValues(sqlite3_stmt& stmt) {
+  if (stmt.column_values_populated) {
+    return;
+  }
   stmt.column_values.clear();
   if (!stmt.has_row || !stmt.statement.has_value()) {
+    stmt.column_values_populated = true;
     return;
   }
   const auto row = stmt.statement->row();
@@ -367,6 +371,7 @@ void RefreshRowValues(sqlite3_stmt& stmt) {
     wrapped.value = val.Clone();
     stmt.column_values.push_back(std::move(wrapped));
   }
+  stmt.column_values_populated = true;
 }
 
 [[nodiscard]] int BindSqlValue(sqlite3_stmt* pStmt, int idx, const SqlValue& value) {
@@ -965,7 +970,7 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   }
   const bool was_busy = pStmt->statement->busy();
   pStmt->has_row = false;
-  pStmt->column_values.clear();
+  pStmt->column_values_populated = false;
   if (pStmt->pending_clear_bindings && !was_busy) {
     if (pStmt->statement->ClearBindings().has_value()) {
       pStmt->pending_clear_bindings = false;
@@ -984,24 +989,18 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   }
   pStmt->last_rc = SQLITE_OK;
   pStmt->db->SetOk();
-  try {
-    // Transparent recompilation may change result column count/names (e.g., ALTER TABLE).
-    RefreshColumnMetadata(*pStmt);
-  } catch (const std::bad_alloc&) {
-    pStmt->last_rc = SQLITE_NOMEM;
-    pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
-    return SQLITE_NOMEM;
-  }
-  if (*stepped == WriteStep::kRow) {
-    pStmt->has_row = true;
+  if (!was_busy) {
     try {
-      RefreshRowValues(*pStmt);
+      // Transparent recompilation may change result column count/names (e.g., ALTER TABLE).
+      RefreshColumnMetadata(*pStmt);
     } catch (const std::bad_alloc&) {
-      pStmt->has_row = false;
       pStmt->last_rc = SQLITE_NOMEM;
       pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
       return SQLITE_NOMEM;
     }
+  }
+  if (*stepped == WriteStep::kRow) {
+    pStmt->has_row = true;
     return SQLITE_ROW;
   }
   return SQLITE_DONE;
@@ -1012,6 +1011,7 @@ int sqlite3_reset(sqlite3_stmt* pStmt) {
     return SQLITE_OK;
   }
   pStmt->has_row = false;
+  pStmt->column_values_populated = false;
   pStmt->column_values.clear();
   const int prior_rc = pStmt->last_rc;
   pStmt->last_rc = SQLITE_OK;
@@ -1302,7 +1302,10 @@ int sqlite3_column_count(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctnes
 }
 
 int sqlite3_data_count(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctness)
-  return (pStmt != nullptr && pStmt->has_row) ? static_cast<int>(pStmt->column_values.size()) : 0;
+  if (pStmt == nullptr || !pStmt->has_row || !pStmt->statement.has_value()) {
+    return 0;
+  }
+  return static_cast<int>(pStmt->statement->row().size());
 }
 
 const char* sqlite3_column_name(sqlite3_stmt* pStmt, int iCol) {
@@ -1323,16 +1326,27 @@ const char* sqlite3_column_decltype(sqlite3_stmt* pStmt, int iCol) {
 }
 
 int sqlite3_column_type(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || iCol < 0 ||
-      static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
+  if (pStmt == nullptr || !pStmt->has_row || !pStmt->statement.has_value() || iCol < 0) {
     return SQLITE_NULL;
   }
-  return ValueTypeToSqlite(pStmt->column_values[static_cast<std::size_t>(iCol)].value.type());
+  const auto row = pStmt->statement->row();
+  const auto col = static_cast<std::size_t>(iCol);
+  if (col >= row.size()) {
+    return SQLITE_NULL;
+  }
+  return ValueTypeToSqlite(row[col].type());
 }
 
 int sqlite3_column_bytes(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || iCol < 0 ||
-      static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
+  if (pStmt == nullptr || !pStmt->has_row || iCol < 0) {
+    return 0;
+  }
+  try {
+    EnsureRowValues(*pStmt);
+  } catch (const std::bad_alloc&) {
+    return 0;
+  }
+  if (static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
     return 0;
   }
   return ValueBytes(pStmt->column_values[static_cast<std::size_t>(iCol)]);
@@ -1343,40 +1357,94 @@ int sqlite3_column_int(sqlite3_stmt* pStmt, int iCol) {
 }
 
 sqlite3_int64 sqlite3_column_int64(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || iCol < 0 ||
-      static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
+  if (pStmt == nullptr || !pStmt->has_row || !pStmt->statement.has_value() || iCol < 0) {
     return 0;
   }
-  return ValueAsInt64(pStmt->column_values[static_cast<std::size_t>(iCol)]);
+  const auto row = pStmt->statement->row();
+  const auto col = static_cast<std::size_t>(iCol);
+  if (col >= row.size()) {
+    return 0;
+  }
+  if (const auto iv = row[col].integer_value(); iv.has_value()) {
+    return static_cast<sqlite3_int64>(*iv);
+  }
+  if (row[col].type() == SqlValueType::kNull) {
+    return 0;
+  }
+  try {
+    EnsureRowValues(*pStmt);
+  } catch (const std::bad_alloc&) {
+    return 0;
+  }
+  return ValueAsInt64(pStmt->column_values[col]);
 }
 
 double sqlite3_column_double(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || iCol < 0 ||
-      static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
+  if (pStmt == nullptr || !pStmt->has_row || !pStmt->statement.has_value() || iCol < 0) {
     return 0.0;
   }
-  return ValueAsDouble(pStmt->column_values[static_cast<std::size_t>(iCol)]);
+  const auto row = pStmt->statement->row();
+  const auto col = static_cast<std::size_t>(iCol);
+  if (col >= row.size()) {
+    return 0.0;
+  }
+  if (const auto rv = row[col].real_value(); rv.has_value()) {
+    return *rv;
+  }
+  if (const auto iv = row[col].integer_value(); iv.has_value()) {
+    return static_cast<double>(*iv);
+  }
+  if (row[col].type() == SqlValueType::kNull) {
+    return 0.0;
+  }
+  try {
+    EnsureRowValues(*pStmt);
+  } catch (const std::bad_alloc&) {
+    return 0.0;
+  }
+  return ValueAsDouble(pStmt->column_values[col]);
 }
 
 const unsigned char* sqlite3_column_text(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || iCol < 0 ||
-      static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
+  if (pStmt == nullptr || !pStmt->has_row || iCol < 0) {
+    return nullptr;
+  }
+  try {
+    EnsureRowValues(*pStmt);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+  if (static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
     return nullptr;
   }
   return ValueAsText(pStmt->column_values[static_cast<std::size_t>(iCol)]);
 }
 
 const void* sqlite3_column_blob(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || iCol < 0 ||
-      static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
+  if (pStmt == nullptr || !pStmt->has_row || iCol < 0) {
+    return nullptr;
+  }
+  try {
+    EnsureRowValues(*pStmt);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+  if (static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
     return nullptr;
   }
   return ValueAsBlob(pStmt->column_values[static_cast<std::size_t>(iCol)]);
 }
 
 sqlite3_value* sqlite3_column_value(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || iCol < 0 ||
-      static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
+  if (pStmt == nullptr || !pStmt->has_row || iCol < 0) {
+    return nullptr;
+  }
+  try {
+    EnsureRowValues(*pStmt);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+  if (static_cast<std::size_t>(iCol) >= pStmt->column_values.size()) {
     return nullptr;
   }
   return &pStmt->column_values[static_cast<std::size_t>(iCol)];

@@ -178,10 +178,7 @@ class OrderByBenchmarkCliTest(unittest.TestCase):
                             0,
                             report["counters"]["modern"]["pages_written"],
                         )
-                    if engine == "modern" and case_id in (
-                        "order-topn-memory",
-                        "order-topn-file",
-                    ):
+                    if engine == "modern" and case_id == "order-topn-file":
                         self.assertGreater(
                             report["counters"]["modern"]["btree_comparisons"],
                             0,

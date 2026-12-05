@@ -171,8 +171,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenTopNInstruction& opera
   if (!storage.has_value()) {
     return std::unexpected(std::move(storage.error()));
   }
-  auto created =
-      (*storage)->CreateTopN(RuntimeOrderingDescriptor(program_->top_n(operation.top_n)), *bound);
+  RecordSorterDescriptor desc = RuntimeOrderingDescriptor(program_->top_n(operation.top_n));
+  desc.prefer_in_memory_heap = (*bound > 0U && *bound <= 4096U);
+  auto created = (*storage)->CreateTopN(desc, *bound);
   if (!created.has_value()) {
     return std::unexpected(std::move(created.error()));
   }
@@ -1057,7 +1058,7 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
     RuntimeCursor& cursor = cursors_[index];
     cursor.ClearRecordCache();
     cursor.column_cache.bytes.reset();
-    cursor.storage = std::monostate{};
+    cursor.ReleaseStorageToReusePool();
   }
   if (!scope.has_value()) {
     for (RuntimeWriteCursor& cursor : write_cursors_) {
@@ -1099,16 +1100,25 @@ void Vm::Impl::ClearExecution() noexcept {
     return;
   }
   execution_dirty_ = false;
-  subroutine_continuations_.clear();
-  std::ranges::fill(coroutines_, CoroutineContinuation{});
+  if (!subroutine_continuations_.empty()) {
+    subroutine_continuations_.clear();
+  }
+  if (!coroutines_.empty()) {
+    std::ranges::fill(coroutines_, CoroutineContinuation{});
+  }
   CloseCapabilities(std::nullopt);
-  statement_temporary_storage_.reset();
+  if (statement_temporary_storage_.has_value()) {
+    statement_temporary_storage_.reset();
+  }
   for (SqlValue& value : registers_) {
-    SqlValueAccess::Release(value);
+    if (value.type() != SqlValueType::kNull) {
+      SqlValueAccess::Release(value);
+    }
   }
   ClearRow();
   execution_data_version_.reset();
   column_cache_counter_ = 1U;
+  fast_row_epoch_ = 1U;
   column_write_counter_ = 0;
   rowid_list_index_ = 0;
   rowid_list_positioned_ = false;

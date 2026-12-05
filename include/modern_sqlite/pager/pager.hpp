@@ -84,6 +84,7 @@ class DatabaseHeader final {
 struct PagerOptions {
   ByteCount empty_database_page_size{4096};
   std::size_t cache_capacity_pages = 512;
+  bool exclusive_in_memory = false;
 };
 
 struct WritablePagerOptions {
@@ -405,9 +406,12 @@ class Pager final {
   std::optional<PageBitvec> page_content_required_;
   std::optional<std::array<std::byte, 16>> last_change_token_;
   std::optional<DatabaseHeader> current_header_;
+  std::optional<DatabaseHeader> exclusive_cached_header_;
   std::optional<DatabaseHeader> transaction_start_header_;
   std::optional<std::array<std::byte, 16>> transaction_start_change_token_;
   std::uint32_t current_page_count_ = 0;
+  std::uint32_t exclusive_cached_page_count_ = 0;
+  std::uint32_t cached_locking_page_ = 0;
   std::uint32_t transaction_start_page_count_ = 0;
   // Native write-attempt extent estimate; a failed write may overestimate.
   std::uint32_t database_file_page_count_ = 0;
@@ -431,6 +435,7 @@ class Pager final {
   const std::atomic<bool>* interrupt_flag_ = nullptr;
   bool write_coordinator_claimed_ = false;
   bool write_attempt_sealed_ = false;
+  bool exclusive_snapshot_valid_ = false;
 };
 
 }  // namespace modern_sqlite

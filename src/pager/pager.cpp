@@ -428,6 +428,13 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
     state_ = PagerState::kReader;
     return {};
   }
+  if (options_.exclusive_in_memory && exclusive_snapshot_valid_ && wal_ == nullptr &&
+      database_lock_ == DatabaseLock::kNone) {
+    current_header_ = exclusive_cached_header_;
+    current_page_count_ = exclusive_cached_page_count_;
+    state_ = PagerState::kReader;
+    return {};
+  }
   if (wal_ != nullptr) {
     try {
       return BeginWalRead(busy_attempts);
@@ -569,6 +576,15 @@ Status Pager::CleanupReadState() {
     }
     return {};
   }
+  if (options_.exclusive_in_memory && wal_ == nullptr && database_lock_ == DatabaseLock::kNone) {
+    if (cache_ != nullptr && cache_->pin_count() != 0) {
+      return std::unexpected(Busy("cannot clean up read state with pinned pages"));
+    }
+    state_ = PagerState::kOpen;
+    current_header_.reset();
+    current_page_count_ = 0;
+    return {};
+  }
   if (database_lock_ == DatabaseLock::kNone) {
     return {};
   }
@@ -602,8 +618,10 @@ Status Pager::ValidatePageNumber(PageNumber page_number) const {
     return std::unexpected(Corruption("database page number is outside the current snapshot"));
   }
 
-  const std::uint64_t page_size_value = static_cast<std::uint64_t>(page_size().value());
-  const std::uint64_t locking_page = (kPendingByte / page_size_value) + 1;
+  const std::uint64_t locking_page =
+      cached_locking_page_ != 0U
+          ? static_cast<std::uint64_t>(cached_locking_page_)
+          : ((kPendingByte / static_cast<std::uint64_t>(page_size().value())) + 1U);
   if (page_number.value() == locking_page) {
     return std::unexpected(Corruption("database references the reserved locking page"));
   }
@@ -611,13 +629,19 @@ Status Pager::ValidatePageNumber(PageNumber page_number) const {
 }
 
 Result<ReadPagePin> Pager::ReadPage(PageNumber page_number) {
-  auto valid = ValidatePageNumber(page_number);
-  if (!valid.has_value()) {
-    return std::unexpected(std::move(valid.error()));
-  }
-  auto pressure = MaintainCachePressure();
-  if (!pressure.has_value()) {
-    return std::unexpected(std::move(pressure.error()));
+  if (!(state_ == PagerState::kReader && page_number.value() != 0U &&
+        page_number.value() <= current_page_count_ && page_number.value() != cached_locking_page_ &&
+        cached_locking_page_ != 0U)) {
+    auto valid = ValidatePageNumber(page_number);
+    if (!valid.has_value()) {
+      return std::unexpected(std::move(valid.error()));
+    }
+    if (in_write_transaction()) {
+      auto pressure = MaintainCachePressure();
+      if (!pressure.has_value()) {
+        return std::unexpected(std::move(pressure.error()));
+      }
+    }
   }
   auto pin = AcquirePage(page_number, false);
   if (!pin.has_value()) {
@@ -865,6 +889,7 @@ Status Pager::CheckWal() {
 }
 
 Status Pager::SetPageSize(ByteCount page_size) try {
+  exclusive_snapshot_valid_ = false;
   assert(IsValidPageSize(page_size));
   if (cache_ != nullptr && cache_->page_size() == page_size) {
     return {};
@@ -880,6 +905,8 @@ Status Pager::SetPageSize(ByteCount page_size) try {
   }
   cache_ = std::move(*replacement);
   page_scratch_ = std::move(scratch);
+  cached_locking_page_ = static_cast<std::uint32_t>(
+      (kPendingByte / static_cast<std::uint64_t>(page_size.value())) + 1U);
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -961,6 +988,11 @@ Status Pager::ApplySnapshot(Snapshot snapshot) {
   last_change_token_ = snapshot.change_token;
   current_header_ = snapshot.header;
   current_page_count_ = snapshot.page_count;
+  if (options_.exclusive_in_memory && wal_ == nullptr) {
+    exclusive_cached_header_ = current_header_;
+    exclusive_cached_page_count_ = current_page_count_;
+    exclusive_snapshot_valid_ = true;
+  }
   return {};
 }
 

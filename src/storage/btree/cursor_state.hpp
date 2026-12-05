@@ -77,6 +77,7 @@ class CursorState {
   virtual ~CursorState();
 
   void Detach() noexcept;
+  void Reattach(BtreeDatabase& database, PageNumber root_page, CursorAccess access) noexcept;
   void DiscardSavedPosition() noexcept;
   void InvalidateOverflowPages() noexcept { overflow_pages_valid_ = false; }
   [[nodiscard]] Status ReadPayloadRange(

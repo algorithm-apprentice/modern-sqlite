@@ -63,6 +63,9 @@ class TableBtreeCursor final {
   ~TableBtreeCursor();
 
   [[nodiscard]] bool valid() const noexcept;
+  [[nodiscard]] bool is_allocated() const noexcept { return impl_ != nullptr; }
+  void Close() noexcept;
+  [[nodiscard]] Status Reopen(BtreeDatabase& database, PageNumber root_page);
   [[nodiscard]] bool HasMoved() const noexcept;
   // Includes a nearby row awaiting directional movement after the original was deleted.
   [[nodiscard]] bool HasPosition() const noexcept;
@@ -74,6 +77,10 @@ class TableBtreeCursor final {
   [[nodiscard]] Result<bool> First();
   [[nodiscard]] Result<bool> Last();
   [[nodiscard]] Result<bool> Next();
+  [[nodiscard]] bool TryNextLeafLocal(ByteView& local_payload_out,
+                                      std::int64_t* rowid_out = nullptr) noexcept;
+  [[nodiscard]] bool TryBorrowLocalPayload(ByteView& local_payload_out,
+                                           std::int64_t* rowid_out = nullptr) const noexcept;
   [[nodiscard]] Result<bool> Previous();
   [[nodiscard]] Result<bool> Seek(std::int64_t rowid, BtreeSeekMode mode);
 
@@ -107,6 +114,10 @@ class IndexBtreeCursor final {
   ~IndexBtreeCursor();
 
   [[nodiscard]] bool valid() const noexcept;
+  [[nodiscard]] bool is_allocated() const noexcept { return impl_ != nullptr; }
+  void Close() noexcept;
+  [[nodiscard]] Status Reopen(BtreeDatabase& database, PageNumber root_page,
+                              IndexComparisonInfo comparison_info);
   [[nodiscard]] bool HasMoved() const noexcept;
   // Includes a nearby entry awaiting directional movement after deletion.
   [[nodiscard]] bool HasPosition() const noexcept;
@@ -118,6 +129,8 @@ class IndexBtreeCursor final {
   [[nodiscard]] Result<bool> First();
   [[nodiscard]] Result<bool> Last();
   [[nodiscard]] Result<bool> Next();
+  [[nodiscard]] bool TryNextLeafLocal(ByteView& local_payload_out) noexcept;
+  [[nodiscard]] bool TryBorrowLocalPayload(ByteView& local_payload_out) const noexcept;
   [[nodiscard]] Result<bool> Previous();
   [[nodiscard]] Result<bool> Seek(std::span<const SqlValue> key, BtreeSeekMode mode);
   [[nodiscard]] Result<std::weak_ordering> CompareCurrent(std::span<const SqlValue> key);

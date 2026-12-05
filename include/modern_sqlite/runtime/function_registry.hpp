@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -176,11 +177,18 @@ class AggregateState final {
   friend class AggregateFunction;
 
   struct Impl;
+  struct FastAccum {
+    std::int64_t count = 0;
+    std::int64_t value = 0;
+    bool active = false;
+    bool has_value = false;
+  };
 
   explicit AggregateState(const AggregateFunction& function) noexcept;
 
   const AggregateFunction* function_;
   std::unique_ptr<Impl> impl_;
+  FastAccum fast_{};
   bool finalized_ = false;
 };
 
@@ -219,6 +227,88 @@ class AggregateFunction final {
   }
 
   [[nodiscard]] AggregateState CreateState() const noexcept;
+  [[nodiscard]] bool TryStepFast(AggregateState& state, std::span<const SqlValue> arguments,
+                                 AggregateStepEffect& effect_out) const noexcept {
+    if (state.function_ != this || state.finalized_ || state.impl_ != nullptr ||
+        !arity_.Accepts(arguments.size())) {
+      return false;
+    }
+    switch (kind_) {
+      case Kind::kCount:
+        if (!arguments.empty() && arguments.front().type() == SqlValueType::kNull) {
+          state.fast_.active = true;
+          effect_out = AggregateStepEffect::kNoRepresentativePreference;
+          return true;
+        }
+        if (state.fast_.count == std::numeric_limits<std::int64_t>::max()) {
+          return false;
+        }
+        state.fast_.active = true;
+        ++state.fast_.count;
+        effect_out = AggregateStepEffect::kNoRepresentativePreference;
+        return true;
+      case Kind::kSum:
+      case Kind::kTotal:
+      case Kind::kAverage: {
+        const SqlValue& arg = arguments.front();
+        const SqlValueType arg_type = arg.type();
+        if (arg_type == SqlValueType::kNull) {
+          state.fast_.active = true;
+          effect_out = AggregateStepEffect::kNoRepresentativePreference;
+          return true;
+        }
+        const auto rhs_opt = arg.integer_value();
+        if (!rhs_opt.has_value() || state.fast_.count == std::numeric_limits<std::int64_t>::max()) {
+          return false;
+        }
+        const std::int64_t rhs = *rhs_opt;
+        const std::int64_t lhs = state.fast_.value;
+        if ((rhs > 0 && lhs > std::numeric_limits<std::int64_t>::max() - rhs) ||
+            (rhs < 0 && lhs < std::numeric_limits<std::int64_t>::min() - rhs)) {
+          return false;
+        }
+        state.fast_.active = true;
+        ++state.fast_.count;
+        state.fast_.value = lhs + rhs;
+        effect_out = AggregateStepEffect::kNoRepresentativePreference;
+        return true;
+      }
+      case Kind::kMinimum:
+      case Kind::kMaximum: {
+        const SqlValue& arg = arguments.front();
+        const SqlValueType arg_type = arg.type();
+        if (arg_type == SqlValueType::kNull) {
+          state.fast_.active = true;
+          effect_out = state.fast_.has_value ? AggregateStepEffect::kKeepRepresentative
+                                             : AggregateStepEffect::kReplaceRepresentative;
+          return true;
+        }
+        const auto rhs_opt = arg.integer_value();
+        if (!rhs_opt.has_value()) {
+          return false;
+        }
+        const std::int64_t rhs = *rhs_opt;
+        state.fast_.active = true;
+        if (!state.fast_.has_value) {
+          state.fast_.has_value = true;
+          state.fast_.value = rhs;
+          effect_out = AggregateStepEffect::kReplaceRepresentative;
+          return true;
+        }
+        const bool replace =
+            (kind_ == Kind::kMinimum) ? (rhs < state.fast_.value) : (rhs > state.fast_.value);
+        if (replace) {
+          state.fast_.value = rhs;
+          effect_out = AggregateStepEffect::kReplaceRepresentative;
+        } else {
+          effect_out = AggregateStepEffect::kKeepRepresentative;
+        }
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
   [[nodiscard]] Result<AggregateStepEffect> Step(AggregateState& state,
                                                  const AggregateFunctionContext& context,
                                                  std::span<const SqlValue> arguments) const;

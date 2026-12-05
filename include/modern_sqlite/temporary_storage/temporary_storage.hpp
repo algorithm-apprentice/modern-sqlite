@@ -75,6 +75,7 @@ class TemporaryMemoryAccount final {
   [[nodiscard]] Status Release(ByteCount amount);
 
  private:
+  friend class BoundedTopN;
   friend class EphemeralRelation;
   friend class RecordSorter;
   friend class StatementTemporaryStorage;
@@ -160,6 +161,7 @@ struct RecordSorterDescriptor {
   // Referenced collations must outlive every sorter created from the descriptor.
   std::vector<IndexColumnOrder> key_columns{};
   RecordCodecOptions record_options{};
+  bool prefer_in_memory_heap = false;
 };
 
 enum class EphemeralRelationPurpose : std::uint8_t {

@@ -77,6 +77,7 @@ struct sqlite3_stmt final {
   std::vector<sqlite3_value> column_values{};
   int last_rc = SQLITE_OK;
   bool has_row = false;
+  bool column_values_populated = false;
   bool pending_clear_bindings = false;
 };
 

@@ -241,6 +241,7 @@ Status Pager::BeginWrite() {
     }
   }
 
+  exclusive_snapshot_valid_ = false;
   if (wal_ != nullptr) {
     auto wal_write = wal_->BeginWriteTransaction();
     if (!wal_write.has_value()) {
@@ -248,6 +249,14 @@ Status Pager::BeginWrite() {
     }
     wal_savepoints_.clear();
   } else if (storage_mode_ != StorageMode::kEphemeral) {
+    if (options_.exclusive_in_memory && database_lock_ == DatabaseLock::kNone) {
+      auto shared = file_->Lock(DatabaseLock::kShared);
+      SyncDatabaseLock();
+      if (!shared.has_value()) {
+        return std::unexpected(std::move(shared.error()));
+      }
+      database_lock_ = DatabaseLock::kShared;
+    }
     auto locked = file_->Lock(DatabaseLock::kReserved);
     SyncDatabaseLock();
     if (!locked.has_value()) {
