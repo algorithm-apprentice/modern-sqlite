@@ -1107,6 +1107,7 @@ struct Vm::Impl {
   std::vector<SubroutineContinuation> subroutine_continuations_;
   std::size_t rowid_list_index_ = 0;
   bool rowid_list_positioned_ = false;
+  bool execution_dirty_ = false;
 };
 
 }  // namespace modern_sqlite

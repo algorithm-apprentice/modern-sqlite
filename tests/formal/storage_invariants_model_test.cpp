@@ -1,0 +1,912 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <list>
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "modern_sqlite/base/bytes.hpp"
+#include "modern_sqlite/format/record_codec.hpp"
+#include "modern_sqlite/pager/pager.hpp"
+#include "modern_sqlite/platform/memory_vfs.hpp"
+#include "modern_sqlite/runtime/collation.hpp"
+#include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/storage/btree/cursor.hpp"
+#include "modern_sqlite/storage/btree/database.hpp"
+#include "modern_sqlite/storage/btree/writer.hpp"
+#include "modern_sqlite/storage/cache/page_cache.hpp"
+#include "modern_sqlite/temporary_storage/temporary_storage.hpp"
+
+namespace modern_sqlite::formal_test {
+namespace {
+
+template <typename T>
+[[nodiscard]] T Must(Result<T> result, std::string_view context) {
+  if (!result.has_value()) {
+    ADD_FAILURE() << context << ": " << result.error().message();
+    std::abort();
+  }
+  return std::move(*result);
+}
+
+void MustOk(const Status& status, std::string_view context) {
+  if (!status.has_value()) {
+    ADD_FAILURE() << context << ": " << status.error().message();
+    std::abort();
+  }
+}
+
+struct PageBytesSpec {
+  std::size_t size = 0;
+  std::uint32_t seed = 0;
+};
+
+[[nodiscard]] ByteBuffer MakePageBytes(PageBytesSpec spec) {
+  ByteBuffer buf{ByteCount{spec.size}};
+  const MutableByteView view = buf.mutable_view();
+  for (std::size_t i = 0U; i < spec.size; ++i) {
+    view[i] = static_cast<std::byte>((spec.seed + i) & 0xffU);
+  }
+  return buf;
+}
+
+// ============================================================================
+// Proof 1: PageCache Transition-System Model Checking
+// Verifies O(1) synced_dirty_count_ / synced_candidate_ maintenance against an
+// independent O(N) naive LRU specification model across 8,000 randomized steps.
+// ============================================================================
+
+struct RefPage {
+  std::uint32_t page_no = 0;
+  std::size_t pin_count = 0;
+  bool exclusive = false;
+  bool dirty = false;
+  bool needs_sync = false;
+  bool dont_write = false;
+};
+
+struct PageCacheSpecModel {
+  std::size_t capacity = 4;
+  std::unordered_map<std::uint32_t, RefPage> pages;
+  std::list<std::uint32_t> clean_lru;  // oldest at front, newest at back
+  std::list<std::uint32_t> dirty_lru;  // oldest at front, newest at back
+
+  void RemoveFrom(std::list<std::uint32_t>& lst, std::uint32_t pno) {
+    const auto it = std::ranges::find(lst, pno);
+    if (it != lst.end()) {
+      lst.erase(it);
+    }
+  }
+
+  void EnforceCapacity() {
+    while (pages.size() > capacity && !clean_lru.empty()) {
+      const std::uint32_t victim = clean_lru.front();
+      clean_lru.pop_front();
+      pages.erase(victim);
+    }
+  }
+
+  void Insert(std::uint32_t pno, bool exclusive) {
+    if (pages.size() >= capacity && !clean_lru.empty()) {
+      const std::uint32_t victim = clean_lru.front();
+      clean_lru.pop_front();
+      pages.erase(victim);
+    }
+    pages[pno] = RefPage{
+        .page_no = pno,
+        .pin_count = 1U,
+        .exclusive = exclusive,
+        .dirty = false,
+        .needs_sync = false,
+        .dont_write = false,
+    };
+  }
+
+  void Lookup(std::uint32_t pno, bool exclusive) {
+    RefPage& p = pages.at(pno);
+    if (p.pin_count == 0U && !p.dirty) {
+      RemoveFrom(clean_lru, pno);
+    }
+    ++p.pin_count;
+    if (exclusive) {
+      p.exclusive = true;
+    }
+  }
+
+  void MarkDirty(std::uint32_t pno) {
+    RefPage& p = pages.at(pno);
+    p.dont_write = false;
+    if (p.dirty) {
+      return;
+    }
+    p.dirty = true;
+    dirty_lru.push_back(pno);
+  }
+
+  void MarkClean(std::uint32_t pno) {
+    RefPage& p = pages.at(pno);
+    if (!p.dirty) {
+      p.needs_sync = false;
+      p.dont_write = false;
+      return;
+    }
+    RemoveFrom(dirty_lru, pno);
+    p.dirty = false;
+    p.needs_sync = false;
+    p.dont_write = false;
+  }
+
+  void MarkNeedsSync(std::uint32_t pno) { pages.at(pno).needs_sync = true; }
+
+  void ClearSyncFlags() {
+    for (const std::uint32_t pno : dirty_lru) {
+      pages.at(pno).needs_sync = false;
+    }
+  }
+
+  void Release(std::uint32_t pno) {
+    RefPage& p = pages.at(pno);
+    if (p.exclusive) {
+      p.exclusive = false;
+    }
+    --p.pin_count;
+    if (p.pin_count != 0U) {
+      return;
+    }
+    if (p.dirty) {
+      RemoveFrom(dirty_lru, pno);
+      dirty_lru.push_back(pno);
+    } else {
+      clean_lru.push_back(pno);
+    }
+    EnforceCapacity();
+  }
+
+  void Discard(std::uint32_t pno) {
+    const auto it = pages.find(pno);
+    if (it == pages.end()) {
+      return;
+    }
+    if (it->second.dirty) {
+      RemoveFrom(dirty_lru, pno);
+    } else {
+      RemoveFrom(clean_lru, pno);
+    }
+    pages.erase(it);
+  }
+
+  void ReclaimClean() {
+    while (!clean_lru.empty()) {
+      const std::uint32_t victim = clean_lru.front();
+      clean_lru.pop_front();
+      pages.erase(victim);
+    }
+  }
+
+  void SetCapacity(std::size_t cap) {
+    capacity = cap == 0U ? 1U : cap;
+    EnforceCapacity();
+  }
+
+  [[nodiscard]] std::size_t DirtyCount() const noexcept { return dirty_lru.size(); }
+
+  // Naive O(N) specification of writeback_candidate():
+  // 1. Oldest dirty unpinned entry with !needs_sync
+  // 2. Otherwise oldest dirty unpinned entry (with journal_sync_required = needs_sync)
+  // 3. Otherwise nullopt
+  [[nodiscard]] std::optional<PageWritebackRequest> ExpectedWriteback() const noexcept {
+    for (const std::uint32_t pno : dirty_lru) {
+      const RefPage& p = pages.at(pno);
+      if (p.pin_count == 0U && !p.needs_sync) {
+        return PageWritebackRequest{
+            .page_number = PageNumber{pno},
+            .journal_sync_required = false,
+        };
+      }
+    }
+    for (const std::uint32_t pno : dirty_lru) {
+      const RefPage& p = pages.at(pno);
+      if (p.pin_count == 0U) {
+        return PageWritebackRequest{
+            .page_number = PageNumber{pno},
+            .journal_sync_required = p.needs_sync,
+        };
+      }
+    }
+    return std::nullopt;
+  }
+};
+
+TEST(FormalStorageInvariants, PageCacheTransitionModelMatchesNaiveSpecification) {
+  constexpr std::size_t kPageSize = 512;
+  std::mt19937_64 rng{0x5345454400001001ULL};  // NOLINT(bugprone-random-generator-seed)
+
+  for (const std::size_t initial_cap : {2U, 4U, 8U, 16U}) {
+    SCOPED_TRACE("initial_capacity=" + std::to_string(initial_cap));
+    auto cache = Must(PageCache::Create(PageCacheOptions{
+                          .page_size = ByteCount{kPageSize},
+                          .capacity_pages = initial_cap,
+                      }),
+                      "create cache");
+    PageCacheSpecModel model;
+    model.capacity = initial_cap;
+
+    struct HeldPin {
+      std::uint32_t page_no;
+      PageCache::Pin pin;
+    };
+    std::vector<HeldPin> pins;
+
+    const auto check_invariants = [&](std::size_t step) {
+      ASSERT_EQ(cache->page_count(), model.pages.size()) << "step=" << step;
+      ASSERT_EQ(cache->dirty_page_count(), model.DirtyCount()) << "step=" << step;
+      ASSERT_EQ(cache->pin_count(), pins.size()) << "step=" << step;
+      const auto actual = cache->writeback_candidate();
+      const auto expected = model.ExpectedWriteback();
+      ASSERT_EQ(actual.has_value(), expected.has_value()) << "step=" << step;
+      if (actual.has_value() && expected.has_value()) {
+        ASSERT_EQ(actual->page_number, expected->page_number) << "step=" << step;
+        ASSERT_EQ(actual->journal_sync_required, expected->journal_sync_required)
+            << "step=" << step;
+      }
+    };
+
+    for (std::size_t step = 0U; step < 2000U; ++step) {
+      const int op = static_cast<int>(rng() % 100U);
+      const auto pno = static_cast<std::uint32_t>((rng() % 24U) + 1U);
+
+      if (op < 25) {
+        // Insert or Lookup page
+        const bool want_excl = (rng() % 2U) == 0U;
+        const auto it = model.pages.find(pno);
+        if (it == model.pages.end()) {
+          auto res =
+              want_excl
+                  ? cache->InsertExclusive(PageNumber{pno},
+                                           MakePageBytes({.size = kPageSize, .seed = pno}))
+                  : cache->Insert(PageNumber{pno}, MakePageBytes({.size = kPageSize, .seed = pno}));
+          ASSERT_TRUE(res.has_value()) << res.error().message();
+          model.Insert(pno, want_excl);
+          pins.push_back(HeldPin{.page_no = pno, .pin = std::move(*res)});
+        } else {
+          const bool can_excl = it->second.pin_count == 0U;
+          const bool can_shared = !it->second.exclusive;
+          if (want_excl && can_excl) {
+            auto res = cache->LookupExclusive(PageNumber{pno});
+            ASSERT_TRUE(res.has_value());
+            ASSERT_TRUE(res->has_value());
+            model.Lookup(pno, true);
+            pins.push_back(HeldPin{.page_no = pno, .pin = std::move(res->value())});
+          } else if (!want_excl && can_shared) {
+            auto res = cache->Lookup(PageNumber{pno});
+            ASSERT_TRUE(res.has_value());
+            ASSERT_TRUE(res->has_value());
+            model.Lookup(pno, false);
+            pins.push_back(HeldPin{.page_no = pno, .pin = std::move(res->value())});
+          }
+        }
+      } else if (op < 45 && !pins.empty()) {
+        // Release random pin
+        const std::size_t idx = rng() % pins.size();
+        const std::uint32_t rel_pno = pins[idx].page_no;
+        pins.erase(pins.begin() + static_cast<std::ptrdiff_t>(idx));
+        model.Release(rel_pno);
+      } else if (op < 60 && !pins.empty()) {
+        // MarkDirty on an exclusive pin (or random pin if exclusive)
+        const std::size_t idx = rng() % pins.size();
+        if (pins[idx].pin.exclusive()) {
+          MustOk(pins[idx].pin.MarkDirty(), "MarkDirty");
+          model.MarkDirty(pins[idx].page_no);
+        }
+      } else if (op < 72 && !pins.empty()) {
+        // MarkNeedsSync on random pin
+        const std::size_t idx = rng() % pins.size();
+        MustOk(pins[idx].pin.MarkNeedsSync(), "MarkNeedsSync");
+        model.MarkNeedsSync(pins[idx].page_no);
+      } else if (op < 82 && !pins.empty()) {
+        // MarkClean on exclusive pin
+        const std::size_t idx = rng() % pins.size();
+        if (pins[idx].pin.exclusive()) {
+          MustOk(pins[idx].pin.MarkClean(), "MarkClean");
+          model.MarkClean(pins[idx].page_no);
+        }
+      } else if (op < 88) {
+        // ClearSyncFlags (simulates journal sync!)
+        cache->ClearSyncFlags();
+        model.ClearSyncFlags();
+      } else if (op < 93) {
+        // Discard unpinned page
+        const auto it = model.pages.find(pno);
+        if (it != model.pages.end() && it->second.pin_count == 0U) {
+          MustOk(cache->Discard(PageNumber{pno}), "Discard");
+          model.Discard(pno);
+        }
+      } else if (op < 96) {
+        // ReclaimClean
+        (void)cache->ReclaimClean();
+        model.ReclaimClean();
+      } else {
+        // Dynamic capacity resize
+        const auto next_cap = static_cast<std::size_t>((rng() % 16U) + 1U);
+        cache->SetCapacityPages(next_cap);
+        model.SetCapacity(next_cap);
+      }
+      check_invariants(step);
+    }
+
+    while (!pins.empty()) {
+      const std::uint32_t rel_pno = pins.back().page_no;
+      pins.pop_back();
+      model.Release(rel_pno);
+      check_invariants(9999U);
+    }
+  }
+}
+
+// ============================================================================
+// Proof 2: EphemeralRelation Canonical Key-Hash Equivalence & Spill Refinement
+// ============================================================================
+
+[[nodiscard]] std::vector<SqlValue> BoundarySqlValues() {
+  std::vector<SqlValue> values;
+  values.emplace_back();  // NULL
+  for (const std::int64_t iv : {
+           std::numeric_limits<std::int64_t>::min(),
+           std::numeric_limits<std::int64_t>::min() + 1,
+           std::int64_t{-42},
+           std::int64_t{-1},
+           std::int64_t{0},
+           std::int64_t{1},
+           std::int64_t{42},
+           std::int64_t{9007199254740991LL},     // 2^53 - 1
+           std::int64_t{9007199254740992LL},     // 2^53
+           std::int64_t{9007199254740993LL},     // 2^53 + 1
+           std::int64_t{9223372036854774784LL},  // largest double < 2^63
+           std::numeric_limits<std::int64_t>::max(),
+       }) {
+    values.push_back(SqlValue::Integer(iv));
+  }
+  for (const double dv : {
+           -std::numeric_limits<double>::infinity(),
+           -9223372036854775808.0,  // -2^63 == INT64_MIN
+           -42.0,
+           -1.5,
+           -1.0,
+           -0.0,
+           0.0,
+           1.0,
+           1.5,
+           42.0,
+           9007199254740992.0,     // 2^53
+           9223372036854774784.0,  // 2^63 - 1024
+           9223372036854775808.0,  // 2^63 (> INT64_MAX)
+           std::numeric_limits<double>::infinity(),
+       }) {
+    values.push_back(SqlValue::Real(dv));
+  }
+  for (const std::string_view sv : {
+           "",
+           " ",
+           "   ",
+           "a",
+           "A",
+           "a ",
+           "A   ",
+           "abc",
+           "ABC",
+           "AbC  ",
+           "caf\xC3\xA9",
+           "CAF\xC3\xA9",
+       }) {
+    values.push_back(SqlValue::Text(std::string{sv}));
+  }
+  values.push_back(SqlValue::Blob(ByteBuffer{}));
+  values.push_back(
+      SqlValue::Blob(ByteBuffer::CopyOf(ByteView{reinterpret_cast<const std::byte*>("a"), 1U})));
+  values.push_back(
+      SqlValue::Blob(ByteBuffer::CopyOf(ByteView{reinterpret_cast<const std::byte*>("\0\1"), 2U})));
+  return values;
+}
+
+[[nodiscard]] std::vector<ByteBuffer> DrainAllRecords(EphemeralRelation& rel) {
+  MustOk(rel.Rewind(), "Rewind");
+  std::vector<ByteBuffer> out;
+  while (rel.state() == EphemeralRelationState::kPositioned) {
+    const RecordView rec = Must(rel.current_record(), "current_record");
+    out.push_back(ByteBuffer::CopyOf(rec.encoded()));
+    if (!Must(rel.Next(), "Next")) {
+      break;
+    }
+  }
+  return out;
+}
+
+TEST(FormalStorageInvariants, EphemeralRelationHashMatchesBtreeAcrossAllSqlBoundaries) {
+  MemoryVfs vfs;
+  auto db = Must(BtreeDatabase::OpenEphemeralMemory(vfs, PagerOptions{.cache_capacity_pages = 256}),
+                 "open mem db");
+  MustOk(db->pager().BeginRead(), "BeginRead");
+  MustOk(db->pager().BeginWrite(), "BeginWrite");
+  auto ws = Must(BtreeWriteSession::Open(*db), "Open ws");
+  MustOk(ws.InitializeDatabase(), "InitDb");
+
+  const auto factory =
+      Must(TemporaryStorageFactory::Create(vfs, db->pager(),
+                                           TemporaryStorageOptions{
+                                               .mode = TemporaryStoreMode::kMemory,
+                                               .sorter_memory_threshold = ByteCount{4U << 20U},
+                                           }),
+           "factory");
+  auto storage = Must(factory.CreateStatementStorage(), "stmt storage");
+
+  const std::vector<SqlValue> boundary = BoundarySqlValues();
+  const std::array<const Collation*, 3> collations = {
+      &BinaryCollation(),
+      &NoCaseCollation(),
+      &RTrimCollation(),
+  };
+
+  for (const Collation* col : collations) {
+    SCOPED_TRACE(std::string{col->name()});
+    for (const EphemeralInsertMode mode :
+         {EphemeralInsertMode::kKeepExisting, EphemeralInsertMode::kReplaceExisting}) {
+      const EphemeralRelationDescriptor desc_hash{
+          .field_count = 2,
+          .key_field_count = 1,
+          .key_columns = {IndexColumnOrder{*col}},
+          .purpose = EphemeralRelationPurpose::kMembership,
+          .prefer_in_memory_hash = true,
+      };
+      EphemeralRelationDescriptor desc_btree = desc_hash;
+      desc_btree.prefer_in_memory_hash = false;
+
+      auto rel_hash = Must(storage.CreateEphemeralRelation(desc_hash), "create hash rel");
+      auto rel_btree = Must(storage.CreateEphemeralRelation(desc_btree), "create btree rel");
+
+      std::int64_t seq = 1;
+      for (const SqlValue& val : boundary) {
+        const std::array<SqlValue, 2> row = {val.Clone(), SqlValue::Integer(seq++)};
+        const ByteBuffer encoded = Must(EncodeRecord(row), "encode row");
+        const auto r_hash = Must(rel_hash.InsertEncoded(encoded.view(), mode), "insert hash");
+        const auto r_btree = Must(rel_btree.InsertEncoded(encoded.view(), mode), "insert btree");
+        ASSERT_EQ(r_hash, r_btree);
+        ASSERT_EQ(rel_hash.record_count(), rel_btree.record_count());
+      }
+
+      // Probe Contains on EVERY boundary value
+      for (const SqlValue& val : boundary) {
+        const std::array<SqlValue, 1> key = {val.Clone()};
+        const ByteBuffer encoded_key = Must(EncodeRecord(key), "encode key");
+        ASSERT_EQ(Must(rel_hash.Contains(encoded_key.view()), "contains hash"),
+                  Must(rel_btree.Contains(encoded_key.view()), "contains btree"));
+      }
+
+      // Erase every 3rd boundary value and verify identical results
+      for (std::size_t i = 0U; i < boundary.size(); i += 3U) {
+        const std::array<SqlValue, 1> key = {boundary[i].Clone()};
+        const ByteBuffer encoded_key = Must(EncodeRecord(key), "encode erase key");
+        ASSERT_EQ(Must(rel_hash.Erase(encoded_key.view()), "erase hash"),
+                  Must(rel_btree.Erase(encoded_key.view()), "erase btree"));
+        ASSERT_EQ(rel_hash.record_count(), rel_btree.record_count());
+      }
+
+      // Drain sorted order and verify exact equivalence
+      const auto drained_hash = DrainAllRecords(rel_hash);
+      const auto drained_btree = DrainAllRecords(rel_btree);
+      ASSERT_EQ(drained_hash.size(), drained_btree.size());
+      for (std::size_t i = 0U; i < drained_hash.size(); ++i) {
+        EXPECT_TRUE(std::ranges::equal(drained_hash[i].view(), drained_btree[i].view()))
+            << "mismatch at sorted index " << i;
+      }
+    }
+  }
+}
+
+TEST(FormalStorageInvariants, EphemeralRelationSpillRefinementMatchesPureBtree) {
+  MemoryVfs vfs;
+  auto db = Must(BtreeDatabase::OpenEphemeralMemory(vfs, PagerOptions{.cache_capacity_pages = 256}),
+                 "open mem db");
+  MustOk(db->pager().BeginRead(), "BeginRead");
+  MustOk(db->pager().BeginWrite(), "BeginWrite");
+  auto ws = Must(BtreeWriteSession::Open(*db), "Open ws");
+  MustOk(ws.InitializeDatabase(), "InitDb");
+
+  std::mt19937_64 rng{0x5345454400002002ULL};  // NOLINT(bugprone-random-generator-seed)
+  for (const std::size_t threshold : {512U, 2048U, 8192U}) {
+    SCOPED_TRACE("threshold=" + std::to_string(threshold));
+    const auto factory_hash =
+        Must(TemporaryStorageFactory::Create(vfs, db->pager(),
+                                             TemporaryStorageOptions{
+                                                 .mode = TemporaryStoreMode::kFile,
+                                                 .sorter_memory_threshold = ByteCount{threshold},
+                                             }),
+             "factory_hash");
+    const auto factory_ref =
+        Must(TemporaryStorageFactory::Create(vfs, db->pager(),
+                                             TemporaryStorageOptions{
+                                                 .mode = TemporaryStoreMode::kFile,
+                                                 .sorter_memory_threshold = ByteCount{threshold},
+                                             }),
+             "factory_ref");
+    auto st_hash = Must(factory_hash.CreateStatementStorage(), "st_hash");
+    auto st_ref = Must(factory_ref.CreateStatementStorage(), "st_ref");
+
+    // 1. Membership with mid-stream spill
+    const EphemeralRelationDescriptor desc_h{
+        .field_count = 3,
+        .key_field_count = 2,
+        .key_columns =
+            {
+                IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kAscending,
+                                 IndexNullPlacement::kFirst},
+                IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
+                                 IndexNullPlacement::kLast},
+            },
+        .purpose = EphemeralRelationPurpose::kMembership,
+        .prefer_in_memory_hash = true,
+    };
+    EphemeralRelationDescriptor desc_r = desc_h;
+    desc_r.prefer_in_memory_hash = false;
+
+    auto rel_h = Must(st_hash.CreateEphemeralRelation(desc_h), "rel_h");
+    auto rel_r = Must(st_ref.CreateEphemeralRelation(desc_r), "rel_r");
+
+    const std::array<std::string_view, 8> words = {"alpha", "ALPHA", "Beta", "beta",
+                                                   "gamma", "GAMMA", "",     "delta"};
+    for (int step = 0; step < 500; ++step) {
+      const int op = static_cast<int>(rng() % 10U);
+      const SqlValue k1 = (rng() % 6U == 0U)
+                              ? SqlValue{}
+                              : SqlValue::Text(std::string{words[rng() % words.size()]});
+      const SqlValue k2 =
+          (rng() % 5U == 0U)
+              ? SqlValue{}
+              : ((rng() % 2U == 0U) ? SqlValue::Integer(static_cast<std::int64_t>(rng() % 20U) - 5)
+                                    : SqlValue::Real(static_cast<double>(rng() % 20U) - 5.0));
+      if (op < 6) {
+        const auto mode = (rng() % 2U == 0U) ? EphemeralInsertMode::kKeepExisting
+                                             : EphemeralInsertMode::kReplaceExisting;
+        const std::array<SqlValue, 3> row = {k1.Clone(), k2.Clone(), SqlValue::Integer(step)};
+        const ByteBuffer enc = Must(EncodeRecord(row), "enc");
+        ASSERT_EQ(Must(rel_h.InsertEncoded(enc.view(), mode), "ins h"),
+                  Must(rel_r.InsertEncoded(enc.view(), mode), "ins r"));
+      } else if (op < 8) {
+        const std::array<SqlValue, 2> key = {k1.Clone(), k2.Clone()};
+        const ByteBuffer enc = Must(EncodeRecord(key), "enc k");
+        ASSERT_EQ(Must(rel_h.Contains(enc.view()), "cont h"),
+                  Must(rel_r.Contains(enc.view()), "cont r"));
+      } else {
+        const std::array<SqlValue, 2> key = {k1.Clone(), k2.Clone()};
+        const ByteBuffer enc = Must(EncodeRecord(key), "enc e");
+        ASSERT_EQ(Must(rel_h.Erase(enc.view()), "erase h"),
+                  Must(rel_r.Erase(enc.view()), "erase r"));
+      }
+      ASSERT_EQ(rel_h.record_count(), rel_r.record_count());
+    }
+    const auto out_h = DrainAllRecords(rel_h);
+    const auto out_r = DrainAllRecords(rel_r);
+    ASSERT_EQ(out_h.size(), out_r.size());
+    for (std::size_t i = 0U; i < out_h.size(); ++i) {
+      EXPECT_TRUE(std::ranges::equal(out_h[i].view(), out_r[i].view()));
+    }
+
+    // 2. Materialized with mid-stream spill
+    const EphemeralRelationDescriptor mat_h{
+        .field_count = 3,
+        .key_field_count = 1,
+        .key_columns = {IndexColumnOrder{BinaryCollation()}},
+        .purpose = EphemeralRelationPurpose::kMaterialized,
+        .prefer_in_memory_hash = true,
+    };
+    EphemeralRelationDescriptor mat_r = mat_h;
+    mat_r.prefer_in_memory_hash = false;
+    auto mrel_h = Must(st_hash.CreateEphemeralRelation(mat_h), "mrel_h");
+    auto mrel_r = Must(st_ref.CreateEphemeralRelation(mat_r), "mrel_r");
+
+    for (int i = 0; i < 250; ++i) {
+      const std::string payload(static_cast<std::size_t>((rng() % 48U) + 4U),
+                                static_cast<char>('a' + (i % 26)));
+      const std::array<SqlValue, 2> vals = {SqlValue::Integer(i), SqlValue::Text(payload)};
+      MustOk(mrel_h.AppendRow(vals), "append h");
+      MustOk(mrel_r.AppendRow(vals), "append r");
+    }
+    MustOk(mrel_h.SealForLookup(), "seal h");
+    MustOk(mrel_r.SealForLookup(), "seal r");
+
+    // Forward scan
+    ASSERT_TRUE(Must(mrel_h.First(), "first h"));
+    ASSERT_TRUE(Must(mrel_r.First(), "first r"));
+    while (true) {
+      const RecordView rh = Must(mrel_h.current_record(), "cur h");
+      const RecordView rr = Must(mrel_r.current_record(), "cur r");
+      ASSERT_TRUE(std::ranges::equal(rh.encoded(), rr.encoded()));
+      const bool nh = Must(mrel_h.Advance(), "adv h");
+      const bool nr = Must(mrel_r.Advance(), "adv r");
+      ASSERT_EQ(nh, nr);
+      if (!nh) {
+        break;
+      }
+    }
+    // Backward scan
+    ASSERT_TRUE(Must(mrel_h.Last(), "last h"));
+    ASSERT_TRUE(Must(mrel_r.Last(), "last r"));
+    while (true) {
+      const RecordView rh = Must(mrel_h.current_record(), "cur bh");
+      const RecordView rr = Must(mrel_r.current_record(), "cur br");
+      ASSERT_TRUE(std::ranges::equal(rh.encoded(), rr.encoded()));
+      const bool ph = Must(mrel_h.Previous(), "prev h");
+      const bool pr = Must(mrel_r.Previous(), "prev r");
+      ASSERT_EQ(ph, pr);
+      if (!ph) {
+        break;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Proof 3: B-tree Table & Index Writer Refinement Against std::map
+// Exercises BalanceQuick, BalanceNonroot, EditImpl (verified_cells), overflows,
+// dense 5-byte index cells, and all 5 seek modes.
+// ============================================================================
+
+TEST(FormalStorageInvariants, BtreeTableAndIndexRefinementAgainstStdMap) {
+  MemoryVfs vfs;
+  auto db = Must(BtreeDatabase::OpenEphemeralMemory(
+                     vfs, PagerOptions{.empty_database_page_size = ByteCount{512},
+                                       .cache_capacity_pages = 512}),
+                 "open 512B db");
+  MustOk(db->pager().BeginRead(), "BeginRead");
+  MustOk(db->pager().BeginWrite(), "BeginWrite");
+  auto ws = Must(BtreeWriteSession::Open(*db), "Open ws");
+  MustOk(ws.InitializeDatabase(), "InitDb");
+
+  std::mt19937_64 rng{0x5345454400003003ULL};  // NOLINT(bugprone-random-generator-seed)
+
+  // Part A: Table B-tree with 512-byte pages (forces frequent splits, merges, overflows!)
+  {
+    auto tbl = Must(ws.CreateTableBtree(), "create table");
+    std::map<std::int64_t, std::string> model;
+
+    for (int step = 0; step < 1500; ++step) {
+      const int op = static_cast<int>(rng() % 100U);
+      const auto rowid = static_cast<std::int64_t>(rng() % 400U) - 200;
+      if (op < 65) {
+        const std::size_t len = (rng() % 10U == 0U)
+                                    ? static_cast<std::size_t>((rng() % 700U) + 400U)
+                                    : static_cast<std::size_t>(rng() % 40U);
+        std::string payload(len, static_cast<char>('a' + (step % 26)));
+        const bool replace = (rng() % 2U == 0U);
+        const Status st = tbl.Insert(
+            rowid, ByteView{reinterpret_cast<const std::byte*>(payload.data()), payload.size()},
+            replace ? BtreeInsertMode::kReplace : BtreeInsertMode::kInsertOnly);
+        if (model.contains(rowid) && !replace) {
+          ASSERT_FALSE(st.has_value());
+          ASSERT_EQ(ErrorCode::kConstraint, st.error().code());
+        } else {
+          MustOk(st, "table insert");
+          model[rowid] = std::move(payload);
+        }
+      } else {
+        const bool existed = model.erase(rowid) > 0U;
+        const bool deleted = Must(tbl.Delete(rowid), "table delete");
+        ASSERT_EQ(existed, deleted);
+      }
+    }
+
+    // Verify full forward scan, full backward scan, and all 5 Seek modes
+    auto cur = Must(TableBtreeCursor::Open(*db, tbl.root_page()), "open table cursor");
+    auto it = model.begin();
+    bool ok = Must(cur.First(), "First");
+    while (ok) {
+      ASSERT_NE(it, model.end());
+      ASSERT_EQ(it->first, Must(cur.rowid(), "rowid"));
+      const ByteBuffer copy = Must(cur.CopyPayload(), "CopyPayload");
+      const std::string got(reinterpret_cast<const char*>(copy.view().data()), copy.size().value());
+      ASSERT_EQ(it->second, got);
+      ++it;
+      ok = Must(cur.Next(), "Next");
+    }
+    ASSERT_EQ(it, model.end());
+
+    // Verify all 5 BtreeSeekModes across 100 targets
+    for (int t = -210; t <= 210; t += 4) {
+      const auto target = static_cast<std::int64_t>(t);
+      const auto check_mode = [&](BtreeSeekMode mode, std::optional<std::int64_t> expected_key) {
+        const bool found = Must(cur.Seek(target, mode), "Seek");
+        ASSERT_EQ(expected_key.has_value(), found);
+        if (found) {
+          ASSERT_EQ(*expected_key, Must(cur.rowid(), "seek rowid"));
+        }
+      };
+      const auto eq_it = model.find(target);
+      check_mode(BtreeSeekMode::kEqual,
+                 eq_it == model.end() ? std::nullopt : std::optional{eq_it->first});
+      const auto ge_it = model.lower_bound(target);
+      check_mode(BtreeSeekMode::kGreaterOrEqual,
+                 ge_it == model.end() ? std::nullopt : std::optional{ge_it->first});
+      const auto gt_it = model.upper_bound(target);
+      check_mode(BtreeSeekMode::kGreater,
+                 gt_it == model.end() ? std::nullopt : std::optional{gt_it->first});
+      check_mode(BtreeSeekMode::kLessOrEqual,
+                 gt_it == model.begin() ? std::nullopt : std::optional{std::prev(gt_it)->first});
+      check_mode(BtreeSeekMode::kLess,
+                 ge_it == model.begin() ? std::nullopt : std::optional{std::prev(ge_it)->first});
+    }
+  }
+
+  // Part B: Dense Index B-tree on 512-byte pages (heavily stresses BalanceNonroot + EditImpl!)
+  {
+    const std::array<IndexColumnOrder, 1> cols = {IndexColumnOrder{BinaryCollation()}};
+    auto info = Must(IndexComparisonInfo::CopyOf(
+                         cols, IndexKeyShape{.key_field_count = 1, .all_field_count = 2}),
+                     "index info");
+    auto idx = Must(ws.CreateIndexBtree(std::move(info)), "create index");
+    std::map<std::int64_t, std::int64_t> model;
+
+    for (int step = 0; step < 2000; ++step) {
+      const auto key = static_cast<std::int64_t>(rng() % 600U) - 300;
+      const int op = static_cast<int>(rng() % 100U);
+      if (op < 70) {
+        const std::array<SqlValue, 2> rec_vals = {SqlValue::Integer(key), SqlValue::Integer(step)};
+        const ByteBuffer rec = Must(EncodeRecord(rec_vals), "enc idx");
+        if (rng() % 2U == 0U) {
+          const bool ins = Must(idx.InsertIfAbsentEncoded(rec.view()), "InsertIfAbsent");
+          const bool exp = !model.contains(key);
+          ASSERT_EQ(exp, ins);
+          if (exp) {
+            model[key] = step;
+          }
+        } else {
+          const bool ins = Must(idx.InsertOrReplaceEncoded(rec.view()), "InsertOrReplace");
+          const bool exp = !model.contains(key);
+          ASSERT_EQ(exp, ins);
+          model[key] = step;
+        }
+      } else {
+        const std::array<SqlValue, 1> key_vals = {SqlValue::Integer(key)};
+        const ByteBuffer key_enc = Must(EncodeRecord(key_vals), "enc del");
+        const bool del = Must(idx.DeleteEncoded(key_enc.view()), "DeleteEncoded");
+        ASSERT_EQ(model.erase(key) > 0U, del);
+      }
+    }
+
+    auto cur =
+        Must(IndexBtreeCursor::Open(*db, idx.root_page(), idx.comparison_info()), "open idx cur");
+    auto it = model.begin();
+    bool ok = Must(cur.First(), "idx First");
+    while (ok) {
+      ASSERT_NE(it, model.end());
+      const ByteBuffer copy = Must(cur.CopyPayload(), "idx payload");
+      const auto decoded = Must(DecodeRecord(copy.view()), "decode idx");
+      ASSERT_EQ(2U, decoded.size());
+      ASSERT_EQ(it->first, decoded[0].integer_value().value_or(0));
+      ASSERT_EQ(it->second, decoded[1].integer_value().value_or(0));
+      ++it;
+      ok = Must(cur.Next(), "idx Next");
+    }
+    ASSERT_EQ(it, model.end());
+  }
+}
+
+// ============================================================================
+// Proof 4: BoundedTopN CheckCandidateValues vs Full-Sort Reference Refinement
+// ============================================================================
+
+TEST(FormalStorageInvariants, BoundedTopNCheckCandidateValuesMatchesFullReferenceSort) {
+  MemoryVfs vfs;
+  auto db = Must(BtreeDatabase::OpenEphemeralMemory(vfs, PagerOptions{.cache_capacity_pages = 256}),
+                 "open mem db");
+  MustOk(db->pager().BeginRead(), "BeginRead");
+  MustOk(db->pager().BeginWrite(), "BeginWrite");
+  auto ws = Must(BtreeWriteSession::Open(*db), "Open ws");
+  MustOk(ws.InitializeDatabase(), "InitDb");
+  const auto factory =
+      Must(TemporaryStorageFactory::Create(vfs, db->pager(),
+                                           TemporaryStorageOptions{
+                                               .mode = TemporaryStoreMode::kMemory,
+                                               .sorter_memory_threshold = ByteCount{4U << 20U},
+                                           }),
+           "factory");
+  auto storage = Must(factory.CreateStatementStorage(), "storage");
+
+  std::mt19937_64 rng{0x5345454400004004ULL};  // NOLINT(bugprone-random-generator-seed)
+  const std::vector<SqlValue> pool = BoundarySqlValues();
+
+  for (const std::size_t bound : {0U, 1U, 5U, 17U, 64U}) {
+    for (const IndexSortDirection dir :
+         {IndexSortDirection::kAscending, IndexSortDirection::kDescending}) {
+      for (const IndexNullPlacement np : {IndexNullPlacement::kFirst, IndexNullPlacement::kLast}) {
+        RecordSorterDescriptor desc{
+            .field_count = 3,
+            .key_field_count = 2,
+            .key_columns =
+                {
+                    IndexColumnOrder{NoCaseCollation(), dir, np},
+                    IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                                     IndexNullPlacement::kFirst},
+                },
+        };
+        auto top_n_fast = Must(storage.CreateTopN(desc, bound), "topn fast");
+        auto top_n_ref = Must(storage.CreateTopN(desc, bound), "topn ref");
+
+        struct Item {
+          std::vector<SqlValue> vals;
+          std::size_t seq;
+        };
+        std::vector<Item> all_items;
+        all_items.reserve(400U);
+
+        for (std::size_t i = 0U; i < 400U; ++i) {
+          std::vector<SqlValue> row;
+          row.push_back(pool[rng() % pool.size()].Clone());
+          row.push_back(SqlValue::Integer(static_cast<std::int64_t>(rng() % 12U)));
+          row.push_back(SqlValue::Integer(static_cast<std::int64_t>(i)));
+
+          const std::span<const SqlValue> key_span{row.data(), 2U};
+          const auto fast_res = Must(top_n_fast.CheckCandidateValues(key_span), "fast check");
+          const ByteBuffer key_buf = Must(EncodeRecord(key_span), "enc key");
+          const auto ref_res =
+              Must(top_n_ref.CheckCandidate(ByteBuffer::CopyOf(key_buf.view())), "ref check");
+          ASSERT_EQ(fast_res, ref_res);
+
+          if (fast_res == TopNCheckResult::kAccepted) {
+            const ByteBuffer rec_buf = Must(EncodeRecord(row), "enc rec");
+            MustOk(top_n_fast.InsertEncoded(rec_buf.view()), "ins fast");
+            MustOk(top_n_ref.InsertEncoded(rec_buf.view()), "ins ref");
+          }
+          all_items.push_back(Item{.vals = std::move(row), .seq = i});
+        }
+
+        // Compare top_n_fast vs top_n_ref AND vs full stable_sort
+        MustOk(top_n_fast.Rewind(), "rewind fast");
+        MustOk(top_n_ref.Rewind(), "rewind ref");
+        const std::array<RecordValueComparisonKey, 2> cmp_keys = {
+            RecordValueComparisonKey{.field_index = 0, .ordering = desc.key_columns[0]},
+            RecordValueComparisonKey{.field_index = 1, .ordering = desc.key_columns[1]},
+        };
+        std::ranges::stable_sort(all_items, [&](const Item& a, const Item& b) {
+          const auto cmp = Must(CompareRecordValues(a.vals, b.vals, cmp_keys), "cmp");
+          return cmp == std::weak_ordering::less;
+        });
+
+        const std::size_t expected_count = std::min(bound, all_items.size());
+        for (std::size_t pos = 0U; pos < expected_count; ++pos) {
+          ASSERT_EQ(BoundedTopNState::kPositioned, top_n_fast.state());
+          ASSERT_EQ(BoundedTopNState::kPositioned, top_n_ref.state());
+          const RecordView rec_f = Must(top_n_fast.current_record(), "cur fast");
+          const RecordView rec_r = Must(top_n_ref.current_record(), "cur ref");
+          ASSERT_TRUE(std::ranges::equal(rec_f.encoded(), rec_r.encoded()));
+
+          const auto decoded = Must(DecodeRecord(rec_f.encoded()), "decode topn");
+          ASSERT_EQ(3U, decoded.size());
+          ASSERT_EQ(all_items[pos].vals[2].integer_value().value_or(-1),
+                    decoded[2].integer_value().value_or(-2))
+              << "bound=" << bound << " pos=" << pos;
+
+          const bool nf = Must(top_n_fast.Next(), "next fast");
+          const bool nr = Must(top_n_ref.Next(), "next ref");
+          ASSERT_EQ(nf, nr);
+          ASSERT_EQ(pos + 1U < expected_count, nf);
+        }
+        EXPECT_EQ(BoundedTopNState::kExhausted, top_n_fast.state());
+      }
+    }
+  }
+}
+
+}  // namespace
+}  // namespace modern_sqlite::formal_test

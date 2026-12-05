@@ -259,6 +259,7 @@ class PageCache final {
   std::size_t active_page_count_ = 0;
   std::size_t peak_allocated_slot_count_ = 0;
   std::size_t dirty_page_count_ = 0;
+  std::size_t synced_dirty_count_ = 0;
   std::size_t total_pin_count_ = 0;
   std::size_t exclusive_pin_count_ = 0;
 };

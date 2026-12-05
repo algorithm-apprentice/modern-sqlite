@@ -9589,7 +9589,6 @@ TEST(InsertLowering, EmitsVerifiedWriteProgramAndPreservesDuplicateInputOwnershi
                 InstructionKind::kLoadParameter,
                 InstructionKind::kOpenWrite,
                 InstructionKind::kResolveInsertRowId,
-                InstructionKind::kCheckInsertRowId,
                 InstructionKind::kBuildTableRecord,
                 InstructionKind::kInsertTable,
                 InstructionKind::kCloseWrite,

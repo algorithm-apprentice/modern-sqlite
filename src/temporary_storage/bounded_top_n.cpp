@@ -49,6 +49,9 @@ struct BoundedTopN::Impl {
     temporary_storage_detail::RelationRootLease root;
     std::optional<IndexBtreeCursor> cursor;
     bool cursor_at_largest = false;
+    bool has_largest_key = false;
+    std::vector<SqlValue> largest_key_values;
+    std::vector<RecordValueComparisonKey> comparison_keys;
     ByteBuffer current_wrapper;
     std::optional<RecordView> current_record;
     std::size_t current_bytes = 0;
@@ -151,6 +154,8 @@ struct BoundedTopN::Impl {
     if (btree.has_value()) {
       btree->cursor.reset();
       btree->cursor_at_largest = false;
+      btree->has_largest_key = false;
+      btree->largest_key_values.clear();
       btree->queue_fields.clear();
     }
     if (memory_account.has_value()) {
@@ -394,6 +399,14 @@ Result<BoundedTopN> BoundedTopN::Create(const RecordSorterDescriptor& descriptor
       }
       impl->btree.emplace(std::move(*root));
       impl->btree->queue_fields.reserve(descriptor.key_field_count + kTopNQueueSuffixFieldCount);
+      impl->btree->largest_key_values.reserve(descriptor.key_field_count);
+      impl->btree->comparison_keys.reserve(descriptor.key_field_count);
+      for (std::size_t index = 0U; index < descriptor.key_field_count; ++index) {
+        impl->btree->comparison_keys.push_back(RecordValueComparisonKey{
+            .field_index = static_cast<std::uint32_t>(index),
+            .ordering = descriptor.key_columns[index],
+        });
+      }
     }
     return BoundedTopN{std::move(impl)};
   } catch (const std::bad_alloc&) {
@@ -502,6 +515,8 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
   if (full) {
     impl_->Btree().cursor.reset();
     impl_->Btree().cursor_at_largest = false;
+    impl_->Btree().has_largest_key = false;
+    impl_->Btree().largest_key_values.clear();
     auto deleted = impl_->Btree().root.writer().DeleteLast();
     if (!deleted.has_value()) {
       impl_->MarkBtreeFailure();
@@ -524,6 +539,122 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
   impl_->pending_bytes = key_bytes;
   impl_->state = BoundedTopNState::kCandidatePending;
   return TopNCheckResult::kAccepted;
+}
+
+Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlValue> key) {
+  if (impl_ == nullptr || impl_->state != BoundedTopNState::kWriting) {
+    return std::unexpected(Misuse("top-N admission requires the writing state"));
+  }
+  auto usable = impl_->CheckStorage();
+  if (!usable.has_value()) {
+    Error error = std::move(usable.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  if (key.size() != impl_->descriptor.key_field_count) {
+    return std::unexpected(Misuse("top-N candidate key shape does not match the descriptor"));
+  }
+  if (impl_->maximum_records == 0U) {
+    return TopNCheckResult::kRejected;
+  }
+
+  const bool full = impl_->count == impl_->maximum_records;
+  if (full) {
+    Impl::BtreeBackend& backend = impl_->Btree();
+    if (!backend.has_largest_key) {
+      auto cursor = impl_->EnsureCursor();
+      if (!cursor.has_value()) {
+        impl_->MarkBtreeFailure();
+        Error error = std::move(cursor.error());
+        Close();
+        return std::unexpected(std::move(error));
+      }
+      if (!backend.cursor_at_largest) {
+        auto positioned = backend.Cursor().Last();
+        if (!positioned.has_value()) {
+          impl_->MarkBtreeFailure();
+          Error error = std::move(positioned.error());
+          Close();
+          return std::unexpected(std::move(error));
+        }
+        if (!*positioned) {
+          impl_->MarkBtreeFailure();
+          Error error = Internal("full top-N B-tree is empty");
+          Close();
+          return std::unexpected(std::move(error));
+        }
+        backend.cursor_at_largest = true;
+      }
+      auto payload = backend.Cursor().payload();
+      if (payload.has_value() && payload->is_fully_local() &&
+          payload->local_bytes().size() <= 256U) {
+        auto prefix = RecordPrefixView::Parse(
+            payload->local_bytes(), ByteCount{payload->local_bytes().size()},
+            impl_->descriptor.key_field_count, impl_->descriptor.record_options);
+        if (prefix.has_value() &&
+            prefix->complete_field_count() >= impl_->descriptor.key_field_count) {
+          backend.largest_key_values.clear();
+          RecordCursor rc = prefix->cursor();
+          bool all_inline = true;
+          for (std::size_t i = 0U; i < impl_->descriptor.key_field_count; ++i) {
+            const auto field = rc.Next();
+            if (!field.has_value()) {
+              all_inline = false;
+              break;
+            }
+            const SqlValueType ftype = field->type();
+            if (ftype == SqlValueType::kNull) {
+              backend.largest_key_values.emplace_back();
+            } else if (ftype == SqlValueType::kInteger) {
+              backend.largest_key_values.push_back(
+                  SqlValue::Integer(field->integer_value().value_or(0)));
+            } else if (ftype == SqlValueType::kReal) {
+              backend.largest_key_values.push_back(
+                  SqlValue::Real(field->real_value().value_or(0.0)));
+            } else {
+              all_inline = false;
+              break;
+            }
+          }
+          if (all_inline) {
+            backend.has_largest_key = true;
+          } else {
+            backend.largest_key_values.clear();
+            backend.has_largest_key = false;
+          }
+        }
+      }
+    }
+    if (backend.has_largest_key) {
+      auto cmp = CompareRecordValues(backend.largest_key_values, key, backend.comparison_keys);
+      if (!cmp.has_value()) {
+        impl_->MarkBtreeFailure();
+        Error error = std::move(cmp.error());
+        Close();
+        return std::unexpected(std::move(error));
+      }
+      if (*cmp != std::weak_ordering::greater) {
+        return TopNCheckResult::kRejected;
+      }
+    } else {
+      auto cmp = backend.Cursor().CompareCurrent(key);
+      if (!cmp.has_value()) {
+        impl_->MarkBtreeFailure();
+        Error error = std::move(cmp.error());
+        Close();
+        return std::unexpected(std::move(error));
+      }
+      if (*cmp != std::weak_ordering::greater) {
+        return TopNCheckResult::kRejected;
+      }
+    }
+  }
+
+  auto encoded = EncodeRecord(key, impl_->descriptor.record_options);
+  if (!encoded.has_value()) {
+    return std::unexpected(std::move(encoded.error()));
+  }
+  return CheckCandidate(std::move(*encoded));
 }
 
 Status BoundedTopN::Insert(ByteBuffer record) { return InsertEncoded(record.view()); }
@@ -725,6 +856,8 @@ Status BoundedTopN::ResetContents(std::optional<std::size_t> residual_bound) {
     impl_->ClearCurrent();
     backend.cursor.reset();
     backend.cursor_at_largest = false;
+    backend.has_largest_key = false;
+    backend.largest_key_values.clear();
     impl_->ClearPending();
     auto cleared = backend.root.writer().Clear();
     if (!cleared.has_value()) {

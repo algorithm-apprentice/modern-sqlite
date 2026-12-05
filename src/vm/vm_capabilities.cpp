@@ -186,11 +186,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckTopNInstruction& oper
   }
   const auto key = std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(),
                                                                  operation.key_count);
-  auto encoded = EncodeRecord(key, record_options_);
-  if (!encoded.has_value()) {
-    return std::unexpected(std::move(encoded.error()));
-  }
-  auto checked = runtime->CheckCandidate(std::move(*encoded));
+  auto checked = runtime->CheckCandidateValues(key);
   if (!checked.has_value()) {
     return std::unexpected(std::move(checked.error()));
   }
@@ -206,6 +202,23 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTopNInstruction& ope
   }
   const auto values = std::span<const SqlValue>{registers_}.subspan(operation.first_value.value(),
                                                                     operation.value_count);
+  std::array<std::byte, 256> stack_buffer{};
+  auto encoded_size = EncodedRecordSize(values, record_options_);
+  if (!encoded_size.has_value()) {
+    return std::unexpected(std::move(encoded_size.error()));
+  }
+  if (encoded_size->value() <= stack_buffer.size()) {
+    auto written = EncodeRecordInto(
+        values, MutableByteView{stack_buffer}.first(encoded_size->value()), record_options_);
+    if (!written.has_value()) {
+      return std::unexpected(std::move(written.error()));
+    }
+    auto inserted = runtime->InsertEncoded(ByteView{stack_buffer}.first(written->value()));
+    if (!inserted.has_value()) {
+      return std::unexpected(std::move(inserted.error()));
+    }
+    return std::nullopt;
+  }
   auto encoded = EncodeRecord(values, record_options_);
   if (!encoded.has_value()) {
     return std::unexpected(std::move(encoded.error()));
@@ -342,14 +355,30 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertRelationInstruction&
     }
     return std::nullopt;
   }
-  auto encoded = EncodeRecord(values, record_options_);
-  if (!encoded.has_value()) {
-    return std::unexpected(std::move(encoded.error()));
+  const EphemeralInsertMode mode = operation.mode == RelationInsertMode::kReplaceExisting
+                                       ? EphemeralInsertMode::kReplaceExisting
+                                       : EphemeralInsertMode::kKeepExisting;
+  std::array<std::byte, 256> stack_buffer{};
+  auto encoded_size = EncodedRecordSize(values, record_options_);
+  if (!encoded_size.has_value()) {
+    return std::unexpected(std::move(encoded_size.error()));
   }
-  auto inserted =
-      runtime->Insert(std::move(*encoded), operation.mode == RelationInsertMode::kReplaceExisting
-                                               ? EphemeralInsertMode::kReplaceExisting
-                                               : EphemeralInsertMode::kKeepExisting);
+  Result<EphemeralInsertResult> inserted =
+      std::unexpected(VmError(ErrorCode::kInternal, "relation insert uninitialized"));
+  if (encoded_size->value() <= stack_buffer.size()) {
+    auto written = EncodeRecordInto(
+        values, MutableByteView{stack_buffer}.first(encoded_size->value()), record_options_);
+    if (!written.has_value()) {
+      return std::unexpected(std::move(written.error()));
+    }
+    inserted = runtime->InsertEncoded(ByteView{stack_buffer}.first(written->value()), mode);
+  } else {
+    auto encoded = EncodeRecord(values, record_options_);
+    if (!encoded.has_value()) {
+      return std::unexpected(std::move(encoded.error()));
+    }
+    inserted = runtime->Insert(std::move(*encoded), mode);
+  }
   if (!inserted.has_value()) {
     return std::unexpected(std::move(inserted.error()));
   }
@@ -365,11 +394,26 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ContainsRelationInstructio
   }
   const auto key = std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(),
                                                                  operation.key_count);
-  auto encoded = EncodeRecord(key, record_options_);
-  if (!encoded.has_value()) {
-    return std::unexpected(std::move(encoded.error()));
+  std::array<std::byte, 256> stack_buffer{};
+  auto encoded_size = EncodedRecordSize(key, record_options_);
+  if (!encoded_size.has_value()) {
+    return std::unexpected(std::move(encoded_size.error()));
   }
-  auto contained = runtime->Contains(encoded->view());
+  Result<bool> contained = std::unexpected(VmError(ErrorCode::kInternal, "contains uninitialized"));
+  if (encoded_size->value() <= stack_buffer.size()) {
+    auto written = EncodeRecordInto(key, MutableByteView{stack_buffer}.first(encoded_size->value()),
+                                    record_options_);
+    if (!written.has_value()) {
+      return std::unexpected(std::move(written.error()));
+    }
+    contained = runtime->Contains(ByteView{stack_buffer}.first(written->value()));
+  } else {
+    auto encoded = EncodeRecord(key, record_options_);
+    if (!encoded.has_value()) {
+      return std::unexpected(std::move(encoded.error()));
+    }
+    contained = runtime->Contains(encoded->view());
+  }
   if (!contained.has_value()) {
     return std::unexpected(std::move(contained.error()));
   }
@@ -385,11 +429,26 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteRelationInstruction&
   }
   const auto key = std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(),
                                                                  operation.key_count);
-  auto encoded = EncodeRecord(key, record_options_);
-  if (!encoded.has_value()) {
-    return std::unexpected(std::move(encoded.error()));
+  std::array<std::byte, 256> stack_buffer{};
+  auto encoded_size = EncodedRecordSize(key, record_options_);
+  if (!encoded_size.has_value()) {
+    return std::unexpected(std::move(encoded_size.error()));
   }
-  auto erased = runtime->Erase(encoded->view());
+  Result<bool> erased = std::unexpected(VmError(ErrorCode::kInternal, "erase uninitialized"));
+  if (encoded_size->value() <= stack_buffer.size()) {
+    auto written = EncodeRecordInto(key, MutableByteView{stack_buffer}.first(encoded_size->value()),
+                                    record_options_);
+    if (!written.has_value()) {
+      return std::unexpected(std::move(written.error()));
+    }
+    erased = runtime->Erase(ByteView{stack_buffer}.first(written->value()));
+  } else {
+    auto encoded = EncodeRecord(key, record_options_);
+    if (!encoded.has_value()) {
+      return std::unexpected(std::move(encoded.error()));
+    }
+    erased = runtime->Erase(encoded->view());
+  }
   if (!erased.has_value()) {
     return std::unexpected(std::move(erased.error()));
   }
@@ -754,6 +813,20 @@ Result<bool> Vm::Impl::PrepareCursorStep(RuntimeCursor& runtime) {
   return true;
 }
 Result<std::pair<ByteView, ByteCount>> Vm::Impl::BorrowRecordPayload(RuntimeCursor& runtime) {
+  if (const auto* tbl = std::get_if<TableBtreeCursor>(&runtime.storage); tbl != nullptr) {
+    auto payload = tbl->payload();
+    if (!payload.has_value()) {
+      return std::unexpected(std::move(payload.error()));
+    }
+    return std::pair{payload->local_bytes(), payload->size()};
+  }
+  if (const auto* idx = std::get_if<IndexBtreeCursor>(&runtime.storage); idx != nullptr) {
+    auto payload = idx->payload();
+    if (!payload.has_value()) {
+      return std::unexpected(std::move(payload.error()));
+    }
+    return std::pair{payload->local_bytes(), payload->size()};
+  }
   return std::visit(
       [this](auto& cursor) -> Result<std::pair<ByteView, ByteCount>> {
         using T = std::remove_cvref_t<decltype(cursor)>;
@@ -1022,6 +1095,10 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
   }
 }
 void Vm::Impl::ClearExecution() noexcept {
+  if (!execution_dirty_) {
+    return;
+  }
+  execution_dirty_ = false;
   subroutine_continuations_.clear();
   std::ranges::fill(coroutines_, CoroutineContinuation{});
   CloseCapabilities(std::nullopt);

@@ -448,6 +448,29 @@ Result<IndexSeekResult> WritableCursor::SeekIndexRecord(const RecordView& key,
     return std::unexpected(
         Misuse("encoded index seek record does not contain its complete comparison key"));
   }
+  constexpr std::size_t kStackKeyLimit = 16;
+  if (columns.size() <= kStackKeyLimit) {
+    std::array<RecordFieldView, kStackKeyLimit> key_fields{};
+    RecordCursor cursor = key.cursor();
+    std::size_t unpacked = 0U;
+    for (; unpacked < columns.size(); ++unpacked) {
+      const auto field = cursor.Next();
+      if (!field.has_value()) {
+        break;
+      }
+      key_fields[unpacked] = *field;
+    }
+    if (unpacked == columns.size()) {
+      const std::span<const RecordFieldView> key_span{key_fields.data(), unpacked};
+      return SeekIndexWith(scratch, [&](const RecordView& record) -> Result<std::weak_ordering> {
+        auto comparison = CompareIndexRecord(record, key_span, columns);
+        if (!comparison.has_value()) {
+          return std::unexpected(std::move(comparison.error()));
+        }
+        return comparison->ordering;
+      });
+    }
+  }
   return SeekIndexWith(scratch, [&](const RecordView& record) {
     return CompareRecordPrefixes(record, key, columns);
   });
@@ -1445,7 +1468,7 @@ Status WritableCursor::InsertFormattedCell(MutableBtreePage page, std::size_t in
     }
     staged_copy = scratch.first(cell.size());
   }
-  auto inserted = page.InsertCell(insertion_index, cell, left_child, staged_copy, workspace);
+  auto inserted = page.InsertCell(insertion_index, cell, left_child, staged_copy, workspace, true);
   if (!inserted.has_value()) {
     return fail(std::move(inserted.error()));
   }

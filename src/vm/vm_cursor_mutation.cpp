@@ -822,6 +822,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTableInstruction& op
   Status inserted = runtime.table->Insert(*rowid, *record, BtreeInsertMode::kInsertOnly);
   ++column_write_counter_;
   if (!inserted.has_value()) {
+    if (inserted.error().code() == ErrorCode::kConstraint) {
+      return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+    }
     return std::unexpected(std::move(inserted.error()));
   }
   if (program_->mutation_result().publishes_changes) {
@@ -1260,6 +1263,30 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const FilterVirtualCursorInstruc
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const NextInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
+  if (runtime.row_state == RuntimeCursor::RowState::Ordinary) {
+    if (auto* tbl = std::get_if<TableBtreeCursor>(&runtime.storage); tbl != nullptr) {
+      runtime.ClearRecordCache();
+      auto has_entry = tbl->Next();
+      if (!has_entry.has_value()) {
+        return std::unexpected(std::move(has_entry.error()));
+      }
+      if (*has_entry) {
+        program_counter_ = operation.next_target.value();
+      }
+      return std::nullopt;
+    }
+    if (auto* idx = std::get_if<IndexBtreeCursor>(&runtime.storage); idx != nullptr) {
+      runtime.ClearRecordCache();
+      auto has_entry = idx->Next();
+      if (!has_entry.has_value()) {
+        return std::unexpected(std::move(has_entry.error()));
+      }
+      if (*has_entry) {
+        program_counter_ = operation.next_target.value();
+      }
+      return std::nullopt;
+    }
+  }
   auto ready = PrepareCursorStep(runtime);
   if (!ready.has_value()) {
     return std::unexpected(std::move(ready.error()));

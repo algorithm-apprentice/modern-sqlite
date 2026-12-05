@@ -1,0 +1,513 @@
+# V1.0 Formal Hardening & Cross-Feature Interaction Suite
+# Generated and oracle-verified against live SQLite 3.54.1
+
+statement ok
+CREATE TABLE dist_t(id INTEGER PRIMARY KEY, v, t TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM)
+
+statement ok
+INSERT INTO dist_t VALUES(1, NULL, NULL, NULL)
+
+statement ok
+INSERT INTO dist_t VALUES(2, NULL, 'alpha', 'x')
+
+statement ok
+INSERT INTO dist_t VALUES(3, 0, 'ALPHA', 'x   ')
+
+statement ok
+INSERT INTO dist_t VALUES(4, -0.0, 'Alpha', 'x ')
+
+statement ok
+INSERT INTO dist_t VALUES(5, 1, 'beta', 'y')
+
+statement ok
+INSERT INTO dist_t VALUES(6, 1.0, 'BETA', 'y  ')
+
+statement ok
+INSERT INTO dist_t VALUES(7, 9007199254740992, 'gamma', '')
+
+statement ok
+INSERT INTO dist_t VALUES(8, 9007199254740992.0, 'GAMMA', '   ')
+
+statement ok
+INSERT INTO dist_t VALUES(9, 9007199254740993, 'delta', 'z')
+
+statement ok
+INSERT INTO dist_t VALUES(10, 1.5, 'delta', 'z')
+
+statement ok
+INSERT INTO dist_t VALUES(11, -9223372036854775808, 'eps', 'e')
+
+statement ok
+INSERT INTO dist_t VALUES(12, 9223372036854775807, 'eps', 'e')
+
+query I nosort
+SELECT count(*) FROM (SELECT DISTINCT v FROM dist_t)
+----
+8
+
+query I nosort
+SELECT count(*) FROM (SELECT DISTINCT t FROM dist_t)
+----
+6
+
+query I nosort
+SELECT count(*) FROM (SELECT DISTINCT r FROM dist_t)
+----
+6
+
+query I nosort
+SELECT count(*) FROM (SELECT DISTINCT v, t, r FROM dist_t)
+----
+9
+
+query T rowsort
+SELECT DISTINCT lower(t) FROM dist_t
+----
+NULL
+alpha
+beta
+delta
+eps
+gamma
+
+query T rowsort
+SELECT DISTINCT rtrim(r) FROM dist_t
+----
+(empty)
+NULL
+e
+x
+y
+z
+
+statement ok
+CREATE TABLE set_a(x, y)
+
+statement ok
+CREATE TABLE set_b(x, y)
+
+statement ok
+INSERT INTO set_a VALUES(NULL, 1), (1, 'a'), (1.0, 'a'), (2, 'b'), (3, NULL), (0, 'z')
+
+statement ok
+INSERT INTO set_b VALUES(NULL, 1), (1.0, 'a'), (3, NULL), (4, 'd'), (-0.0, 'z')
+
+query IT rowsort
+SELECT x, y FROM set_a UNION SELECT x, y FROM set_b
+----
+0
+z
+1
+a
+2
+b
+3
+NULL
+4
+d
+NULL
+1
+
+query IT rowsort
+SELECT x, y FROM set_a INTERSECT SELECT x, y FROM set_b
+----
+0
+z
+1
+a
+3
+NULL
+NULL
+1
+
+query IT rowsort
+SELECT x, y FROM set_a EXCEPT SELECT x, y FROM set_b
+----
+2
+b
+
+query IT rowsort
+SELECT x, y FROM set_b EXCEPT SELECT x, y FROM set_a
+----
+4
+d
+
+query IT nosort
+SELECT x, y FROM set_a UNION SELECT x, y FROM set_b ORDER BY x ASC NULLS LAST, y DESC LIMIT 4 OFFSET 1
+----
+1
+a
+2
+b
+3
+NULL
+4
+d
+
+statement ok
+CREATE TABLE topn_t(id INTEGER PRIMARY KEY, k, v INT)
+
+statement ok
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 120) INSERT INTO topn_t SELECT n, CASE n % 7 WHEN 0 THEN NULL WHEN 1 THEN (n % 5) WHEN 2 THEN (n % 5) + 0.0 WHEN 3 THEN (n % 5) + 0.5 WHEN 4 THEN 'str_' || (n % 4) WHEN 5 THEN 'STR_' || (n % 4) ELSE -n END, (n * 37) % 19 FROM seq
+
+query IT nosort
+SELECT id, typeof(k) FROM topn_t ORDER BY k ASC NULLS FIRST, id ASC LIMIT 15 OFFSET 5
+----
+42
+null
+49
+null
+56
+null
+63
+null
+70
+null
+77
+null
+84
+null
+91
+null
+98
+null
+105
+null
+112
+null
+119
+null
+118
+integer
+111
+integer
+104
+integer
+
+query IT nosort
+SELECT id, typeof(k) FROM topn_t ORDER BY k DESC NULLS LAST, id DESC LIMIT 15 OFFSET 10
+----
+53
+text
+25
+text
+116
+text
+88
+text
+60
+text
+32
+text
+4
+text
+103
+text
+75
+text
+47
+text
+19
+text
+110
+text
+82
+text
+54
+text
+26
+text
+
+query II nosort
+SELECT id, v FROM topn_t ORDER BY v DESC, id ASC LIMIT 20 OFFSET 0
+----
+40 values hashing to bfad6a5f15f55bf36da0f5d8e8135b74
+
+query II nosort
+SELECT id, v FROM topn_t ORDER BY v ASC, id DESC LIMIT 1 OFFSET 0
+----
+114
+0
+
+query II nosort
+SELECT id, v FROM topn_t ORDER BY v DESC, id ASC LIMIT 0
+----
+
+statement ok
+CREATE TABLE mat_t(id INTEGER PRIMARY KEY, grp INT, val INT)
+
+statement ok
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 40) INSERT INTO mat_t SELECT n, n % 5, n * 3 FROM seq
+
+statement ok
+INSERT INTO mat_t SELECT id + 100, grp, val + 1 FROM mat_t WHERE id <= 20
+
+query III nosort
+SELECT grp, count(*), sum(val) FROM mat_t GROUP BY grp ORDER BY grp
+----
+0
+12
+694
+1
+12
+550
+2
+12
+586
+3
+12
+622
+4
+12
+658
+
+query III nosort
+WITH ranked AS (SELECT id, grp, val, row_number() OVER (PARTITION BY grp ORDER BY val DESC, id ASC) AS rn FROM mat_t) SELECT grp, id, val FROM ranked WHERE rn <= 2 ORDER BY grp, rn
+----
+0
+40
+120
+0
+35
+105
+1
+36
+108
+1
+31
+93
+2
+37
+111
+2
+32
+96
+3
+38
+114
+3
+33
+99
+4
+39
+117
+4
+34
+102
+
+statement ok
+PRAGMA foreign_keys = ON
+
+statement ok
+CREATE TABLE st_parent(id INT PRIMARY KEY, score INT CHECK(score >= 0), doubled INT GENERATED ALWAYS AS (score * 2) STORED, label TEXT GENERATED ALWAYS AS ('p_' || id) VIRTUAL) STRICT
+
+statement ok
+CREATE TABLE st_child(cid INT PRIMARY KEY, pid INT REFERENCES st_parent(id) ON DELETE CASCADE, note TEXT) STRICT
+
+statement ok
+CREATE TABLE st_audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, msg TEXT)
+
+statement ok
+CREATE TRIGGER tr_st_ins AFTER INSERT ON st_parent BEGIN INSERT INTO st_audit(msg) VALUES('I:' || NEW.id || ':' || NEW.doubled); END
+
+statement ok
+CREATE TRIGGER tr_st_upd AFTER UPDATE ON st_parent BEGIN INSERT INTO st_audit(msg) VALUES('U:' || OLD.score || '->' || NEW.score); END
+
+statement ok
+CREATE TRIGGER tr_st_del AFTER DELETE ON st_parent BEGIN INSERT INTO st_audit(msg) VALUES('D:' || OLD.id); END
+
+statement error
+INSERT INTO st_parent(id, score) VALUES(1, 'not_an_int')
+
+query IIIT nosort
+INSERT INTO st_parent(id, score) VALUES(1, 10), (2, 20), (3, 30) RETURNING id, score, doubled, label
+----
+1
+10
+20
+p_1
+2
+20
+40
+p_2
+3
+30
+60
+p_3
+
+statement ok
+INSERT INTO st_child VALUES(101, 1, 'c1'), (102, 1, 'c2'), (103, 2, 'c3')
+
+statement error
+INSERT INTO st_child VALUES(104, 999, 'bad_fk')
+
+query III nosort
+INSERT INTO st_parent(id, score) VALUES(1, 5), (4, 40) ON CONFLICT(id) DO UPDATE SET score = st_parent.score + excluded.score RETURNING id, score, doubled
+----
+1
+15
+30
+4
+40
+80
+
+statement ok
+SAVEPOINT s1
+
+statement ok
+DELETE FROM st_parent WHERE id = 1
+
+query I nosort
+SELECT count(*) FROM st_child
+----
+1
+
+statement ok
+SAVEPOINT s2
+
+statement ok
+UPDATE st_parent SET score = 99 WHERE id = 2
+
+statement ok
+ROLLBACK TO SAVEPOINT s2
+
+query II nosort
+SELECT id, score FROM st_parent ORDER BY id
+----
+2
+20
+3
+30
+4
+40
+
+statement ok
+RELEASE SAVEPOINT s2
+
+statement ok
+ROLLBACK TO SAVEPOINT s1
+
+statement ok
+RELEASE SAVEPOINT s1
+
+query III nosort
+SELECT id, score, doubled FROM st_parent ORDER BY id
+----
+1
+15
+30
+2
+20
+40
+3
+30
+60
+4
+40
+80
+
+query I nosort
+SELECT count(*) FROM st_child
+----
+3
+
+query IT nosort
+SELECT seq, msg FROM st_audit ORDER BY seq
+----
+1
+I:1:20
+2
+I:2:40
+3
+I:3:60
+4
+U:10->15
+5
+I:4:80
+
+statement ok
+CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)
+
+statement ok
+INSERT INTO docs VALUES(1, '{"dept":"eng","members":[{"name":"Ada","pts":10},{"name":"Lin","pts":25}]}')
+
+statement ok
+INSERT INTO docs VALUES(2, '{dept:"ops", members:[{name:"Kai", pts:15}, {name:"Mina", pts:30},],}')
+
+query TTI nosort
+SELECT d.body->>'$.dept', m.value->>'$.name', m.value->>'$.pts' FROM docs d, json_each(d.body, '$.members') m ORDER BY d.id, m.key
+----
+eng
+Ada
+10
+eng
+Lin
+25
+ops
+Kai
+15
+ops
+Mina
+30
+
+query TI nosort
+WITH pts AS (SELECT d.body->>'$.dept' AS dept, CAST(m.value->>'$.pts' AS INT) AS p FROM docs d, json_each(d.body, '$.members') m) SELECT dept, sum(p) FROM pts GROUP BY dept ORDER BY dept
+----
+eng
+35
+ops
+45
+
+query T nosort
+SELECT json_group_object(dept, total) FROM (SELECT d.body->>'$.dept' AS dept, sum(CAST(m.value->>'$.pts' AS INT)) AS total FROM docs d, json_each(d.body, '$.members') m GROUP BY dept ORDER BY dept)
+----
+{"eng":35,"ops":45}
+
+query I nosort
+SELECT count(*) FROM docs d, json_tree(d.body) t WHERE t.type = 'integer'
+----
+4
+
+query T nosort
+SELECT json_remove(json_set(json_insert('{"a":1}', '$.b', json('[10,20]')), '$.a', 2), '$.b[0]')
+----
+{"a":2,"b":[20]}
+
+query II nosort
+WITH RECURSIVE fib(n, a, b) AS (SELECT 0, 0, 1 UNION ALL SELECT n+1, b, a+b FROM fib WHERE n < 12) SELECT n, a FROM fib ORDER BY n
+----
+0
+0
+1
+1
+2
+1
+3
+2
+4
+3
+5
+5
+6
+8
+7
+13
+8
+21
+9
+34
+10
+55
+11
+89
+12
+144
+
+query T nosort
+PRAGMA integrity_check
+----
+ok
+
+query TITT nosort
+PRAGMA foreign_key_check
+----

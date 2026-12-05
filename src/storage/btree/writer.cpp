@@ -254,7 +254,7 @@ class BtreeWriterCore final {
     if (!root.has_value()) {
       return std::unexpected(std::move(root.error()));
     }
-    auto incarnation = TrackRoot(*root, true);
+    auto incarnation = TrackRoot(*root, true, true, table);
     if (!incarnation.has_value()) {
       owner.MarkRollbackRequiredAfter(incarnation.error().code(), owner.operation_checkpoint());
       return std::unexpected(std::move(incarnation.error()));
@@ -270,6 +270,13 @@ class BtreeWriterCore final {
     if (root_page.value() == 0U || root_page.value() > pager_->page_count() ||
         root_page == page_geometry->locking_page()) {
       return std::unexpected(Corruption("B-tree root page is invalid"));
+    }
+    if (const auto found = root_incarnations_.find(root_page.value());
+        found != root_incarnations_.end() && found->second.verified) {
+      if (found->second.is_table != table) {
+        return std::unexpected(Corruption("B-tree root has the wrong kind"));
+      }
+      return found->second.incarnation;
     }
     auto free = RootOnFreelist(root_page, *page_geometry);
     if (!free.has_value()) {
@@ -289,7 +296,7 @@ class BtreeWriterCore final {
     if (page->is_table() != table) {
       return std::unexpected(Corruption("B-tree root has the wrong kind"));
     }
-    return TrackRoot(root_page, false);
+    return TrackRoot(root_page, false, true, table);
   }
 
   [[nodiscard]] Result<std::uint64_t> ClearRoot(PageNumber root_page, BtreePageGeometry geometry) {
@@ -352,7 +359,7 @@ class BtreeWriterCore final {
       return std::unexpected(SchemaChanged("B-tree writer handle belongs to an ended statement"));
     }
     const auto found = root_incarnations_.find(root_page.value());
-    if (found == root_incarnations_.end() || found->second != validation.incarnation) {
+    if (found == root_incarnations_.end() || found->second.incarnation != validation.incarnation) {
       return std::unexpected(SchemaChanged("B-tree root handle is stale"));
     }
     return {};
@@ -361,7 +368,8 @@ class BtreeWriterCore final {
   void InvalidateRoot(PageNumber root_page) noexcept {
     const auto found = root_incarnations_.find(root_page.value());
     if (found != root_incarnations_.end()) {
-      ++found->second;
+      ++found->second.incarnation;
+      found->second.verified = false;
     }
   }
 
@@ -394,13 +402,26 @@ class BtreeWriterCore final {
     return pager_lifetime_ != nullptr && pager_lifetime_->pager == pager_ ? pager_ : nullptr;
   }
 
-  [[nodiscard]] Result<std::uint64_t> TrackRoot(PageNumber root_page, bool recreate) {
+  struct RootEntry {
+    std::uint64_t incarnation = 0;
+    bool verified = false;
+    bool is_table = false;
+  };
+
+  [[nodiscard]] Result<std::uint64_t> TrackRoot(PageNumber root_page, bool recreate, bool verified,
+                                                bool is_table) {
     try {
-      auto [entry, inserted] = root_incarnations_.try_emplace(root_page.value(), 0U);
-      if (recreate && !inserted) {
-        ++entry->second;
+      auto [entry, inserted] = root_incarnations_.try_emplace(
+          root_page.value(),
+          RootEntry{.incarnation = 0U, .verified = verified, .is_table = is_table});
+      if (!inserted) {
+        if (recreate) {
+          ++entry->second.incarnation;
+        }
+        entry->second.verified = verified;
+        entry->second.is_table = is_table;
       }
-      return entry->second;
+      return entry->second.incarnation;
     } catch (const std::bad_alloc&) {
       return std::unexpected(Error::OutOfMemory());
     } catch (const std::length_error&) {
@@ -466,7 +487,7 @@ class BtreeWriterCore final {
   BtreeWriteWorkspace workspace_;
   std::optional<BtreePageGeometry> geometry_;
   RecordCodecOptions record_options_;
-  std::unordered_map<std::uint32_t, std::uint64_t> root_incarnations_;
+  std::unordered_map<std::uint32_t, RootEntry> root_incarnations_;
   bool managed_ = false;
   bool statement_active_ = true;
   std::uint64_t statement_epoch_ = 0;
