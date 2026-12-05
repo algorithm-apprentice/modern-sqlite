@@ -942,6 +942,24 @@ LoweringResult<void> PlanLowerer::BuildDistinctRegisterLayout() {
   }
   read_registers_->result_block_first = *result_block;
 
+  if (distinct_->strategy == PhysicalDistinctStrategy::kOrderedStream) {
+    auto previous_block = AllocateRegisters(bound_select_->result_columns().size());
+    if (!previous_block.has_value()) {
+      return std::unexpected(std::move(previous_block.error()));
+    }
+    auto has_previous = AllocateRegisters(1);
+    if (!has_previous.has_value()) {
+      return std::unexpected(std::move(has_previous.error()));
+    }
+    auto comparison_register = AllocateRegisters(1);
+    if (!comparison_register.has_value()) {
+      return std::unexpected(std::move(comparison_register.error()));
+    }
+    read_registers_->distinct_previous_first = *previous_block;
+    read_registers_->distinct_has_previous = *has_previous;
+    read_registers_->distinct_comparison_register = *comparison_register;
+  }
+
   if (advanced_order_ != nullptr) {
     const LogicalCoreOrderLayout& layout = read_plan_->core_order_plans()[0].layout;
     const std::size_t field_count = layout.key_values.size() + layout.payload_values.size();

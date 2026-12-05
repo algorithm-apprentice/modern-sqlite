@@ -951,9 +951,11 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
             return value != nullptr && value->core_index == node.core_index;
           } else if constexpr (std::is_same_v<Node, LogicalDistinctNode>) {
             const auto* value = std::get_if<PhysicalDistinctNode>(&physical);
+            const PhysicalDistinctStrategy expected_strategy = SelectDistinctStrategy(
+                logical_plan.bound_select(), node, aggregate_plans, nonjoined_plans);
             return value != nullptr && value->input.value() == node.input.value() &&
                    value->core_index == node.core_index && value->collations == node.collations &&
-                   value->strategy == PhysicalDistinctStrategy::kEphemeralMembership;
+                   value->strategy == expected_strategy;
           } else if constexpr (std::is_same_v<Node, LogicalCompoundNode>) {
             const auto* value = std::get_if<PhysicalCompoundNode>(&physical);
             const std::size_t current_compound = compound_index++;
@@ -1202,6 +1204,140 @@ std::uint32_t InputOrderedPrefix(
                  core->quantifier != SelectQuantifier::kDistinct
              ? AssumePresent(joined_plans.front()).plan.ordered_prefix
              : 0U;
+}
+
+PhysicalDistinctStrategy SelectDistinctStrategy(
+    const BoundQueryView& bound_select, const LogicalDistinctNode& node,
+    std::span<const std::optional<AggregateCorePlan>> aggregate_plans,
+    std::span<const std::optional<NonjoinedCoreAccessAnalysis>> nonjoined_plans) {
+  if (bound_select.query_cores().size() != 1U || !bound_select.compound_operators().empty() ||
+      node.core_index != 0U || node.core_index >= nonjoined_plans.size() ||
+      !nonjoined_plans[node.core_index].has_value() ||
+      (node.core_index < aggregate_plans.size() && aggregate_plans[node.core_index].has_value())) {
+    return PhysicalDistinctStrategy::kEphemeralMembership;
+  }
+  const auto* core = std::get_if<BoundSelectCore>(&bound_select.query_cores()[node.core_index]);
+  if (core == nullptr || core->aggregate.has_value() || core->table_sources.size() != 1U) {
+    return PhysicalDistinctStrategy::kEphemeralMembership;
+  }
+  const auto results = bound_select.result_columns();
+  if (results.empty() || results.size() != node.collations.size()) {
+    return PhysicalDistinctStrategy::kEphemeralMembership;
+  }
+  const NonjoinedCoreAccessAnalysis& access = AssumePresent(nonjoined_plans[node.core_index]);
+  if (access.source.single_row || access.selected_access >= access.access_candidates.size()) {
+    return PhysicalDistinctStrategy::kEphemeralMembership;
+  }
+  const ReadAccessCandidate& selected = access.access_candidates[access.selected_access];
+  const PhysicalAccessKind kind = selected.published.kind;
+
+  if (kind == PhysicalAccessKind::kTableScan || kind == PhysicalAccessKind::kRowIdRange) {
+    if (!access.source.rowid_eligible) {
+      return PhysicalDistinctStrategy::kEphemeralMembership;
+    }
+    for (const BoundResultColumn& result : results) {
+      const std::optional<DirectSourceIdentity> identity =
+          ResolveDirectSourceIdentity(bound_select, access.source, result.expression);
+      if (identity.has_value() && identity->rowid) {
+        return PhysicalDistinctStrategy::kOrderedStream;
+      }
+    }
+    return PhysicalDistinctStrategy::kEphemeralMembership;
+  }
+
+  const auto* index_plan = std::get_if<IndexCandidatePlan>(&selected.payload);
+  if (index_plan == nullptr) {
+    return PhysicalDistinctStrategy::kEphemeralMembership;
+  }
+  const CatalogIndex& index = bound_select.catalog()->index(index_plan->node.index);
+  if (index.statistics.unordered || index_plan->node.two_pass_null_order) {
+    return PhysicalDistinctStrategy::kEphemeralMembership;
+  }
+
+  std::vector<ColumnId> column_ids(results.size());
+  std::vector<bool> fixed(results.size(), false);
+  bool fixed_by_equality = false;
+  for (std::size_t i = 0; i < results.size(); ++i) {
+    const BoundExpressionId expr = results[i].expression;
+    if (!ExpressionDependsOnSource(bound_select, expr)) {
+      if (!ExpressionIsDeterministic(bound_select, expr)) {
+        return PhysicalDistinctStrategy::kEphemeralMembership;
+      }
+      fixed[i] = true;
+      continue;
+    }
+    const std::optional<DirectSourceIdentity> identity =
+        ResolveDirectSourceIdentity(bound_select, access.source, expr);
+    if (!identity.has_value()) {
+      return PhysicalDistinctStrategy::kEphemeralMembership;
+    }
+    if (identity->rowid) {
+      if (access.source.rowid_eligible) {
+        return PhysicalDistinctStrategy::kOrderedStream;
+      }
+      return PhysicalDistinctStrategy::kEphemeralMembership;
+    }
+    if (!identity->column.has_value()) {
+      return PhysicalDistinctStrategy::kEphemeralMembership;
+    }
+    const ColumnId col = *identity->column;
+    column_ids[i] = col;
+    const std::string& dist_collation = bound_select.collations()[node.collations[i].value()].name;
+    const bool eq_fixed = std::ranges::any_of(
+        index_plan->node.equalities, [&](const PhysicalIndexEquality& equality) {
+          return equality.column == col &&
+                 CatalogNamesEqual(equality.collation_name, dist_collation);
+        });
+    if (eq_fixed) {
+      fixed[i] = true;
+      fixed_by_equality = true;
+    }
+  }
+
+  std::vector<std::size_t> remaining;
+  remaining.reserve(results.size());
+  for (std::size_t i = 0; i < results.size(); ++i) {
+    if (!fixed[i]) {
+      remaining.push_back(i);
+    }
+  }
+  if (remaining.empty()) {
+    return fixed_by_equality ? PhysicalDistinctStrategy::kOrderedStream
+                             : PhysicalDistinctStrategy::kEphemeralMembership;
+  }
+
+  const std::size_t prefix = index_plan->node.equalities.size();
+  std::vector<bool> matched(results.size(), false);
+  std::size_t matched_count = 0;
+  for (std::size_t offset = 0; matched_count < remaining.size(); ++offset) {
+    const std::size_t index_term = prefix + offset;
+    if (index_term >= index.key_term_count) {
+      return PhysicalDistinctStrategy::kEphemeralMembership;
+    }
+    const CatalogIndexTerm& catalog_term = index.terms[index_term];
+    const auto* column = std::get_if<ColumnId>(&catalog_term.target);
+    if (column == nullptr) {
+      return PhysicalDistinctStrategy::kEphemeralMembership;
+    }
+    bool matched_this_term = false;
+    for (const std::size_t col_idx : remaining) {
+      if (matched[col_idx]) {
+        continue;
+      }
+      const std::string& dist_collation =
+          bound_select.collations()[node.collations[col_idx].value()].name;
+      if (column_ids[col_idx] == *column &&
+          CatalogNamesEqual(dist_collation, catalog_term.collation_name)) {
+        matched[col_idx] = true;
+        ++matched_count;
+        matched_this_term = true;
+      }
+    }
+    if (!matched_this_term) {
+      return PhysicalDistinctStrategy::kEphemeralMembership;
+    }
+  }
+  return PhysicalDistinctStrategy::kOrderedStream;
 }
 
 std::expected<PhysicalSortNode, OptimizerError> BuildPhysicalSortNode(

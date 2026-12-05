@@ -514,29 +514,59 @@ LoweringResult<void> PlanLowerer::AddDistinctDescriptors() {
                        "DISTINCT descriptor exceeds bytecode field identities"));
   }
 
-  OrderingRecordDescriptor relation_descriptor{
-      .field_count = static_cast<std::uint32_t>(bound_select_->result_columns().size()),
-      .key_field_count = static_cast<std::uint32_t>(bound_select_->result_columns().size()),
-      .key_columns = {},
-  };
-  relation_descriptor.key_columns.reserve(distinct_->collations.size());
-  for (const BoundCollationId collation : distinct_->collations) {
-    if (collation.value() >= collation_symbols_.size()) {
-      return std::unexpected(InternalFailure("DISTINCT collation is not published"));
+  if (distinct_->strategy == PhysicalDistinctStrategy::kOrderedStream) {
+    RecordComparisonDescriptor comparison_descriptor{
+        .field_count = static_cast<std::uint32_t>(bound_select_->result_columns().size()),
+        .key_columns = {},
+    };
+    comparison_descriptor.key_columns.reserve(distinct_->collations.size());
+    for (std::size_t index = 0; index < distinct_->collations.size(); ++index) {
+      const BoundCollationId collation = distinct_->collations[index];
+      if (collation.value() >= collation_symbols_.size()) {
+        return std::unexpected(InternalFailure("DISTINCT collation is not published"));
+      }
+      comparison_descriptor.key_columns.push_back(RecordComparisonColumnMetadata{
+          .field_index = static_cast<std::uint32_t>(index),
+          .ordering =
+              OrderingColumnMetadata{
+                  .collation = collation_symbols_[collation.value()],
+                  .order = BytecodeSortOrder::kAscending,
+                  .null_placement = BytecodeNullPlacement::kFirst,
+              },
+      });
     }
-    relation_descriptor.key_columns.push_back(OrderingColumnMetadata{
-        .collation = collation_symbols_[collation.value()],
-        .order = BytecodeSortOrder::kAscending,
-        .null_placement = BytecodeNullPlacement::kFirst,
-    });
+    auto comparison = ConvertProgramResult(
+        AssumeValue(builder_).AddRecordComparison(std::move(comparison_descriptor)),
+        "unable to add DISTINCT comparison descriptor");
+    if (!comparison.has_value()) {
+      return std::unexpected(std::move(comparison.error()));
+    }
+    read_registers_->distinct_comparison = *comparison;
+  } else {
+    OrderingRecordDescriptor relation_descriptor{
+        .field_count = static_cast<std::uint32_t>(bound_select_->result_columns().size()),
+        .key_field_count = static_cast<std::uint32_t>(bound_select_->result_columns().size()),
+        .key_columns = {},
+    };
+    relation_descriptor.key_columns.reserve(distinct_->collations.size());
+    for (const BoundCollationId collation : distinct_->collations) {
+      if (collation.value() >= collation_symbols_.size()) {
+        return std::unexpected(InternalFailure("DISTINCT collation is not published"));
+      }
+      relation_descriptor.key_columns.push_back(OrderingColumnMetadata{
+          .collation = collation_symbols_[collation.value()],
+          .order = BytecodeSortOrder::kAscending,
+          .null_placement = BytecodeNullPlacement::kFirst,
+      });
+    }
+    auto relation =
+        ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation_descriptor)),
+                             "unable to add DISTINCT relation descriptor");
+    if (!relation.has_value()) {
+      return std::unexpected(std::move(relation.error()));
+    }
+    read_registers_->distinct_relation = *relation;
   }
-  auto relation =
-      ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(relation_descriptor)),
-                           "unable to add DISTINCT relation descriptor");
-  if (!relation.has_value()) {
-    return std::unexpected(std::move(relation.error()));
-  }
-  read_registers_->distinct_relation = *relation;
 
   if (advanced_order_ == nullptr) {
     return {};

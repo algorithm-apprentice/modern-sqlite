@@ -3108,6 +3108,65 @@ TEST(PhysicalPlan, PublishesCanonicalAdvancedAccessAndMembership) {
   EXPECT_TRUE(std::holds_alternative<PhysicalRowIdRangeNode>(guarded.nodes()[0].payload));
 }
 
+TEST(PhysicalPlan, SelectsOrderedStreamDistinctOnlyWhenInputOrderGroupsDuplicates) {
+  const CatalogSnapshotPtr indexed = IndexedCatalog();
+  const auto strategy_of = [&](std::string_view sql) {
+    const PhysicalPlan plan = OptimizeOrThrow(sql, indexed);
+    const auto distinct = std::ranges::find_if(plan.nodes(), [](const PhysicalNode& node) {
+      return std::holds_alternative<PhysicalDistinctNode>(node.payload);
+    });
+    if (distinct == plan.nodes().end()) {
+      ADD_FAILURE() << "missing PhysicalDistinctNode for: " << sql;
+      return PhysicalDistinctStrategy::kEphemeralMembership;
+    }
+    return std::get<PhysicalDistinctNode>(distinct->payload).strategy;
+  };
+
+  // Ordered covering index, DESC index, reversed multi-column permutation, equality prefix,
+  // duplicate projection column, range scan, and rowid scan all qualify for kOrderedStream.
+  for (const std::string_view sql : {
+           "SELECT DISTINCT Flag FROM Items",
+           "SELECT DISTINCT Score FROM Items",
+           "SELECT DISTINCT Score FROM Items WHERE Score>=10 AND Score<=100",
+           "SELECT DISTINCT Category FROM Items",
+           "SELECT DISTINCT Category, Score FROM Items",
+           "SELECT DISTINCT Score, Category FROM Items",
+           "SELECT DISTINCT Score FROM Items WHERE Category='a'",
+           "SELECT DISTINCT Flag, Flag FROM Items",
+           "SELECT DISTINCT 42, Flag FROM Items",
+           "SELECT DISTINCT Flag FROM Items WHERE Flag=?",
+           "SELECT DISTINCT id FROM Items",
+           "SELECT DISTINCT id FROM Items WHERE id>=1",
+           "SELECT DISTINCT Flag FROM Items ORDER BY Flag DESC LIMIT 10",
+       }) {
+    SCOPED_TRACE(sql);
+    EXPECT_EQ(PhysicalDistinctStrategy::kOrderedStream, strategy_of(sql));
+  }
+
+  // Verify EXPLAIN text publishes INPUT ORDER for kOrderedStream.
+  const PhysicalPlan explained = OptimizeOrThrow("SELECT DISTINCT Flag FROM Items", indexed);
+  EXPECT_NE(std::string::npos,
+            ExplainPhysicalPlan(explained).find("DISTINCT CORE 0 USING INPUT ORDER"));
+
+  // Unindexed column, unordered-stat1 index, collation mismatch, non-leading index column,
+  // arbitrary expression, single-row lookup, and constant-only table scan stay
+  // kEphemeralMembership.
+  for (const std::string_view sql : {
+           "SELECT DISTINCT Payload FROM Items",
+           "SELECT DISTINCT Code FROM Items WHERE Code=?",
+           "SELECT DISTINCT Category COLLATE BINARY FROM Items",
+           "SELECT DISTINCT Code COLLATE NOCASE FROM Items",
+           "SELECT DISTINCT Flag+0 FROM Items",
+           "SELECT DISTINCT abs(Score) FROM Items",
+           "SELECT DISTINCT 1 FROM Items",
+           "SELECT DISTINCT Payload FROM Items WHERE id=1",
+           "SELECT DISTINCT Category, Payload FROM Items WHERE Category='a'",
+       }) {
+    SCOPED_TRACE(sql);
+    EXPECT_EQ(PhysicalDistinctStrategy::kEphemeralMembership, strategy_of(sql));
+  }
+}
+
 TEST(PhysicalPlan, SelectsUnorderedCompoundStrategies) {
   const CatalogSnapshotPtr catalog = TestCatalog();
   struct Case {

@@ -271,7 +271,8 @@ LoweringResult<void> PlanLowerer::InspectStreamingPlan() {
           distinct->input.value() >= node_cores.size() ||
           !node_cores[distinct->input.value()].has_value() ||
           AssumeValue(node_cores[distinct->input.value()]) != distinct->core_index ||
-          streaming_cores_[distinct->core_index].distinct != nullptr) {
+          streaming_cores_[distinct->core_index].distinct != nullptr ||
+          distinct->strategy != PhysicalDistinctStrategy::kEphemeralMembership) {
         return std::unexpected(InternalFailure("streaming DISTINCT core is invalid"));
       }
       streaming_cores_[distinct->core_index].distinct = distinct;

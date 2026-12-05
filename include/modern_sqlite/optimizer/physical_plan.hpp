@@ -278,6 +278,7 @@ struct PhysicalValuesNode {
 
 enum class PhysicalDistinctStrategy : std::uint8_t {
   kEphemeralMembership,
+  kOrderedStream,
 };
 
 struct PhysicalDistinctNode {
