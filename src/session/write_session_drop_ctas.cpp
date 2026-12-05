@@ -858,22 +858,28 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
       return std::weak_ordering::equivalent;
     };
 
-    std::ranges::sort(entries, [&](const std::vector<SqlValue>& a, const std::vector<SqlValue>& b) {
-      return compare_entries(a, b, idx.terms.size()) == std::weak_ordering::less;
+    std::vector<std::size_t> entry_order(entries.size());
+    for (std::size_t i = 0U; i < entry_order.size(); ++i) {
+      entry_order[i] = i;
+    }
+    std::ranges::sort(entry_order, [&](std::size_t lhs, std::size_t rhs) {
+      return compare_entries(entries[lhs], entries[rhs], idx.terms.size()) ==
+             std::weak_ordering::less;
     });
 
-    if (idx.unique && entries.size() >= 2U) {
-      for (std::size_t i = 1U; i < entries.size(); ++i) {
+    if (idx.unique && entry_order.size() >= 2U) {
+      for (std::size_t i = 1U; i < entry_order.size(); ++i) {
+        const auto& prev = entries[entry_order[i - 1U]];
+        const auto& curr = entries[entry_order[i]];
         bool any_null = false;
         for (std::size_t k = 0U; k < idx.key_term_count; ++k) {
-          if (entries[i][k].type() == SqlValueType::kNull ||
-              entries[i - 1U][k].type() == SqlValueType::kNull) {
+          if (curr[k].type() == SqlValueType::kNull || prev[k].type() == SqlValueType::kNull) {
             any_null = true;
             break;
           }
         }
-        if (!any_null && compare_entries(entries[i - 1U], entries[i], idx.key_term_count) ==
-                             std::weak_ordering::equivalent) {
+        if (!any_null &&
+            compare_entries(prev, curr, idx.key_term_count) == std::weak_ordering::equivalent) {
           return std::unexpected(DdlError(ErrorCode::kConstraint,
                                           "UNIQUE constraint failed: index '" + idx.name + "'"));
         }
@@ -892,8 +898,8 @@ Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& c
     if (!appender.has_value()) {
       return std::unexpected(std::move(appender.error()));
     }
-    for (const auto& entry : entries) {
-      auto encoded = EncodeRecord(entry, *record_options);
+    for (const std::size_t entry_idx : entry_order) {
+      auto encoded = EncodeRecord(entries[entry_idx], *record_options);
       if (!encoded.has_value()) {
         return std::unexpected(std::move(encoded.error()));
       }

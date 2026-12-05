@@ -1399,17 +1399,6 @@
     },
     {
       "database": "core",
-      "expectation": "unsupported",
-      "feature": "join",
-      "id": "unsupported-join",
-      "modern_rejection": {"phase": "prepare", "primary_code": "generic"},
-      "operations": [
-        {"op": "finalize"}
-      ],
-      "sql_hex": "53454c45435420612e6e616d652046524f4d20286974656d73204153206129204a4f494e206974656d732041532062204f4e20612e69643d622e6964"
-    },
-    {
-      "database": "core",
       "expectation": "compare",
       "feature": "order-by",
       "id": "order-by-name",

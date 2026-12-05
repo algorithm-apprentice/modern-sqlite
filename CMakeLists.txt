@@ -212,6 +212,7 @@ set(
     src/storage/journal/wal_format.cpp
     src/storage/page_bitvec.cpp
     src/syntax/ast.cpp
+    src/syntax/ast_statements.cpp
     src/syntax/lexer.cpp
     src/syntax/parser.cpp
     src/syntax/parser_ddl.cpp
@@ -1082,6 +1083,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/storage/journal/wal_format.cpp"
   "${PROJECT_SOURCE_DIR}/src/storage/page_bitvec.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/ast.cpp"
+  "${PROJECT_SOURCE_DIR}/src/syntax/ast_statements.cpp"
+  "${PROJECT_SOURCE_DIR}/src/syntax/ast_validator_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/lexer.cpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/literal_expression.hpp"
   "${PROJECT_SOURCE_DIR}/src/syntax/parser.cpp"
