@@ -27,6 +27,7 @@
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/storage/btree/database.hpp"
+#include "modern_sqlite/storage/btree/page.hpp"
 #include "modern_sqlite/storage/btree/writer.hpp"
 #include "modern_sqlite/storage/cache/page_cache.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
@@ -1931,6 +1932,293 @@ TEST(FormalStorageInvariants, RecordSorterRadixAndInlineFieldDecodeRefineReferen
       run_radix_case(2U, false, false, d0, n0, IndexSortDirection::kAscending);
     }
   }
+}
+
+// ============================================================================
+// Proof 10: B-Tree ContainsRowId / MaxRowId / Leaf-Hint UpdateExisting /
+//           TryReadInteriorChild / Interior Index TryBorrowLocalPayload /
+//           TryDecodeTwoInt64Record + AppendSortedEncoded Refine Reference Model
+// ============================================================================
+
+TEST(FormalStorageInvariants, BtreeFastLookupsHintsAndAppendEncodedRefineReferenceModel) {
+  // Part A: Exhaustive TryDecodeTwoInt64Record across all signed integer widths + format 1 & 4.
+  const auto kInt48Half = static_cast<std::int64_t>(std::uint64_t{1} << 47U);
+  const std::array<std::int64_t, 19> kEdgeInts{
+      std::numeric_limits<std::int64_t>::min(),
+      -kInt48Half - 1,
+      -kInt48Half,
+      static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::min()),
+      std::int64_t{-8388608},
+      std::int64_t{-32768},
+      std::int64_t{-128},
+      std::int64_t{-1},
+      std::int64_t{0},
+      std::int64_t{1},
+      std::int64_t{127},
+      std::int64_t{128},
+      std::int64_t{32767},
+      std::int64_t{32768},
+      std::int64_t{8388607},
+      static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()),
+      kInt48Half - 1,
+      kInt48Half,
+      std::numeric_limits<std::int64_t>::max(),
+  };
+  for (const DatabaseSchemaFormat fmt : {DatabaseSchemaFormat::kOne, DatabaseSchemaFormat::kFour}) {
+    const RecordCodecOptions opts{.schema_format = fmt};
+    const bool allow_fmt4 = fmt >= DatabaseSchemaFormat::kFour;
+    for (std::size_t i = 0U; i < kEdgeInts.size(); ++i) {
+      const std::int64_t a = kEdgeInts[i];
+      const std::int64_t b = kEdgeInts[(i * 7U + 3U) % kEdgeInts.size()];
+      const std::array<SqlValue, 2> pair{SqlValue::Integer(a), SqlValue::Integer(b)};
+      const ByteBuffer enc = Must(EncodeRecord(pair, opts), "enc pair");
+      std::int64_t da = 0;
+      std::int64_t db = 0;
+      ASSERT_TRUE(TryDecodeTwoInt64Record(enc.view(), da, db, allow_fmt4));
+      EXPECT_EQ(a, da);
+      EXPECT_EQ(b, db);
+      // Truncating 1 byte must be rejected (except 3-byte 0/1 format-4 records which have no body).
+      if (enc.size().value() > 3U) {
+        EXPECT_FALSE(
+            TryDecodeTwoInt64Record(enc.view().first(enc.size().value() - 1U), da, db, allow_fmt4));
+      }
+    }
+    // Non-integer or wrong-arity records must return false.
+    const std::array<SqlValue, 2> non_int{SqlValue::Text("abc"), SqlValue::Integer(1)};
+    const ByteBuffer non_int_enc = Must(EncodeRecord(non_int, opts), "enc non_int");
+    std::int64_t da = 0;
+    std::int64_t db = 0;
+    EXPECT_FALSE(TryDecodeTwoInt64Record(non_int_enc.view(), da, db, allow_fmt4));
+    const std::array<SqlValue, 3> triple{SqlValue::Integer(1), SqlValue::Integer(2),
+                                         SqlValue::Integer(3)};
+    const ByteBuffer triple_enc = Must(EncodeRecord(triple, opts), "enc triple");
+    EXPECT_FALSE(TryDecodeTwoInt64Record(triple_enc.view(), da, db, allow_fmt4));
+  }
+  // Format-4 constant serial types (8/9) must be rejected when allow_format4_ints == false.
+  {
+    const std::array<SqlValue, 2> zeros{SqlValue::Integer(0), SqlValue::Integer(1)};
+    const ByteBuffer enc4 =
+        Must(EncodeRecord(zeros, RecordCodecOptions{.schema_format = DatabaseSchemaFormat::kFour}),
+             "enc4 zeros");
+    std::int64_t da = 0;
+    std::int64_t db = 0;
+    EXPECT_TRUE(TryDecodeTwoInt64Record(enc4.view(), da, db, true));
+    EXPECT_FALSE(TryDecodeTwoInt64Record(enc4.view(), da, db, false));
+  }
+
+  // Part B & C: TableBtreeWriter ContainsRowId / MaxRowId / Leaf-Hint UpdateExisting refinement.
+  MemoryVfs vfs;
+  WritablePagerOptions prg_options{};
+  prg_options.pager.empty_database_page_size = ByteCount{512};
+  prg_options.pager.cache_capacity_pages = 64;
+  auto db = Must(BtreeDatabase::OpenWritable(vfs, "/formal_prg.db", prg_options), "open prg db");
+  MustOk(db->pager().BeginRead(), "begin read");
+  MustOk(db->pager().BeginWrite(), "begin write");
+  auto writer = Must(BtreeWriteSession::Open(*db), "open writer");
+  MustOk(writer.InitializeDatabase(), "init db");
+  auto tbl = Must(writer.CreateTableBtree(), "create tbl");
+  const PageNumber root = tbl.root_page();
+
+  std::map<std::int64_t, std::vector<std::byte>> model;
+  const auto make_payload = [](std::int64_t tag, std::size_t pad_len) {
+    const std::array<SqlValue, 3> cols{SqlValue{}, SqlValue::Integer(tag),
+                                       SqlValue::Text(std::string(pad_len, 'A'))};
+    const ByteBuffer encoded = Must(EncodeRecord(cols), "encode row");
+    return std::vector<std::byte>(encoded.view().begin(), encoded.view().end());
+  };
+  const auto check_contains_and_max = [&]() {
+    const auto got_max = Must(tbl.MaxRowId(), "MaxRowId");
+    if (model.empty()) {
+      ASSERT_FALSE(got_max.has_value());
+    } else {
+      ASSERT_TRUE(got_max.has_value());
+      EXPECT_EQ(model.rbegin()->first, *got_max);
+    }
+    const std::array<std::int64_t, 8> probes{
+        std::int64_t{-5},
+        std::int64_t{0},
+        std::int64_t{1},
+        std::int64_t{50},
+        std::int64_t{150},
+        std::int64_t{250},
+        model.empty() ? std::int64_t{10} : model.rbegin()->first,
+        model.empty() ? std::int64_t{11} : model.rbegin()->first + 1,
+    };
+    for (const std::int64_t p : probes) {
+      EXPECT_EQ(model.contains(p), Must(tbl.ContainsRowId(p), "ContainsRowId")) << "probe=" << p;
+    }
+  };
+
+  check_contains_and_max();
+
+  // 1. Sequential inserts (exercises rightmost hint in both Insert and ContainsRowId/MaxRowId).
+  for (std::int64_t rid = 1; rid <= 200; ++rid) {
+    ASSERT_FALSE(Must(tbl.ContainsRowId(rid), "pre-insert contains"));
+    const auto bytes = make_payload(rid * 3, 12U);
+    MustOk(tbl.Insert(rid, ByteView{bytes}), "seq insert");
+    model[rid] = bytes;
+    if (rid % 25 == 0) {
+      check_contains_and_max();
+    }
+  }
+  check_contains_and_max();
+
+  // 2. Verify TryReadInteriorChild matches page.cell()->left_child() / rightmost_child() on root.
+  {
+    const auto geom = Must(
+        BtreePageGeometry::Create(db->pager().page_size(), db->pager().header()->usable_size()),
+        "geom");
+    const auto root_pin = Must(db->pager().ReadPage(root), "read root");
+    const auto root_view = Must(BtreePageView::Parse(root_pin.frame().bytes(), root, geom), "view");
+    ASSERT_FALSE(root_view.is_leaf());
+    for (std::size_t slot = 0U; slot <= root_view.cell_count(); ++slot) {
+      PageNumber fast_child{};
+      ASSERT_TRUE(root_view.TryReadInteriorChild(slot, fast_child));
+      const PageNumber ref_child = slot == root_view.cell_count()
+                                       ? *root_view.rightmost_child()
+                                       : *Must(root_view.cell(slot), "ref cell").left_child();
+      EXPECT_EQ(ref_child, fast_child) << "slot=" << slot;
+    }
+    PageNumber oob{};
+    EXPECT_FALSE(root_view.TryReadInteriorChild(root_view.cell_count() + 1U, oob));
+  }
+
+  // 3. Leaf-hint UpdateExisting: valid hint (same size & resized), wrong cell index, stale hint.
+  for (std::int64_t rid :
+       {std::int64_t{1}, std::int64_t{77}, std::int64_t{150}, std::int64_t{200}}) {
+    TableLeafHint valid_hint{};
+    {
+      auto cur = Must(TableBtreeCursor::Open(*db, root), "open cur");
+      const auto sk = Must(cur.SeekWithLocal(rid, BtreeSeekMode::kEqual), "seek with local");
+      ASSERT_TRUE(sk.found && sk.has_local);
+      EXPECT_EQ(rid, sk.rowid);
+      PageNumber lp{};
+      std::size_t ci = 0;
+      ASSERT_TRUE(cur.TryCurrentLeafPosition(lp, ci));
+      EXPECT_EQ(sk.leaf_page, lp);
+      EXPECT_EQ(sk.cell_index, ci);
+      valid_hint = TableLeafHint{.leaf_page = lp, .cell_index = ci};
+    }
+    // Same-size update using valid hint -> fast in-place hit.
+    const auto same_bytes = make_payload(rid * 3 + 1, 12U);
+    ASSERT_TRUE(Must(tbl.UpdateExisting(rid, ByteView{same_bytes}, valid_hint), "hint same"));
+    model[rid] = same_bytes;
+
+    // Wrong cell_index hint -> must cleanly fall back and still succeed!
+    const TableLeafHint wrong_cell{.leaf_page = valid_hint.leaf_page,
+                                   .cell_index = valid_hint.cell_index + 500U};
+    const auto same_bytes2 = make_payload(rid * 3 + 2, 12U);
+    ASSERT_TRUE(Must(tbl.UpdateExisting(rid, ByteView{same_bytes2}, wrong_cell), "wrong cell"));
+    model[rid] = same_bytes2;
+
+    // Different-size update using valid hint -> must fall back to full B-tree replace!
+    const auto resized = make_payload(rid * 3 + 3, 28U);
+    ASSERT_TRUE(Must(tbl.UpdateExisting(rid, ByteView{resized}, valid_hint), "hint resize"));
+    model[rid] = resized;
+  }
+
+  // 4. Delete max rowid + savepoint rollback + Clear() must never return stale
+  // ContainsRowId/MaxRowId!
+  const auto sp = Must(db->pager().CreateSavepoint(), "create sp");
+  const auto saved_model = model;
+  ASSERT_TRUE(Must(tbl.Delete(200), "delete max"));
+  model.erase(200);
+  check_contains_and_max();
+
+  const auto p250 = make_payload(9, 10U);
+  MustOk(tbl.Insert(250, ByteView{p250}), "ins 250");
+  model[250] = p250;
+  check_contains_and_max();
+
+  MustOk(db->RollbackToSavepoint(sp), "rollback sp");
+  MustOk(db->pager().ReleaseSavepoint(sp), "release sp");
+  // Old writer handle must reject operations after savepoint rollback.
+  EXPECT_FALSE(tbl.ContainsRowId(1).has_value());
+  EXPECT_FALSE(tbl.MaxRowId().has_value());
+  writer = Must(BtreeWriteSession::Open(*db), "reopen writer after sp rollback");
+  tbl = Must(writer.OpenTableBtree(root), "reopen tbl after sp rollback");
+  model = saved_model;
+  check_contains_and_max();
+
+  // Verify Clear() invalidates rightmost hint!
+  {
+    auto tmp_tbl = Must(writer.CreateTableBtree(), "create tmp_tbl");
+    for (std::int64_t r = 1; r <= 10; ++r) {
+      const auto p = make_payload(r, 8U);
+      MustOk(tmp_tbl.Insert(r, ByteView{p}), "tmp ins");
+    }
+    EXPECT_EQ(std::int64_t{10}, Must(tmp_tbl.MaxRowId(), "tmp max").value_or(-1));
+    EXPECT_FALSE(Must(tmp_tbl.ContainsRowId(11), "tmp >max"));
+    (void)Must(tmp_tbl.Clear(), "tmp clear");
+    EXPECT_FALSE(Must(tmp_tbl.MaxRowId(), "tmp cleared max").has_value());
+    EXPECT_FALSE(Must(tmp_tbl.ContainsRowId(1), "tmp cleared 1"));
+    EXPECT_FALSE(Must(tmp_tbl.ContainsRowId(10), "tmp cleared 10"));
+  }
+
+  // Part D: AppendSortedEncoded + Interior Index TryBorrowLocalPayload + SeekWithLocal refinement.
+  const std::array<IndexColumnOrder, 2> idx_cols{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                       IndexNullPlacement::kFirst},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                       IndexNullPlacement::kFirst},
+  };
+  const auto idx_info = Must(IndexComparisonInfo::CopyOf(idx_cols), "idx info");
+  auto idx_writer = Must(writer.CreateIndexBtree(idx_info), "create idx");
+  const PageNumber idx_root = idx_writer.root_page();
+  std::vector<std::pair<std::int64_t, std::int64_t>> idx_entries;
+  {
+    auto app = Must(idx_writer.OpenAppendCursor(), "open append");
+    for (std::int64_t k = 0; k < 400; ++k) {
+      const std::int64_t rowid = k + 1;
+      const std::array<SqlValue, 2> vals{SqlValue::Integer(k * 1000 - 200000),
+                                         SqlValue::Integer(rowid)};
+      const ByteBuffer enc = Must(EncodeRecord(vals), "enc idx");
+      MustOk(app.AppendSortedEncoded(enc.view(), 2U), "append encoded");
+      idx_entries.emplace_back(k * 1000 - 200000, rowid);
+    }
+  }
+  MustOk(db->pager().Commit(), "commit");
+
+  // Verify every entry via IndexBtreeCursor::SeekWithLocal & TryBorrowLocalPayload (including
+  // interior!).
+  {
+    const auto geom = Must(
+        BtreePageGeometry::Create(db->pager().page_size(), db->pager().header()->usable_size()),
+        "idx geom");
+    const auto iroot_pin = Must(db->pager().ReadPage(idx_root), "read idx root");
+    const auto iroot_view =
+        Must(BtreePageView::Parse(iroot_pin.frame().bytes(), idx_root, geom), "idx root view");
+    ASSERT_FALSE(iroot_view.is_leaf());
+    ASSERT_GT(iroot_view.cell_count(), 0U);
+    for (std::size_t slot = 0U; slot <= iroot_view.cell_count(); ++slot) {
+      PageNumber fast_child{};
+      ASSERT_TRUE(iroot_view.TryReadInteriorChild(slot, fast_child));
+      const PageNumber ref_child = slot == iroot_view.cell_count()
+                                       ? *iroot_view.rightmost_child()
+                                       : *Must(iroot_view.cell(slot), "idx ref cell").left_child();
+      EXPECT_EQ(ref_child, fast_child);
+    }
+  }
+  {
+    auto icur = Must(IndexBtreeCursor::Open(*db, idx_root, idx_info), "open idx cur");
+    for (const auto& [k, rid] : idx_entries) {
+      const std::array<SqlValue, 1> probe{SqlValue::Integer(k)};
+      const auto sk = Must(icur.SeekWithLocal(probe, BtreeSeekMode::kEqual), "idx seek local");
+      ASSERT_TRUE(sk.found);
+      ASSERT_TRUE(sk.has_local);
+      ByteView borrowed{};
+      ASSERT_TRUE(icur.TryBorrowLocalPayload(borrowed));
+      const ByteBuffer copied = Must(icur.CopyPayload(), "idx copy payload");
+      EXPECT_TRUE(std::ranges::equal(copied.view(), sk.local_payload));
+      EXPECT_TRUE(std::ranges::equal(copied.view(), borrowed));
+      std::int64_t dk = 0;
+      std::int64_t drid = 0;
+      ASSERT_TRUE(TryDecodeTwoInt64Record(borrowed, dk, drid, true));
+      EXPECT_EQ(k, dk);
+      EXPECT_EQ(rid, drid);
+    }
+  }
+  MustOk(db->pager().EndRead(), "end read");
 }
 
 }  // namespace

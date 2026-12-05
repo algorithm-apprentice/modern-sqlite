@@ -1137,6 +1137,13 @@ struct Vm::Impl {
   std::size_t rowid_list_index_ = 0;
   bool rowid_list_positioned_ = false;
   bool execution_dirty_ = false;
+  PageNumber last_table_root_{};
+  PageNumber last_table_leaf_{};
+  std::size_t last_table_cell_index_ = 0;
+  std::int64_t last_table_rowid_ = 0;
+  std::uint32_t last_table_write_counter_ = 0;
+  std::uint64_t last_table_data_version_ = 0;
+  bool has_last_table_leaf_hint_ = false;
 };
 
 }  // namespace modern_sqlite

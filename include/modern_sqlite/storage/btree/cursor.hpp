@@ -47,6 +47,15 @@ class BtreePayloadView final {
   ByteView local_bytes_;
 };
 
+struct BtreeSeekLocalResult {
+  bool found = false;
+  bool has_local = false;
+  ByteView local_payload{};
+  std::int64_t rowid = 0;
+  PageNumber leaf_page{};
+  std::size_t cell_index = 0;
+};
+
 class TableBtreeCursor final {
  private:
   struct Impl;
@@ -83,6 +92,9 @@ class TableBtreeCursor final {
                                            std::int64_t* rowid_out = nullptr) const noexcept;
   [[nodiscard]] Result<bool> Previous();
   [[nodiscard]] Result<bool> Seek(std::int64_t rowid, BtreeSeekMode mode);
+  [[nodiscard]] Result<BtreeSeekLocalResult> SeekWithLocal(std::int64_t rowid, BtreeSeekMode mode);
+  [[nodiscard]] bool TryCurrentLeafPosition(PageNumber& leaf_page_out,
+                                            std::size_t& cell_index_out) const noexcept;
 
   [[nodiscard]] Result<std::int64_t> rowid() const;
   // Logical database-byte offset, including for memory databases.
@@ -135,6 +147,8 @@ class IndexBtreeCursor final {
   [[nodiscard]] bool TryBorrowLocalPayload(ByteView& local_payload_out) const noexcept;
   [[nodiscard]] Result<bool> Previous();
   [[nodiscard]] Result<bool> Seek(std::span<const SqlValue> key, BtreeSeekMode mode);
+  [[nodiscard]] Result<BtreeSeekLocalResult> SeekWithLocal(std::span<const SqlValue> key,
+                                                           BtreeSeekMode mode);
   [[nodiscard]] Result<std::weak_ordering> CompareCurrent(std::span<const SqlValue> key);
   // Returns the ordering of the current stored record relative to the encoded key prefix.
   [[nodiscard]] Result<std::weak_ordering> CompareCurrentRecordPrefix(const RecordView& key,

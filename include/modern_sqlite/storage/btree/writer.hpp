@@ -82,6 +82,11 @@ class BtreeWriteSession final {
   std::shared_ptr<btree_internal::BtreeWriterCore> core_;
 };
 
+struct TableLeafHint {
+  PageNumber leaf_page{};
+  std::size_t cell_index = 0;
+};
+
 class TableBtreeWriter final {
  public:
   TableBtreeWriter(const TableBtreeWriter&) = delete;
@@ -93,9 +98,12 @@ class TableBtreeWriter final {
   [[nodiscard]] PageNumber root_page() const noexcept { return root_page_; }
   [[nodiscard]] bool requires_rollback() const noexcept;
 
+  [[nodiscard]] Result<bool> ContainsRowId(std::int64_t rowid) const;
+  [[nodiscard]] Result<std::optional<std::int64_t>> MaxRowId() const;
   [[nodiscard]] Status Insert(std::int64_t rowid, ByteView payload,
                               BtreeInsertMode mode = BtreeInsertMode::kInsertOnly);
-  [[nodiscard]] Result<bool> UpdateExisting(std::int64_t rowid, ByteView payload);
+  [[nodiscard]] Result<bool> UpdateExisting(std::int64_t rowid, ByteView payload,
+                                            std::optional<TableLeafHint> leaf_hint = std::nullopt);
   [[nodiscard]] Result<bool> Delete(std::int64_t rowid);
   [[nodiscard]] Result<TableBtreeMutationCursor> OpenMutationCursor();
   [[nodiscard]] Result<std::uint64_t> Clear();
@@ -219,6 +227,7 @@ class IndexBtreeAppendCursor final {
 
   // Borrows only for this call; complete physical keys must strictly increase.
   [[nodiscard]] Status AppendSorted(const RecordView& record);
+  [[nodiscard]] Status AppendSortedEncoded(ByteView encoded, std::size_t expected_field_count);
 
  private:
   friend class IndexBtreeWriter;

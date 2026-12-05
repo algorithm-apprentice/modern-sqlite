@@ -103,6 +103,17 @@ void SqlValueAccess::Release(SqlValue& value) noexcept {
   value.storage_.emplace<std::monostate>();
 }
 
+void SqlValueAccess::ClearForReuse(SqlValue& value, std::size_t max_retained_bytes) noexcept {
+  value.value_.emplace<std::monostate>();
+  if (const auto* retained = std::get_if<SqlValue::RetainedBytes>(&value.storage_);
+      retained != nullptr && retained->buffer.size().value() <= max_retained_bytes) {
+    return;
+  }
+  if (!std::holds_alternative<std::monostate>(value.storage_)) {
+    value.storage_.emplace<std::monostate>();
+  }
+}
+
 Status SqlValueAccess::CopyText(SqlValue& value, Utf8View source) noexcept {
   return CopyByteValue(value, AsBytes(source.bytes()), SqlValueType::kText);
 }

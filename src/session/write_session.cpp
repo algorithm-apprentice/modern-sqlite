@@ -981,6 +981,12 @@ struct WriteStatement::Impl final {
     if (!valid()) {
       return std::unexpected(Misuse("cannot step a finalized writable statement"));
     }
+    if (lifecycle == StatementState::kRow && execution != nullptr && !pragma.has_value() &&
+        triggered == nullptr && !alter.has_value() && !create_vtab.has_value() &&
+        vtab_mutation == nullptr && !drop_object.has_value() && !reindex.has_value() &&
+        !ctas.has_value()) {
+      return session_detail::StepDataStatement(*this, false);
+    }
     bool retrying_transaction_cleanup = false;
     bool prepared_before_entry = false;
     if (lifecycle != StatementState::kRow &&
@@ -1596,6 +1602,16 @@ struct WriteStatement::Impl final {
   }
 
   [[nodiscard]] Status ResetForReexecution(bool report_previous_error) {
+    if (lifecycle == StatementState::kDone && !active_statement.has_value() && !success_pending &&
+        execution != nullptr && pragma_rows.empty() && returning_rows.empty()) {
+      auto reset = execution->vm.Reset();
+      if (!reset.has_value()) {
+        return reset;
+      }
+      lifecycle = StatementState::kReady;
+      candidate_generation.reset();
+      return {};
+    }
     const bool had_active = active_statement.has_value() || lifecycle == StatementState::kRow;
     std::optional<Error> previous;
     if (lifecycle == StatementState::kError && last_error.has_value()) {

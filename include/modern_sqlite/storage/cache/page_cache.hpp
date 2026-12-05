@@ -74,9 +74,27 @@ class PageCache final {
    public:
     Pin(const Pin&) = delete;
     Pin& operator=(const Pin&) = delete;
-    Pin(Pin&& other) noexcept;
-    Pin& operator=(Pin&& other) noexcept;
-    ~Pin();
+    Pin(Pin&& other) noexcept
+        : cache_(std::exchange(other.cache_, nullptr)),
+          entry_(std::exchange(other.entry_, nullptr)),
+          exclusive_(std::exchange(other.exclusive_, false)) {}
+    Pin& operator=(Pin&& other) noexcept {
+      if (this == &other) {
+        return *this;
+      }
+      if (cache_ != nullptr) {
+        Reset();
+      }
+      cache_ = std::exchange(other.cache_, nullptr);
+      entry_ = std::exchange(other.entry_, nullptr);
+      exclusive_ = std::exchange(other.exclusive_, false);
+      return *this;
+    }
+    ~Pin() {
+      if (cache_ != nullptr) {
+        Reset();
+      }
+    }
 
     [[nodiscard]] const PageFrame& frame() const noexcept;
     [[nodiscard]] const PageFrame* operator->() const noexcept;
@@ -121,6 +139,8 @@ class PageCache final {
   [[nodiscard]] Result<Pin> InsertExclusive(PageNumber page_number, ByteBuffer bytes);
   [[nodiscard]] Result<std::optional<Pin>> Lookup(PageNumber page_number);
   [[nodiscard]] Result<std::optional<Pin>> LookupExclusive(PageNumber page_number);
+  [[nodiscard]] std::optional<Pin> TryLookupFast(PageNumber page_number) noexcept;
+  [[nodiscard]] std::optional<Pin> TryLookupExclusiveFast(PageNumber page_number) noexcept;
   [[nodiscard]] Status Discard(PageNumber page_number);
   [[nodiscard]] Status DiscardAfter(std::uint32_t page_count);
   [[nodiscard]] Status Clear();

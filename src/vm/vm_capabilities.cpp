@@ -1117,7 +1117,7 @@ void Vm::Impl::ClearExecution() noexcept {
   }
   for (SqlValue& value : registers_) {
     if (value.type() != SqlValueType::kNull) {
-      SqlValueAccess::Release(value);
+      SqlValueAccess::ClearForReuse(value);
     }
   }
   ClearRow();
@@ -1127,6 +1127,112 @@ void Vm::Impl::ClearExecution() noexcept {
   column_write_counter_ = 0;
   rowid_list_index_ = 0;
   rowid_list_positioned_ = false;
+  has_last_table_leaf_hint_ = false;
+}
+
+DispatchResult Vm::Impl::Execute(std::uint32_t, const OnceInstruction& operation) {
+  std::uint32_t& epoch = once_epochs_[operation.site.value()];
+  if (epoch == invocation_epoch_) {
+    program_counter_ = operation.already_seen_target.value();
+  } else {
+    epoch = invocation_epoch_;
+  }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CallSubroutineInstruction& operation) {
+  subroutine_continuations_.push_back(SubroutineContinuation{
+      .subroutine = operation.subroutine,
+      .return_address = InstructionAddress{program_counter_},
+  });
+  program_counter_ = program_->subroutine(operation.subroutine).entry.value();
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ReturnSubroutineInstruction&) {
+  program_counter_ = subroutine_continuations_.back().return_address.value();
+  subroutine_continuations_.pop_back();
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const InitCoroutineInstruction& operation) {
+  auto& coroutine = coroutines_[operation.coroutine.value()];
+  if (coroutine.phase == CoroutinePhase::Running || coroutine.phase == CoroutinePhase::Suspended) {
+    return std::unexpected(VmError(ErrorCode::kMisuse, "cannot initialize a live coroutine"));
+  }
+  coroutine = CoroutineContinuation{
+      .resume_address = program_->coroutine(operation.coroutine).entry,
+      .phase = CoroutinePhase::Suspended,
+  };
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ResumeCoroutineInstruction& operation) {
+  auto& coroutine = coroutines_[operation.coroutine.value()];
+  if (coroutine.phase == CoroutinePhase::Ended) {
+    program_counter_ = operation.exhausted_target.value();
+    return std::nullopt;
+  }
+  if (coroutine.phase != CoroutinePhase::Suspended) {
+    return std::unexpected(VmError(ErrorCode::kMisuse, "coroutine is not resumable"));
+  }
+  coroutine.return_address = InstructionAddress{program_counter_};
+  coroutine.exhausted_target = operation.exhausted_target;
+  coroutine.phase = CoroutinePhase::Running;
+  program_counter_ = coroutine.resume_address.value();
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t address,
+                                 const YieldCoroutineInstruction& operation) {
+  auto& coroutine = coroutines_[operation.coroutine.value()];
+  const auto& descriptor = program_->coroutine(operation.coroutine);
+  if (coroutine.phase != CoroutinePhase::Running || address < descriptor.entry.value() ||
+      address >= descriptor.end.value()) {
+    return std::unexpected(VmError(ErrorCode::kMisuse, "coroutine cannot yield here"));
+  }
+  const ResumeCoroutineInstruction* receiver = nullptr;
+  const std::uint32_t returned = coroutine.return_address.value();
+  if (returned != 0U && returned <= program_->instructions().size()) {
+    receiver = std::get_if<ResumeCoroutineInstruction>(&program_->instructions()[returned - 1U]);
+  }
+  if (receiver == nullptr || receiver->coroutine != operation.coroutine) {
+    return std::unexpected(
+        VmError(ErrorCode::kInternal, "coroutine continuation is not a matching resume"));
+  }
+  if (receiver->first_destination.has_value()) {
+    MoveRegisters(descriptor.first_output, *receiver->first_destination, descriptor.output_count);
+    for (std::size_t idx = 0U; idx < descriptor.output_count; ++idx) {
+      registers_[receiver->first_destination->value() + idx].set_subtype(0U);
+    }
+  }
+  coroutine.resume_address = InstructionAddress{program_counter_};
+  coroutine.phase = CoroutinePhase::Suspended;
+  program_counter_ = coroutine.return_address.value();
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t address, const EndCoroutineInstruction& operation) {
+  auto& coroutine = coroutines_[operation.coroutine.value()];
+  const auto& descriptor = program_->coroutine(operation.coroutine);
+  if (coroutine.phase != CoroutinePhase::Running || address < descriptor.entry.value() ||
+      address >= descriptor.end.value()) {
+    return std::unexpected(VmError(ErrorCode::kMisuse, "coroutine cannot end here"));
+  }
+  coroutine.phase = CoroutinePhase::Ended;
+  program_counter_ = coroutine.exhausted_target.value();
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CancelCoroutineInstruction& operation) {
+  for (std::size_t index = 0; index < coroutines_.size(); ++index) {
+    if (program_->coroutine_contains(operation.coroutine,
+                                     CoroutineId{static_cast<std::uint32_t>(index)}) &&
+        coroutines_[index].phase == CoroutinePhase::Running) {
+      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot cancel a running coroutine"));
+    }
+  }
+  CloseCapabilities(operation.coroutine);
+  for (std::size_t index = 0; index < coroutines_.size(); ++index) {
+    if (program_->coroutine_contains(operation.coroutine,
+                                     CoroutineId{static_cast<std::uint32_t>(index)})) {
+      coroutines_[index] = CoroutineContinuation{.phase = CoroutinePhase::Cancelled};
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace modern_sqlite
