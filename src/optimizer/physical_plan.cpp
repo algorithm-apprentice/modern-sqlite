@@ -759,6 +759,8 @@ class PhysicalPlanBuilder final {
                   .input = mapped[node.input.value()],
                   .core_index = node.core_index,
                   .collations = node.collations,
+                  .strategy = SelectDistinctStrategy(logical_plan.bound_select(), node,
+                                                     aggregate_plans, nonjoined_plans),
               };
             } else if constexpr (std::is_same_v<Node, LogicalCompoundNode>) {
               const std::size_t current_compound = compound_index++;
@@ -1613,7 +1615,9 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
       } else if (const auto* distinct = std::get_if<PhysicalDistinctNode>(&node.payload);
                  distinct != nullptr) {
         append_line("DISTINCT CORE " + std::to_string(distinct->core_index) +
-                    " USING EPHEMERAL RELATION");
+                    (distinct->strategy == PhysicalDistinctStrategy::kOrderedStream
+                         ? " USING INPUT ORDER"
+                         : " USING EPHEMERAL RELATION"));
       } else if (const auto* compound = std::get_if<PhysicalCompoundNode>(&node.payload);
                  compound != nullptr) {
         std::string strategy;

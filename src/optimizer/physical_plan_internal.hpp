@@ -985,6 +985,11 @@ struct AggregateCorePlan {
     const BoundQueryView& bound, std::span<const std::optional<AggregateCorePlan>> aggregate_plans,
     std::span<const std::optional<JoinedCoreAccessAnalysis>> joined_plans);
 
+[[nodiscard]] PhysicalDistinctStrategy SelectDistinctStrategy(
+    const BoundQueryView& bound_select, const LogicalDistinctNode& node,
+    std::span<const std::optional<AggregateCorePlan>> aggregate_plans,
+    std::span<const std::optional<NonjoinedCoreAccessAnalysis>> nonjoined_plans);
+
 [[nodiscard]] std::expected<PhysicalSortNode, OptimizerError> BuildPhysicalSortNode(
     const LogicalOrderNode& logical, PhysicalNodeId input, const BoundQueryView& bound,
     std::uint32_t ordered_prefix);

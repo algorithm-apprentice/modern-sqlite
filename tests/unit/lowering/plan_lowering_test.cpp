@@ -9130,6 +9130,69 @@ TEST(ReadLowering, ResetsAndRebindsSimpleDistinctParameters) {
   RequireStatus(pager->EndRead());
 }
 
+TEST(ReadLowering, LowersAndExecutesOrderedStreamDistinctWithoutRelationOrTempStorage) {
+  const CatalogSnapshotPtr indexed = NameIndexedMutationCatalog();
+  const BytecodeProgram ordered_distinct = LowerOrThrow("SELECT DISTINCT name FROM items", indexed);
+  EXPECT_TRUE(ordered_distinct.relations().empty());
+  EXPECT_TRUE(ordered_distinct.sorters().empty());
+  ASSERT_EQ(1U, ordered_distinct.record_comparisons().size());
+  const std::vector<InstructionKind> kinds = InstructionKinds(ordered_distinct);
+  EXPECT_EQ(0U,
+            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kOpenRelation)));
+  EXPECT_EQ(0U,
+            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kInsertRelation)));
+  EXPECT_EQ(0U,
+            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kCloseRelation)));
+  EXPECT_EQ(1U,
+            static_cast<std::size_t>(std::ranges::count(kinds, InstructionKind::kCompareRecords)));
+
+  // Rowid-ordered DISTINCT also emits kCompareRecords without opening an ephemeral relation,
+  // and executes cleanly even without a TemporaryStorageFactory attached.
+  NativeVfs vfs;
+  std::unique_ptr<BtreeDatabase> pager_database =
+      TakeValue(BtreeDatabase::Open(vfs, FixturePath().string()));
+  Pager* pager = pager_database == nullptr ? nullptr : &pager_database->pager();
+  RequireStatus(pager->BeginRead());
+  const CatalogSnapshotPtr catalog =
+      TakeValue(LoadCatalog(*pager_database, CatalogLoadOptions{.generation = 103}));
+
+  const BytecodeProgram rowid_distinct =
+      LowerOrThrow("SELECT DISTINCT id FROM items NOT INDEXED", catalog);
+  EXPECT_TRUE(rowid_distinct.relations().empty());
+  ASSERT_EQ(1U, rowid_distinct.record_comparisons().size());
+  const auto rows = ExecuteRows(rowid_distinct, *pager_database, catalog->version().generation,
+                                VmEnvironment::Core(), nullptr);
+  ASSERT_EQ(3U, rows.size());
+  EXPECT_EQ(1, rows[0][0].integer_value());
+  EXPECT_EQ(2, rows[1][0].integer_value());
+  EXPECT_EQ(3, rows[2][0].integer_value());
+
+  // Reset and re-execute with LIMIT and OFFSET to verify distinct_has_previous reinitialization.
+  const BytecodeProgram bounded =
+      LowerOrThrow("SELECT DISTINCT id FROM items NOT INDEXED LIMIT ?1 OFFSET ?2", catalog);
+  EXPECT_TRUE(bounded.relations().empty());
+  Vm vm = TakeValue(Vm::Create(bounded, VmEnvironment::Core()));
+  RequireStatus(vm.Bind(ParameterId{0}, SqlValue::Integer(1)));
+  RequireStatus(vm.Bind(ParameterId{1}, SqlValue::Integer(1)));
+  RequireStatus(vm.AttachExecutionContext(
+      VmExecutionContext{*pager_database, catalog->version().generation}));
+  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(2, vm.row()[0].integer_value());
+  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+
+  RequireStatus(vm.Reset());
+  RequireStatus(vm.Bind(ParameterId{0}, SqlValue::Integer(2)));
+  RequireStatus(vm.Bind(ParameterId{1}, SqlValue::Integer(0)));
+  RequireStatus(vm.AttachExecutionContext(
+      VmExecutionContext{*pager_database, catalog->version().generation}));
+  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(1, vm.row()[0].integer_value());
+  EXPECT_EQ(VmStep::kRow, TakeValue(vm.Step()));
+  EXPECT_EQ(2, vm.row()[0].integer_value());
+  EXPECT_EQ(VmStep::kDone, TakeValue(vm.Step()));
+  RequireStatus(pager->EndRead());
+}
+
 TEST(ReadLowering, LowersRuntimeLimitOrderByIntoTopNAndExternalFallbackBytecode) {
   const CatalogSnapshotPtr catalog = TestCatalog();
   const BytecodeProgram program =

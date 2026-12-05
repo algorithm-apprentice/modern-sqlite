@@ -524,6 +524,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RegisterId> encoded_order_record;
     std::optional<RecordComparisonId> order_prefix_comparison;
     std::optional<RelationId> distinct_relation;
+    std::optional<RegisterId> distinct_previous_first;
+    std::optional<RegisterId> distinct_has_previous;
+    std::optional<RegisterId> distinct_comparison_register;
+    std::optional<RecordComparisonId> distinct_comparison;
     std::optional<RecordComparisonId> ordered_comparison;
     std::optional<RecordComparisonId> ordered_full_comparison;
     std::optional<SelectOutputContext> active_aggregate_output{};

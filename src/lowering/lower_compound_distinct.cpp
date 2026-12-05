@@ -1055,6 +1055,59 @@ LoweringResult<void> PlanLowerer::EmitDistinctProjection() {
 }
 
 LoweringResult<void> PlanLowerer::EmitDistinctMembership(Label duplicate) {
+  if (distinct_ != nullptr && distinct_->strategy == PhysicalDistinctStrategy::kOrderedStream) {
+    if (!read_registers_->distinct_comparison.has_value() ||
+        !read_registers_->distinct_previous_first.has_value() ||
+        !read_registers_->distinct_has_previous.has_value() ||
+        !read_registers_->distinct_comparison_register.has_value()) {
+      return std::unexpected(InternalFailure("DISTINCT ordered stream state is incomplete"));
+    }
+    auto unique = CreateLabel();
+    if (!unique.has_value()) {
+      return std::unexpected(std::move(unique.error()));
+    }
+    if (auto first =
+            EmitJumpIf(*read_registers_->distinct_has_previous, JumpCondition::kIfFalse, *unique);
+        !first.has_value()) {
+      return first;
+    }
+    if (auto compared = Append(CompareRecordsInstruction{
+            .comparison = *read_registers_->distinct_comparison,
+            .left_first = *read_registers_->distinct_previous_first,
+            .right_first = read_registers_->result_block_first,
+            .output = *read_registers_->distinct_comparison_register,
+        });
+        !compared.has_value()) {
+      return compared;
+    }
+    if (auto dup = EmitJumpIf(*read_registers_->distinct_comparison_register,
+                              JumpCondition::kIfFalse, duplicate);
+        !dup.has_value()) {
+      return dup;
+    }
+    if (auto bound = BindLabel(*unique); !bound.has_value()) {
+      return bound;
+    }
+    for (std::size_t field = 0; field < bound_select_->result_columns().size(); ++field) {
+      if (auto copied = Append(CopyInstruction{
+              .input = RegisterId{read_registers_->result_block_first.value() +
+                                  static_cast<std::uint32_t>(field)},
+              .output = RegisterId{read_registers_->distinct_previous_first->value() +
+                                   static_cast<std::uint32_t>(field)},
+          });
+          !copied.has_value()) {
+        return copied;
+      }
+    }
+    auto one = EnsureOneConstant();
+    if (!one.has_value()) {
+      return std::unexpected(std::move(one.error()));
+    }
+    return Append(LoadConstantInstruction{
+        .constant = *one,
+        .output = *read_registers_->distinct_has_previous,
+    });
+  }
   if (!read_registers_->distinct_relation.has_value()) {
     return std::unexpected(InternalFailure("DISTINCT relation descriptor is unavailable"));
   }
@@ -1289,13 +1342,15 @@ LoweringResult<void> PlanLowerer::EmitDistinctOpenedCompletion(const StreamingCo
       return closed;
     }
   }
-  if (!read_registers_->distinct_relation.has_value()) {
-    return std::unexpected(InternalFailure("DISTINCT completion has no relation"));
-  }
-  if (auto closed = Append(
-          CloseRelationInstruction{.relation = AssumeValue(read_registers_->distinct_relation)});
-      !closed.has_value()) {
-    return closed;
+  if (distinct_ == nullptr || distinct_->strategy != PhysicalDistinctStrategy::kOrderedStream) {
+    if (!read_registers_->distinct_relation.has_value()) {
+      return std::unexpected(InternalFailure("DISTINCT completion has no relation"));
+    }
+    if (auto closed = Append(
+            CloseRelationInstruction{.relation = AssumeValue(read_registers_->distinct_relation)});
+        !closed.has_value()) {
+      return closed;
+    }
   }
   return advanced_order_ == nullptr ? Append(HaltInstruction{}) : EmitDistinctSorterDrain();
 }
@@ -1318,11 +1373,16 @@ LoweringResult<void> PlanLowerer::EmitDistinctEmpty() {
 }
 
 LoweringResult<void> PlanLowerer::EmitDistinctTableScan() {
+  const bool ordered_stream =
+      distinct_ != nullptr && distinct_->strategy == PhysicalDistinctStrategy::kOrderedStream;
   if (!IsCursorAccess() || !read_registers_->cursor.has_value() ||
-      !read_registers_->distinct_relation.has_value()) {
+      (!ordered_stream && !read_registers_->distinct_relation.has_value()) ||
+      (ordered_stream && (!read_registers_->distinct_comparison.has_value() ||
+                          !read_registers_->distinct_previous_first.has_value() ||
+                          !read_registers_->distinct_has_previous.has_value() ||
+                          !read_registers_->distinct_comparison_register.has_value()))) {
     return std::unexpected(InternalFailure("DISTINCT cursor resources are incomplete"));
   }
-  const RelationId relation = AssumeValue(read_registers_->distinct_relation);
   std::optional<Label> closed_completion;
   if (HasLimit() || (filter_ != nullptr && !filter_->guards.empty())) {
     auto label = CreateLabel();
@@ -1337,8 +1397,38 @@ LoweringResult<void> PlanLowerer::EmitDistinctTableScan() {
   if (auto guards = EmitDistinctGuards(closed_completion); !guards.has_value()) {
     return guards;
   }
-  if (auto opened = Append(OpenRelationInstruction{.relation = relation}); !opened.has_value()) {
-    return opened;
+  if (ordered_stream) {
+    auto zero = EnsureZeroConstant();
+    auto null = EnsureNullConstant();
+    if (!zero.has_value()) {
+      return std::unexpected(std::move(zero.error()));
+    }
+    if (!null.has_value()) {
+      return std::unexpected(std::move(null.error()));
+    }
+    for (std::size_t field = 0; field < bound_select_->result_columns().size(); ++field) {
+      if (auto initialized = Append(LoadConstantInstruction{
+              .constant = *null,
+              .output = RegisterId{read_registers_->distinct_previous_first->value() +
+                                   static_cast<std::uint32_t>(field)},
+          });
+          !initialized.has_value()) {
+        return initialized;
+      }
+    }
+    if (auto initialized = Append(LoadConstantInstruction{
+            .constant = *zero,
+            .output = AssumeValue(read_registers_->distinct_has_previous),
+        });
+        !initialized.has_value()) {
+      return initialized;
+    }
+  } else {
+    if (auto opened = Append(
+            OpenRelationInstruction{.relation = AssumeValue(read_registers_->distinct_relation)});
+        !opened.has_value()) {
+      return opened;
+    }
   }
   if (advanced_order_ != nullptr) {
     if (!read_registers_->sorter.has_value()) {
