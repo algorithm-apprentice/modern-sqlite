@@ -75,6 +75,7 @@ class TableBtreeCursor final {
   [[nodiscard]] bool is_allocated() const noexcept { return impl_ != nullptr; }
   void Close() noexcept;
   [[nodiscard]] Status Reopen(BtreeDatabase& database, PageNumber root_page);
+  [[nodiscard]] bool TryReopenFast(BtreeDatabase& database, PageNumber root_page) noexcept;
   [[nodiscard]] bool HasMoved() const noexcept;
   // Includes a nearby row awaiting directional movement after the original was deleted.
   [[nodiscard]] bool HasPosition() const noexcept;
@@ -94,6 +95,7 @@ class TableBtreeCursor final {
   [[nodiscard]] Result<bool> Previous();
   [[nodiscard]] Result<bool> Seek(std::int64_t rowid, BtreeSeekMode mode);
   [[nodiscard]] Result<BtreeSeekLocalResult> SeekWithLocal(std::int64_t rowid, BtreeSeekMode mode);
+  [[nodiscard]] bool TrySeekEqualLocalFast(std::int64_t rowid, BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] bool TryCurrentLeafPosition(PageNumber& leaf_page_out,
                                             std::size_t& cell_index_out) const noexcept;
 
@@ -133,6 +135,7 @@ class IndexBtreeCursor final {
   [[nodiscard]] Status Reopen(BtreeDatabase& database, PageNumber root_page,
                               IndexComparisonInfo comparison_info);
   [[nodiscard]] Status Reopen(BtreeDatabase& database, PageNumber root_page);
+  [[nodiscard]] bool TryReopenFast(BtreeDatabase& database, PageNumber root_page) noexcept;
   [[nodiscard]] bool HasMoved() const noexcept;
   // Includes a nearby entry awaiting directional movement after deletion.
   [[nodiscard]] bool HasPosition() const noexcept;
@@ -151,6 +154,7 @@ class IndexBtreeCursor final {
   [[nodiscard]] Result<bool> Seek(std::span<const SqlValue> key, BtreeSeekMode mode);
   [[nodiscard]] Result<BtreeSeekLocalResult> SeekWithLocal(std::span<const SqlValue> key,
                                                            BtreeSeekMode mode);
+  [[nodiscard]] bool TrySeekInt64GeLocalFast(std::int64_t key, BtreeSeekLocalResult& out) noexcept;
   [[nodiscard]] Result<std::weak_ordering> CompareCurrent(std::span<const SqlValue> key);
   // Returns the ordering of the current stored record relative to the encoded key prefix.
   [[nodiscard]] Result<std::weak_ordering> CompareCurrentRecordPrefix(const RecordView& key,

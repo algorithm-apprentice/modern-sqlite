@@ -584,13 +584,19 @@ void CursorState::Detach() noexcept {
   }
 }
 
-void CursorState::Reattach(BtreeDatabase& database, PageNumber root_page,
-                           CursorAccess access) noexcept {
-  Detach();
+void CursorState::AttachFresh(BtreeDatabase& database, PageNumber root_page,
+                              CursorAccess access) noexcept {
+  assert(database_ == nullptr);
   database_ = &database;
   root_page_ = root_page;
   access_ = access;
   database_->RegisterCursor(*this);
+}
+
+void CursorState::Reattach(BtreeDatabase& database, PageNumber root_page,
+                           CursorAccess access) noexcept {
+  Detach();
+  AttachFresh(database, root_page, access);
 }
 
 }  // namespace btree_internal

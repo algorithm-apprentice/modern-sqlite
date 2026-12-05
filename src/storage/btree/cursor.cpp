@@ -37,75 +37,25 @@ namespace {
 
 using btree_internal::BtreeCursorPhase;
 using btree_internal::CursorAccess;
+using btree_internal::IsValidSeekMode;
 using btree_internal::PayloadReadExtent;
+using btree_internal::PrefixResultFor;
+using btree_internal::RecordOptionsFor;
 
 [[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
-  try {
-    return Error::Create(code, std::string{message});
-  } catch (const std::bad_alloc&) {
-    return Error::OutOfMemory();
-  } catch (const std::length_error&) {
-    return Error::OutOfMemory();
-  }
+  return btree_internal::MakeCursorError(code, message);
 }
 
 [[nodiscard]] Error Misuse(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kMisuse, message);
+  return btree_internal::MakeCursorError(ErrorCode::kMisuse, message);
 }
 
 [[nodiscard]] Error Corruption(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kCorruption, message);
+  return btree_internal::MakeCursorError(ErrorCode::kCorruption, message);
 }
 
 [[nodiscard]] Error SchemaChanged(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kSchemaChanged, message);
-}
-
-[[nodiscard]] Error Protocol(std::string_view message) noexcept {
-  return MakeError(ErrorCode::kProtocol, message);
-}
-
-[[nodiscard]] bool IsValidSeekMode(BtreeSeekMode mode) noexcept {
-  switch (mode) {
-    case BtreeSeekMode::kEqual:
-    case BtreeSeekMode::kGreaterOrEqual:
-    case BtreeSeekMode::kGreater:
-    case BtreeSeekMode::kLessOrEqual:
-    case BtreeSeekMode::kLess:
-      return true;
-  }
-  return false;
-}
-
-[[nodiscard]] Result<RecordCodecOptions> RecordOptionsFor(const DatabaseHeader& header) {
-  auto schema_format = NormalizeSchemaFormat(header.schema_format());
-  if (!schema_format.has_value()) {
-    return std::unexpected(std::move(schema_format.error()));
-  }
-
-  auto text_encoding = NormalizeTextEncoding(header.text_encoding());
-  if (!text_encoding.has_value()) {
-    return std::unexpected(std::move(text_encoding.error()));
-  }
-  if (*text_encoding != DatabaseTextEncoding::kUtf8) {
-    return std::unexpected(Protocol("UTF-16 index comparison is not implemented"));
-  }
-
-  return RecordCodecOptions{.schema_format = *schema_format};
-}
-
-[[nodiscard]] EqualPrefixResult PrefixResultFor(BtreeSeekMode mode) {
-  switch (mode) {
-    case BtreeSeekMode::kEqual:
-      return EqualPrefixResult::kEquivalent;
-    case BtreeSeekMode::kGreaterOrEqual:
-    case BtreeSeekMode::kLess:
-      return EqualPrefixResult::kGreater;
-    case BtreeSeekMode::kGreater:
-    case BtreeSeekMode::kLessOrEqual:
-      return EqualPrefixResult::kLess;
-  }
-  return EqualPrefixResult::kEquivalent;
+  return btree_internal::MakeCursorError(ErrorCode::kSchemaChanged, message);
 }
 
 class CursorCore final : public btree_internal::CursorState {
@@ -124,46 +74,13 @@ class CursorCore final : public btree_internal::CursorState {
 
   [[nodiscard]] static std::optional<BtreePageView> TryParseCachedPage(
       const PageFrame& frame, PageNumber expected_page, BtreePageGeometry geometry) noexcept {
-    const ByteView bytes = frame.bytes();
-    if (bytes.size() == geometry.page_size().value() && expected_page.value() != 0U &&
-        frame.page_number() == expected_page) {
-      const std::uint64_t key = BtreePageView::HeaderHintKey(expected_page, geometry);
-      const PageFrame::HeaderHint& hint = frame.header_hint();
-      if (hint.key == key) {
-        MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
-            instrumentation::BtreeReadWorkMetric::PageHeaderParse);
-        return BtreePageView::FromCachedHeader(bytes, expected_page, geometry, hint.word0,
-                                               hint.word1);
-      }
-    }
-    return std::nullopt;
+    return btree_internal::TryParseCachedPage(frame, expected_page, geometry);
   }
 
   [[nodiscard]] static Result<BtreePageView> ParseCachedPage(const PageFrame& frame,
                                                              PageNumber expected_page,
                                                              BtreePageGeometry geometry) {
-    const ByteView bytes = frame.bytes();
-    if (bytes.size() == geometry.page_size().value() && expected_page.value() != 0U &&
-        frame.page_number() == expected_page) {
-      const std::uint64_t key = BtreePageView::HeaderHintKey(expected_page, geometry);
-      const PageFrame::HeaderHint& hint = frame.header_hint();
-      if (hint.key == key) {
-        MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
-            instrumentation::BtreeReadWorkMetric::PageHeaderParse);
-        return BtreePageView::FromCachedHeader(bytes, expected_page, geometry, hint.word0,
-                                               hint.word1);
-      }
-      auto parsed = BtreePageView::Parse(bytes, expected_page, geometry);
-      if (!parsed.has_value()) {
-        return std::unexpected(std::move(parsed.error()));
-      }
-      std::uint64_t w0 = 0U;
-      std::uint64_t w1 = 0U;
-      parsed->EncodeHeaderHint(w0, w1);
-      frame.SetHeaderHint(PageFrame::HeaderHint{.key = key, .word0 = w0, .word1 = w1});
-      return *parsed;
-    }
-    return BtreePageView::Parse(bytes, expected_page, geometry);
+    return btree_internal::ParseCachedPage(frame, expected_page, geometry);
   }
 
   [[nodiscard]] static Result<RootPage> LoadRoot(Pager& pager, PageNumber root_page,
@@ -395,6 +312,46 @@ class CursorCore final : public btree_internal::CursorState {
     return {};
   }
 
+  [[nodiscard]] bool TryReopenFastCommon(BtreeDatabase& database, PageNumber root_page,
+                                         bool table) noexcept {
+    if (frame_count_ != 0U || is_attached() || !geometry_.has_value() || root_page.value() == 0U) {
+      return false;
+    }
+    Pager& pager = database.pager();
+    if (!pager.in_read_transaction() || pager.page_count() == 0U ||
+        pager.page_size() != geometry_->page_size()) {
+      return false;
+    }
+    const std::uint64_t dv = pager.data_version();
+    if (dv != data_version_) {
+      const DatabaseHeader* const header = pager.header();
+      if (header == nullptr || header->usable_size() != geometry_->usable_size() ||
+          (!table && (header->schema_format() != 4U || header->text_encoding() != 1U ||
+                      record_options_.schema_format != DatabaseSchemaFormat::kFour))) {
+        return false;
+      }
+    }
+    std::optional<ReadPagePin> pin = pager.TryReadCachedPage(root_page);
+    if (!pin.has_value()) {
+      return false;
+    }
+    const auto page = TryParseCachedPage(pin->frame(), root_page, *geometry_);
+    if (!page.has_value() || page->is_table() != table ||
+        (page->cell_count() == 0U && !page->is_leaf() && root_page != PageNumber{1})) {
+      return false;
+    }
+    pager_ = &pager;
+    table_ = table;
+    data_version_ = dv;
+    empty_database_ = false;
+    AttachFresh(database, root_page, CursorAccess::Read);
+    frames_[0].emplace(std::move(*pin));
+    frame_count_ = 1U;
+    root_page_view_.emplace(*page);
+    page_view_.emplace(*page);
+    return true;
+  }
+
   [[nodiscard]] Status ReopenPreservingInfo(BtreeDatabase& database, PageNumber root_page,
                                             RecordCodecOptions options) {
     CloseForReuse();
@@ -532,64 +489,237 @@ class CursorCore final : public btree_internal::CursorState {
     return *slot;
   }
 
-  [[nodiscard]] std::optional<BtreePageView> TryLoadChildAtDepthFast(std::size_t next_depth,
-                                                                     PageNumber child_page,
-                                                                     BtreePageGeometry geom,
-                                                                     bool expect_table) noexcept {
+  [[nodiscard]] bool TryLoadChildIntoPageViewFast(std::size_t next_depth, PageNumber child_page,
+                                                  BtreePageGeometry geom,
+                                                  bool expect_table) noexcept {
     if (next_depth < frame_count_) {
       if (auto& existing = frames_[next_depth];
           existing.has_value() && existing->pin.frame().page_number() == child_page) {
         existing->index = 0U;
+        if (next_depth + 1U == frame_count_ && page_view_.has_value() &&
+            page_view_->page_number() == child_page && page_view_->cell_count() > 0U &&
+            page_view_->is_table() == expect_table) {
+          MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
+              instrumentation::BtreeReadWorkMetric::PageHeaderParse);
+          return true;
+        }
         if (auto view = TryParseCachedPage(existing->pin.frame(), child_page, geom);
             view.has_value() && view->cell_count() > 0U && view->is_table() == expect_table) {
-          return view;
+          page_view_.emplace(*view);
+          return true;
         }
       }
     }
     std::optional<ReadPagePin> child_pin = pager_->TryReadCachedPage(child_page);
     if (!child_pin.has_value()) {
-      return std::nullopt;
+      return false;
     }
     auto view = TryParseCachedPage(child_pin->frame(), child_page, geom);
     if (!view.has_value() || view->cell_count() == 0U || view->is_table() != expect_table) {
-      return std::nullopt;
+      return false;
     }
     for (std::size_t fi = next_depth; fi < frame_count_; ++fi) {
       frames_[fi].reset();
     }
     frames_[next_depth].emplace(std::move(*child_pin));
     frame_count_ = next_depth + 1U;
-    return view;
+    page_view_.emplace(*view);
+    return true;
   }
 
-  [[nodiscard]] Result<BtreePageView> LoadChildAtDepthSlow(std::size_t next_depth,
-                                                           PageNumber child_page,
-                                                           BtreePageGeometry geom,
-                                                           bool expect_table) {
-    auto read = pager_->ReadPage(child_page);
-    if (!read.has_value()) {
-      InvalidatePosition();
-      return std::unexpected(std::move(read.error()));
+  [[nodiscard]] bool TrySeekTableEqualLocalFast(std::int64_t target,
+                                                BtreeSeekLocalResult& out) noexcept {
+    if (!table_ || empty_database_ || resume_seek_from_depth_ ||
+        (state_ != BtreeCursorPhase::Invalid && state_ != BtreeCursorPhase::Valid) ||
+        frame_count_ < 1U || !frames_[0].has_value() || !pager_->in_read_transaction() ||
+        pager_->data_version() != data_version_ || !geometry_.has_value() ||
+        !root_page_view_.has_value() || root_page_view_->cell_count() == 0U) {
+      return false;
     }
-    auto parsed = ParseCachedPage(read->frame(), child_page, geom);
-    if (!parsed.has_value()) {
-      InvalidatePosition();
-      return std::unexpected(std::move(parsed.error()));
+    const BtreePageGeometry geom = *geometry_;
+    const BtreePageView* cur_page = &*root_page_view_;
+    InvalidateOverflowPages();
+    cell_view_.reset();
+    std::size_t depth = 0U;
+    while (true) {
+      BtreePageSearchResult search{};
+      if (!cur_page->TrySearchRowid(target, search)) {
+        if (depth > 0U) {
+          for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
+            frames_[fi].reset();
+          }
+          frame_count_ = depth + 1U;
+          state_ = BtreeCursorPhase::Invalid;
+          resume_seek_from_depth_ = true;
+        }
+        return false;
+      }
+      if (!cur_page->is_leaf()) {
+        const std::size_t next_depth = depth + 1U;
+        PageNumber child_page{};
+        if (next_depth >= kMaximumBtreeDepth ||
+            !cur_page->TryReadInteriorChild(search.insertion_index, child_page)) {
+          for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
+            frames_[fi].reset();
+          }
+          frame_count_ = depth + 1U;
+          if (depth == 0U) {
+            page_view_ = root_page_view_;
+          }
+          state_ = BtreeCursorPhase::Invalid;
+          resume_seek_from_depth_ = true;
+          return false;
+        }
+        FrameAt(depth).index = search.insertion_index;
+        if (!TryLoadChildIntoPageViewFast(next_depth, child_page, geom, true)) {
+          for (std::size_t fi = next_depth; fi < frame_count_; ++fi) {
+            frames_[fi].reset();
+          }
+          frame_count_ = next_depth;
+          if (depth == 0U) {
+            page_view_ = root_page_view_;
+          }
+          state_ = BtreeCursorPhase::Invalid;
+          resume_descend_child_ = true;
+          return false;
+        }
+        if (!page_view_.has_value()) {
+          std::terminate();
+        }
+        cur_page = &*page_view_;
+        depth = next_depth;
+        continue;
+      }
+      for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
+        frames_[fi].reset();
+      }
+      frame_count_ = depth + 1U;
+      Frame& leaf_frame = FrameAt(depth);
+      leaf_frame.index = search.cell_index;
+      if (depth == 0U) {
+        page_view_ = root_page_view_;
+      }
+      state_ = BtreeCursorPhase::Valid;
+      if (search.comparison != 0) {
+        InvalidatePosition();
+        out = BtreeSeekLocalResult{.found = false};
+        return true;
+      }
+      out = BtreeSeekLocalResult{
+          .found = true,
+          .leaf_page = leaf_frame.pin.frame().page_number(),
+          .cell_index = search.cell_index,
+      };
+      out.has_local =
+          cur_page->TryDecodeLeafLocalCell(search.cell_index, out.local_payload, &out.rowid);
+      return true;
     }
-    if (parsed->cell_count() == 0U) {
-      InvalidatePosition();
-      return std::unexpected(Corruption("non-root B-tree page is empty"));
+  }
+
+  [[nodiscard]] bool TrySeekIndexInt64GeLocalFast(std::int64_t target,
+                                                  BtreeSeekLocalResult& out) noexcept {
+    if (table_ || empty_database_ || resume_seek_from_depth_ ||
+        (state_ != BtreeCursorPhase::Invalid && state_ != BtreeCursorPhase::Valid) ||
+        frame_count_ < 1U || !frames_[0].has_value() || !pager_->in_read_transaction() ||
+        pager_->data_version() != data_version_ || !geometry_.has_value() ||
+        !root_page_view_.has_value() || root_page_view_->cell_count() == 0U ||
+        !index_info_.has_value()) {
+      return false;
     }
-    if (parsed->is_table() != expect_table) {
-      InvalidatePosition();
-      return std::unexpected(Corruption("B-tree child has the wrong tree kind"));
+    const std::span<const IndexColumnOrder> columns = index_info_->columns();
+    if (columns.empty() || (columns[0].direction() != IndexSortDirection::kAscending &&
+                            columns[0].direction() != IndexSortDirection::kDescending)) {
+      return false;
     }
-    for (std::size_t fi = next_depth; fi < frame_count_; ++fi) {
-      frames_[fi].reset();
+    const IndexInt64ProbeOptions probe{
+        .target = target,
+        .prefix_bias = 1,
+        .descending = columns[0].direction() == IndexSortDirection::kDescending,
+        .allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::kFour,
+    };
+    const BtreePageGeometry geom = *geometry_;
+    const BtreePageView* cur_page = &*root_page_view_;
+    InvalidateOverflowPages();
+    cell_view_.reset();
+    std::size_t depth = 0U;
+    while (true) {
+      BtreePageSearchResult found_pos{};
+      if (!cur_page->TrySearchIndexInt64(probe, found_pos)) {
+        if (depth > 0U) {
+          for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
+            frames_[fi].reset();
+          }
+          frame_count_ = depth + 1U;
+          state_ = BtreeCursorPhase::Invalid;
+          resume_seek_from_depth_ = true;
+        }
+        return false;
+      }
+      if (found_pos.comparison == 0 || cur_page->is_leaf()) {
+        for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
+          frames_[fi].reset();
+        }
+        frame_count_ = depth + 1U;
+        if (depth == 0U) {
+          page_view_ = root_page_view_;
+        }
+        if (cur_page->is_leaf() && found_pos.comparison < 0 &&
+            found_pos.insertion_index < cur_page->cell_count()) {
+          FrameAt(depth).index = found_pos.insertion_index;
+          state_ = BtreeCursorPhase::Valid;
+          out = BtreeSeekLocalResult{.found = true};
+          if (cur_page->TryDecodeLeafLocalCell(found_pos.insertion_index, out.local_payload)) {
+            MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
+                instrumentation::BtreeReadWorkMetric::CellDecode);
+            out.has_local = true;
+          }
+          return true;
+        }
+        if (found_pos.comparison >= 0) {
+          FrameAt(depth).index = found_pos.cell_index;
+          state_ = BtreeCursorPhase::Valid;
+          out = BtreeSeekLocalResult{.found = true};
+          if (cur_page->is_leaf() &&
+              cur_page->TryDecodeLeafLocalCell(found_pos.cell_index, out.local_payload)) {
+            MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
+                instrumentation::BtreeReadWorkMetric::CellDecode);
+            out.has_local = true;
+          } else {
+            out.has_local =
+                cur_page->TryDecodeIndexLocalCell(found_pos.cell_index, out.local_payload);
+          }
+          return true;
+        }
+        // Past last cell on leaf: leave positioned at cell_index so fallback advances to next leaf.
+        FrameAt(depth).index = found_pos.cell_index;
+        state_ = BtreeCursorPhase::Valid;
+        resume_seek_from_leaf_advance_ = true;
+        return false;
+      }
+      const std::size_t next_depth = depth + 1U;
+      PageNumber child_page{};
+      if (next_depth >= kMaximumBtreeDepth ||
+          !cur_page->TryReadInteriorChild(found_pos.insertion_index, child_page) ||
+          !TryLoadChildIntoPageViewFast(next_depth, child_page, geom, false)) {
+        for (std::size_t fi = next_depth; fi < frame_count_; ++fi) {
+          frames_[fi].reset();
+        }
+        frame_count_ = next_depth;
+        if (depth == 0U) {
+          page_view_ = root_page_view_;
+        }
+        FrameAt(depth).index = found_pos.insertion_index;
+        state_ = BtreeCursorPhase::Invalid;
+        resume_descend_child_ = true;
+        return false;
+      }
+      FrameAt(depth).index = found_pos.insertion_index;
+      if (!page_view_.has_value()) {
+        std::terminate();
+      }
+      cur_page = &*page_view_;
+      depth = next_depth;
     }
-    frames_[next_depth].emplace(std::move(*read));
-    frame_count_ = next_depth + 1U;
-    return *parsed;
   }
 
   [[nodiscard]] Result<BtreeSeekLocalResult> FinishTableSeekFromCurrentDepth(std::int64_t target,
@@ -636,83 +766,29 @@ class CursorCore final : public btree_internal::CursorState {
 
   [[nodiscard]] Result<BtreeSeekLocalResult> SeekTableWithLocal(std::int64_t target,
                                                                 BtreeSeekMode mode) {
-    if (table_ && mode == BtreeSeekMode::kEqual && !empty_database_ &&
-        (state_ == BtreeCursorPhase::Invalid || state_ == BtreeCursorPhase::Valid) &&
-        frame_count_ >= 1U && frames_[0].has_value() && pager_->in_read_transaction() &&
-        pager_->data_version() == data_version_ && geometry_.has_value() &&
-        root_page_view_.has_value() && root_page_view_->cell_count() > 0U) {
-      const BtreePageGeometry geom = geometry_.value();
-      BtreePageView cur_view = root_page_view_.value();
-      InvalidateOverflowPages();
-      cell_view_.reset();
-      std::size_t depth = 0U;
-      while (true) {
-        BtreePageSearchResult search{};
-        if (!cur_view.TrySearchRowid(target, search)) {
-          for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
-            frames_[fi].reset();
-          }
-          frame_count_ = depth + 1U;
-          page_view_.emplace(cur_view);
-          state_ = BtreeCursorPhase::Invalid;
-          return FinishTableSeekFromCurrentDepth(target, mode);
-        }
-        if (!cur_view.is_leaf()) {
-          const std::size_t next_depth = depth + 1U;
-          if (next_depth >= kMaximumBtreeDepth) {
-            InvalidatePosition();
-            return std::unexpected(Corruption("B-tree depth exceeds SQLite's cursor limit"));
-          }
-          PageNumber child_page{};
-          if (!cur_view.TryReadInteriorChild(search.insertion_index, child_page)) {
-            for (std::size_t fi = next_depth; fi < frame_count_; ++fi) {
-              frames_[fi].reset();
-            }
-            frame_count_ = next_depth;
-            page_view_.emplace(cur_view);
-            state_ = BtreeCursorPhase::Invalid;
-            auto descended = DescendChild(search.insertion_index, cur_view);
-            if (!descended.has_value()) {
-              InvalidatePosition();
-              return std::unexpected(std::move(descended.error()));
-            }
-            return FinishTableSeekFromCurrentDepth(target, mode);
-          }
-          FrameAt(depth).index = search.insertion_index;
-          if (auto fast_child = TryLoadChildAtDepthFast(next_depth, child_page, geom, true);
-              fast_child.has_value()) {
-            cur_view = *fast_child;
-          } else {
-            auto loaded = LoadChildAtDepthSlow(next_depth, child_page, geom, true);
-            if (!loaded.has_value()) {
-              return std::unexpected(std::move(loaded.error()));
-            }
-            cur_view = *loaded;
-          }
-          depth = next_depth;
-          continue;
-        }
-        for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
-          frames_[fi].reset();
-        }
-        frame_count_ = depth + 1U;
-        Frame& leaf_frame = FrameAt(depth);
-        leaf_frame.index = search.cell_index;
-        page_view_.emplace(cur_view);
-        state_ = BtreeCursorPhase::Valid;
-        if (search.comparison != 0) {
-          InvalidatePosition();
-          return BtreeSeekLocalResult{.found = false};
-        }
-        BtreeSeekLocalResult out{
-            .found = true,
-            .leaf_page = leaf_frame.pin.frame().page_number(),
-            .cell_index = search.cell_index,
-        };
-        out.has_local =
-            cur_view.TryDecodeLeafLocalCell(search.cell_index, out.local_payload, &out.rowid);
-        return out;
+    if (mode == BtreeSeekMode::kEqual && !resume_descend_child_ && !resume_seek_from_depth_) {
+      BtreeSeekLocalResult fast_out{};
+      if (TrySeekTableEqualLocalFast(target, fast_out)) {
+        return fast_out;
       }
+    }
+    if (resume_descend_child_) {
+      resume_descend_child_ = false;
+      auto current_page = CurrentPage();
+      if (!current_page.has_value()) {
+        InvalidatePosition();
+        return std::unexpected(std::move(current_page.error()));
+      }
+      auto descended = DescendChild(CurrentFrame().index, **current_page);
+      if (!descended.has_value()) {
+        InvalidatePosition();
+        return std::unexpected(std::move(descended.error()));
+      }
+      return FinishTableSeekFromCurrentDepth(target, mode);
+    }
+    if (resume_seek_from_depth_) {
+      resume_seek_from_depth_ = false;
+      return FinishTableSeekFromCurrentDepth(target, mode);
     }
     auto found = SeekTable(target, mode);
     if (!found.has_value()) {
@@ -733,132 +809,45 @@ class CursorCore final : public btree_internal::CursorState {
 
   [[nodiscard]] Result<BtreeSeekLocalResult> SeekIndexWithLocal(std::span<const SqlValue> key,
                                                                 BtreeSeekMode mode) {
-    if (!table_ && mode == BtreeSeekMode::kGreaterOrEqual && key.size() == 1U &&
-        key[0].type() == SqlValueType::kInteger && !empty_database_ &&
-        (state_ == BtreeCursorPhase::Invalid || state_ == BtreeCursorPhase::Valid) &&
-        frame_count_ >= 1U && frames_[0].has_value() && pager_->in_read_transaction() &&
-        pager_->data_version() == data_version_ && geometry_.has_value() &&
-        root_page_view_.has_value() && root_page_view_->cell_count() > 0U) {
-      const BtreePageGeometry geom = geometry_.value();
-      BtreePageView cur_view = root_page_view_.value();
-      const std::span<const IndexColumnOrder> columns = IndexColumns();
-      if (!columns.empty() && (columns[0].direction() == IndexSortDirection::kAscending ||
-                               columns[0].direction() == IndexSortDirection::kDescending)) {
-        const IndexInt64ProbeOptions probe{
-            .target = key[0].integer_value().value_or(0),
-            .prefix_bias = 1,
-            .descending = columns[0].direction() == IndexSortDirection::kDescending,
-            .allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::kFour,
-        };
-        InvalidateOverflowPages();
-        cell_view_.reset();
-        std::size_t depth = 0U;
-        bool fell_back = false;
-        while (true) {
-          BtreePageSearchResult found_pos{};
-          if (!cur_view.TrySearchIndexInt64(probe, found_pos)) {
-            for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
-              frames_[fi].reset();
-            }
-            frame_count_ = depth + 1U;
-            page_view_.emplace(cur_view);
-            state_ = BtreeCursorPhase::Invalid;
-            fell_back = true;
-            break;
-          }
-          if (found_pos.comparison == 0 || cur_view.is_leaf()) {
-            for (std::size_t fi = depth + 1U; fi < frame_count_; ++fi) {
-              frames_[fi].reset();
-            }
-            frame_count_ = depth + 1U;
-            page_view_.emplace(cur_view);
-            if (cur_view.is_leaf() && found_pos.comparison < 0 &&
-                found_pos.insertion_index < cur_view.cell_count()) {
-              FrameAt(depth).index = found_pos.insertion_index;
-              state_ = BtreeCursorPhase::Valid;
-              BtreeSeekLocalResult out{.found = true};
-              if (cur_view.TryDecodeLeafLocalCell(found_pos.insertion_index, out.local_payload)) {
-                MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
-                    instrumentation::BtreeReadWorkMetric::CellDecode);
-                out.has_local = true;
-              }
-              return out;
-            }
-            FrameAt(depth).index = found_pos.cell_index;
-            state_ = BtreeCursorPhase::Valid;
-            if (found_pos.comparison >= 0) {
-              BtreeSeekLocalResult out{.found = true};
-              if (cur_view.is_leaf() &&
-                  cur_view.TryDecodeLeafLocalCell(found_pos.cell_index, out.local_payload)) {
-                MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
-                    instrumentation::BtreeReadWorkMetric::CellDecode);
-                out.has_local = true;
-              } else {
-                out.has_local =
-                    cur_view.TryDecodeIndexLocalCell(found_pos.cell_index, out.local_payload);
-              }
-              return out;
-            }
-            auto applied = ApplySeekMode(found_pos.comparison, mode);
-            if (!applied.has_value()) {
-              return std::unexpected(std::move(applied.error()));
-            }
-            BtreeSeekLocalResult out{.found = *applied};
-            if (*applied && state_ == BtreeCursorPhase::Valid && page_view_.has_value() &&
-                frame_count_ > 0U) {
-              if (const auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
-                out.has_local = page_view_->TryDecodeIndexLocalCell(opt->index, out.local_payload);
-              }
-            }
-            return out;
-          }
-          const std::size_t next_depth = depth + 1U;
-          if (next_depth >= kMaximumBtreeDepth) {
-            InvalidatePosition();
-            return std::unexpected(Corruption("B-tree depth exceeds SQLite's cursor limit"));
-          }
-          PageNumber child_page{};
-          if (!cur_view.TryReadInteriorChild(found_pos.insertion_index, child_page)) {
-            for (std::size_t fi = next_depth; fi < frame_count_; ++fi) {
-              frames_[fi].reset();
-            }
-            frame_count_ = next_depth;
-            page_view_.emplace(cur_view);
-            state_ = BtreeCursorPhase::Invalid;
-            fell_back = true;
-            break;
-          }
-          FrameAt(depth).index = found_pos.insertion_index;
-          if (auto fast_child = TryLoadChildAtDepthFast(next_depth, child_page, geom, false);
-              fast_child.has_value()) {
-            cur_view = *fast_child;
-          } else {
-            auto loaded = LoadChildAtDepthSlow(next_depth, child_page, geom, false);
-            if (!loaded.has_value()) {
-              return std::unexpected(std::move(loaded.error()));
-            }
-            cur_view = *loaded;
-          }
-          depth = next_depth;
-        }
-        if (!fell_back) {
-          return BtreeSeekLocalResult{.found = false};
-        }
-        auto found = SeekIndexValues(key, mode, /*from_current_depth=*/true);
-        if (!found.has_value()) {
-          return std::unexpected(std::move(found.error()));
-        }
-        BtreeSeekLocalResult out{.found = *found};
-        if (*found && state_ == BtreeCursorPhase::Valid && page_view_.has_value() &&
-            frame_count_ > 0U) {
-          if (const auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
-            out.has_local = page_view_->TryDecodeIndexLocalCell(opt->index, out.local_payload);
-          }
-        }
-        return out;
+    if (mode == BtreeSeekMode::kGreaterOrEqual && key.size() == 1U &&
+        key[0].type() == SqlValueType::kInteger && !resume_descend_child_ &&
+        !resume_seek_from_depth_ && !resume_seek_from_leaf_advance_) {
+      BtreeSeekLocalResult fast_out{};
+      if (TrySeekIndexInt64GeLocalFast(key[0].integer_value().value_or(0), fast_out)) {
+        return fast_out;
       }
     }
-    auto found = SeekIndexValues(key, mode);
+    if (resume_seek_from_leaf_advance_) {
+      resume_seek_from_leaf_advance_ = false;
+      auto applied = ApplySeekMode(-1, mode);
+      if (!applied.has_value()) {
+        return std::unexpected(std::move(applied.error()));
+      }
+      BtreeSeekLocalResult out{.found = *applied};
+      if (*applied && state_ == BtreeCursorPhase::Valid && page_view_.has_value() &&
+          frame_count_ > 0U) {
+        if (const auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
+          out.has_local = page_view_->TryDecodeIndexLocalCell(opt->index, out.local_payload);
+        }
+      }
+      return out;
+    }
+    if (resume_descend_child_) {
+      resume_descend_child_ = false;
+      auto current_page = CurrentPage();
+      if (!current_page.has_value()) {
+        InvalidatePosition();
+        return std::unexpected(std::move(current_page.error()));
+      }
+      auto descended = DescendChild(CurrentFrame().index, **current_page);
+      if (!descended.has_value()) {
+        InvalidatePosition();
+        return std::unexpected(std::move(descended.error()));
+      }
+      resume_seek_from_depth_ = true;
+    }
+    const bool from_depth = std::exchange(resume_seek_from_depth_, false);
+    auto found = SeekIndexValues(key, mode, from_depth);
     if (!found.has_value()) {
       return std::unexpected(std::move(found.error()));
     }
@@ -1586,10 +1575,16 @@ class CursorCore final : public btree_internal::CursorState {
       frames_[index].reset();
     }
     frame_count_ = 0;
+    resume_seek_from_depth_ = false;
+    resume_descend_child_ = false;
+    resume_seek_from_leaf_advance_ = false;
   }
 
   void InvalidatePosition() noexcept {
     InvalidateOverflowPages();
+    resume_seek_from_depth_ = false;
+    resume_descend_child_ = false;
+    resume_seek_from_leaf_advance_ = false;
     if (state_ != BtreeCursorPhase::Fault) {
       state_ = BtreeCursorPhase::Invalid;
     }
@@ -1948,6 +1943,9 @@ class CursorCore final : public btree_internal::CursorState {
   mutable std::optional<BtreePageView> page_view_;
   std::optional<BtreeCellView> cell_view_;
   std::size_t frame_count_ = 0;
+  bool resume_seek_from_depth_ = false;
+  bool resume_descend_child_ = false;
+  bool resume_seek_from_leaf_advance_ = false;
 };
 
 [[nodiscard]] Error MovedFromCursor() noexcept {
@@ -2012,6 +2010,10 @@ Status TableBtreeCursor::Reopen(BtreeDatabase& database, PageNumber root_page) t
   return std::unexpected(Error::OutOfMemory());
 } catch (const std::length_error&) {
   return std::unexpected(Error::OutOfMemory());
+}
+
+bool TableBtreeCursor::TryReopenFast(BtreeDatabase& database, PageNumber root_page) noexcept {
+  return impl_ != nullptr && impl_->core.TryReopenFastCommon(database, root_page, true);
 }
 
 bool TableBtreeCursor::HasMoved() const noexcept {
@@ -2101,6 +2103,11 @@ Result<BtreeSeekLocalResult> TableBtreeCursor::SeekWithLocal(std::int64_t rowid,
     return std::unexpected(MovedFromCursor());
   }
   return impl_->core.SeekTableWithLocal(rowid, mode);
+}
+
+bool TableBtreeCursor::TrySeekEqualLocalFast(std::int64_t rowid,
+                                             BtreeSeekLocalResult& out) noexcept {
+  return impl_ != nullptr && impl_->core.TrySeekTableEqualLocalFast(rowid, out);
 }
 
 bool TableBtreeCursor::TryCurrentLeafPosition(PageNumber& leaf_page_out,
@@ -2253,6 +2260,11 @@ Status IndexBtreeCursor::Reopen(BtreeDatabase& database, PageNumber root_page) t
   return std::unexpected(Error::OutOfMemory());
 }
 
+bool IndexBtreeCursor::TryReopenFast(BtreeDatabase& database, PageNumber root_page) noexcept {
+  return impl_ != nullptr && impl_->core.has_index_info() &&
+         impl_->core.TryReopenFastCommon(database, root_page, false);
+}
+
 Status IndexBtreeCursor::Reopen(BtreeDatabase& database, PageNumber root_page,
                                 IndexComparisonInfo comparison_info) try {
   if (impl_ == nullptr) {
@@ -2392,6 +2404,11 @@ Result<BtreeSeekLocalResult> IndexBtreeCursor::SeekWithLocal(std::span<const Sql
     return std::unexpected(Misuse("index seek key is longer than the comparison metadata"));
   }
   return impl_->core.SeekIndexWithLocal(key, mode);
+}
+
+bool IndexBtreeCursor::TrySeekInt64GeLocalFast(std::int64_t key,
+                                               BtreeSeekLocalResult& out) noexcept {
+  return impl_ != nullptr && impl_->core.TrySeekIndexInt64GeLocalFast(key, out);
 }
 
 Result<std::weak_ordering> IndexBtreeCursor::CompareCurrent(std::span<const SqlValue> key) {

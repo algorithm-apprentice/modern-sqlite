@@ -1522,19 +1522,24 @@ class RollbackJournal::Impl final {
 
   [[nodiscard]] Status AppendMemoryRecord(std::vector<MemoryJournalRecord>& records,
                                           std::size_t& count, JournalPageImage image) {
+    if (count < records.size()) {
+      MemoryJournalRecord& slot = records[count];
+      slot.page_number = image.page_number;
+      std::memcpy(slot.bytes.mutable_view().data(), image.bytes.data(), image.bytes.size());
+      ++count;
+      return {};
+    }
     try {
-      if (count == records.size()) {
-        records.push_back(MemoryJournalRecord{
-            .page_number = image.page_number,
-            .bytes = ByteBuffer{info_.page_size},
-        });
+      if (records.capacity() == 0U) {
+        records.reserve(256U);
       }
+      records.push_back(MemoryJournalRecord{
+          .page_number = image.page_number,
+          .bytes = ByteBuffer::CopyOf(image.bytes),
+      });
     } catch (const std::bad_alloc&) {
       return std::unexpected(Error::OutOfMemory());
     }
-    MemoryJournalRecord& slot = records[count];
-    slot.page_number = image.page_number;
-    std::memcpy(slot.bytes.mutable_view().data(), image.bytes.data(), image.bytes.size());
     ++count;
     return {};
   }

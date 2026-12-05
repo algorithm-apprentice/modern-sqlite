@@ -1026,6 +1026,12 @@ int sqlite3_reset(sqlite3_stmt* pStmt) {
   if (!pStmt->statement.has_value()) {
     return prior_rc;
   }
+  if (!pStmt->pending_clear_bindings && pStmt->statement->TryResetFast()) {
+    if (prior_rc == SQLITE_OK && pStmt->db != nullptr && !pStmt->db->zombie) {
+      pStmt->db->SetOk();
+    }
+    return prior_rc;
+  }
   auto reset_st = pStmt->statement->Reset();
   // Reset() transitions WriteStatement back to kReady even when returning a prior step error.
   if (pStmt->pending_clear_bindings) {
@@ -1168,6 +1174,10 @@ int sqlite3_bind_int64(sqlite3_stmt* pStmt, int idx, sqlite3_int64 value) {
   if (idx < 1) {
     pStmt->db->SetError(SQLITE_RANGE, "column index out of range");
     return SQLITE_RANGE;
+  }
+  if (pStmt->statement->TryBindInt64Fast(static_cast<std::size_t>(idx), value)) {
+    pStmt->db->SetOk();
+    return SQLITE_OK;
   }
   auto st = pStmt->statement->BindInt64(static_cast<std::size_t>(idx), value);
   if (!st.has_value()) {

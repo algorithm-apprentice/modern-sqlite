@@ -246,12 +246,13 @@ class CoordinatorState final {
   }
 
   [[nodiscard]] bool TryBeginFastReadStatement(TransactionStatementOptions options,
-                                               std::uint64_t& token_out) noexcept {
+                                               std::uint64_t& token_out,
+                                               bool require_reusable_stmt = true) noexcept {
     if (terminal_phase_ != TerminalPhase::kNone || active_.has_value() ||
         options.access != StatementAccess::kRead ||
         options.rollback != StatementRollbackMode::kStatement ||
         next_statement_token_ == std::numeric_limits<std::uint64_t>::max() ||
-        reusable_statement_ == nullptr) {
+        (require_reusable_stmt && reusable_statement_ == nullptr)) {
       return false;
     }
     const bool implicit = transaction_state_ == TransactionState::kAutocommit;
@@ -271,6 +272,61 @@ class CoordinatorState final {
         .epoch_ended = false,
         .savepoint = std::nullopt,
     };
+    return true;
+  }
+
+  [[nodiscard]] bool TryBeginFastExplicitWriteToken(TransactionStatementOptions options,
+                                                    std::uint64_t& token_out,
+                                                    TransactionWriter*& writer_out) noexcept {
+    if (terminal_phase_ != TerminalPhase::kNone || active_.has_value() ||
+        options.access != StatementAccess::kWrite || options.read_only ||
+        (options.rollback != StatementRollbackMode::kStatement &&
+         options.rollback != StatementRollbackMode::kTransaction) ||
+        options.uses_statement_journal || transaction_state_ == TransactionState::kAutocommit ||
+        !pager_->writable() || !pager_->in_write_transaction() || !savepoints_.empty() ||
+        !writer_.has_value() ||
+        next_statement_token_ == std::numeric_limits<std::uint64_t>::max()) {
+      return false;
+    }
+    if (!writer_->TryBeginManagedStatementFast()) {
+      return false;
+    }
+    ++next_statement_token_;
+    token_out = next_statement_token_;
+    fast_writer_.token_ = token_out;
+    writer_out = &fast_writer_;
+    active_ = ActiveStatement{
+        .token = token_out,
+        .options = options,
+        .implicit = false,
+        .epoch_ended = false,
+        .savepoint = std::nullopt,
+    };
+    return true;
+  }
+
+  [[nodiscard]] bool TrySucceedFastStatement(std::uint64_t token) noexcept {
+    if (!active_.has_value() || active_->token != token ||
+        terminal_phase_ != TerminalPhase::kNone) {
+      return false;
+    }
+    if (active_->options.access == StatementAccess::kRead) {
+      if (!active_->implicit) {
+        active_.reset();
+        return true;
+      }
+      if (!pager_->TryEndExclusiveMemoryRead()) {
+        return false;
+      }
+      active_.reset();
+      return true;
+    }
+    if (active_->implicit || active_->savepoint.has_value() ||
+        pager_->write_failure_code().has_value()) {
+      return false;
+    }
+    EndActiveWriterEpoch();
+    active_.reset();
     return true;
   }
 
@@ -1189,6 +1245,7 @@ class CoordinatorState final {
   TransactionWorkCounters counters_;
   std::unique_ptr<TransactionStatement::Impl> reusable_statement_;
   std::unique_ptr<TransactionWriter> reusable_writer_;
+  TransactionWriter fast_writer_;
 };
 
 }  // namespace transaction_detail
@@ -1209,7 +1266,7 @@ struct TransactionStatement::Impl final {
 
 namespace transaction_detail {
 CoordinatorState::CoordinatorState(std::unique_ptr<BtreeDatabase> database) noexcept
-    : database_(std::move(database)), pager_(&database_->pager()) {}
+    : database_(std::move(database)), pager_(&database_->pager()), fast_writer_(*this, 0U) {}
 
 CoordinatorState::~CoordinatorState() = default;
 
@@ -1666,6 +1723,74 @@ Result<TransactionStatement> TransactionCoordinator::BeginStatement(
   } catch (const std::length_error&) {
     return std::unexpected(reserved ? state_->FailStatementSetup(options, Error::OutOfMemory())
                                     : Error::OutOfMemory());
+  }
+}
+
+bool TransactionCoordinator::TryBeginStatementFast(TransactionStatementOptions options,
+                                                   FastStatementToken& out) noexcept {
+  if (state_ == nullptr) {
+    return false;
+  }
+  std::uint64_t token = 0U;
+  if (options.access == StatementAccess::kRead) {
+    if (!state_->TryBeginFastReadStatement(options, token, /*require_reusable_stmt=*/false)) {
+      return false;
+    }
+    out = FastStatementToken{
+        .token = token,
+        .access = StatementAccess::kRead,
+        .writer = nullptr,
+    };
+    return true;
+  }
+  if (options.access == StatementAccess::kWrite) {
+    TransactionWriter* writer = nullptr;
+    if (!state_->TryBeginFastExplicitWriteToken(options, token, writer)) {
+      return false;
+    }
+    out = FastStatementToken{
+        .token = token,
+        .access = StatementAccess::kWrite,
+        .writer = writer,
+    };
+    return true;
+  }
+  return false;
+}
+
+bool TransactionCoordinator::TrySucceedStatementFast(std::uint64_t token) noexcept {
+  return state_ != nullptr && state_->TrySucceedFastStatement(token);
+}
+
+bool TransactionCoordinator::FastStatementValid(std::uint64_t token) const noexcept {
+  return state_ != nullptr && state_->StatementValid(token);
+}
+
+Status TransactionCoordinator::SucceedFastStatement(std::uint64_t token) {
+  if (state_ == nullptr || !state_->StatementValid(token)) {
+    return std::unexpected(SchemaChanged("transaction statement is stale"));
+  }
+  try {
+    return state_->StatementSucceed(token);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Status TransactionCoordinator::RollbackFastStatement(
+    std::uint64_t token, std::optional<ErrorCode> cause,
+    std::optional<StatementRollbackMode> mode_override) {
+  if (state_ == nullptr || !state_->StatementValid(token)) {
+    return std::unexpected(SchemaChanged("transaction statement is stale"));
+  }
+  try {
+    return state_->StatementRollback(token, cause, mode_override);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
   }
 }
 

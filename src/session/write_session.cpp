@@ -39,7 +39,11 @@
 namespace modern_sqlite {
 namespace {
 
+using session_detail::BindFailure;
 using session_detail::CombineErrors;
+using session_detail::LogicalFailure;
+using session_detail::LoweringFailure;
+using session_detail::OptimizerFailure;
 using session_detail::ParseFailure;
 
 enum class StatementState : std::uint8_t {
@@ -64,48 +68,6 @@ enum class StatementState : std::uint8_t {
 
 [[nodiscard]] Error TooLarge(std::string message) {
   return SessionError(ErrorCode::kTooLarge, std::move(message));
-}
-
-[[nodiscard]] Error BindFailure(const BindError& error) {
-  std::string message{"bind failed with "};
-  message.append(BindErrorCodeName(error.code));
-  message.append(" at byte ");
-  message.append(std::to_string(error.span.begin().value()));
-  if (!error.detail.empty()) {
-    message.append(": ");
-    message.append(error.detail);
-  }
-  return SessionError(error.base_error_code(), std::move(message));
-}
-
-[[nodiscard]] Error LogicalFailure(const LogicalPlanError& error) {
-  std::string message{"logical planning failed with "};
-  message.append(LogicalPlanErrorCodeName(error.code));
-  if (!error.detail.empty()) {
-    message.append(": ");
-    message.append(error.detail);
-  }
-  return SessionError(error.base_error_code(), std::move(message));
-}
-
-[[nodiscard]] Error OptimizerFailure(const OptimizerError& error) {
-  std::string message{"physical optimization failed with "};
-  message.append(OptimizerErrorCodeName(error.code));
-  if (!error.detail.empty()) {
-    message.append(": ");
-    message.append(error.detail);
-  }
-  return SessionError(error.base_error_code(), std::move(message));
-}
-
-[[nodiscard]] Error LoweringFailure(const PlanLoweringError& error) {
-  std::string message{"plan lowering failed with "};
-  message.append(PlanLoweringErrorCodeName(error.code));
-  if (!error.detail.empty()) {
-    message.append(": ");
-    message.append(error.detail);
-  }
-  return SessionError(error.base_error_code(), std::move(message));
 }
 
 using TransactionCommand =
@@ -696,8 +658,13 @@ struct WriteStatement::Impl final {
     return std::unexpected(std::move(error));
   }
 
+  [[nodiscard]] bool HasActiveStatement() const noexcept {
+    return active_statement.has_value() || active_fast_statement.has_value();
+  }
+
   void DiscardPendingCompletion() noexcept {
     active_statement.reset();
+    active_fast_statement.reset();
     success_pending = false;
     pending_changes.reset();
     pending_deferred_fk.reset();
@@ -707,7 +674,7 @@ struct WriteStatement::Impl final {
   [[nodiscard]] Status RollbackActiveStatement(
       std::optional<ErrorCode> cause = std::nullopt,
       std::optional<StatementRollbackMode> mode_override = std::nullopt) {
-    if (!active_statement.has_value()) {
+    if (!HasActiveStatement()) {
       if (!transaction.has_value() ||
           (cause != ErrorCode::kOutOfMemory && cause != ErrorCode::kFull &&
            cause != ErrorCode::kIo && cause != ErrorCode::kInterrupted)) {
@@ -732,8 +699,17 @@ struct WriteStatement::Impl final {
       }
       return rolled;
     }
-    Status rolled_back = active_statement->Rollback(cause, mode_override);
-    if (!active_statement->valid()) {
+    Status rolled_back;
+    bool still_valid = false;
+    if (active_fast_statement.has_value()) {
+      rolled_back = state->coordinator.RollbackFastStatement(active_fast_statement->token, cause,
+                                                             mode_override);
+      still_valid = state->coordinator.FastStatementValid(active_fast_statement->token);
+    } else if (active_statement.has_value()) {
+      rolled_back = active_statement->Rollback(cause, mode_override);
+      still_valid = active_statement->valid();
+    }
+    if (!still_valid) {
       if (pending_changes.has_value()) {
         state->changes = 0;
       }
@@ -797,7 +773,7 @@ struct WriteStatement::Impl final {
     if (!success_pending) {
       return {};
     }
-    if (!active_statement.has_value()) {
+    if (!HasActiveStatement()) {
       if (execution == nullptr || execution->program->requires_database_snapshot() ||
           pending_changes.has_value()) {
         return std::unexpected(Internal("database statement completion requires a transaction"));
@@ -808,9 +784,21 @@ struct WriteStatement::Impl final {
     if (state->coordinator.pending_completion() == TransactionCompletionKind::Rollback) {
       return RollbackActiveStatement();
     }
-    auto succeeded = active_statement->Succeed();
+    Status succeeded;
+    bool still_valid = false;
+    if (active_fast_statement.has_value()) {
+      succeeded = state->coordinator.SucceedFastStatement(active_fast_statement->token);
+      if (!succeeded.has_value()) {
+        still_valid = state->coordinator.FastStatementValid(active_fast_statement->token);
+      }
+    } else if (active_statement.has_value()) {
+      succeeded = active_statement->Succeed();
+      if (!succeeded.has_value()) {
+        still_valid = active_statement->valid();
+      }
+    }
     if (!succeeded.has_value()) {
-      if (!active_statement->valid()) {
+      if (!still_valid) {
         if (pending_changes.has_value()) {
           state->changes = 0;
         }
@@ -841,130 +829,17 @@ struct WriteStatement::Impl final {
     return {};
   }
 
+  [[nodiscard]] Error FormatTransactionError(Error error) const {
+    return SqlTransactionError(std::move(error));
+  }
+
   [[nodiscard]] Status ExecuteTransactionCommand() {
-    if (!transaction.has_value()) {
-      return std::unexpected(Internal("transaction command is missing"));
-    }
-    Status status = std::visit(
-        [&](const auto& command) -> Status {
-          using T = std::decay_t<decltype(command)>;
-          if constexpr (std::is_same_v<T, BoundBeginTransaction>) {
-            TransactionMode mode = TransactionMode::kDeferred;
-            if (command.mode == BeginTransactionMode::kImmediate) {
-              mode = TransactionMode::kImmediate;
-            } else if (command.mode == BeginTransactionMode::kExclusive) {
-              mode = TransactionMode::kExclusive;
-            }
-            Status begun = state->coordinator.Begin(mode);
-            if (begun.has_value()) {
-              state->explicit_transaction = true;
-              state->deferred_fk_violations = 0;
-              state->deferred_imm_fk_violations = 0;
-              state->savepoint_fk_stack.clear();
-            }
-            return begun;
-          } else if constexpr (std::is_same_v<T, BoundCommitTransaction>) {
-            if (!state->coordinator.autocommit() &&
-                (state->deferred_fk_violations + state->deferred_imm_fk_violations) != 0) {
-              return std::unexpected(
-                  SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
-            }
-            if (auto synced = session_detail::SyncVirtualTableTransaction(state->vtab_tx);
-                !synced.has_value()) {
-              return synced;
-            }
-            Status committed = state->coordinator.Commit();
-            if (committed.has_value()) {
-              session_detail::CommitVirtualTableTransaction(state->vtab_tx, state->registrations);
-              state->ResetTransactionForeignKeyState();
-            } else if (state->coordinator.autocommit()) {
-              session_detail::RollbackVirtualTableTransaction(state->vtab_tx, state->registrations);
-              state->ResetTransactionForeignKeyState();
-            }
-            return committed;
-          } else if constexpr (std::is_same_v<T, BoundRollbackTransaction>) {
-            session_detail::RollbackVirtualTableTransaction(state->vtab_tx, state->registrations);
-            Status rolled = state->coordinator.Rollback();
-            if (rolled.has_value() || state->coordinator.autocommit()) {
-              state->ResetTransactionForeignKeyState();
-            }
-            return rolled;
-          } else if constexpr (std::is_same_v<T, BoundSavepoint>) {
-            Status saved = state->coordinator.Savepoint(Utf8View{command.name});
-            if (saved.has_value()) {
-              state->savepoint_fk_stack.push_back(WriteSession::State::SavepointFkSnapshot{
-                  .name = command.name,
-                  .deferred_fk = state->deferred_fk_violations,
-                  .deferred_imm_fk = state->deferred_imm_fk_violations,
-              });
-            } else if (state->coordinator.autocommit()) {
-              state->ResetTransactionForeignKeyState();
-            }
-            return saved;
-          } else if constexpr (std::is_same_v<T, BoundReleaseSavepoint>) {
-            std::optional<std::size_t> match_index;
-            for (std::size_t idx = state->savepoint_fk_stack.size(); idx > 0U; --idx) {
-              if (CatalogNamesEqual(state->savepoint_fk_stack[idx - 1U].name, command.name)) {
-                match_index = idx - 1U;
-                break;
-              }
-            }
-            const bool commits_outer =
-                match_index.has_value() && *match_index == 0U && !state->explicit_transaction;
-            if (commits_outer &&
-                (state->deferred_fk_violations + state->deferred_imm_fk_violations) != 0) {
-              return std::unexpected(
-                  SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
-            }
-            if (commits_outer) {
-              if (auto synced = session_detail::SyncVirtualTableTransaction(state->vtab_tx);
-                  !synced.has_value()) {
-                return synced;
-              }
-            }
-            Status released = state->coordinator.Release(Utf8View{command.name});
-            if (released.has_value()) {
-              if (match_index.has_value()) {
-                state->savepoint_fk_stack.resize(*match_index);
-              }
-            }
-            if (state->coordinator.autocommit()) {
-              if (released.has_value()) {
-                session_detail::CommitVirtualTableTransaction(state->vtab_tx, state->registrations);
-              } else {
-                session_detail::RollbackVirtualTableTransaction(state->vtab_tx,
-                                                                state->registrations);
-              }
-              state->ResetTransactionForeignKeyState();
-            }
-            return released;
-          } else {
-            static_assert(std::is_same_v<T, BoundRollbackToSavepoint>);
-            Status rolled = state->coordinator.RollbackTo(Utf8View{command.name});
-            if (rolled.has_value()) {
-              for (std::size_t idx = state->savepoint_fk_stack.size(); idx > 0U; --idx) {
-                if (CatalogNamesEqual(state->savepoint_fk_stack[idx - 1U].name, command.name)) {
-                  state->deferred_fk_violations = state->savepoint_fk_stack[idx - 1U].deferred_fk;
-                  state->deferred_imm_fk_violations =
-                      state->savepoint_fk_stack[idx - 1U].deferred_imm_fk;
-                  state->savepoint_fk_stack.resize(idx);
-                  break;
-                }
-              }
-            }
-            return rolled;
-          }
-        },
-        *transaction);
-    if (!status.has_value()) {
-      return std::unexpected(SqlTransactionError(std::move(status.error())));
-    }
-    return {};
+    return session_detail::ExecuteTransactionCommandImpl(*this);
   }
 
   [[nodiscard]] Result<WriteStep> ContinueFailedRollback() {
     auto continued =
-        active_statement.has_value() ? RollbackActiveStatement() : state->coordinator.Rollback();
+        HasActiveStatement() ? RollbackActiveStatement() : state->coordinator.Rollback();
     if (state != nullptr && state->coordinator.autocommit()) {
       state->ResetTransactionForeignKeyState();
     }
@@ -1489,7 +1364,7 @@ struct WriteStatement::Impl final {
   }
 
   [[nodiscard]] Status ReprepareAfterSchemaError(const Error& primary) {
-    if (active_statement.has_value() || state->coordinator.pending_completion().has_value()) {
+    if (HasActiveStatement() || state->coordinator.pending_completion().has_value()) {
       return std::unexpected(primary);
     }
     auto reset = ResetForReexecution(false);
@@ -1520,43 +1395,62 @@ struct WriteStatement::Impl final {
       const StatementAccess access = ToStatementAccess(program.transaction_access());
       if (program.requires_database_snapshot() || access == StatementAccess::kWrite ||
           state->coordinator.pending_completion().has_value()) {
-        auto statement = state->coordinator.BeginStatement(TransactionStatementOptions{
+        const TransactionStatementOptions stmt_options{
             .access = access,
             .rollback = access == StatementAccess::kRead ? StatementRollbackMode::kStatement
                                                          : ToRollbackMode(program.rollback_mode()),
             .uses_statement_journal = program.uses_statement_journal(),
             .read_only = program.read_only(),
-        });
-        if (!statement.has_value()) {
-          if (statement.error().code() == ErrorCode::kInterrupted) {
-            state->interrupted.store(false, std::memory_order_release);
-            return Fail(std::move(statement.error()));
+        };
+        TransactionCoordinator::FastStatementToken fast_token{};
+        if (state->coordinator.TryBeginStatementFast(stmt_options, fast_token)) {
+          active_fast_statement = fast_token;
+        } else {
+          auto statement = state->coordinator.BeginStatement(stmt_options);
+          if (!statement.has_value()) {
+            if (statement.error().code() == ErrorCode::kInterrupted) {
+              state->interrupted.store(false, std::memory_order_release);
+              return Fail(std::move(statement.error()));
+            }
+            return statement.error().code() == ErrorCode::kBusy
+                       ? Fail(std::move(statement.error()))
+                       : FailAndRollback(std::move(statement.error()));
           }
-          return statement.error().code() == ErrorCode::kBusy
-                     ? Fail(std::move(statement.error()))
-                     : FailAndRollback(std::move(statement.error()));
+          active_statement.emplace(std::move(*statement));
         }
-        active_statement.emplace(std::move(*statement));
       }
       const auto generation = state->catalog_initialized
                                   ? std::optional<std::uint64_t>{state->catalog_generation}
                                   : std::nullopt;
+      bool attached_fast = false;
       Status attached;
       if (access == StatementAccess::kWrite) {
-        if (!active_statement.has_value()) {
+        TransactionWriter* writer = nullptr;
+        if (active_fast_statement.has_value()) {
+          writer = active_fast_statement->writer;
+        } else if (active_statement.has_value()) {
+          writer = active_statement->writer();
+        } else {
           return FailAndRollback(Internal("write execution requires an active transaction"));
         }
-        TransactionWriter* const writer = active_statement->writer();
         if (writer == nullptr) {
           return FailAndRollback(Internal("write execution requires a transaction writer"));
         }
-        attached = execution->vm.AttachExecutionContext(
-            VmExecutionContext{*writer, generation, state->temporary_storage, &state->interrupted});
+        const VmExecutionContext ctx{*writer, generation, state->temporary_storage,
+                                     &state->interrupted};
+        attached_fast = execution->vm.TryAttachExecutionContextFast(ctx);
+        if (!attached_fast) {
+          attached = execution->vm.AttachExecutionContext(ctx);
+        }
       } else {
-        attached = execution->vm.AttachExecutionContext(VmExecutionContext{
-            *state->database, generation, state->temporary_storage, &state->interrupted});
+        const VmExecutionContext ctx{*state->database, generation, state->temporary_storage,
+                                     &state->interrupted};
+        attached_fast = execution->vm.TryAttachExecutionContextFast(ctx);
+        if (!attached_fast) {
+          attached = execution->vm.AttachExecutionContext(ctx);
+        }
       }
-      if (!attached.has_value()) {
+      if (!attached_fast && !attached.has_value()) {
         Error error = session_detail::ReconcileSchemaGuardFailure(
             *state, execution->vm.schema_expired(), std::move(attached.error()));
         if (error.code() == ErrorCode::kOutOfMemory) {
@@ -1592,9 +1486,24 @@ struct WriteStatement::Impl final {
     if (const auto event = execution->vm.last_insert_rowid_event(); event.has_value()) {
       state->last_insert_rowid = *event;
     }
-    auto detached = execution->vm.DetachExecutionContext();
-    if (!detached.has_value()) {
-      return FailAndRollback(std::move(detached.error()));
+    if (!execution->vm.TryDetachExecutionContextFast()) {
+      auto detached = execution->vm.DetachExecutionContext();
+      if (!detached.has_value()) {
+        return FailAndRollback(std::move(detached.error()));
+      }
+    }
+    if (!refreshes_catalog && active_fast_statement.has_value() &&
+        !pending_deferred_fk.has_value() && !pending_deferred_imm_fk.has_value() &&
+        !state->coordinator.pending_completion().has_value() &&
+        state->coordinator.TrySucceedStatementFast(active_fast_statement->token)) {
+      if (execution->program->mutation_result().publishes_changes) {
+        const std::uint64_t ch = execution->vm.change_count();
+        state->changes = ch;
+        state->total_changes += ch;
+      }
+      active_fast_statement.reset();
+      lifecycle = StatementState::kDone;
+      return WriteStep::kDone;
     }
     if (refreshes_catalog) {
       if (!candidate_generation.has_value()) {
@@ -1625,17 +1534,19 @@ struct WriteStatement::Impl final {
   }
 
   [[nodiscard]] Status ResetForReexecution(bool report_previous_error) {
-    if (lifecycle == StatementState::kDone && !active_statement.has_value() && !success_pending &&
+    if (lifecycle == StatementState::kDone && !HasActiveStatement() && !success_pending &&
         execution != nullptr && pragma_rows.empty() && returning_rows.empty()) {
-      auto reset = execution->vm.Reset();
-      if (!reset.has_value()) {
-        return reset;
+      if (!execution->vm.TryResetFast()) {
+        auto reset = execution->vm.Reset();
+        if (!reset.has_value()) {
+          return reset;
+        }
       }
       lifecycle = StatementState::kReady;
       candidate_generation.reset();
       return {};
     }
-    const bool had_active = active_statement.has_value() || lifecycle == StatementState::kRow;
+    const bool had_active = HasActiveStatement() || lifecycle == StatementState::kRow;
     std::optional<Error> previous;
     if (lifecycle == StatementState::kError && last_error.has_value()) {
       previous = std::move(last_error);
@@ -1692,7 +1603,7 @@ struct WriteStatement::Impl final {
     if (lifecycle == StatementState::kFinalized) {
       return {};
     }
-    const bool had_active = active_statement.has_value() || lifecycle == StatementState::kRow;
+    const bool had_active = HasActiveStatement() || lifecycle == StatementState::kRow;
     std::optional<Error> error;
     if (lifecycle == StatementState::kError && last_error.has_value()) {
       error = std::move(last_error);
@@ -1767,12 +1678,13 @@ struct WriteStatement::Impl final {
       if (execution != nullptr) {
         [[maybe_unused]] const Status reset = execution->vm.Reset();
       }
-      if (active_statement.has_value() || (executing_statement && transaction.has_value())) {
+      if (HasActiveStatement() || (executing_statement && transaction.has_value())) {
         const Status rolled_back = RollbackActiveStatement(ErrorCode::kOutOfMemory);
         if (!rolled_back.has_value()) {
           error = CombineErrors(error, rolled_back.error(), "statement rollback");
         }
         active_statement.reset();
+        active_fast_statement.reset();
       }
       last_error = error;
     } catch (const std::bad_alloc&) {
@@ -1792,13 +1704,16 @@ struct WriteStatement::Impl final {
     if (lifecycle == StatementState::kFinalized) {
       return;
     }
-    const bool had_active = active_statement.has_value() || lifecycle == StatementState::kRow;
+    const bool had_active = HasActiveStatement() || lifecycle == StatementState::kRow;
     try {
       if (execution != nullptr) {
         [[maybe_unused]] const Status reset = execution->vm.Reset();
       }
       if (success_pending) {
         [[maybe_unused]] const Status completed = CompletePendingSuccess();
+      } else if (active_fast_statement.has_value()) {
+        [[maybe_unused]] const Status rolled_back =
+            state->coordinator.RollbackFastStatement(active_fast_statement->token);
       } else if (active_statement.has_value()) {
         [[maybe_unused]] const Status rolled_back = active_statement->Rollback();
       }
@@ -1811,6 +1726,7 @@ struct WriteStatement::Impl final {
       state->interrupted.store(false, std::memory_order_release);
     }
     active_statement.reset();
+    active_fast_statement.reset();
     execution.reset();
     triggered.reset();
     vtab_mutation.reset();
@@ -1858,6 +1774,7 @@ struct WriteStatement::Impl final {
   std::size_t returning_row_index = 0U;
   std::optional<TransactionCommand> transaction;
   std::optional<TransactionStatement> active_statement;
+  std::optional<TransactionCoordinator::FastStatementToken> active_fast_statement;
   std::optional<std::uint64_t> pending_changes;
   std::optional<std::int64_t> pending_deferred_fk;
   std::optional<std::int64_t> pending_deferred_imm_fk;
@@ -1978,6 +1895,9 @@ std::span<const SqlValue> WriteStatement::row() const noexcept {
 }
 
 Status WriteStatement::BindInt64(std::size_t parameter_index_value, std::int64_t value) {
+  if (TryBindInt64Fast(parameter_index_value, value)) {
+    return {};
+  }
   try {
     if (!valid()) {
       return std::unexpected(Misuse("cannot bind a finalized writable statement"));
@@ -1997,6 +1917,17 @@ Status WriteStatement::BindInt64(std::size_t parameter_index_value, std::int64_t
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
+}
+
+bool WriteStatement::TryBindInt64Fast(std::size_t parameter_index_value,
+                                      std::int64_t value) noexcept {
+  if (impl_ == nullptr || !impl_->valid() || impl_->lifecycle != StatementState::kReady ||
+      impl_->execution == nullptr || impl_->ctas.has_value() || parameter_index_value == 0U ||
+      parameter_index_value > impl_->parameter_names.size()) {
+    return false;
+  }
+  return impl_->execution->vm.TryBindInt64Fast(
+      ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
 }
 
 Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& value) {
@@ -2093,6 +2024,9 @@ Result<WriteStep> WriteStatement::Step() {
 }
 
 Status WriteStatement::Reset() {
+  if (TryResetFast()) {
+    return {};
+  }
   try {
     if (impl_ == nullptr) {
       return std::unexpected(Misuse("cannot reset a moved-from writable statement"));
@@ -2102,6 +2036,20 @@ Status WriteStatement::Reset() {
     return std::unexpected(impl_ != nullptr ? impl_->FailForOutOfMemory(false)
                                             : Error::OutOfMemory());
   }
+}
+
+bool WriteStatement::TryResetFast() noexcept {
+  if (impl_ == nullptr || !impl_->valid() || impl_->lifecycle != StatementState::kDone ||
+      impl_->HasActiveStatement() || impl_->success_pending || impl_->execution == nullptr ||
+      !impl_->pragma_rows.empty() || !impl_->returning_rows.empty()) {
+    return false;
+  }
+  if (!impl_->execution->vm.TryResetFast()) {
+    return false;
+  }
+  impl_->lifecycle = StatementState::kReady;
+  impl_->candidate_generation.reset();
+  return true;
 }
 
 Status WriteStatement::Finalize() {

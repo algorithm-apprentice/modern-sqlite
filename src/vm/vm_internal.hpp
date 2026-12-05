@@ -401,7 +401,9 @@ struct RuntimeCursor {
 
   void ClearRecordCache() noexcept {
     row_state = RowState::Ordinary;
-    columns.Invalidate();
+    if (column_cache_status != 0U || fast_columns_ready) {
+      columns.Invalidate();
+    }
     row_bytes = {};
     column_cache_status = 0;
     fast_row_counter = 0;
@@ -583,11 +585,17 @@ struct Vm::Impl {
 
   [[nodiscard]] Status AttachExecutionContext(VmExecutionContext context);
 
+  [[nodiscard]] bool TryAttachExecutionContextFast(VmExecutionContext context) noexcept;
+
   [[nodiscard]] Status DetachExecutionContext();
+
+  [[nodiscard]] bool TryDetachExecutionContextFast() noexcept;
 
   [[nodiscard]] Status Bind(ParameterId parameter, const SqlValue& value);
 
   [[nodiscard]] Status BindInt64(ParameterId parameter, std::int64_t value);
+
+  [[nodiscard]] bool TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexcept;
 
   [[nodiscard]] Status TransferBindingsFrom(Impl& source);
 
@@ -596,6 +604,8 @@ struct Vm::Impl {
   [[nodiscard]] Result<VmStep> Step();
 
   [[nodiscard]] Status Reset();
+
+  [[nodiscard]] bool TryResetFast() noexcept;
 
   [[nodiscard]] std::span<const SqlValue> row() const noexcept;
 
@@ -1146,6 +1156,8 @@ struct Vm::Impl {
   std::uint32_t last_table_write_counter_ = 0;
   std::uint64_t last_table_data_version_ = 0;
   bool has_last_table_leaf_hint_ = false;
+  const Pager* last_validated_pager_ = nullptr;
+  const TemporaryStorageFactory* last_validated_temp_ = nullptr;
 };
 
 }  // namespace modern_sqlite

@@ -1068,9 +1068,15 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
   }
   if (!scope.has_value() && !write_cursors_.empty()) {
     for (RuntimeWriteCursor& cursor : write_cursors_) {
-      cursor.index_refill.reset();
-      cursor.table.reset();
-      cursor.index.reset();
+      if (cursor.index_refill.has_value()) {
+        cursor.index_refill.reset();
+      }
+      if (cursor.table.has_value()) {
+        cursor.table.reset();
+      }
+      if (cursor.index.has_value()) {
+        cursor.index.reset();
+      }
     }
   }
   if (!sorters_.empty()) {
@@ -1183,6 +1189,92 @@ Status Vm::Impl::ValidateSchema(const Pager& pager,
   }
   record_options_.schema_format = *schema_format;
   return {};
+}
+
+bool Vm::Impl::TryAttachExecutionContextFast(VmExecutionContext context) noexcept {
+  if (state_ != VmState::kReady || pager_ != nullptr || context.pager_ == nullptr) {
+    return false;
+  }
+  if (context.temporary_storage_ != nullptr &&
+      (context.pager_ != last_validated_pager_ ||
+       context.temporary_storage_ != last_validated_temp_)) {
+    if (!context.temporary_storage_->attached_to(*context.pager_)) {
+      return false;
+    }
+    last_validated_pager_ = context.pager_;
+    last_validated_temp_ = context.temporary_storage_;
+  }
+  if (program_->transaction_access() == ProgramTransactionAccess::kWrite &&
+      context.writer_ == nullptr) {
+    return false;
+  }
+  const SchemaVersionRequirement expected = program_->schema_version();
+  if (!context.catalog_generation_.has_value() ||
+      *context.catalog_generation_ != expected.generation) {
+    return false;
+  }
+  if (!context.pager_->in_read_transaction()) {
+    if (program_->requires_database_snapshot()) {
+      return false;
+    }
+    schema_expired_ = false;
+  } else {
+    const DatabaseHeader* const header = context.pager_->header();
+    if (header == nullptr || header->schema_cookie() != expected.schema_cookie ||
+        header->schema_format() != 4U || header->text_encoding() != 1U) {
+      return false;
+    }
+    schema_expired_ = false;
+    record_options_.schema_format = DatabaseSchemaFormat::kFour;
+  }
+  database_ = context.database_;
+  pager_ = context.pager_;
+  catalog_generation_ = context.catalog_generation_;
+  writer_ = context.writer_;
+  temporary_storage_ = context.temporary_storage_;
+  interrupt_flag_ = context.interrupt_flag_;
+  attached_data_version_ = program_->requires_database_snapshot()
+                               ? std::optional<std::uint64_t>{pager_->data_version()}
+                               : std::nullopt;
+  return true;
+}
+
+bool Vm::Impl::TryDetachExecutionContextFast() noexcept {
+  if (pager_ == nullptr || state_ == VmState::kRow || state_ == VmState::Running) {
+    return false;
+  }
+  if (execution_dirty_) {
+    ClearExecution();
+  }
+  pager_ = nullptr;
+  database_ = nullptr;
+  catalog_generation_.reset();
+  writer_ = nullptr;
+  temporary_storage_ = nullptr;
+  interrupt_flag_ = nullptr;
+  attached_data_version_.reset();
+  return true;
+}
+
+bool Vm::Impl::TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexcept {
+  if (state_ != VmState::kReady || parameter.value() >= parameters_.size()) {
+    return false;
+  }
+  SqlValueAccess::SetInteger(parameters_[parameter.value()], value);
+  return true;
+}
+
+bool Vm::Impl::TryResetFast() noexcept {
+  if (state_ != VmState::kDone || pager_ != nullptr || execution_dirty_ || !rowid_list_.empty()) {
+    return false;
+  }
+  program_counter_ = 0;
+  executed_instruction_count_ = 0;
+  change_count_ = 0;
+  last_insert_rowid_event_.reset();
+  failure_action_ = VmFailureAction::kAbort;
+  state_ = VmState::kReady;
+  return true;
 }
 
 DispatchResult Vm::Impl::Execute(std::uint32_t, const OnceInstruction& operation) {
