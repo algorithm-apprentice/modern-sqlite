@@ -1268,27 +1268,28 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
   // Part A: Exhaustive CompareEncodedIndexRecord vs RecordView::Parse + CompareIndexRecord.
   std::vector<SqlValue> boundary_values;
   boundary_values.emplace_back();
-  for (const std::int64_t v : {
-           std::numeric_limits<std::int64_t>::min(),
-           -140737488355328LL,
-           -2147483648LL,
-           -8388608LL,
-           -32768LL,
-           -128LL,
-           -1LL,
-           0LL,
-           1LL,
-           127LL,
-           128LL,
-           32767LL,
-           32768LL,
-           8388607LL,
-           8388608LL,
-           2147483647LL,
-           2147483648LL,
-           140737488355327LL,
-           std::numeric_limits<std::int64_t>::max(),
-       }) {
+  constexpr std::array<std::int64_t, 19> kBoundaryInts{
+      std::numeric_limits<std::int64_t>::min(),
+      -140737488355328LL,
+      -2147483648LL,
+      -8388608LL,
+      -32768LL,
+      -128LL,
+      -1LL,
+      0LL,
+      1LL,
+      127LL,
+      128LL,
+      32767LL,
+      32768LL,
+      8388607LL,
+      8388608LL,
+      2147483647LL,
+      2147483648LL,
+      140737488355327LL,
+      std::numeric_limits<std::int64_t>::max(),
+  };
+  for (const std::int64_t v : kBoundaryInts) {
     boundary_values.push_back(SqlValue::Integer(v));
   }
   boundary_values.push_back(SqlValue::Real(-0.0));
