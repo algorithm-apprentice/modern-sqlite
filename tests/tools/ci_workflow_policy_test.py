@@ -111,7 +111,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
                 expected = {f"tools.native_python_startup_{name}" for name in contracts} if native else set()
                 self.assertEqual(expected, new_names)
                 original = {item["name"]: item["value"] for item in tests["tools.ci_workflow_policy"]["properties"]}
-                self.assertEqual(10, original["TIMEOUT"])
+                self.assertEqual(30, original["TIMEOUT"])
                 self.assertNotIn("TIMEOUT_AFTER_MATCH", original)
                 self.assertEqual(2, original.get("PROCESSORS", 1))
                 self.assertEqual(["tools"], original["LABELS"])

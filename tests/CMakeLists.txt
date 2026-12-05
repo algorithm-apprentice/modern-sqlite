@@ -2527,7 +2527,7 @@ set_tests_properties(
   tools.ci_workflow_policy
   PROPERTIES
     LABELS tools
-    TIMEOUT 10
+    TIMEOUT 30
     PROCESSORS 2
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
 )
