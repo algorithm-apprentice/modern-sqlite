@@ -1139,9 +1139,11 @@ TEST(FormalStorageInvariants, RecordSorterSortablePrefixMatchesReferenceStableSo
 
 TEST(FormalStorageInvariants, RightmostLeafTableInsertAndFastIndexAppendRefineStdMap) {
   MemoryVfs vfs;
-  auto db = Must(BtreeDatabase::OpenWritable(
-                     vfs, "/rightmost_model.db",
-                     WritablePagerOptions{.pager = PagerOptions{.cache_capacity_pages = 512}}),
+  auto db = Must(BtreeDatabase::OpenWritable(vfs, "/rightmost_model.db",
+                                             WritablePagerOptions{
+                                                 .pager = PagerOptions{.cache_capacity_pages = 512},
+                                                 .journal = {},
+                                             }),
                  "open writable");
   MustOk(db->pager().BeginRead(), "BeginRead");
   MustOk(db->pager().BeginWrite(), "BeginWrite");
