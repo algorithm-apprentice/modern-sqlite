@@ -116,8 +116,10 @@ class IndexBtreeCursor final {
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] bool is_allocated() const noexcept { return impl_ != nullptr; }
   void Close() noexcept;
+  void CloseForReuse() noexcept;
   [[nodiscard]] Status Reopen(BtreeDatabase& database, PageNumber root_page,
                               IndexComparisonInfo comparison_info);
+  [[nodiscard]] Status Reopen(BtreeDatabase& database, PageNumber root_page);
   [[nodiscard]] bool HasMoved() const noexcept;
   // Includes a nearby entry awaiting directional movement after deletion.
   [[nodiscard]] bool HasPosition() const noexcept;

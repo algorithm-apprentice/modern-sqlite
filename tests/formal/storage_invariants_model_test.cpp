@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1250,6 +1251,317 @@ TEST(FormalStorageInvariants, RightmostLeafTableInsertAndFastIndexAppendRefineSt
     }
     EXPECT_EQ(1501, expected_i);
   }
+  MustOk(db->pager().Commit(), "commit");
+  MustOk(db->pager().EndRead(), "end read");
+}
+
+// ============================================================================
+// Proof 7: Fast Encoded Index Record Comparison & IndexBtreeCursor Seek/Reuse
+// Verifies CompareEncodedIndexRecord, TrySearchIndexInt64, TryCompareIndexCellInt64,
+// and CloseForReuse()/Reopen() against reference RecordView::Parse +
+// CompareIndexRecord and an independent std::vector sorted oracle across all
+// integer widths, NULL/REAL/NaN/TEXT/BLOB, ASC/DESC, NULLS FIRST/LAST, collations,
+// schema formats 1 & 4, and malformed records.
+// ============================================================================
+
+TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel) {
+  // Part A: Exhaustive CompareEncodedIndexRecord vs RecordView::Parse + CompareIndexRecord.
+  std::vector<SqlValue> boundary_values;
+  boundary_values.emplace_back();
+  constexpr std::array<std::int64_t, 19> kBoundaryInts{
+      std::numeric_limits<std::int64_t>::min(),
+      -140737488355328LL,
+      -2147483648LL,
+      -8388608LL,
+      -32768LL,
+      -128LL,
+      -1LL,
+      0LL,
+      1LL,
+      127LL,
+      128LL,
+      32767LL,
+      32768LL,
+      8388607LL,
+      8388608LL,
+      2147483647LL,
+      2147483648LL,
+      140737488355327LL,
+      std::numeric_limits<std::int64_t>::max(),
+  };
+  for (const std::int64_t v : kBoundaryInts) {
+    boundary_values.push_back(SqlValue::Integer(v));
+  }
+  boundary_values.push_back(SqlValue::Real(-0.0));
+  boundary_values.push_back(SqlValue::Real(0.0));
+  boundary_values.push_back(SqlValue::Real(1.0));
+  boundary_values.push_back(SqlValue::Real(-128.5));
+  boundary_values.push_back(SqlValue::Real(9007199254740992.0));
+  boundary_values.push_back(SqlValue::Text(""));
+  boundary_values.push_back(SqlValue::Text("A"));
+  boundary_values.push_back(SqlValue::Text("a"));
+  boundary_values.push_back(SqlValue::Text("a   "));
+  boundary_values.push_back(SqlValue::Blob(ByteBuffer{}));
+  {
+    const std::array<std::byte, 2> raw{std::byte{0x00}, std::byte{0xFF}};
+    boundary_values.push_back(SqlValue::Blob(ByteBuffer::CopyOf(ByteView{raw})));
+  }
+
+  const std::array<const Collation*, 3> collations{&BinaryCollation(), &NoCaseCollation(),
+                                                   &RTrimCollation()};
+  const std::array<EqualPrefixResult, 3> biases{
+      EqualPrefixResult::kLess, EqualPrefixResult::kEquivalent, EqualPrefixResult::kGreater};
+  const std::array<DatabaseSchemaFormat, 2> formats{DatabaseSchemaFormat::kFour,
+                                                    DatabaseSchemaFormat::kOne};
+
+  // Test 2-field records (hdr == 3 path) and 3-field records (general small-header path).
+  for (const DatabaseSchemaFormat sf : formats) {
+    const RecordCodecOptions opts{.schema_format = sf};
+    for (std::size_t i = 0; i < boundary_values.size(); ++i) {
+      const std::array<SqlValue, 2> rec2{boundary_values[i].Clone(),
+                                         SqlValue::Integer(static_cast<std::int64_t>(i + 1U))};
+      const ByteBuffer enc2 = Must(EncodeRecord(rec2, opts), "enc2");
+      const RecordView ref_view2 = Must(RecordView::Parse(enc2.view(), opts), "parse2");
+
+      const std::array<SqlValue, 3> rec3{
+          boundary_values[i].Clone(),
+          boundary_values[(i * 7U + 3U) % boundary_values.size()].Clone(),
+          SqlValue::Integer(static_cast<std::int64_t>(i + 100U))};
+      const ByteBuffer enc3 = Must(EncodeRecord(rec3, opts), "enc3");
+      const RecordView ref_view3 = Must(RecordView::Parse(enc3.view(), opts), "parse3");
+
+      for (std::size_t j = 0; j < boundary_values.size(); j += 3U) {
+        const std::array<SqlValue, 1> key1{boundary_values[j].Clone()};
+        for (const Collation* coll : collations) {
+          for (const IndexSortDirection dir :
+               {IndexSortDirection::kAscending, IndexSortDirection::kDescending}) {
+            for (const IndexNullPlacement np :
+                 {IndexNullPlacement::kFirst, IndexNullPlacement::kLast}) {
+              const std::array<IndexColumnOrder, 2> cols{
+                  IndexColumnOrder{*coll, dir, np},
+                  IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                                   IndexNullPlacement::kFirst},
+              };
+              for (const EqualPrefixResult bias : biases) {
+                const auto fast =
+                    Must(CompareEncodedIndexRecord(enc2.view(), key1, cols, bias, opts), "fast2");
+                const auto ref = Must(CompareIndexRecord(ref_view2, key1, cols, bias), "ref2");
+                ASSERT_EQ(ref.ordering, fast.ordering);
+                ASSERT_EQ(ref.equivalent_prefix, fast.equivalent_prefix);
+              }
+            }
+          }
+        }
+        const std::array<SqlValue, 2> key2{
+            boundary_values[j].Clone(), boundary_values[(j + 1U) % boundary_values.size()].Clone()};
+        const std::array<IndexColumnOrder, 3> cols3{
+            IndexColumnOrder{NoCaseCollation(), IndexSortDirection::kDescending,
+                             IndexNullPlacement::kLast},
+            IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                             IndexNullPlacement::kFirst},
+            IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                             IndexNullPlacement::kFirst},
+        };
+        const auto fast3 = Must(
+            CompareEncodedIndexRecord(enc3.view(), key2, cols3, EqualPrefixResult::kGreater, opts),
+            "fast3");
+        const auto ref3 =
+            Must(CompareIndexRecord(ref_view3, key2, cols3, EqualPrefixResult::kGreater), "ref3");
+        ASSERT_EQ(ref3.ordering, fast3.ordering);
+        ASSERT_EQ(ref3.equivalent_prefix, fast3.equivalent_prefix);
+      }
+    }
+  }
+
+  // Verify manually encoded NaN (serial type 7) compares identically to NULL.
+  {
+    const std::array<std::byte, 12> nan_rec{
+        std::byte{0x03}, std::byte{0x07}, std::byte{0x01}, std::byte{0x7F},
+        std::byte{0xF8}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+        std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x2A},
+    };
+    const std::array<IndexColumnOrder, 2> cols{
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst},
+    };
+    const std::array<SqlValue, 1> null_key{SqlValue{}};
+    const std::array<SqlValue, 1> int_key{SqlValue::Integer(0)};
+    const RecordView ref_view = Must(RecordView::Parse(ByteView{nan_rec}), "nan parse");
+    for (const auto& k :
+         {std::span<const SqlValue>{null_key}, std::span<const SqlValue>{int_key}}) {
+      const auto fast = Must(CompareEncodedIndexRecord(ByteView{nan_rec}, k, cols), "nan fast");
+      const auto ref = Must(CompareIndexRecord(ref_view, k, cols), "nan ref");
+      EXPECT_EQ(ref.ordering, fast.ordering);
+      EXPECT_EQ(ref.equivalent_prefix, fast.equivalent_prefix);
+    }
+  }
+
+  // Verify malformed records produce identical error rejection.
+  {
+    const std::array<IndexColumnOrder, 2> cols{IndexColumnOrder{}, IndexColumnOrder{}};
+    const std::array<SqlValue, 1> key{SqlValue::Integer(1)};
+    const std::array<std::byte, 4> trailing{std::byte{0x03}, std::byte{0x01}, std::byte{0x01},
+                                            std::byte{0x00}};
+    const std::array<std::byte, 3> reserved{std::byte{0x03}, std::byte{0x0A}, std::byte{0x01}};
+    const std::array<std::byte, 3> fmt1_const{std::byte{0x03}, std::byte{0x08}, std::byte{0x08}};
+    EXPECT_FALSE(CompareEncodedIndexRecord(ByteView{trailing}, key, cols).has_value());
+    EXPECT_FALSE(CompareEncodedIndexRecord(ByteView{reserved}, key, cols).has_value());
+    EXPECT_FALSE(
+        CompareEncodedIndexRecord(ByteView{fmt1_const}, key, cols, EqualPrefixResult::kEquivalent,
+                                  RecordCodecOptions{.schema_format = DatabaseSchemaFormat::kOne})
+            .has_value());
+  }
+
+  // Part B: Multi-level ASC & DESC IndexBtreeCursor Seek + CompareCurrent + CloseForReuse/Reopen.
+  MemoryVfs vfs;
+  auto db = Must(BtreeDatabase::OpenWritable(
+                     vfs, "/formal_index_seek.db",
+                     WritablePagerOptions{
+                         .pager = PagerOptions{.empty_database_page_size = ByteCount{512},
+                                               .cache_capacity_pages = 256},
+                         .journal = {},
+                     }),
+                 "open idx seek db");
+  MustOk(db->pager().BeginRead(), "begin read");
+  MustOk(db->pager().BeginWrite(), "begin write");
+  auto ws = Must(BtreeWriteSession::Open(*db), "open ws");
+  MustOk(ws.InitializeDatabase(), "init");
+
+  const std::array<IndexColumnOrder, 2> asc_cols{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                       IndexNullPlacement::kFirst},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                       IndexNullPlacement::kFirst},
+  };
+  const std::array<IndexColumnOrder, 2> desc_cols{
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
+                       IndexNullPlacement::kLast},
+      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                       IndexNullPlacement::kFirst},
+  };
+  const auto asc_info = Must(IndexComparisonInfo::CopyOf(asc_cols), "asc info");
+  const auto desc_info = Must(IndexComparisonInfo::CopyOf(desc_cols), "desc info");
+  auto asc_idx = Must(ws.CreateIndexBtree(asc_info), "create asc idx");
+  auto desc_idx = Must(ws.CreateIndexBtree(desc_info), "create desc idx");
+
+  std::vector<std::pair<std::int64_t, std::int64_t>> entries;
+  entries.reserve(1000);
+  std::mt19937_64 rng(0x1D3C5EED2026ULL);
+  const std::array<std::int64_t, 12> specials{std::numeric_limits<std::int64_t>::min(),
+                                              -32768,
+                                              -128,
+                                              -1,
+                                              0,
+                                              1,
+                                              127,
+                                              128,
+                                              32767,
+                                              8388608,
+                                              140737488355327LL,
+                                              std::numeric_limits<std::int64_t>::max()};
+  for (std::size_t i = 0; i < specials.size(); ++i) {
+    entries.emplace_back(specials[i], static_cast<std::int64_t>(i + 1U));
+    entries.emplace_back(specials[i], static_cast<std::int64_t>(i + 1001U));
+  }
+  for (std::int64_t rid = 2000; rid < 2900; ++rid) {
+    const std::int64_t k = static_cast<std::int64_t>(rng() % 300U) - 150;
+    entries.emplace_back(k, rid);
+  }
+  for (const auto& [k, rid] : entries) {
+    const std::array<SqlValue, 2> vals{SqlValue::Integer(k), SqlValue::Integer(rid)};
+    MustOk(asc_idx.Insert(vals), "ins asc");
+    MustOk(desc_idx.Insert(vals), "ins desc");
+  }
+
+  const auto verify_index = [&](PageNumber root, const IndexComparisonInfo& info, bool desc) {
+    auto sorted = entries;
+    std::ranges::sort(sorted, [desc](const auto& a, const auto& b) {
+      if (a.first != b.first) {
+        return desc ? (a.first > b.first) : (a.first < b.first);
+      }
+      return a.second < b.second;
+    });
+    auto cur = Must(IndexBtreeCursor::Open(*db, root, info), "open cur");
+    for (int round = 0; round < 2; ++round) {
+      if (round == 1) {
+        cur.CloseForReuse();
+        MustOk(cur.Reopen(*db, root), "reopen preserving info");
+      }
+      for (int probe = 0; probe < 120; ++probe) {
+        const std::int64_t q = (probe < 12) ? specials[static_cast<std::size_t>(probe)]
+                                            : (static_cast<std::int64_t>(rng() % 340U) - 170);
+        const std::array<SqlValue, 1> qkey{SqlValue::Integer(q)};
+        for (const BtreeSeekMode mode :
+             {BtreeSeekMode::kEqual, BtreeSeekMode::kGreaterOrEqual, BtreeSeekMode::kGreater,
+              BtreeSeekMode::kLessOrEqual, BtreeSeekMode::kLess}) {
+          const bool found = Must(cur.Seek(qkey, mode), "seek");
+          // Compute exact expected match in `sorted` under `desc`.
+          const auto cmp_key = [desc, q](std::int64_t lv) {
+            const int c = lv < q ? -1 : (lv > q ? 1 : 0);
+            return desc ? -c : c;
+          };
+          std::optional<std::pair<std::int64_t, std::int64_t>> expected;
+          if (mode == BtreeSeekMode::kEqual) {
+            const auto it =
+                std::ranges::find_if(sorted, [&](const auto& e) { return cmp_key(e.first) == 0; });
+            if (it != sorted.end()) {
+              expected = *it;
+            }
+          } else if (mode == BtreeSeekMode::kGreaterOrEqual) {
+            const auto it =
+                std::ranges::find_if(sorted, [&](const auto& e) { return cmp_key(e.first) >= 0; });
+            if (it != sorted.end()) {
+              expected = *it;
+            }
+          } else if (mode == BtreeSeekMode::kGreater) {
+            const auto it =
+                std::ranges::find_if(sorted, [&](const auto& e) { return cmp_key(e.first) > 0; });
+            if (it != sorted.end()) {
+              expected = *it;
+            }
+          } else if (mode == BtreeSeekMode::kLessOrEqual) {
+            for (const auto& e : std::views::reverse(sorted)) {
+              if (cmp_key(e.first) <= 0) {
+                expected = e;
+                break;
+              }
+            }
+          } else {
+            for (const auto& e : std::views::reverse(sorted)) {
+              if (cmp_key(e.first) < 0) {
+                expected = e;
+                break;
+              }
+            }
+          }
+          ASSERT_EQ(expected.has_value(), found) << "desc=" << desc << " q=" << q;
+          if (found) {
+            const ByteBuffer pay = Must(cur.CopyPayload(), "copy");
+            const auto dec = Must(DecodeRecord(pay.view()), "dec");
+            ASSERT_EQ(2U, dec.size());
+            const std::int64_t got_k = dec[0].integer_value().value_or(0);
+            const std::int64_t got_rid = dec[1].integer_value().value_or(0);
+            EXPECT_EQ(expected->first, got_k);
+            if (mode != BtreeSeekMode::kEqual) {
+              EXPECT_EQ(expected->second, got_rid);
+            }
+            const auto cmp_cur = Must(cur.CompareCurrent(qkey), "compare current");
+            const int exp_c = cmp_key(got_k);
+            EXPECT_EQ(exp_c < 0 ? std::weak_ordering::less
+                                : (exp_c > 0 ? std::weak_ordering::greater
+                                             : std::weak_ordering::equivalent),
+                      cmp_cur);
+          }
+        }
+      }
+    }
+  };
+
+  verify_index(asc_idx.root_page(), asc_info, false);
+  verify_index(desc_idx.root_page(), desc_info, true);
+
   MustOk(db->pager().Commit(), "commit");
   MustOk(db->pager().EndRead(), "end read");
 }

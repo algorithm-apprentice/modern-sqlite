@@ -405,6 +405,18 @@ Result<VmStep> Vm::Impl::Step() {
                          static_cast<std::size_t>(InstructionKind::kSeekRowId), Instruction>,
                      SeekRowIdInstruction>);
   static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kSeekTableRowId), Instruction>,
+                     SeekTableRowIdInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kSeekIndex), Instruction>,
+                     SeekIndexInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kCheckIndexRange), Instruction>,
+                     CheckIndexRangeInstruction>);
+  static_assert(
       std::is_same_v<
           std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kNext), Instruction>,
           NextInstruction>);
@@ -626,6 +638,24 @@ Result<VmStep> Vm::Impl::Step() {
             }
             continue;
           }
+        } else if (desc.storage == CursorStorageKind::kIndex) {
+          RuntimeCursor& rt = cursors_[op.cursor.value()];
+          if (rt.reusable_index_cursor.has_value()) {
+            rt.ClearRecordCache();
+            rt.column_cache.bytes.reset();
+            auto reopened =
+                rt.reusable_index_cursor->Reopen(*database_, PageNumber(desc.root_page.value()));
+            if (!reopened.has_value()) {
+              return Fail(std::move(reopened.error()));
+            }
+            rt.storage = std::move(*rt.reusable_index_cursor);
+            rt.reusable_index_cursor.reset();
+            auto prepared = rt.columns.Prepare(desc.record_field_count);
+            if (!prepared.has_value()) {
+              return Fail(std::move(prepared.error()));
+            }
+            continue;
+          }
         }
         break;
       }
@@ -674,6 +704,106 @@ Result<VmStep> Vm::Impl::Step() {
               program_counter_ = op.missing_target.value();
             }
             continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::kSeekTableRowId: {
+        const auto& op = std::get<SeekTableRowIdInstruction>(instruction);
+        const SqlValue& key = regs[op.key.value()];
+        RuntimeCursor& rt = cursors_[op.cursor.value()];
+        if (const auto rowid = key.integer_value(); rowid.has_value()) {
+          if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+            rt.ClearRecordCache();
+            auto found = tbl->Seek(*rowid, BtreeSeekMode::kEqual);
+            if (!found.has_value()) {
+              return Fail(std::move(found.error()));
+            }
+            if (!*found) {
+              return Fail(VmError(ErrorCode::kCorruption,
+                                  "index rowid does not resolve to a table record"));
+            }
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::kSeekIndex: {
+        const auto& op = std::get<SeekIndexInstruction>(instruction);
+        RuntimeCursor& rt = cursors_[op.cursor.value()];
+        if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+          rt.ClearRecordCache();
+          BtreeSeekMode mode = BtreeSeekMode::kEqual;
+          bool valid_mode = true;
+          switch (op.mode) {
+            case IndexSeekMode::kEqual:
+              break;
+            case IndexSeekMode::kGreaterOrEqual:
+              mode = BtreeSeekMode::kGreaterOrEqual;
+              break;
+            case IndexSeekMode::kGreater:
+              mode = BtreeSeekMode::kGreater;
+              break;
+            case IndexSeekMode::kLessOrEqual:
+              mode = BtreeSeekMode::kLessOrEqual;
+              break;
+            case IndexSeekMode::kLess:
+              mode = BtreeSeekMode::kLess;
+              break;
+            default:
+              valid_mode = false;
+              break;
+          }
+          if (valid_mode) {
+            const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
+            auto found = idx->Seek(key, mode);
+            if (!found.has_value()) {
+              return Fail(std::move(found.error()));
+            }
+            if (!*found) {
+              program_counter_ = op.missing_target.value();
+            }
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::kCheckIndexRange: {
+        const auto& op = std::get<CheckIndexRangeInstruction>(instruction);
+        RuntimeCursor& rt = cursors_[op.cursor.value()];
+        if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
+          if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage);
+              idx != nullptr && idx->valid()) {
+            const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
+            auto comparison = idx->CompareCurrent(key);
+            if (!comparison.has_value()) {
+              return Fail(std::move(comparison.error()));
+            }
+            bool ended = false;
+            bool valid_mode = true;
+            switch (op.mode) {
+              case IndexRangeEndMode::kInclusive:
+                ended = *comparison == std::weak_ordering::greater;
+                break;
+              case IndexRangeEndMode::kExclusive:
+                ended = *comparison != std::weak_ordering::less;
+                break;
+              case IndexRangeEndMode::kReverseInclusive:
+                ended = *comparison == std::weak_ordering::less;
+                break;
+              case IndexRangeEndMode::kReverseExclusive:
+                ended = *comparison != std::weak_ordering::greater;
+                break;
+              default:
+                valid_mode = false;
+                break;
+            }
+            if (valid_mode) {
+              if (ended) {
+                program_counter_ = op.end_target.value();
+              }
+              continue;
+            }
           }
         }
         break;

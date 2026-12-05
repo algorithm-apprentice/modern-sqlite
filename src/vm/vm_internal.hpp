@@ -415,7 +415,7 @@ struct RuntimeCursor {
       tbl->Close();
       reusable_table_cursor = std::move(*tbl);
     } else if (auto* idx = std::get_if<IndexBtreeCursor>(&storage); idx != nullptr) {
-      idx->Close();
+      idx->CloseForReuse();
       reusable_index_cursor = std::move(*idx);
     }
     storage = std::monostate{};
