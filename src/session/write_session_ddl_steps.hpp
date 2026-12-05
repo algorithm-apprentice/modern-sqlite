@@ -694,6 +694,126 @@ template <typename Statement>
   return std::unexpected(stmt.FailForOutOfMemory(true));
 }
 
+template <typename Statement>
+[[nodiscard]] Status ExecuteTransactionCommandImpl(Statement& stmt) {
+  if (!stmt.transaction.has_value()) {
+    return std::unexpected(DdlStepInternal("transaction command is missing"));
+  }
+  Status status = std::visit(
+      [&](const auto& command) -> Status {
+        using T = std::decay_t<decltype(command)>;
+        if constexpr (std::is_same_v<T, BoundBeginTransaction>) {
+          TransactionMode mode = TransactionMode::kDeferred;
+          if (command.mode == BeginTransactionMode::kImmediate) {
+            mode = TransactionMode::kImmediate;
+          } else if (command.mode == BeginTransactionMode::kExclusive) {
+            mode = TransactionMode::kExclusive;
+          }
+          Status begun = stmt.state->coordinator.Begin(mode);
+          if (begun.has_value()) {
+            stmt.state->explicit_transaction = true;
+            stmt.state->deferred_fk_violations = 0;
+            stmt.state->deferred_imm_fk_violations = 0;
+            stmt.state->savepoint_fk_stack.clear();
+          }
+          return begun;
+        } else if constexpr (std::is_same_v<T, BoundCommitTransaction>) {
+          if (!stmt.state->coordinator.autocommit() &&
+              (stmt.state->deferred_fk_violations + stmt.state->deferred_imm_fk_violations) != 0) {
+            return std::unexpected(
+                DdlStepError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
+          }
+          if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx); !synced.has_value()) {
+            return synced;
+          }
+          Status committed = stmt.state->coordinator.Commit();
+          if (committed.has_value()) {
+            CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+            stmt.state->ResetTransactionForeignKeyState();
+          } else if (stmt.state->coordinator.autocommit()) {
+            RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+            stmt.state->ResetTransactionForeignKeyState();
+          }
+          return committed;
+        } else if constexpr (std::is_same_v<T, BoundRollbackTransaction>) {
+          RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+          Status rolled = stmt.state->coordinator.Rollback();
+          if (rolled.has_value() || stmt.state->coordinator.autocommit()) {
+            stmt.state->ResetTransactionForeignKeyState();
+          }
+          return rolled;
+        } else if constexpr (std::is_same_v<T, BoundSavepoint>) {
+          Status saved = stmt.state->coordinator.Savepoint(Utf8View{command.name});
+          if (saved.has_value()) {
+            using Snapshot = typename decltype(stmt.state->savepoint_fk_stack)::value_type;
+            stmt.state->savepoint_fk_stack.push_back(Snapshot{
+                .name = command.name,
+                .deferred_fk = stmt.state->deferred_fk_violations,
+                .deferred_imm_fk = stmt.state->deferred_imm_fk_violations,
+            });
+          } else if (stmt.state->coordinator.autocommit()) {
+            stmt.state->ResetTransactionForeignKeyState();
+          }
+          return saved;
+        } else if constexpr (std::is_same_v<T, BoundReleaseSavepoint>) {
+          std::optional<std::size_t> match_index;
+          for (std::size_t idx = stmt.state->savepoint_fk_stack.size(); idx > 0U; --idx) {
+            if (CatalogNamesEqual(stmt.state->savepoint_fk_stack[idx - 1U].name, command.name)) {
+              match_index = idx - 1U;
+              break;
+            }
+          }
+          const bool commits_outer =
+              match_index.has_value() && *match_index == 0U && !stmt.state->explicit_transaction;
+          if (commits_outer &&
+              (stmt.state->deferred_fk_violations + stmt.state->deferred_imm_fk_violations) != 0) {
+            return std::unexpected(
+                DdlStepError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
+          }
+          if (commits_outer) {
+            if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx);
+                !synced.has_value()) {
+              return synced;
+            }
+          }
+          Status released = stmt.state->coordinator.Release(Utf8View{command.name});
+          if (released.has_value() && match_index.has_value()) {
+            stmt.state->savepoint_fk_stack.resize(*match_index);
+          }
+          if (stmt.state->coordinator.autocommit()) {
+            if (released.has_value()) {
+              CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+            } else {
+              RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+            }
+            stmt.state->ResetTransactionForeignKeyState();
+          }
+          return released;
+        } else {
+          static_assert(std::is_same_v<T, BoundRollbackToSavepoint>);
+          Status rolled = stmt.state->coordinator.RollbackTo(Utf8View{command.name});
+          if (rolled.has_value()) {
+            for (std::size_t idx = stmt.state->savepoint_fk_stack.size(); idx > 0U; --idx) {
+              if (CatalogNamesEqual(stmt.state->savepoint_fk_stack[idx - 1U].name, command.name)) {
+                stmt.state->deferred_fk_violations =
+                    stmt.state->savepoint_fk_stack[idx - 1U].deferred_fk;
+                stmt.state->deferred_imm_fk_violations =
+                    stmt.state->savepoint_fk_stack[idx - 1U].deferred_imm_fk;
+                stmt.state->savepoint_fk_stack.resize(idx);
+                break;
+              }
+            }
+          }
+          return rolled;
+        }
+      },
+      *stmt.transaction);
+  if (!status.has_value()) {
+    return std::unexpected(stmt.FormatTransactionError(std::move(status.error())));
+  }
+  return {};
+}
+
 }  // namespace modern_sqlite::session_detail
 
 #endif  // MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_DDL_STEPS_HPP_

@@ -11,8 +11,12 @@
 #include <string_view>
 #include <utility>
 
+#include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog_loader.hpp"
+#include "modern_sqlite/lowering/plan_lowering.hpp"
+#include "modern_sqlite/optimizer/physical_plan.hpp"
 #include "modern_sqlite/pager/pager.hpp"
+#include "modern_sqlite/planner/logical_plan.hpp"
 #include "modern_sqlite/syntax/parser.hpp"
 
 namespace modern_sqlite::session_detail {
@@ -66,6 +70,48 @@ enum class CatalogGenerationError {
   message.append(": ");
   message.append(ParseErrorMessage(error));
   return Error::Create(code, std::move(message));
+}
+
+[[nodiscard]] inline Error BindFailure(const BindError& error) {
+  std::string message{"bind failed with "};
+  message.append(BindErrorCodeName(error.code));
+  message.append(" at byte ");
+  message.append(std::to_string(error.span.begin().value()));
+  if (!error.detail.empty()) {
+    message.append(": ");
+    message.append(error.detail);
+  }
+  return Error::Create(error.base_error_code(), std::move(message));
+}
+
+[[nodiscard]] inline Error LogicalFailure(const LogicalPlanError& error) {
+  std::string message{"logical planning failed with "};
+  message.append(LogicalPlanErrorCodeName(error.code));
+  if (!error.detail.empty()) {
+    message.append(": ");
+    message.append(error.detail);
+  }
+  return Error::Create(error.base_error_code(), std::move(message));
+}
+
+[[nodiscard]] inline Error OptimizerFailure(const OptimizerError& error) {
+  std::string message{"physical optimization failed with "};
+  message.append(OptimizerErrorCodeName(error.code));
+  if (!error.detail.empty()) {
+    message.append(": ");
+    message.append(error.detail);
+  }
+  return Error::Create(error.base_error_code(), std::move(message));
+}
+
+[[nodiscard]] inline Error LoweringFailure(const PlanLoweringError& error) {
+  std::string message{"plan lowering failed with "};
+  message.append(PlanLoweringErrorCodeName(error.code));
+  if (!error.detail.empty()) {
+    message.append(": ");
+    message.append(error.detail);
+  }
+  return Error::Create(error.base_error_code(), std::move(message));
 }
 
 class PrepareReadScope final {

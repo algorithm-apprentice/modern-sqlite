@@ -694,16 +694,17 @@ Result<VmStep> Vm::Impl::Step() {
             if (rt.column_cache.bytes != nullptr) {
               rt.column_cache.bytes.reset();
             }
-            auto reopened =
-                rt.reusable_table_cursor->Reopen(*database_, PageNumber(desc.root_page.value()));
-            if (!reopened.has_value()) {
-              return Fail(std::move(reopened.error()));
+            if (!rt.reusable_table_cursor->TryReopenFast(*database_,
+                                                         PageNumber(desc.root_page.value()))) {
+              auto reopened =
+                  rt.reusable_table_cursor->Reopen(*database_, PageNumber(desc.root_page.value()));
+              if (!reopened.has_value()) {
+                return Fail(std::move(reopened.error()));
+              }
             }
             rt.storage = std::move(*rt.reusable_table_cursor);
             rt.reusable_table_cursor.reset();
-            if (rt.columns.prepared_field_count() == desc.record_field_count) {
-              rt.columns.Invalidate();
-            } else {
+            if (rt.columns.prepared_field_count() != desc.record_field_count) {
               auto prepared = rt.columns.Prepare(desc.record_field_count);
               if (!prepared.has_value()) {
                 return Fail(std::move(prepared.error()));
@@ -724,16 +725,17 @@ Result<VmStep> Vm::Impl::Step() {
             if (rt.column_cache.bytes != nullptr) {
               rt.column_cache.bytes.reset();
             }
-            auto reopened =
-                rt.reusable_index_cursor->Reopen(*database_, PageNumber(desc.root_page.value()));
-            if (!reopened.has_value()) {
-              return Fail(std::move(reopened.error()));
+            if (!rt.reusable_index_cursor->TryReopenFast(*database_,
+                                                         PageNumber(desc.root_page.value()))) {
+              auto reopened =
+                  rt.reusable_index_cursor->Reopen(*database_, PageNumber(desc.root_page.value()));
+              if (!reopened.has_value()) {
+                return Fail(std::move(reopened.error()));
+              }
             }
             rt.storage = std::move(*rt.reusable_index_cursor);
             rt.reusable_index_cursor.reset();
-            if (rt.columns.prepared_field_count() == desc.record_field_count) {
-              rt.columns.Invalidate();
-            } else {
+            if (rt.columns.prepared_field_count() != desc.record_field_count) {
               auto prepared = rt.columns.Prepare(desc.record_field_count);
               if (!prepared.has_value()) {
                 return Fail(std::move(prepared.error()));
@@ -792,43 +794,48 @@ Result<VmStep> Vm::Impl::Step() {
         if (key.type() == SqlValueType::kInteger) {
           if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
             rt.ClearRecordCache();
-            BtreeSeekMode mode = BtreeSeekMode::kEqual;
-            switch (op.mode) {
-              case RowIdSeekMode::kEqual:
-                mode = BtreeSeekMode::kEqual;
-                break;
-              case RowIdSeekMode::kGreaterOrEqual:
-                mode = BtreeSeekMode::kGreaterOrEqual;
-                break;
-              case RowIdSeekMode::kGreater:
-                mode = BtreeSeekMode::kGreater;
-                break;
-              case RowIdSeekMode::kLessOrEqual:
-                mode = BtreeSeekMode::kLessOrEqual;
-                break;
-              case RowIdSeekMode::kLess:
-                mode = BtreeSeekMode::kLess;
-                break;
+            BtreeSeekLocalResult seek_res{};
+            if (op.mode != RowIdSeekMode::kEqual ||
+                !tbl->TrySeekEqualLocalFast(*key.integer_value(), seek_res)) {
+              BtreeSeekMode mode = BtreeSeekMode::kEqual;
+              switch (op.mode) {
+                case RowIdSeekMode::kEqual:
+                  break;
+                case RowIdSeekMode::kGreaterOrEqual:
+                  mode = BtreeSeekMode::kGreaterOrEqual;
+                  break;
+                case RowIdSeekMode::kGreater:
+                  mode = BtreeSeekMode::kGreater;
+                  break;
+                case RowIdSeekMode::kLessOrEqual:
+                  mode = BtreeSeekMode::kLessOrEqual;
+                  break;
+                case RowIdSeekMode::kLess:
+                  mode = BtreeSeekMode::kLess;
+                  break;
+              }
+              auto found = tbl->SeekWithLocal(*key.integer_value(), mode);
+              if (!found.has_value()) {
+                return Fail(std::move(found.error()));
+              }
+              seek_res = *found;
             }
-            auto found = tbl->SeekWithLocal(*key.integer_value(), mode);
-            if (!found.has_value()) {
-              return Fail(std::move(found.error()));
-            }
-            if (!found->found) {
+            if (!seek_res.found) {
               program_counter_ = op.missing_target.value();
-            } else if (found->has_local) {
-              rt.row_bytes = found->local_payload;
-              rt.fast_rowid = found->rowid;
+            } else if (seek_res.has_local) {
+              rt.row_bytes = seek_res.local_payload;
+              rt.fast_rowid = seek_res.rowid;
               rt.column_cache_status = 0;
               rt.fast_row_counter = fast_row_epoch_;
               rt.has_fast_local_row = true;
               rt.has_fast_rowid = true;
               rt.fast_columns_ready = false;
-              if (!write_cursors_.empty() && found->leaf_page.value() != 0U && pager_ != nullptr) {
+              if (!write_cursors_.empty() && seek_res.leaf_page.value() != 0U &&
+                  pager_ != nullptr) {
                 last_table_root_ = PageNumber(program_->cursor(op.cursor).root_page.value());
-                last_table_leaf_ = found->leaf_page;
-                last_table_cell_index_ = found->cell_index;
-                last_table_rowid_ = found->rowid;
+                last_table_leaf_ = seek_res.leaf_page;
+                last_table_cell_index_ = seek_res.cell_index;
+                last_table_rowid_ = seek_res.rowid;
                 last_table_write_counter_ = column_write_counter_;
                 last_table_data_version_ = pager_->data_version();
                 has_last_table_leaf_hint_ = true;
@@ -846,17 +853,21 @@ Result<VmStep> Vm::Impl::Step() {
         if (const auto rowid = key.integer_value(); rowid.has_value()) {
           if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
             rt.ClearRecordCache();
-            auto found = tbl->SeekWithLocal(*rowid, BtreeSeekMode::kEqual);
-            if (!found.has_value()) {
-              return Fail(std::move(found.error()));
+            BtreeSeekLocalResult seek_res{};
+            if (!tbl->TrySeekEqualLocalFast(*rowid, seek_res)) {
+              auto found = tbl->SeekWithLocal(*rowid, BtreeSeekMode::kEqual);
+              if (!found.has_value()) {
+                return Fail(std::move(found.error()));
+              }
+              seek_res = *found;
             }
-            if (!found->found) {
+            if (!seek_res.found) {
               return Fail(VmError(ErrorCode::kCorruption,
                                   "index rowid does not resolve to a table record"));
             }
-            if (found->has_local) {
-              rt.row_bytes = found->local_payload;
-              rt.fast_rowid = found->rowid;
+            if (seek_res.has_local) {
+              rt.row_bytes = seek_res.local_payload;
+              rt.fast_rowid = seek_res.rowid;
               rt.column_cache_status = 0;
               rt.fast_row_counter = fast_row_epoch_;
               rt.has_fast_local_row = true;
@@ -873,45 +884,57 @@ Result<VmStep> Vm::Impl::Step() {
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
           rt.ClearRecordCache();
-          BtreeSeekMode mode = BtreeSeekMode::kEqual;
-          bool valid_mode = true;
-          switch (op.mode) {
-            case IndexSeekMode::kEqual:
-              break;
-            case IndexSeekMode::kGreaterOrEqual:
-              mode = BtreeSeekMode::kGreaterOrEqual;
-              break;
-            case IndexSeekMode::kGreater:
-              mode = BtreeSeekMode::kGreater;
-              break;
-            case IndexSeekMode::kLessOrEqual:
-              mode = BtreeSeekMode::kLessOrEqual;
-              break;
-            case IndexSeekMode::kLess:
-              mode = BtreeSeekMode::kLess;
-              break;
-            default:
-              valid_mode = false;
-              break;
+          BtreeSeekLocalResult seek_res{};
+          bool fast_done = false;
+          if (op.mode == IndexSeekMode::kGreaterOrEqual && op.key_count == 1U) {
+            const SqlValue& k0 = regs[op.first_key.value()];
+            if (k0.type() == SqlValueType::kInteger) {
+              fast_done = idx->TrySeekInt64GeLocalFast(*k0.integer_value(), seek_res);
+            }
           }
-          if (valid_mode) {
+          if (!fast_done) {
+            BtreeSeekMode mode = BtreeSeekMode::kEqual;
+            bool valid_mode = true;
+            switch (op.mode) {
+              case IndexSeekMode::kEqual:
+                break;
+              case IndexSeekMode::kGreaterOrEqual:
+                mode = BtreeSeekMode::kGreaterOrEqual;
+                break;
+              case IndexSeekMode::kGreater:
+                mode = BtreeSeekMode::kGreater;
+                break;
+              case IndexSeekMode::kLessOrEqual:
+                mode = BtreeSeekMode::kLessOrEqual;
+                break;
+              case IndexSeekMode::kLess:
+                mode = BtreeSeekMode::kLess;
+                break;
+              default:
+                valid_mode = false;
+                break;
+            }
+            if (!valid_mode) {
+              break;
+            }
             const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
             auto found = idx->SeekWithLocal(key, mode);
             if (!found.has_value()) {
               return Fail(std::move(found.error()));
             }
-            if (!found->found) {
-              program_counter_ = op.missing_target.value();
-            } else if (found->has_local) {
-              rt.row_bytes = found->local_payload;
-              rt.column_cache_status = 0;
-              rt.fast_row_counter = fast_row_epoch_;
-              rt.has_fast_local_row = true;
-              rt.has_fast_rowid = false;
-              rt.fast_columns_ready = false;
-            }
-            continue;
+            seek_res = *found;
           }
+          if (!seek_res.found) {
+            program_counter_ = op.missing_target.value();
+          } else if (seek_res.has_local) {
+            rt.row_bytes = seek_res.local_payload;
+            rt.column_cache_status = 0;
+            rt.fast_row_counter = fast_row_epoch_;
+            rt.has_fast_local_row = true;
+            rt.has_fast_rowid = false;
+            rt.fast_columns_ready = false;
+          }
+          continue;
         }
         break;
       }
@@ -2420,6 +2443,20 @@ Status Vm::Reset() {
     return std::unexpected(Error::OutOfMemory());
   }
 }
+
+bool Vm::TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexcept {
+  return impl_ != nullptr && impl_->TryBindInt64Fast(parameter, value);
+}
+
+bool Vm::TryAttachExecutionContextFast(VmExecutionContext context) noexcept {
+  return impl_ != nullptr && impl_->TryAttachExecutionContextFast(context);
+}
+
+bool Vm::TryDetachExecutionContextFast() noexcept {
+  return impl_ != nullptr && impl_->TryDetachExecutionContextFast();
+}
+
+bool Vm::TryResetFast() noexcept { return impl_ != nullptr && impl_->TryResetFast(); }
 
 VmState Vm::state() const noexcept { return impl_ == nullptr ? VmState::kInvalid : impl_->state_; }
 

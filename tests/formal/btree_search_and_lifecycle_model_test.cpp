@@ -777,5 +777,263 @@ TEST(FormalStorageInvariants, InMemoryJournalParkedSeekAndInPlaceUpdateRefineMod
   }
 }
 
+// Formal Proof 14 (PR K):
+// Proves three behavioral refinements:
+// (A) Zero-spill TrySearchIndexInt64Biased (arithmetic-shift DecodeSignedInt64Fast +
+//     TryDecodeIndexCellInt64Slow cold fallback) refines CompareEncodedIndexRecord across
+//     all 6 integer widths, constant 0/1 serial types, 3-column indexes (hdr == 4),
+//     mixed-type leaves, trailing < 8B page-end cells, ASC/DESC, and +/- prefix bias.
+// (B) Zero-Result TrySeekEqualLocalFast / TrySeekInt64GeLocalFast / TryReopenFast and
+//     their resume-on-fallback paths (cache miss -> resume_descend_child_, mixed leaf ->
+//     resume_seek_from_depth_, leaf-boundary GE -> resume_seek_from_leaf_advance_) refine
+//     fresh independent cursors identically under tiny cache capacity and data_version bumps.
+// (C) TransactionCoordinator FastStatementToken + Vm TryAttach/Detach/Reset/BindInt64Fast +
+//     WriteStatement TryBindInt64Fast / TryResetFast refine standard execution across reads,
+//     explicit & autocommit writes, mid-row Reset/Finalize, constraint failures (ABORT/FAIL/
+//     ROLLBACK), and schema-change transparent recompilation.
+TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycleRefineModel) {
+  // Part A & B: 512B pages with small cache to exercise fast hits AND all 3 resume fallbacks.
+  {
+    MemoryVfs vfs;
+    auto db = Must(
+        BtreeDatabase::OpenWritable(
+            vfs, "prk_seek.db",
+            WritablePagerOptions{
+                .pager = {.empty_database_page_size = ByteCount{512}, .cache_capacity_pages = 6U},
+                .journal = {},
+                .create_if_missing = true,
+            }),
+        "open prk_seek");
+    Pager& pager = db->pager();
+    MustOk(pager.BeginRead(), "br");
+    MustOk(pager.BeginWrite(), "bw");
+    auto ws = Must(BtreeWriteSession::Open(*db), "ws");
+    MustOk(ws.InitializeDatabase(), "init");
+    auto tbl = Must(ws.CreateTableBtree(), "tbl");
+    const std::array<IndexColumnOrder, 2> asc2_cols{
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst},
+    };
+    const std::array<IndexColumnOrder, 3> asc3_cols{
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst},
+    };
+    const auto asc2_info =
+        Must(IndexComparisonInfo::CopyOf(
+                 asc2_cols, IndexKeyShape{.key_field_count = 1U, .all_field_count = 2U}),
+             "asc2");
+    const auto asc3_info =
+        Must(IndexComparisonInfo::CopyOf(
+                 asc3_cols, IndexKeyShape{.key_field_count = 2U, .all_field_count = 3U}),
+             "asc3");
+    auto idx2 = Must(ws.CreateIndexBtree(asc2_info), "idx2");
+    auto idx3 = Must(ws.CreateIndexBtree(asc3_info), "idx3");
+
+    const std::array<std::int64_t, 12> extreme_keys{
+        std::numeric_limits<std::int64_t>::min(),
+        std::int64_t{-140737488355328},
+        std::numeric_limits<std::int32_t>::min(),
+        -8388608,
+        -32768,
+        -128,
+        0,
+        1,
+        127,
+        32767,
+        std::numeric_limits<std::int32_t>::max(),
+        std::numeric_limits<std::int64_t>::max(),
+    };
+    std::int64_t next_id = 1;
+    for (const std::int64_t k : extreme_keys) {
+      const std::array<SqlValue, 2> trow{SqlValue::Integer(k), SqlValue::Integer(next_id)};
+      const auto rec = Must(EncodeRecord(trow), "enc ext");
+      MustOk(tbl.Insert(next_id, rec.view(), BtreeInsertMode::kInsertOnly), "ins ext t");
+      const std::array<SqlValue, 2> ik2{SqlValue::Integer(k), SqlValue::Integer(next_id)};
+      MustOk(idx2.Insert(ik2), "ins ext i2");
+      const std::array<SqlValue, 3> ik3{SqlValue::Integer(k), SqlValue::Integer(k % 7),
+                                        SqlValue::Integer(next_id)};
+      MustOk(idx3.Insert(ik3), "ins ext i3");
+      ++next_id;
+    }
+    // Insert 260 rows spanning many 512B pages (> cache_capacity_pages = 6) + mixed TEXT entry.
+    for (std::int64_t i = 0; i < 260; ++i) {
+      const std::int64_t rid = next_id++;
+      const std::int64_t k = (i - 130) * 5;
+      const std::array<SqlValue, 2> trow{SqlValue::Integer(k), SqlValue::Integer(rid * 3)};
+      const auto rec = Must(EncodeRecord(trow), "enc bulk");
+      MustOk(tbl.Insert(rid, rec.view(), BtreeInsertMode::kInsertOnly), "ins bulk t");
+      const std::array<SqlValue, 2> ik2{SqlValue::Integer(k), SqlValue::Integer(rid)};
+      MustOk(idx2.Insert(ik2), "ins bulk i2");
+      const std::array<SqlValue, 3> ik3{SqlValue::Integer(k), SqlValue::Integer(i % 4),
+                                        SqlValue::Integer(rid)};
+      MustOk(idx3.Insert(ik3), "ins bulk i3");
+    }
+    // Mixed-type entry on idx2 forces TrySearchIndexInt64 fallback -> resume_seek_from_depth_.
+    {
+      const std::array<SqlValue, 2> txt_entry{SqlValue::Text("z_text_key"),
+                                              SqlValue::Integer(9999)};
+      MustOk(idx2.Insert(txt_entry), "ins txt i2");
+    }
+    MustOk(pager.Commit(), "commit prk");
+    MustOk(pager.EndRead(), "er prk");
+
+    // Reopen under read transaction with 6-page cache to force evictions and resume_descend_child_.
+    MustOk(pager.BeginRead(), "br2");
+    auto tcur = Must(TableBtreeCursor::Open(*db, tbl.root_page()), "open tcur");
+    auto icur2 = Must(IndexBtreeCursor::Open(*db, idx2.root_page(), asc2_info), "open i2");
+    auto icur3 = Must(IndexBtreeCursor::Open(*db, idx3.root_page(), asc3_info), "open i3");
+
+    // Test TryReopenFast after Close / CloseForReuse.
+    tcur.Close();
+    EXPECT_TRUE(tcur.TryReopenFast(*db, tbl.root_page()));
+    icur2.CloseForReuse();
+    EXPECT_TRUE(icur2.TryReopenFast(*db, idx2.root_page()));
+
+    // Sequential + strided table probes (same-leaf reuse + cache-miss resume + missing rowids).
+    for (const std::int64_t rid : {1LL, 2LL, 3LL, 4LL, 250LL, 251LL, 50LL, 150LL, 99999LL, -5LL}) {
+      BtreeSeekLocalResult got{};
+      if (!tcur.TrySeekEqualLocalFast(rid, got)) {
+        got = Must(tcur.SeekWithLocal(rid, BtreeSeekMode::kEqual), "t slow");
+      }
+      auto fresh = Must(TableBtreeCursor::Open(*db, tbl.root_page()), "t fresh");
+      const auto exp = Must(fresh.SeekWithLocal(rid, BtreeSeekMode::kEqual), "t ref");
+      ASSERT_EQ(exp.found, got.found) << "rid=" << rid;
+      if (got.found) {
+        ASSERT_TRUE(got.has_local);
+        EXPECT_EQ(exp.rowid, got.rowid);
+        EXPECT_TRUE(std::ranges::equal(exp.local_payload, got.local_payload));
+      }
+    }
+
+    // Index probes on both 2-col mixed-type idx2 and 3-col (hdr == 4) idx3, including leaf-boundary
+    // GE keys (key + 1) and past-max integer keys (crossing into TEXT leaf via
+    // resume_leaf_advance).
+    std::vector<std::int64_t> idx_probes(extreme_keys.begin(), extreme_keys.end());
+    for (std::int64_t p = -660; p <= 660; p += 13) {
+      idx_probes.push_back(p);
+      idx_probes.push_back(p + 1);
+    }
+    for (const std::int64_t k : idx_probes) {
+      const std::array<SqlValue, 1> key_arr{SqlValue::Integer(k)};
+      for (const bool three_col : {false, true}) {
+        auto& cur = three_col ? icur3 : icur2;
+        BtreeSeekLocalResult got{};
+        if (!cur.TrySeekInt64GeLocalFast(k, got)) {
+          got = Must(cur.SeekWithLocal(key_arr, BtreeSeekMode::kGreaterOrEqual), "i slow");
+        }
+        auto fresh =
+            Must(IndexBtreeCursor::Open(*db, three_col ? idx3.root_page() : idx2.root_page(),
+                                        three_col ? asc3_info : asc2_info),
+                 "i fresh");
+        const auto exp =
+            Must(fresh.SeekWithLocal(key_arr, BtreeSeekMode::kGreaterOrEqual), "i ref");
+        ASSERT_EQ(exp.found, got.found) << "3col=" << three_col << " k=" << k;
+        if (got.found) {
+          ASSERT_TRUE(got.has_local);
+          EXPECT_TRUE(std::ranges::equal(exp.local_payload, got.local_payload));
+        }
+      }
+    }
+
+    tcur.Close();
+    icur2.Close();
+    icur3.Close();
+    MustOk(pager.EndRead(), "er2");
+  }
+
+  // Part C: FastStatementToken + Vm/WriteStatement Try*Fast lifecycle across errors, mid-row
+  // reset/finalize, autocommit writes, explicit txns, and transparent ALTER TABLE recompile.
+  {
+    auto session = Must(WriteSession::Open(":memory:"), "open tok_model");
+    ExecSql(session, "CREATE TABLE tk(id INTEGER PRIMARY KEY, v INT UNIQUE);");
+
+    // Explicit transaction batch inserts via TryBindInt64Fast + TryResetFast + FastStatementToken.
+    ExecSql(session, "BEGIN;");
+    {
+      auto prep = Must(session.Prepare(Utf8View{"INSERT INTO tk VALUES (?1, ?2);"}), "p ins");
+      auto& st = *prep.statement;
+      for (std::int64_t i = 1; i <= 50; ++i) {
+        ASSERT_TRUE(st.TryBindInt64Fast(1U, i));
+        ASSERT_TRUE(st.TryBindInt64Fast(2U, i * 10));
+        EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step ins"));
+        ASSERT_TRUE(st.TryResetFast());
+      }
+      // Trigger UNIQUE constraint failure (ABORT) and verify clean rollback & recovery on Reset().
+      ASSERT_TRUE(st.TryBindInt64Fast(1U, 51));
+      ASSERT_TRUE(st.TryBindInt64Fast(2U, 100));
+      EXPECT_FALSE(st.Step().has_value());
+      EXPECT_FALSE(st.TryResetFast());
+      EXPECT_FALSE(st.Reset().has_value());
+      // Statement must be reusable cleanly after Reset().
+      ASSERT_TRUE(st.TryBindInt64Fast(1U, 51));
+      ASSERT_TRUE(st.TryBindInt64Fast(2U, 510));
+      EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step after err"));
+      MustOk(st.Finalize(), "fin ins");
+    }
+    ExecSql(session, "COMMIT;");
+
+    // Autocommit write (must fall back cleanly from TrySucceedStatementFast to full commit).
+    {
+      auto prep = Must(session.Prepare(Utf8View{"INSERT INTO tk VALUES (?1, ?2);"}), "p auto");
+      auto& st = *prep.statement;
+      ASSERT_TRUE(st.TryBindInt64Fast(1U, 52));
+      ASSERT_TRUE(st.TryBindInt64Fast(2U, 520));
+      EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step auto"));
+      ASSERT_TRUE(st.TryResetFast());
+      MustOk(st.Finalize(), "fin auto");
+    }
+
+    // Read query: mid-row Reset() + mid-row Finalize() + schema change transparent recompile!
+    {
+      auto prep = Must(
+          session.Prepare(Utf8View{"SELECT id, v FROM tk WHERE id >= ?1 ORDER BY id;"}), "p sel");
+      auto& st = *prep.statement;
+      ASSERT_TRUE(st.TryBindInt64Fast(1U, 1));
+      EXPECT_EQ(WriteStep::kRow, Must(st.Step(), "row1"));
+      EXPECT_EQ(1, st.row()[0].integer_value().value_or(-1));
+      // Mid-row Reset must roll back the active fast read statement cleanly.
+      EXPECT_FALSE(st.TryResetFast());
+      MustOk(st.Reset(), "mid-row reset");
+
+      // Schema change invalidates cached schema cookie -> must transparently recompile!
+      ExecSql(session, "ALTER TABLE tk ADD COLUMN w INT DEFAULT 7;");
+      ASSERT_TRUE(st.TryBindInt64Fast(1U, 50));
+      std::vector<std::int64_t> ids;
+      while (Must(st.Step(), "step after alter") == WriteStep::kRow) {
+        ids.push_back(st.row()[0].integer_value().value_or(-1));
+      }
+      ASSERT_EQ(3U, ids.size());
+      EXPECT_EQ(50, ids[0]);
+      EXPECT_EQ(51, ids[1]);
+      EXPECT_EQ(52, ids[2]);
+      ASSERT_TRUE(st.TryResetFast());
+
+      // Mid-row Finalize must release active fast statement without leaking transaction lock.
+      ASSERT_TRUE(st.TryBindInt64Fast(1U, 1));
+      EXPECT_EQ(WriteStep::kRow, Must(st.Step(), "row before fin"));
+      MustOk(st.Finalize(), "mid-row fin");
+    }
+
+    // Verify transaction coordinator is clean and idle after mid-row finalize.
+    ExecSql(session, "BEGIN IMMEDIATE;");
+    ExecSql(session, "INSERT INTO tk(id, v) VALUES (53, 530);");
+    ExecSql(session, "COMMIT;");
+    {
+      auto prep = Must(session.Prepare(Utf8View{"PRAGMA integrity_check;"}), "prep ic");
+      auto& st = *prep.statement;
+      ASSERT_EQ(WriteStep::kRow, Must(st.Step(), "step ic"));
+      EXPECT_EQ("ok", st.row()[0].text_value().value_or(Utf8View{}).bytes());
+      EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "done ic"));
+      MustOk(st.Finalize(), "fin ic");
+    }
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite::formal_test

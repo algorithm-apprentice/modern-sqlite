@@ -186,6 +186,21 @@ class TransactionCoordinator final {
   [[nodiscard]] Result<TransactionStatement> BeginStatement(
       TransactionStatementOptions options = {});
 
+  struct FastStatementToken {
+    std::uint64_t token = 0U;
+    StatementAccess access = StatementAccess::kRead;
+    TransactionWriter* writer = nullptr;
+  };
+  // Lightweight statement lifecycle for callers that already own this coordinator's lifetime.
+  [[nodiscard]] bool TryBeginStatementFast(TransactionStatementOptions options,
+                                           FastStatementToken& out) noexcept;
+  [[nodiscard]] bool TrySucceedStatementFast(std::uint64_t token) noexcept;
+  [[nodiscard]] bool FastStatementValid(std::uint64_t token) const noexcept;
+  [[nodiscard]] Status SucceedFastStatement(std::uint64_t token);
+  [[nodiscard]] Status RollbackFastStatement(
+      std::uint64_t token, std::optional<ErrorCode> cause = std::nullopt,
+      std::optional<StatementRollbackMode> mode_override = std::nullopt);
+
  private:
   explicit TransactionCoordinator(
       std::shared_ptr<transaction_detail::CoordinatorState> state) noexcept
