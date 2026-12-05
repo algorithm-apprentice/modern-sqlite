@@ -41,7 +41,26 @@ Result<std::int64_t> temporary_storage_detail::CheckedTopNSequence(std::uint64_t
   return static_cast<std::int64_t>(sequence);
 }
 
-struct BoundedTopN::Impl {
+struct BoundedTopN::Impl final : TemporaryStorageSpillTarget {
+  struct HeapEntry {
+    ByteBuffer record;
+    std::int64_t sequence = 0;
+    std::int64_t fast_int_key = 0;
+    bool has_fast_int_key = false;
+  };
+
+  struct HeapBackend {
+    std::vector<HeapEntry> entries;
+    std::vector<RecordValueComparisonKey> comparison_keys;
+    std::uint64_t next_sequence = 0;
+    std::size_t read_index = 0;
+    std::size_t retained_bytes = 0;
+    std::optional<RecordView> current_record;
+    bool single_key = false;
+    bool single_int_desc = false;
+    bool sorted = false;
+  };
+
   struct BtreeBackend {
     explicit BtreeBackend(temporary_storage_detail::RelationRootLease owned_root) noexcept
         : root(std::move(owned_root)) {}
@@ -50,6 +69,9 @@ struct BoundedTopN::Impl {
     std::optional<IndexBtreeCursor> cursor;
     bool cursor_at_largest = false;
     bool has_largest_key = false;
+    bool fast_single_int = false;
+    bool single_int_desc = false;
+    std::int64_t largest_int = 0;
     std::vector<SqlValue> largest_key_values;
     std::vector<RecordValueComparisonKey> comparison_keys;
     ByteBuffer current_wrapper;
@@ -80,11 +102,132 @@ struct BoundedTopN::Impl {
         statement_state(&owning_state),
         physical_file_mode(file_mode) {}
 
-  ~Impl() {
+  ~Impl() override {
     if (pending_after_eviction && btree.has_value()) {
       btree->root.MarkStatementFailed();
     }
     ClearTransient();
+    heap.reset();
+    memory_account.reset();
+  }
+
+  [[nodiscard]] ByteCount reclaimable_bytes() const noexcept override {
+    if (!heap.has_value() || state == BoundedTopNState::kPositioned ||
+        state == BoundedTopNState::kCandidatePending) {
+      return ByteCount{0};
+    }
+    return ByteCount{heap->retained_bytes};
+  }
+
+  [[nodiscard]] Status SpillForPressure() override { return SpillHeapToBtree(); }
+
+  [[nodiscard]] bool HeapEntryBetter(const HeapBackend& hb, const HeapEntry& a,
+                                     const HeapEntry& b) const noexcept {
+    if (hb.single_key && a.has_fast_int_key && b.has_fast_int_key) {
+      if (a.fast_int_key != b.fast_int_key) {
+        return hb.single_int_desc ? (a.fast_int_key > b.fast_int_key)
+                                  : (a.fast_int_key < b.fast_int_key);
+      }
+      return a.sequence < b.sequence;
+    }
+    const auto va = RecordView::Parse(a.record.view(), descriptor.record_options);
+    const auto vb = RecordView::Parse(b.record.view(), descriptor.record_options);
+    if (!va.has_value() || !vb.has_value()) {
+      return a.sequence < b.sequence;
+    }
+    const auto cmp = CompareRecordPrefixes(*va, *vb, descriptor.key_columns);
+    if (cmp.has_value() && *cmp != std::weak_ordering::equivalent) {
+      return *cmp == std::weak_ordering::less;
+    }
+    return a.sequence < b.sequence;
+  }
+
+  [[nodiscard]] Status EnsureBtreeBackend() {
+    if (btree.has_value()) {
+      return {};
+    }
+    std::vector<IndexColumnOrder> columns = descriptor.key_columns;
+    columns.emplace_back(BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst);
+    auto comparison_info = IndexComparisonInfo::CopyOf(
+        columns, IndexKeyShape{
+                     .key_field_count = descriptor.key_field_count,
+                     .all_field_count = descriptor.key_field_count + kTopNQueueSuffixFieldCount,
+                 });
+    if (!comparison_info.has_value()) {
+      temporary_storage_detail::StatementStorageAccess::MarkFailed(*statement_state);
+      return std::unexpected(std::move(comparison_info.error()));
+    }
+    auto root = temporary_storage_detail::RelationArenaAccess::Acquire(*statement_state,
+                                                                       std::move(*comparison_info));
+    if (!root.has_value()) {
+      temporary_storage_detail::StatementStorageAccess::MarkFailed(*statement_state);
+      return std::unexpected(std::move(root.error()));
+    }
+    btree.emplace(std::move(*root));
+    btree->queue_fields.reserve(descriptor.key_field_count + kTopNQueueSuffixFieldCount);
+    btree->largest_key_values.reserve(descriptor.key_field_count);
+    btree->comparison_keys.reserve(descriptor.key_field_count);
+    for (std::size_t index = 0U; index < descriptor.key_field_count; ++index) {
+      btree->comparison_keys.push_back(RecordValueComparisonKey{
+          .field_index = static_cast<std::uint32_t>(index),
+          .ordering = descriptor.key_columns[index],
+      });
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status SpillHeapToBtree() {
+    if (!heap.has_value()) {
+      return {};
+    }
+    auto created = EnsureBtreeBackend();
+    if (!created.has_value()) {
+      return created;
+    }
+    if (!heap.has_value()) {
+      return {};
+    }
+    const HeapBackend& src = *heap;
+    BtreeBackend& dst = Btree();
+    dst.next_sequence = src.next_sequence;
+    for (const HeapEntry& entry : src.entries) {
+      auto view = RecordView::Parse(entry.record.view(), descriptor.record_options);
+      if (!view.has_value()) {
+        return std::unexpected(std::move(view.error()));
+      }
+      dst.queue_fields.clear();
+      RecordCursor rc = view->cursor();
+      for (std::size_t k = 0U; k < descriptor.key_field_count; ++k) {
+        const auto field = rc.Next();
+        if (!field.has_value()) {
+          return std::unexpected(Corruption("top-N spilled heap record ended early"));
+        }
+        dst.queue_fields.push_back(field->ToOwned());
+      }
+      dst.queue_fields.push_back(SqlValue::Integer(entry.sequence));
+      dst.queue_fields.emplace_back();
+      SqlValueAccess::BorrowStableBlob(dst.queue_fields.back(), entry.record.view());
+      auto queue_record = EncodeRecord(dst.queue_fields, descriptor.record_options);
+      if (!queue_record.has_value()) {
+        return std::unexpected(std::move(queue_record.error()));
+      }
+      dst.queue_fields.clear();
+      auto inserted = dst.root.writer().InsertEncoded(queue_record->view());
+      if (!inserted.has_value()) {
+        MarkBtreeFailure();
+        return std::unexpected(std::move(inserted.error()));
+      }
+    }
+    const std::size_t bytes = src.retained_bytes;
+    heap.reset();
+    if (bytes != 0U) {
+      const auto released = Account().Release(ByteCount{bytes});
+      if (!released.has_value()) {
+        std::terminate();
+      }
+    }
+    return {};
   }
 
   [[nodiscard]] TemporaryMemoryAccount& Account() noexcept {
@@ -308,6 +451,8 @@ struct BoundedTopN::Impl {
   std::size_t count = 0;
   BoundedTopNState state = BoundedTopNState::kWriting;
   bool pending_after_eviction = false;
+  bool pending_heap_candidate = false;
+  std::optional<HeapBackend> heap;
   std::optional<BtreeBackend> btree;
 };
 
@@ -373,39 +518,33 @@ Result<BoundedTopN> BoundedTopN::Create(const RecordSorterDescriptor& descriptor
     temporary_storage_detail::StatementState& state =
         temporary_storage_detail::StatementStorageAccess::State(storage);
     auto impl = std::make_unique<Impl>(descriptor, bound, state, storage.file_spill_enabled());
-    auto account = storage.RegisterMemoryOwner();
+    const bool use_heap =
+        descriptor.prefer_in_memory_heap && bound != 0U && bound <= 4096U &&
+        (!storage.file_spill_enabled() || storage.memory_budget().value() >= 4096U);
+    auto account = use_heap ? storage.RegisterMemoryOwner(*impl) : storage.RegisterMemoryOwner();
     if (!account.has_value()) {
       return std::unexpected(std::move(account.error()));
     }
     impl->memory_account.emplace(std::move(*account));
     if (bound != 0U) {
-      std::vector<IndexColumnOrder> columns = descriptor.key_columns;
-      columns.emplace_back(BinaryCollation(), IndexSortDirection::kAscending,
-                           IndexNullPlacement::kFirst);
-      auto comparison_info = IndexComparisonInfo::CopyOf(
-          columns, IndexKeyShape{
-                       .key_field_count = descriptor.key_field_count,
-                       .all_field_count = descriptor.key_field_count + kTopNQueueSuffixFieldCount,
-                   });
-      if (!comparison_info.has_value()) {
-        temporary_storage_detail::StatementStorageAccess::MarkFailed(state);
-        return std::unexpected(std::move(comparison_info.error()));
-      }
-      auto root = temporary_storage_detail::RelationArenaAccess::Acquire(
-          state, std::move(*comparison_info));
-      if (!root.has_value()) {
-        temporary_storage_detail::StatementStorageAccess::MarkFailed(state);
-        return std::unexpected(std::move(root.error()));
-      }
-      impl->btree.emplace(std::move(*root));
-      impl->btree->queue_fields.reserve(descriptor.key_field_count + kTopNQueueSuffixFieldCount);
-      impl->btree->largest_key_values.reserve(descriptor.key_field_count);
-      impl->btree->comparison_keys.reserve(descriptor.key_field_count);
-      for (std::size_t index = 0U; index < descriptor.key_field_count; ++index) {
-        impl->btree->comparison_keys.push_back(RecordValueComparisonKey{
-            .field_index = static_cast<std::uint32_t>(index),
-            .ordering = descriptor.key_columns[index],
-        });
+      if (use_heap) {
+        impl->heap.emplace();
+        impl->heap->entries.reserve(std::min<std::size_t>(bound, 256U));
+        impl->heap->single_key = (descriptor.key_field_count == 1U);
+        impl->heap->single_int_desc =
+            descriptor.key_columns[0].direction() == IndexSortDirection::kDescending;
+        impl->heap->comparison_keys.reserve(descriptor.key_field_count);
+        for (std::size_t index = 0U; index < descriptor.key_field_count; ++index) {
+          impl->heap->comparison_keys.push_back(RecordValueComparisonKey{
+              .field_index = static_cast<std::uint32_t>(index),
+              .ordering = descriptor.key_columns[index],
+          });
+        }
+      } else {
+        auto created = impl->EnsureBtreeBackend();
+        if (!created.has_value()) {
+          return std::unexpected(std::move(created.error()));
+        }
       }
     }
     return BoundedTopN{std::move(impl)};
@@ -457,6 +596,13 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
   }
   if (impl_->maximum_records == 0U) {
     return TopNCheckResult::kRejected;
+  }
+  if (impl_->heap.has_value()) {
+    auto spilled = impl_->SpillHeapToBtree();
+    if (!spilled.has_value()) {
+      Close();
+      return std::unexpected(std::move(spilled.error()));
+    }
   }
 
   const bool full = impl_->count == impl_->maximum_records;
@@ -516,6 +662,7 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
     impl_->Btree().cursor.reset();
     impl_->Btree().cursor_at_largest = false;
     impl_->Btree().has_largest_key = false;
+    impl_->Btree().fast_single_int = false;
     impl_->Btree().largest_key_values.clear();
     auto deleted = impl_->Btree().root.writer().DeleteLast();
     if (!deleted.has_value()) {
@@ -556,6 +703,48 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
   }
   if (impl_->maximum_records == 0U) {
     return TopNCheckResult::kRejected;
+  }
+
+  if (impl_->heap.has_value()) {
+    Impl::HeapBackend& hb = *impl_->heap;
+    if (hb.entries.size() == impl_->maximum_records) {
+      if (const auto cand = key[0].integer_value();
+          hb.single_key && hb.entries[0].has_fast_int_key && cand.has_value()) {
+        const bool better = hb.single_int_desc ? (*cand > hb.entries[0].fast_int_key)
+                                               : (*cand < hb.entries[0].fast_int_key);
+        if (!better) {
+          return TopNCheckResult::kRejected;
+        }
+      } else {
+        auto worst_view =
+            RecordView::Parse(hb.entries[0].record.view(), impl_->descriptor.record_options);
+        if (!worst_view.has_value()) {
+          Error error = std::move(worst_view.error());
+          Close();
+          return std::unexpected(std::move(error));
+        }
+        auto cmp = CompareIndexRecord(*worst_view, key, impl_->descriptor.key_columns,
+                                      EqualPrefixResult::kEquivalent);
+        if (!cmp.has_value()) {
+          Error error = std::move(cmp.error());
+          Close();
+          return std::unexpected(std::move(error));
+        }
+        if (cmp->ordering != std::weak_ordering::greater) {
+          return TopNCheckResult::kRejected;
+        }
+      }
+    }
+    auto seq = temporary_storage_detail::CheckedTopNSequence(hb.next_sequence);
+    if (!seq.has_value()) {
+      Error error = std::move(seq.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    impl_->pending_sequence = *seq;
+    impl_->pending_heap_candidate = true;
+    impl_->state = BoundedTopNState::kCandidatePending;
+    return TopNCheckResult::kAccepted;
   }
 
   const bool full = impl_->count == impl_->maximum_records;
@@ -618,14 +807,30 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
           }
           if (all_inline) {
             backend.has_largest_key = true;
+            if (const auto first_int = backend.largest_key_values[0].integer_value();
+                impl_->descriptor.key_field_count == 1U && first_int.has_value()) {
+              backend.fast_single_int = true;
+              backend.largest_int = *first_int;
+              backend.single_int_desc =
+                  impl_->descriptor.key_columns[0].direction() == IndexSortDirection::kDescending;
+            } else {
+              backend.fast_single_int = false;
+            }
           } else {
             backend.largest_key_values.clear();
             backend.has_largest_key = false;
+            backend.fast_single_int = false;
           }
         }
       }
     }
-    if (backend.has_largest_key) {
+    if (const auto cand = key[0].integer_value(); backend.fast_single_int && cand.has_value()) {
+      const bool better =
+          backend.single_int_desc ? (*cand > backend.largest_int) : (*cand < backend.largest_int);
+      if (!better) {
+        return TopNCheckResult::kRejected;
+      }
+    } else if (backend.has_largest_key) {
       auto cmp = CompareRecordValues(backend.largest_key_values, key, backend.comparison_keys);
       if (!cmp.has_value()) {
         impl_->MarkBtreeFailure();
@@ -654,14 +859,60 @@ Result<TopNCheckResult> BoundedTopN::CheckCandidateValues(std::span<const SqlVal
   if (!encoded.has_value()) {
     return std::unexpected(std::move(encoded.error()));
   }
-  return CheckCandidate(std::move(*encoded));
+  auto view = RecordView::Parse(encoded->view(), impl_->descriptor.record_options);
+  if (!view.has_value()) {
+    return std::unexpected(std::move(view.error()));
+  }
+  const std::size_t key_bytes = encoded->capacity().value();
+  auto sequence = impl_->NextSequence();
+  if (!sequence.has_value()) {
+    Error error = std::move(sequence.error());
+    Close();
+    return std::unexpected(std::move(error));
+  }
+  auto reserved = impl_->Account().Reserve(ByteCount{key_bytes});
+  if (!reserved.has_value()) {
+    Error error = std::move(reserved.error());
+    if (temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
+      Close();
+    }
+    return std::unexpected(std::move(error));
+  }
+  if (full) {
+    impl_->Btree().cursor.reset();
+    impl_->Btree().cursor_at_largest = false;
+    impl_->Btree().has_largest_key = false;
+    impl_->Btree().fast_single_int = false;
+    impl_->Btree().largest_key_values.clear();
+    auto deleted = impl_->Btree().root.writer().DeleteLast();
+    if (!deleted.has_value()) {
+      impl_->MarkBtreeFailure();
+      Error error = std::move(deleted.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    if (!*deleted) {
+      impl_->MarkBtreeFailure();
+      Error error = Internal("largest top-N B-tree record disappeared");
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    --impl_->count;
+    impl_->pending_after_eviction = true;
+  }
+  impl_->pending_record.emplace(std::move(*encoded));
+  impl_->pending_view = *view;
+  impl_->pending_sequence = *sequence;
+  impl_->pending_bytes = key_bytes;
+  impl_->state = BoundedTopNState::kCandidatePending;
+  return TopNCheckResult::kAccepted;
 }
 
 Status BoundedTopN::Insert(ByteBuffer record) { return InsertEncoded(record.view()); }
 
 Status BoundedTopN::InsertEncoded(ByteView record) {
   if (impl_ == nullptr || impl_->state != BoundedTopNState::kCandidatePending ||
-      !impl_->pending_view.has_value()) {
+      (!impl_->pending_view.has_value() && !impl_->pending_heap_candidate)) {
     return std::unexpected(Misuse("top-N insertion requires a pending candidate"));
   }
   auto usable = impl_->CheckStorage();
@@ -677,6 +928,169 @@ Status BoundedTopN::InsertEncoded(ByteView record) {
   if (view->field_count() != impl_->descriptor.field_count) {
     return std::unexpected(Misuse("top-N record shape does not match the descriptor"));
   }
+
+  if (impl_->heap.has_value() && impl_->pending_heap_candidate) {
+    Impl::HeapBackend& hb = *impl_->heap;
+    const std::int64_t seq = impl_->PendingSequence();
+    const bool full = hb.entries.size() == impl_->maximum_records;
+    const std::size_t new_bytes = record.size();
+    const std::size_t evicted_bytes = full ? hb.entries[0].record.capacity().value() : 0U;
+    const std::size_t net_add = new_bytes > evicted_bytes ? (new_bytes - evicted_bytes) : 0U;
+    bool spilled = false;
+    if (net_add != 0U) {
+      auto res = impl_->Account().ReserveExcludingSelf(ByteCount{net_add});
+      if (!res.has_value()) {
+        if (res.error().code() == ErrorCode::kTooLarge &&
+            !temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
+          auto sp = impl_->SpillHeapToBtree();
+          if (!sp.has_value()) {
+            Close();
+            return std::unexpected(std::move(sp.error()));
+          }
+          spilled = true;
+        } else {
+          Error error = std::move(res.error());
+          if (temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
+            Close();
+          }
+          return std::unexpected(std::move(error));
+        }
+      }
+    }
+    if (!spilled) {
+      try {
+        ByteBuffer copied = ByteBuffer::CopyOf(record);
+        const std::size_t actual_cap = copied.capacity().value();
+        std::int64_t fast_int = 0;
+        bool has_fast_int = false;
+        if (hb.single_key) {
+          RecordCursor rc = view->cursor();
+          if (const auto f0 = rc.Next(); f0.has_value() && f0->type() == SqlValueType::kInteger) {
+            fast_int = f0->integer_value().value_or(0);
+            has_fast_int = true;
+          }
+        }
+        const auto cmp = [&](const Impl::HeapEntry& a, const Impl::HeapEntry& b) {
+          return impl_->HeapEntryBetter(hb, a, b);
+        };
+        if (full) {
+          std::ranges::pop_heap(hb.entries, cmp);
+          const std::size_t old_cap = hb.entries.back().record.capacity().value();
+          hb.entries.back() = Impl::HeapEntry{
+              .record = std::move(copied),
+              .sequence = seq,
+              .fast_int_key = fast_int,
+              .has_fast_int_key = has_fast_int,
+          };
+          std::ranges::push_heap(hb.entries, cmp);
+          // Reconcile exact capacity delta with memory account.
+          if (actual_cap > old_cap) {
+            const std::size_t extra = actual_cap - old_cap;
+            if (extra > net_add) {
+              [[maybe_unused]] const auto r =
+                  impl_->Account().ReserveWorkingSet(ByteCount{extra - net_add});
+            } else if (net_add > extra) {
+              [[maybe_unused]] const auto r = impl_->Account().Release(ByteCount{net_add - extra});
+            }
+            hb.retained_bytes += extra;
+          } else {
+            const std::size_t release_total = net_add + (old_cap - actual_cap);
+            if (release_total != 0U) {
+              [[maybe_unused]] const auto r = impl_->Account().Release(ByteCount{release_total});
+            }
+            hb.retained_bytes -= (old_cap - actual_cap);
+          }
+        } else {
+          if (actual_cap > net_add) {
+            [[maybe_unused]] const auto r =
+                impl_->Account().ReserveWorkingSet(ByteCount{actual_cap - net_add});
+          } else if (net_add > actual_cap) {
+            [[maybe_unused]] const auto r =
+                impl_->Account().Release(ByteCount{net_add - actual_cap});
+          }
+          hb.retained_bytes += actual_cap;
+          hb.entries.push_back(Impl::HeapEntry{
+              .record = std::move(copied),
+              .sequence = seq,
+              .fast_int_key = fast_int,
+              .has_fast_int_key = has_fast_int,
+          });
+          std::ranges::push_heap(hb.entries, cmp);
+        }
+        ++hb.next_sequence;
+        impl_->count = hb.entries.size();
+        impl_->pending_heap_candidate = false;
+        impl_->pending_sequence.reset();
+        impl_->state = BoundedTopNState::kWriting;
+        return {};
+      } catch (const std::bad_alloc&) {
+        if (net_add != 0U) {
+          [[maybe_unused]] const auto r = impl_->Account().Release(ByteCount{net_add});
+        }
+        Close();
+        return std::unexpected(Error::OutOfMemory());
+      } catch (const std::length_error&) {
+        if (net_add != 0U) {
+          [[maybe_unused]] const auto r = impl_->Account().Release(ByteCount{net_add});
+        }
+        Close();
+        return std::unexpected(Error::OutOfMemory());
+      }
+    }
+    // Spilled to B-tree: evict largest if full, then insert directly into BtreeBackend below.
+    if (full) {
+      auto deleted = impl_->Btree().root.writer().DeleteLast();
+      if (!deleted.has_value() || !*deleted) {
+        impl_->MarkBtreeFailure();
+        Close();
+        return std::unexpected(!deleted.has_value() ? std::move(deleted.error())
+                                                    : Internal("largest top-N record disappeared"));
+      }
+      --impl_->count;
+    }
+    // Fall through to BtreeBackend insertion using *view directly!
+    Impl::BtreeBackend& backend = impl_->Btree();
+    try {
+      backend.queue_fields.clear();
+      RecordCursor cursor = view->cursor();
+      for (std::size_t index = 0; index < impl_->descriptor.key_field_count; ++index) {
+        const std::optional<RecordFieldView> field = cursor.Next();
+        if (!field.has_value()) {
+          Close();
+          return std::unexpected(Corruption("top-N key ended before its descriptor"));
+        }
+        backend.queue_fields.push_back(field->ToOwned());
+      }
+      backend.queue_fields.push_back(SqlValue::Integer(seq));
+      backend.queue_fields.emplace_back();
+      SqlValueAccess::BorrowStableBlob(backend.queue_fields.back(), record);
+      auto queue_record = EncodeRecord(backend.queue_fields, impl_->descriptor.record_options);
+      if (!queue_record.has_value()) {
+        Close();
+        return std::unexpected(std::move(queue_record.error()));
+      }
+      backend.queue_fields.clear();
+      auto inserted = backend.root.writer().InsertEncoded(queue_record->view());
+      if (!inserted.has_value()) {
+        impl_->MarkBtreeFailure();
+        Close();
+        return std::unexpected(std::move(inserted.error()));
+      }
+      ++backend.next_sequence;
+      ++impl_->count;
+      impl_->pending_heap_candidate = false;
+      impl_->pending_sequence.reset();
+      impl_->state = BoundedTopNState::kWriting;
+      return {};
+    } catch (const std::bad_alloc&) {
+      Close();
+      return std::unexpected(Error::OutOfMemory());
+    } catch (const std::length_error&) {
+      Close();
+      return std::unexpected(Error::OutOfMemory());
+    }
+  }
+
   const RecordView pending_view = impl_->PendingView();
   auto key_comparison = CompareRecordPrefixes(*view, pending_view, impl_->descriptor.key_columns);
   if (!key_comparison.has_value()) {
@@ -749,6 +1163,30 @@ Status BoundedTopN::Rewind() {
     return std::unexpected(std::move(error));
   }
   impl_->ClearCurrent();
+  if (impl_->heap.has_value()) {
+    Impl::HeapBackend& hb = *impl_->heap;
+    if (hb.entries.empty()) {
+      hb.current_record.reset();
+      impl_->state = BoundedTopNState::kExhausted;
+      return {};
+    }
+    if (!hb.sorted) {
+      std::ranges::sort_heap(hb.entries, [&](const Impl::HeapEntry& a, const Impl::HeapEntry& b) {
+        return impl_->HeapEntryBetter(hb, a, b);
+      });
+      hb.sorted = true;
+    }
+    hb.read_index = 0U;
+    auto parsed = RecordView::Parse(hb.entries[0].record.view(), impl_->descriptor.record_options);
+    if (!parsed.has_value()) {
+      Error error = std::move(parsed.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    hb.current_record = *parsed;
+    impl_->state = BoundedTopNState::kPositioned;
+    return {};
+  }
   if (impl_->count == 0U) {
     if (impl_->btree.has_value()) {
       impl_->Btree().cursor.reset();
@@ -790,6 +1228,12 @@ Result<RecordView> BoundedTopN::current_record() const {
   if (!usable.has_value()) {
     return std::unexpected(std::move(usable.error()));
   }
+  if (impl_->heap.has_value()) {
+    if (!impl_->heap->current_record.has_value()) {
+      return std::unexpected(Internal("top-N heap current record is missing"));
+    }
+    return *impl_->heap->current_record;
+  }
   auto loaded = impl_->LoadCurrent();
   if (!loaded.has_value()) {
     impl_->MarkBtreeFailure();
@@ -809,6 +1253,24 @@ Result<bool> BoundedTopN::Next() {
     Error error = std::move(usable.error());
     Close();
     return std::unexpected(std::move(error));
+  }
+  if (impl_->heap.has_value()) {
+    Impl::HeapBackend& hb = *impl_->heap;
+    ++hb.read_index;
+    if (hb.read_index >= hb.entries.size()) {
+      hb.current_record.reset();
+      impl_->state = BoundedTopNState::kExhausted;
+      return false;
+    }
+    auto parsed = RecordView::Parse(hb.entries[hb.read_index].record.view(),
+                                    impl_->descriptor.record_options);
+    if (!parsed.has_value()) {
+      Error error = std::move(parsed.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    hb.current_record = *parsed;
+    return true;
   }
   Impl::BtreeBackend& backend = impl_->Btree();
   if (!backend.cursor.has_value()) {
@@ -851,12 +1313,33 @@ Status BoundedTopN::ResetContents(std::optional<std::size_t> residual_bound) {
     Close();
     return std::unexpected(std::move(error));
   }
+  if (impl_->heap.has_value()) {
+    Impl::HeapBackend& hb = *impl_->heap;
+    hb.entries.clear();
+    hb.current_record.reset();
+    hb.read_index = 0U;
+    hb.sorted = false;
+    const std::size_t bytes = hb.retained_bytes;
+    hb.retained_bytes = 0U;
+    if (bytes != 0U && impl_->memory_account.has_value()) {
+      const auto released = impl_->memory_account->Release(ByteCount{bytes});
+      if (!released.has_value()) {
+        std::terminate();
+      }
+    }
+    if (!residual_bound.has_value()) {
+      hb.next_sequence = 0U;
+    }
+    impl_->pending_heap_candidate = false;
+    impl_->pending_sequence.reset();
+  }
   if (impl_->btree.has_value()) {
     Impl::BtreeBackend& backend = impl_->Btree();
     impl_->ClearCurrent();
     backend.cursor.reset();
     backend.cursor_at_largest = false;
     backend.has_largest_key = false;
+    backend.fast_single_int = false;
     backend.largest_key_values.clear();
     impl_->ClearPending();
     auto cleared = backend.root.writer().Clear();

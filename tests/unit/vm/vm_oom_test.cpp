@@ -757,7 +757,7 @@ int main() try {
   aggregate_input.schema_version = input.schema_version;
   aggregate_input.register_count = 1;
   aggregate_input.symbols = {"sum", "BINARY"};
-  aggregate_input.constants.push_back(SqlValue::Integer(1));
+  aggregate_input.constants.push_back(SqlValue::Real(1.5));
   aggregate_input.aggregates.push_back(AggregateDescriptor{
       .function = SymbolId(0),
       .collation = SymbolId(1),

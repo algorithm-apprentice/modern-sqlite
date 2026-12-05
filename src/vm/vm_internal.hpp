@@ -404,14 +404,36 @@ struct RuntimeCursor {
     columns.Invalidate();
     row_bytes = {};
     column_cache_status = 0;
+    fast_row_counter = 0;
+    has_fast_local_row = false;
+    has_fast_rowid = false;
+    fast_columns_ready = false;
+  }
+
+  void ReleaseStorageToReusePool() noexcept {
+    if (auto* tbl = std::get_if<TableBtreeCursor>(&storage); tbl != nullptr) {
+      tbl->Close();
+      reusable_table_cursor = std::move(*tbl);
+    } else if (auto* idx = std::get_if<IndexBtreeCursor>(&storage); idx != nullptr) {
+      idx->Close();
+      reusable_index_cursor = std::move(*idx);
+    }
+    storage = std::monostate{};
   }
 
   Storage storage;
+  std::optional<TableBtreeCursor> reusable_table_cursor{};
+  std::optional<IndexBtreeCursor> reusable_index_cursor{};
   RecordColumnLayout columns;
   RuntimeColumnCache column_cache;
   ByteView row_bytes;
+  std::int64_t fast_rowid = 0;
   std::uint32_t column_cache_status = 0;
+  std::uint32_t fast_row_counter = 0;
   RowState row_state = RowState::Ordinary;
+  bool has_fast_local_row = false;
+  bool has_fast_rowid = false;
+  bool fast_columns_ready = false;
 };
 
 struct RuntimeIndexRefill {
@@ -1101,7 +1123,9 @@ struct Vm::Impl {
   std::uint64_t change_count_ = 0;
   std::optional<std::int64_t> last_insert_rowid_event_;
   std::optional<std::uint64_t> execution_data_version_;
+  std::optional<std::uint64_t> attached_data_version_;
   std::uint32_t column_cache_counter_ = 1U;
+  std::uint32_t fast_row_epoch_ = 1U;
   std::uint32_t column_write_counter_ = 0;
   std::vector<std::int64_t> rowid_list_;
   std::vector<SubroutineContinuation> subroutine_continuations_;

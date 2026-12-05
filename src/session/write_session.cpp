@@ -1009,87 +1009,97 @@ struct WriteStatement::Impl final {
         if (!cleaned.has_value()) {
           return Fail(std::move(cleaned.error()));
         }
-        if (execution != nullptr && !state->coordinator.pending_completion().has_value() &&
-            (execution->vm.schema_expired() ||
-             execution->program->schema_version().generation <= state->expired_catalog_generation ||
-             compiled_fk_config_generation != state->fk_config_generation ||
-             compiled_registration_generation != state->registrations.generation())) {
-          auto recompiled = Recompile();
-          if (!recompiled.has_value()) {
-            return Fail(std::move(recompiled.error()));
+        if (execution != nullptr) {
+          if (!state->coordinator.pending_completion().has_value() &&
+              (execution->vm.schema_expired() ||
+               execution->program->schema_version().generation <=
+                   state->expired_catalog_generation ||
+               compiled_fk_config_generation != state->fk_config_generation ||
+               compiled_registration_generation != state->registrations.generation())) {
+            auto recompiled = Recompile();
+            if (!recompiled.has_value()) {
+              return Fail(std::move(recompiled.error()));
+            }
+            prepared_before_entry = true;
           }
-          prepared_before_entry = true;
-        }
-        if (triggered != nullptr && !state->coordinator.pending_completion().has_value() &&
-            (!state->catalog_initialized || state->catalog == nullptr ||
-             triggered->required_catalog_version != state->catalog->version() ||
-             compiled_fk_config_generation != state->fk_config_generation ||
-             compiled_registration_generation != state->registrations.generation())) {
-          auto recompiled = Recompile();
-          if (!recompiled.has_value()) {
-            return Fail(std::move(recompiled.error()));
+        } else if (triggered != nullptr) {
+          if (!state->coordinator.pending_completion().has_value() &&
+              (!state->catalog_initialized || state->catalog == nullptr ||
+               triggered->required_catalog_version != state->catalog->version() ||
+               compiled_fk_config_generation != state->fk_config_generation ||
+               compiled_registration_generation != state->registrations.generation())) {
+            auto recompiled = Recompile();
+            if (!recompiled.has_value()) {
+              return Fail(std::move(recompiled.error()));
+            }
+            prepared_before_entry = true;
           }
-          prepared_before_entry = true;
-        }
-        if (alter.has_value() && !state->coordinator.pending_completion().has_value() &&
-            (!state->catalog_initialized || state->catalog == nullptr ||
-             alter->required_catalog_version != state->catalog->version() ||
-             compiled_registration_generation != state->registrations.generation())) {
-          auto recompiled = Recompile();
-          if (!recompiled.has_value()) {
-            return Fail(std::move(recompiled.error()));
+        } else if (alter.has_value()) {
+          if (!state->coordinator.pending_completion().has_value() &&
+              (!state->catalog_initialized || state->catalog == nullptr ||
+               alter->required_catalog_version != state->catalog->version() ||
+               compiled_registration_generation != state->registrations.generation())) {
+            auto recompiled = Recompile();
+            if (!recompiled.has_value()) {
+              return Fail(std::move(recompiled.error()));
+            }
+            prepared_before_entry = true;
           }
-          prepared_before_entry = true;
-        }
-        if (create_vtab.has_value() && !state->coordinator.pending_completion().has_value() &&
-            (!state->catalog_initialized || state->catalog == nullptr ||
-             create_vtab->required_catalog_version != state->catalog->version() ||
-             compiled_registration_generation != state->registrations.generation())) {
-          auto recompiled = Recompile();
-          if (!recompiled.has_value()) {
-            return Fail(std::move(recompiled.error()));
+        } else if (create_vtab.has_value()) {
+          if (!state->coordinator.pending_completion().has_value() &&
+              (!state->catalog_initialized || state->catalog == nullptr ||
+               create_vtab->required_catalog_version != state->catalog->version() ||
+               compiled_registration_generation != state->registrations.generation())) {
+            auto recompiled = Recompile();
+            if (!recompiled.has_value()) {
+              return Fail(std::move(recompiled.error()));
+            }
+            prepared_before_entry = true;
           }
-          prepared_before_entry = true;
-        }
-        if (vtab_mutation != nullptr && !state->coordinator.pending_completion().has_value() &&
-            (!state->catalog_initialized || state->catalog == nullptr ||
-             vtab_mutation->required_catalog_version != state->catalog->version() ||
-             compiled_registration_generation != state->registrations.generation())) {
-          auto recompiled = Recompile();
-          if (!recompiled.has_value()) {
-            return Fail(std::move(recompiled.error()));
+        } else if (vtab_mutation != nullptr) {
+          if (!state->coordinator.pending_completion().has_value() &&
+              (!state->catalog_initialized || state->catalog == nullptr ||
+               vtab_mutation->required_catalog_version != state->catalog->version() ||
+               compiled_registration_generation != state->registrations.generation())) {
+            auto recompiled = Recompile();
+            if (!recompiled.has_value()) {
+              return Fail(std::move(recompiled.error()));
+            }
+            prepared_before_entry = true;
           }
-          prepared_before_entry = true;
-        }
-        if (drop_object.has_value() && !state->coordinator.pending_completion().has_value() &&
-            (!state->catalog_initialized || state->catalog == nullptr ||
-             drop_object->required_catalog_version != state->catalog->version() ||
-             compiled_registration_generation != state->registrations.generation())) {
-          auto recompiled = Recompile();
-          if (!recompiled.has_value()) {
-            return Fail(std::move(recompiled.error()));
+        } else if (drop_object.has_value()) {
+          if (!state->coordinator.pending_completion().has_value() &&
+              (!state->catalog_initialized || state->catalog == nullptr ||
+               drop_object->required_catalog_version != state->catalog->version() ||
+               compiled_registration_generation != state->registrations.generation())) {
+            auto recompiled = Recompile();
+            if (!recompiled.has_value()) {
+              return Fail(std::move(recompiled.error()));
+            }
+            prepared_before_entry = true;
           }
-          prepared_before_entry = true;
-        }
-        if (reindex.has_value() && !state->coordinator.pending_completion().has_value() &&
-            (!state->catalog_initialized || state->catalog == nullptr ||
-             reindex->required_catalog_version != state->catalog->version() ||
-             compiled_registration_generation != state->registrations.generation())) {
-          auto recompiled = Recompile();
-          if (!recompiled.has_value()) {
-            return Fail(std::move(recompiled.error()));
+        } else if (reindex.has_value()) {
+          if (!state->coordinator.pending_completion().has_value() &&
+              (!state->catalog_initialized || state->catalog == nullptr ||
+               reindex->required_catalog_version != state->catalog->version() ||
+               compiled_registration_generation != state->registrations.generation())) {
+            auto recompiled = Recompile();
+            if (!recompiled.has_value()) {
+              return Fail(std::move(recompiled.error()));
+            }
+            prepared_before_entry = true;
           }
-          prepared_before_entry = true;
-        }
-        if (ctas.has_value() && !state->coordinator.pending_completion().has_value() &&
-            (!state->catalog_initialized || state->catalog == nullptr ||
-             ctas->required_catalog_version != state->catalog->version() ||
-             compiled_registration_generation != state->registrations.generation())) {
-          auto recompiled = Recompile();
-          if (!recompiled.has_value()) {
-            return Fail(std::move(recompiled.error()));
+        } else if (ctas.has_value()) {
+          if (!state->coordinator.pending_completion().has_value() &&
+              (!state->catalog_initialized || state->catalog == nullptr ||
+               ctas->required_catalog_version != state->catalog->version() ||
+               compiled_registration_generation != state->registrations.generation())) {
+            auto recompiled = Recompile();
+            if (!recompiled.has_value()) {
+              return Fail(std::move(recompiled.error()));
+            }
+            prepared_before_entry = true;
           }
-          prepared_before_entry = true;
         }
         const auto pending = state->coordinator.pending_completion();
         const bool completes_transaction =
@@ -2080,7 +2090,8 @@ Result<WriteSession> WriteSession::Open(std::unique_ptr<Vfs> vfs, std::string_vi
           return std::unexpected(std::move(created.error()));
         }
       }
-      database = BtreeDatabase::Open(*vfs, effective_path, PagerOptions{});
+      database =
+          BtreeDatabase::Open(*vfs, effective_path, PagerOptions{.exclusive_in_memory = is_memory});
     } else {
       RollbackJournalOptions journal_options;
       if (options.temporary_storage.mode == TemporaryStoreMode::kMemory) {
@@ -2088,7 +2099,7 @@ Result<WriteSession> WriteSession::Open(std::unique_ptr<Vfs> vfs, std::string_vi
       }
       database = BtreeDatabase::OpenWritable(*vfs, effective_path,
                                              WritablePagerOptions{
-                                                 .pager = {},
+                                                 .pager = {.exclusive_in_memory = is_memory},
                                                  .journal = journal_options,
                                                  .create_if_missing = options.create_if_missing,
                                              });

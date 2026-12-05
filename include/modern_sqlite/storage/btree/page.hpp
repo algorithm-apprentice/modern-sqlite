@@ -173,6 +173,8 @@ class BtreePageView final {
   [[nodiscard]] Result<ByteCount> cell_offset(std::size_t index) const;
   [[nodiscard]] Result<BtreeCellSpan> cell_span(std::size_t index) const;
   [[nodiscard]] Result<BtreeCellView> cell(std::size_t index) const;
+  [[nodiscard]] bool TryDecodeLeafLocalCell(std::size_t index, ByteView& local_payload_out,
+                                            std::int64_t* rowid_out = nullptr) const noexcept;
   [[nodiscard]] Result<BtreePageSearchResult> SearchRowid(std::int64_t rowid) const;
   [[nodiscard]] Result<BtreePageFreeSpace> AnalyzeFreeSpace() const;
   [[nodiscard]] constexpr std::uint16_t first_freeblock() const noexcept {

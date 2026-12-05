@@ -896,10 +896,7 @@ int main() try {
   if (!(*opened)->pager().EndRead().has_value()) {
     return 1;
   }
-  return after_rowid_list == before_rowid_list + 1U &&
-                 after_aggregate == before_aggregate + kAggregateRuns
-             ? 0
-             : 1;
+  return after_rowid_list == before_rowid_list + 1U && after_aggregate == before_aggregate ? 0 : 1;
 } catch (...) {
   return 1;
 }

@@ -584,6 +584,15 @@ void CursorState::Detach() noexcept {
   }
 }
 
+void CursorState::Reattach(BtreeDatabase& database, PageNumber root_page,
+                           CursorAccess access) noexcept {
+  Detach();
+  database_ = &database;
+  root_page_ = root_page;
+  access_ = access;
+  database_->RegisterCursor(*this);
+}
+
 }  // namespace btree_internal
 
 }  // namespace modern_sqlite

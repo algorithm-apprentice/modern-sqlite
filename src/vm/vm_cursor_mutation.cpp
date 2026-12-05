@@ -24,11 +24,21 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
   runtime.ClearRecordCache();
   runtime.column_cache.bytes.reset();
   if (descriptor.storage == CursorStorageKind::kRowIdTable) {
-    auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
-    if (!cursor.has_value()) {
-      return std::unexpected(std::move(cursor.error()));
+    if (runtime.reusable_table_cursor.has_value()) {
+      auto reopened = runtime.reusable_table_cursor->Reopen(
+          *database_, PageNumber(descriptor.root_page.value()));
+      if (!reopened.has_value()) {
+        return std::unexpected(std::move(reopened.error()));
+      }
+      runtime.storage = std::move(*runtime.reusable_table_cursor);
+      runtime.reusable_table_cursor.reset();
+    } else {
+      auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
+      if (!cursor.has_value()) {
+        return std::unexpected(std::move(cursor.error()));
+      }
+      runtime.storage = std::move(*cursor);
     }
-    runtime.storage = std::move(*cursor);
   } else if (descriptor.storage == CursorStorageKind::kEphemeralIndex ||
              descriptor.storage == CursorStorageKind::kEphemeralTable) {
     if (!descriptor.relation.has_value()) {
@@ -68,12 +78,22 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
     if (!info.has_value()) {
       return std::unexpected(std::move(info.error()));
     }
-    auto cursor = IndexBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()),
-                                         std::move(*info));
-    if (!cursor.has_value()) {
-      return std::unexpected(std::move(cursor.error()));
+    if (runtime.reusable_index_cursor.has_value()) {
+      auto reopened = runtime.reusable_index_cursor->Reopen(
+          *database_, PageNumber(descriptor.root_page.value()), std::move(*info));
+      if (!reopened.has_value()) {
+        return std::unexpected(std::move(reopened.error()));
+      }
+      runtime.storage = std::move(*runtime.reusable_index_cursor);
+      runtime.reusable_index_cursor.reset();
+    } else {
+      auto cursor = IndexBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()),
+                                           std::move(*info));
+      if (!cursor.has_value()) {
+        return std::unexpected(std::move(cursor.error()));
+      }
+      runtime.storage = std::move(*cursor);
     }
-    runtime.storage = std::move(*cursor);
   }
   auto prepared = runtime.columns.Prepare(descriptor.record_field_count);
   if (!prepared.has_value()) {
@@ -122,7 +142,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseCursorInstruction& op
       return std::unexpected(std::move(cleared.error()));
     }
   }
-  runtime.storage = std::monostate{};
+  runtime.ReleaseStorageToReusePool();
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const NullRowInstruction& operation) {

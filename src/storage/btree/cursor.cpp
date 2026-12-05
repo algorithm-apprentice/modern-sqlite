@@ -251,6 +251,96 @@ class CursorCore final : public btree_internal::CursorState {
     return true;
   }
 
+  void Close() noexcept {
+    DiscardSavedPosition();
+    ReleasePathPages();
+    InvalidatePositionMetadata();
+    Detach();
+    empty_database_ = false;
+    index_info_.reset();
+  }
+
+  [[nodiscard]] Status Reopen(BtreeDatabase& database, PageNumber root_page, bool table,
+                              std::optional<IndexComparisonInfo> index_info = std::nullopt,
+                              RecordCodecOptions options = {}) {
+    Close();
+    Pager& pager = database.pager();
+    if (!pager.in_read_transaction()) {
+      return std::unexpected(Misuse("opening a B-tree cursor requires a read transaction"));
+    }
+    if (root_page.value() == 0) {
+      return std::unexpected(Misuse("B-tree root page zero is invalid"));
+    }
+    pager_ = &pager;
+    table_ = table;
+    data_version_ = pager.data_version();
+    record_options_ = options;
+    if (pager.page_count() == 0) {
+      if (!table || root_page != PageNumber{1}) {
+        return std::unexpected(
+            Corruption("an empty database contains only an empty table root at page one"));
+      }
+      geometry_.reset();
+      empty_database_ = true;
+      Reattach(database, PageNumber{}, CursorAccess::Read);
+      return {};
+    }
+    const DatabaseHeader* header = pager.header();
+    if (header == nullptr) {
+      return std::unexpected(Corruption("nonempty database is missing its header"));
+    }
+    if (!geometry_.has_value() || geometry_->page_size() != header->page_size() ||
+        geometry_->usable_size() != header->usable_size()) {
+      auto geometry = BtreePageGeometry::Create(header->page_size(), header->usable_size());
+      if (!geometry.has_value()) {
+        return std::unexpected(std::move(geometry.error()));
+      }
+      geometry_ = *geometry;
+    }
+    auto root = LoadRoot(pager, root_page, *geometry_, table);
+    if (!root.has_value()) {
+      return std::unexpected(std::move(root.error()));
+    }
+    empty_database_ = false;
+    index_info_ = std::move(index_info);
+    Reattach(database, root_page, CursorAccess::Read);
+    frames_[0].emplace(std::move(root->pin));
+    frame_count_ = 1U;
+    page_view_.emplace(root->view);
+    return {};
+  }
+
+  [[nodiscard]] bool TryNextLeafLocal(ByteView& local_payload_out,
+                                      std::int64_t* rowid_out = nullptr) noexcept {
+    if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() && page_view_->is_leaf() &&
+        pager_->in_read_transaction() && pager_->data_version() == data_version_ &&
+        frame_count_ > 0U) {
+      if (auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
+        const std::size_t next_index = opt->index + 1U;
+        if (next_index < page_view_->cell_count() &&
+            page_view_->TryDecodeLeafLocalCell(next_index, local_payload_out, rowid_out)) {
+          cell_view_.reset();
+          InvalidateOverflowPages();
+          opt->index = next_index;
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool TryBorrowLocalPayload(ByteView& local_payload_out,
+                                           std::int64_t* rowid_out = nullptr) const noexcept {
+    if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() && page_view_->is_leaf() &&
+        pager_->in_read_transaction() && pager_->data_version() == data_version_ &&
+        frame_count_ > 0U) {
+      if (const auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
+        return page_view_->TryDecodeLeafLocalCell(opt->index, local_payload_out, rowid_out);
+      }
+    }
+    return false;
+  }
+
   [[nodiscard]] Result<bool> Next() {
     cell_view_.reset();
     if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() && page_view_->is_leaf() &&
@@ -656,12 +746,26 @@ class CursorCore final : public btree_internal::CursorState {
     if (!table_) {
       return std::unexpected(Misuse("rowid positioning requires a table cursor"));
     }
-    auto ready = ResetToRoot();
-    if (!ready.has_value()) {
-      return std::unexpected(std::move(ready.error()));
-    }
-    if (!*ready) {
-      return -1;
+    const bool root_ready = !empty_database_ && state_ == BtreeCursorPhase::Invalid &&
+                            frame_count_ == 1U && page_view_.has_value() &&
+                            frames_[0].has_value() && pager_->in_read_transaction() &&
+                            pager_->data_version() == data_version_;
+    if (root_ready) {
+      cell_view_.reset();
+      if (page_view_->cell_count() == 0U) {
+        return -1;
+      }
+      if (auto& root_frame = frames_[0]; root_frame.has_value()) {
+        root_frame->index = 0U;
+      }
+    } else {
+      auto ready = ResetToRoot();
+      if (!ready.has_value()) {
+        return std::unexpected(std::move(ready.error()));
+      }
+      if (!*ready) {
+        return -1;
+      }
     }
     while (true) {
       auto current_page = CurrentPage();
@@ -1243,6 +1347,28 @@ Result<TableBtreeCursor> TableBtreeCursor::Open(BtreeDatabase& database, PageNum
 
 bool TableBtreeCursor::valid() const noexcept { return impl_ != nullptr && impl_->core.valid(); }
 
+void TableBtreeCursor::Close() noexcept {
+  if (impl_ != nullptr) {
+    impl_->core.Close();
+  }
+}
+
+Status TableBtreeCursor::Reopen(BtreeDatabase& database, PageNumber root_page) try {
+  if (impl_ == nullptr) {
+    auto opened = Open(database, root_page);
+    if (!opened.has_value()) {
+      return std::unexpected(std::move(opened.error()));
+    }
+    impl_ = std::move(opened->impl_);
+    return {};
+  }
+  return impl_->core.Reopen(database, root_page, true);
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+} catch (const std::length_error&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
 bool TableBtreeCursor::HasMoved() const noexcept {
   return impl_ != nullptr && impl_->core.HasMoved();
 }
@@ -1292,6 +1418,16 @@ Result<bool> TableBtreeCursor::Next() {
     return std::unexpected(MovedFromCursor());
   }
   return impl_->core.Next();
+}
+
+bool TableBtreeCursor::TryNextLeafLocal(ByteView& local_payload_out,
+                                        std::int64_t* rowid_out) noexcept {
+  return impl_ != nullptr && impl_->core.TryNextLeafLocal(local_payload_out, rowid_out);
+}
+
+bool TableBtreeCursor::TryBorrowLocalPayload(ByteView& local_payload_out,
+                                             std::int64_t* rowid_out) const noexcept {
+  return impl_ != nullptr && impl_->core.TryBorrowLocalPayload(local_payload_out, rowid_out);
 }
 
 Result<bool> TableBtreeCursor::Previous() {
@@ -1405,6 +1541,50 @@ Result<IndexBtreeCursor> IndexBtreeCursor::Open(BtreeDatabase& database, PageNum
 
 bool IndexBtreeCursor::valid() const noexcept { return impl_ != nullptr && impl_->core.valid(); }
 
+void IndexBtreeCursor::Close() noexcept {
+  if (impl_ != nullptr) {
+    impl_->core.Close();
+  }
+}
+
+Status IndexBtreeCursor::Reopen(BtreeDatabase& database, PageNumber root_page,
+                                IndexComparisonInfo comparison_info) try {
+  if (impl_ == nullptr) {
+    auto opened = Open(database, root_page, std::move(comparison_info));
+    if (!opened.has_value()) {
+      return std::unexpected(std::move(opened.error()));
+    }
+    impl_ = std::move(opened->impl_);
+    return {};
+  }
+  const Pager& pager = database.pager();
+  if (!pager.in_read_transaction()) {
+    return std::unexpected(Misuse("opening an index cursor requires a read transaction"));
+  }
+  if (root_page.value() == 0) {
+    return std::unexpected(Misuse("B-tree root page zero is invalid"));
+  }
+  if (comparison_info.columns().empty()) {
+    return std::unexpected(Misuse("index cursor requires comparison metadata"));
+  }
+  if (pager.page_count() == 0) {
+    return std::unexpected(Corruption("an empty database contains no index B-tree"));
+  }
+  const DatabaseHeader* header = pager.header();
+  if (header == nullptr) {
+    return std::unexpected(Corruption("nonempty database is missing its header"));
+  }
+  auto options = RecordOptionsFor(*header);
+  if (!options.has_value()) {
+    return std::unexpected(std::move(options.error()));
+  }
+  return impl_->core.Reopen(database, root_page, false, std::move(comparison_info), *options);
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+} catch (const std::length_error&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
 bool IndexBtreeCursor::HasMoved() const noexcept {
   return impl_ != nullptr && impl_->core.HasMoved();
 }
@@ -1454,6 +1634,14 @@ Result<bool> IndexBtreeCursor::Next() {
     return std::unexpected(MovedFromCursor());
   }
   return impl_->core.Next();
+}
+
+bool IndexBtreeCursor::TryNextLeafLocal(ByteView& local_payload_out) noexcept {
+  return impl_ != nullptr && impl_->core.TryNextLeafLocal(local_payload_out, nullptr);
+}
+
+bool IndexBtreeCursor::TryBorrowLocalPayload(ByteView& local_payload_out) const noexcept {
+  return impl_ != nullptr && impl_->core.TryBorrowLocalPayload(local_payload_out, nullptr);
 }
 
 Result<bool> IndexBtreeCursor::Previous() {

@@ -1,9 +1,11 @@
 #ifndef MODERN_SQLITE_FORMAT_RECORD_CODEC_HPP_
 #define MODERN_SQLITE_FORMAT_RECORD_CODEC_HPP_
 
+#include <bit>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -186,6 +188,20 @@ struct RecordColumnField {
   [[nodiscard]] SqlValueType type() const noexcept;
 };
 
+enum class FastRecordScalarKind : std::uint8_t {
+  kFallback,
+  kMissing,
+  kNull,
+  kInteger,
+  kReal,
+};
+
+struct FastRecordScalar {
+  FastRecordScalarKind kind = FastRecordScalarKind::kFallback;
+  std::int64_t integer_value = 0;
+  double real_value = 0.0;
+};
+
 class RecordColumnLayout final {
  public:
   RecordColumnLayout() = default;
@@ -204,6 +220,110 @@ class RecordColumnLayout final {
   }
   [[nodiscard]] Result<std::optional<RecordColumnField>> field(std::size_t index,
                                                                ByteView header) noexcept;
+  // Zero-Result fast path for inline local scalar columns (NULL/INTEGER/REAL) with 1-byte header
+  // and 1-byte serial types. Returns kFallback on any multi-byte varint, TEXT/BLOB, or anomaly so
+  // the caller can defer to Reset()+field() for full validation and error reporting.
+  [[nodiscard]] FastRecordScalar TryReadLocalScalar(ByteView local_payload, std::size_t index,
+                                                    bool already_reset,
+                                                    bool allow_format4_ints = true) noexcept {
+    const std::byte* const base = local_payload.data();
+    const std::size_t len = local_payload.size();
+    if (!already_reset) {
+      if (len < 2U || len > std::numeric_limits<std::uint32_t>::max()) {
+        return {};
+      }
+      const std::uint8_t hdr = std::to_integer<std::uint8_t>(base[0]);
+      if (hdr >= 0x80U || hdr < 2U || hdr > len) {
+        return {};
+      }
+      payload_size_ = static_cast<std::uint32_t>(len);
+      header_size_ = hdr;
+      header_offset_ = 1U;
+      data_offset_ = hdr;
+      parsed_fields_ = 0U;
+      ready_ = true;
+    } else if (!ready_) {
+      return {};
+    }
+    if (index >= fields_.size()) {
+      if (!already_reset) {
+        Invalidate();
+      }
+      return {};
+    }
+    if (parsed_fields_ <= index && header_offset_ < header_size_) {
+      std::uint32_t pos = header_offset_;
+      std::uint32_t parsed = parsed_fields_;
+      std::uint64_t offset = data_offset_;
+      do {
+        const std::uint8_t st = std::to_integer<std::uint8_t>(base[pos]);
+        if (st >= 0x80U || st == 10U || st == 11U ||
+            (!allow_format4_ints && (st == 8U || st == 9U))) {
+          if (!already_reset) {
+            Invalidate();
+          }
+          return {};
+        }
+        std::uint32_t sz = 0U;
+        if (st >= 12U) {
+          sz = static_cast<std::uint32_t>((st - 12U) >> 1U);
+        } else {
+          static constexpr std::uint8_t kSizes[10] = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
+          sz = kSizes[st];
+        }
+        fields_[parsed] = Entry{.serial_type = st, .offset = static_cast<std::uint32_t>(offset)};
+        offset += sz;
+        ++pos;
+        ++parsed;
+      } while (parsed <= index && pos < header_size_);
+      if (offset > payload_size_ || (pos == header_size_ && offset != payload_size_)) {
+        if (!already_reset) {
+          Invalidate();
+        }
+        return {};
+      }
+      header_offset_ = pos;
+      data_offset_ = static_cast<std::uint32_t>(offset);
+      parsed_fields_ = parsed;
+    }
+    if (parsed_fields_ <= index) {
+      return FastRecordScalar{.kind = FastRecordScalarKind::kMissing};
+    }
+    const Entry& e = fields_[index];
+    const std::uint32_t st = e.serial_type;
+    if (st == 0U) {
+      return FastRecordScalar{.kind = FastRecordScalarKind::kNull};
+    }
+    if (st == 8U || st == 9U) {
+      return FastRecordScalar{
+          .kind = FastRecordScalarKind::kInteger,
+          .integer_value = static_cast<std::int64_t>(st - 8U),
+      };
+    }
+    if (st <= 6U) {
+      const std::byte* const p = base + e.offset;
+      std::int64_t v = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0]));
+      const std::uint32_t n = st <= 4U ? st : (st == 5U ? 6U : 8U);
+      for (std::uint32_t i = 1U; i < n; ++i) {
+        v = static_cast<std::int64_t>((static_cast<std::uint64_t>(v) << 8U) |
+                                      std::to_integer<std::uint8_t>(p[i]));
+      }
+      return FastRecordScalar{.kind = FastRecordScalarKind::kInteger, .integer_value = v};
+    }
+    if (st == 7U) {
+      const std::byte* const p = base + e.offset;
+      std::uint64_t bits = 0U;
+      for (std::uint32_t i = 0U; i < 8U; ++i) {
+        bits = (bits << 8U) | std::to_integer<std::uint8_t>(p[i]);
+      }
+      const double dv = std::bit_cast<double>(bits);
+      if (dv != dv) {
+        return FastRecordScalar{.kind = FastRecordScalarKind::kNull};
+      }
+      return FastRecordScalar{.kind = FastRecordScalarKind::kReal, .real_value = dv};
+    }
+    return {};
+  }
 
  private:
   struct Entry {

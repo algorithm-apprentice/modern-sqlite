@@ -19,6 +19,7 @@ using vm_detail::NumericAsDouble;
 using vm_detail::NumericAsInteger;
 using vm_detail::ResolvedCall;
 using vm_detail::RuntimeAggregate;
+using vm_detail::RuntimeCursor;
 using vm_detail::ShiftArguments;
 using vm_detail::ShiftInteger;
 using vm_detail::TruthValue;
@@ -239,6 +240,9 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
   writer_ = context.writer_;
   temporary_storage_ = context.temporary_storage_;
   interrupt_flag_ = context.interrupt_flag_;
+  attached_data_version_ = program_->requires_database_snapshot()
+                               ? std::optional<std::uint64_t>{pager_->data_version()}
+                               : std::nullopt;
   return {};
 }
 Status Vm::Impl::DetachExecutionContext() {
@@ -256,6 +260,7 @@ Status Vm::Impl::DetachExecutionContext() {
   writer_ = nullptr;
   temporary_storage_ = nullptr;
   interrupt_flag_ = nullptr;
+  attached_data_version_.reset();
   return {};
 }
 Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
@@ -265,6 +270,18 @@ Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
   }
   if (parameter.value() >= parameters_.size()) {
     return std::unexpected(VmError(ErrorCode::kOutOfRange, "parameter ID is out of range"));
+  }
+  if (const auto iv = value.integer_value(); iv.has_value()) {
+    SqlValueAccess::SetInteger(parameters_[parameter.value()], *iv);
+    return {};
+  }
+  if (value.type() == SqlValueType::kNull) {
+    SqlValueAccess::SetNull(parameters_[parameter.value()]);
+    return {};
+  }
+  if (const auto rv = value.real_value(); rv.has_value()) {
+    SqlValueAccess::SetReal(parameters_[parameter.value()], *rv);
+    return {};
   }
   if (ValueByteSize(value) > limits_.maximum_value_bytes) {
     return std::unexpected(VmError(ErrorCode::kTooLarge, "bound value exceeds the VM value limit"));
@@ -322,9 +339,14 @@ Result<VmStep> Vm::Impl::Step() {
   column_write_counter_ = 0;
   if (first_step) {
     vm_internal::AdvanceInvocationEpoch(invocation_epoch_, once_epochs_);
-    Status schema = ValidateSchema(*pager_, catalog_generation_);
-    if (!schema.has_value()) {
-      return Fail(std::move(schema.error()));
+    const bool already_validated =
+        program_->requires_database_snapshot() && attached_data_version_.has_value() &&
+        pager_->in_read_transaction() && pager_->data_version() == *attached_data_version_;
+    if (!already_validated) {
+      Status schema = ValidateSchema(*pager_, catalog_generation_);
+      if (!schema.has_value()) {
+        return Fail(std::move(schema.error()));
+      }
     }
     if (program_->requires_database_snapshot()) {
       execution_data_version_ = pager_->data_version();
@@ -349,8 +371,87 @@ Result<VmStep> Vm::Impl::Step() {
   if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_acquire)) {
     return Fail(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
   }
+
+  static_assert(
+      std::is_same_v<
+          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kHalt), Instruction>,
+          HaltInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kLoadConstant), Instruction>,
+                     LoadConstantInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kLoadParameter), Instruction>,
+                     LoadParameterInstruction>);
+  static_assert(
+      std::is_same_v<
+          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kCopy), Instruction>,
+          CopyInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kBinary),
+                                                Instruction>,
+                     BinaryInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kOpenRead), Instruction>,
+                     OpenReadCursorInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kClose),
+                                                Instruction>,
+                     CloseCursorInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kSeekRowId), Instruction>,
+                     SeekRowIdInstruction>);
+  static_assert(
+      std::is_same_v<
+          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kNext), Instruction>,
+          NextInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kReadField), Instruction>,
+                     ReadFieldInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kReadRowId), Instruction>,
+                     ReadRowIdInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kCompare),
+                                                Instruction>,
+                     CompareInstruction>);
+  static_assert(
+      std::is_same_v<
+          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kJump), Instruction>,
+          JumpInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kJumpIf),
+                                                Instruction>,
+                     JumpIfInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kResultRow), Instruction>,
+                     ResultRowInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kCheckTopN), Instruction>,
+                     CheckTopNInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kStepAggregate), Instruction>,
+                     StepAggregateInstruction>);
+  static_assert(
+      std::is_same_v<
+          std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Move), Instruction>,
+          MoveInstruction>);
+
+  const Instruction* const instructions = program_->instructions().data();
+  SqlValue* const regs = registers_.data();
+  const bool allow_format4_ints = record_options_.schema_format >= RecordSchemaFormat::kFour;
+  const std::uint64_t max_instructions = limits_.maximum_instructions_per_step;
+
   while (true) {
-    if (step_instruction_count >= limits_.maximum_instructions_per_step) {
+    if (step_instruction_count >= max_instructions) {
       return Fail(VmError(ErrorCode::kInterrupted, "VM instruction budget exhausted"));
     }
     ++step_instruction_count;
@@ -364,11 +465,437 @@ Result<VmStep> Vm::Impl::Step() {
     MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kVmInstructions, 1U);
 
     const std::uint32_t address = program_counter_;
-    const Instruction& instruction = program_->instruction(InstructionAddress(address));
+    const Instruction& instruction = instructions[address];
     ++program_counter_;
+
+    const auto kind = static_cast<InstructionKind>(instruction.index());
+    switch (kind) {
+      case InstructionKind::kJump:
+        program_counter_ = std::get<JumpInstruction>(instruction).target.value();
+        continue;
+      case InstructionKind::kJumpIf: {
+        const auto& op = std::get<JumpIfInstruction>(instruction);
+        const SqlValue& input = regs[op.input.value()];
+        bool should_jump = false;
+        const SqlValueType type = input.type();
+        switch (op.condition) {
+          case JumpCondition::kIfTrue:
+            should_jump = type == SqlValueType::kInteger
+                              ? (*input.integer_value() != 0)
+                              : (TruthValue(input) == SqlTruthValue::kTrue);
+            break;
+          case JumpCondition::kIfFalse:
+            should_jump = type == SqlValueType::kInteger
+                              ? (*input.integer_value() == 0)
+                              : (TruthValue(input) == SqlTruthValue::kFalse);
+            break;
+          case JumpCondition::kIfTrueOrNull:
+            should_jump = type == SqlValueType::kInteger
+                              ? (*input.integer_value() != 0)
+                              : (TruthValue(input) != SqlTruthValue::kFalse);
+            break;
+          case JumpCondition::kIfFalseOrNull:
+            should_jump = type == SqlValueType::kInteger
+                              ? (*input.integer_value() == 0)
+                              : (TruthValue(input) != SqlTruthValue::kTrue);
+            break;
+          case JumpCondition::kIfNull:
+            should_jump = type == SqlValueType::kNull;
+            break;
+          case JumpCondition::kIfNotNull:
+            should_jump = type != SqlValueType::kNull;
+            break;
+        }
+        if (should_jump) {
+          program_counter_ = op.target.value();
+        }
+        continue;
+      }
+      case InstructionKind::kLoadConstant: {
+        const auto& op = std::get<LoadConstantInstruction>(instruction);
+        SqlValueAccess::BorrowStable(regs[op.output.value()], program_->constant(op.constant));
+        continue;
+      }
+      case InstructionKind::kLoadParameter: {
+        const auto& op = std::get<LoadParameterInstruction>(instruction);
+        SqlValueAccess::BorrowStable(regs[op.output.value()], parameters_[op.parameter.value()]);
+        continue;
+      }
+      case InstructionKind::kCopy: {
+        const auto& op = std::get<CopyInstruction>(instruction);
+        const SqlValue& src = regs[op.input.value()];
+        const SqlValueType type = src.type();
+        if (type == SqlValueType::kInteger) {
+          SqlValueAccess::SetInteger(regs[op.output.value()], *src.integer_value());
+          continue;
+        }
+        if (type == SqlValueType::kNull) {
+          SqlValueAccess::SetNull(regs[op.output.value()]);
+          continue;
+        }
+        if (type == SqlValueType::kReal) {
+          SqlValueAccess::SetReal(regs[op.output.value()], *src.real_value());
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::Move: {
+        const auto& op = std::get<MoveInstruction>(instruction);
+        MoveRegisters(op.first_input, op.first_output, op.count);
+        continue;
+      }
+      case InstructionKind::kCompare: {
+        const auto& op = std::get<CompareInstruction>(instruction);
+        const SqlValue& lhs = regs[op.left.value()];
+        const SqlValue& rhs = regs[op.right.value()];
+        if (lhs.type() == SqlValueType::kInteger && rhs.type() == SqlValueType::kInteger) {
+          const std::int64_t lv = *lhs.integer_value();
+          const std::int64_t rv = *rhs.integer_value();
+          bool res = false;
+          switch (op.comparison) {
+            case SqlComparison::kEqual:
+            case SqlComparison::kIs:
+              res = (lv == rv);
+              break;
+            case SqlComparison::kNotEqual:
+            case SqlComparison::kIsNot:
+              res = (lv != rv);
+              break;
+            case SqlComparison::kLess:
+              res = (lv < rv);
+              break;
+            case SqlComparison::kLessEqual:
+              res = (lv <= rv);
+              break;
+            case SqlComparison::kGreater:
+              res = (lv > rv);
+              break;
+            case SqlComparison::kGreaterEqual:
+              res = (lv >= rv);
+              break;
+          }
+          SqlValueAccess::SetInteger(regs[op.output.value()], res ? 1 : 0);
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::kBinary: {
+        const auto& op = std::get<BinaryInstruction>(instruction);
+        const SqlValue& lhs = regs[op.left.value()];
+        const SqlValue& rhs = regs[op.right.value()];
+        if (lhs.type() == SqlValueType::kInteger && rhs.type() == SqlValueType::kInteger) {
+          const std::int64_t lv = *lhs.integer_value();
+          const std::int64_t rv = *rhs.integer_value();
+          if (op.operation == BinaryOperation::kAdd) {
+            if (const auto r = CheckedAdd(lv, rv); r.has_value()) {
+              SqlValueAccess::SetInteger(regs[op.output.value()], *r);
+              continue;
+            }
+          } else if (op.operation == BinaryOperation::kSubtract) {
+            if (const auto r = CheckedSubtract(lv, rv); r.has_value()) {
+              SqlValueAccess::SetInteger(regs[op.output.value()], *r);
+              continue;
+            }
+          } else if (op.operation == BinaryOperation::kMultiply) {
+            if (const auto r = CheckedMultiply(lv, rv); r.has_value()) {
+              SqlValueAccess::SetInteger(regs[op.output.value()], *r);
+              continue;
+            }
+          }
+        }
+        break;
+      }
+      case InstructionKind::kOpenRead: {
+        const auto& op = std::get<OpenReadCursorInstruction>(instruction);
+        const ReadCursorDescriptor& desc = program_->cursor(op.cursor);
+        if (desc.storage == CursorStorageKind::kRowIdTable) {
+          RuntimeCursor& rt = cursors_[op.cursor.value()];
+          if (rt.reusable_table_cursor.has_value()) {
+            rt.ClearRecordCache();
+            rt.column_cache.bytes.reset();
+            auto reopened =
+                rt.reusable_table_cursor->Reopen(*database_, PageNumber(desc.root_page.value()));
+            if (!reopened.has_value()) {
+              return Fail(std::move(reopened.error()));
+            }
+            rt.storage = std::move(*rt.reusable_table_cursor);
+            rt.reusable_table_cursor.reset();
+            auto prepared = rt.columns.Prepare(desc.record_field_count);
+            if (!prepared.has_value()) {
+              return Fail(std::move(prepared.error()));
+            }
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::kClose: {
+        const auto& op = std::get<CloseCursorInstruction>(instruction);
+        RuntimeCursor& rt = cursors_[op.cursor.value()];
+        if (std::holds_alternative<TableBtreeCursor>(rt.storage) ||
+            std::holds_alternative<IndexBtreeCursor>(rt.storage)) {
+          rt.ClearRecordCache();
+          rt.column_cache.bytes.reset();
+          rt.ReleaseStorageToReusePool();
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::kSeekRowId: {
+        const auto& op = std::get<SeekRowIdInstruction>(instruction);
+        const SqlValue& key = regs[op.key.value()];
+        RuntimeCursor& rt = cursors_[op.cursor.value()];
+        if (key.type() == SqlValueType::kInteger) {
+          if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+            rt.ClearRecordCache();
+            BtreeSeekMode mode = BtreeSeekMode::kEqual;
+            switch (op.mode) {
+              case RowIdSeekMode::kEqual:
+                mode = BtreeSeekMode::kEqual;
+                break;
+              case RowIdSeekMode::kGreaterOrEqual:
+                mode = BtreeSeekMode::kGreaterOrEqual;
+                break;
+              case RowIdSeekMode::kGreater:
+                mode = BtreeSeekMode::kGreater;
+                break;
+              case RowIdSeekMode::kLessOrEqual:
+                mode = BtreeSeekMode::kLessOrEqual;
+                break;
+              case RowIdSeekMode::kLess:
+                mode = BtreeSeekMode::kLess;
+                break;
+            }
+            auto found = tbl->Seek(*key.integer_value(), mode);
+            if (!found.has_value()) {
+              return Fail(std::move(found.error()));
+            }
+            if (!*found) {
+              program_counter_ = op.missing_target.value();
+            }
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::kNext: {
+        const auto& op = std::get<NextInstruction>(instruction);
+        RuntimeCursor& rt = cursors_[op.cursor.value()];
+        if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
+          if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+            ByteView local{};
+            std::int64_t rid = 0;
+            if (tbl->TryNextLeafLocal(local, &rid)) {
+              rt.columns.Invalidate();
+              rt.row_bytes = local;
+              rt.column_cache_status = 0;
+              rt.fast_row_counter = fast_row_epoch_;
+              rt.fast_rowid = rid;
+              rt.has_fast_local_row = true;
+              rt.has_fast_rowid = true;
+              rt.fast_columns_ready = false;
+              program_counter_ = op.next_target.value();
+              continue;
+            }
+          } else if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+            ByteView local{};
+            if (idx->TryNextLeafLocal(local)) {
+              rt.columns.Invalidate();
+              rt.row_bytes = local;
+              rt.column_cache_status = 0;
+              rt.fast_row_counter = fast_row_epoch_;
+              rt.has_fast_local_row = true;
+              rt.has_fast_rowid = false;
+              rt.fast_columns_ready = false;
+              program_counter_ = op.next_target.value();
+              continue;
+            }
+          }
+        }
+        break;
+      }
+      case InstructionKind::kReadField: {
+        const auto& op = std::get<ReadFieldInstruction>(instruction);
+        RuntimeCursor& rt = cursors_[op.cursor.value()];
+        if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
+          const ReadCursorDescriptor& desc = program_->cursor(op.cursor);
+          const CursorFieldSource& src = desc.fields[op.field.value()];
+          if (src.kind == CursorFieldSourceKind::kRecordField) {
+            bool ready = rt.has_fast_local_row && rt.fast_row_counter == fast_row_epoch_;
+            if (!ready) {
+              if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+                ByteView local{};
+                std::int64_t rid = 0;
+                if (tbl->TryBorrowLocalPayload(local, &rid)) {
+                  rt.columns.Invalidate();
+                  rt.row_bytes = local;
+                  rt.fast_rowid = rid;
+                  rt.column_cache_status = 0;
+                  rt.fast_row_counter = fast_row_epoch_;
+                  rt.has_fast_local_row = true;
+                  rt.has_fast_rowid = true;
+                  rt.fast_columns_ready = false;
+                  ready = true;
+                }
+              } else if (const auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage);
+                         idx != nullptr) {
+                ByteView local{};
+                if (idx->TryBorrowLocalPayload(local)) {
+                  rt.columns.Invalidate();
+                  rt.row_bytes = local;
+                  rt.column_cache_status = 0;
+                  rt.fast_row_counter = fast_row_epoch_;
+                  rt.has_fast_local_row = true;
+                  rt.has_fast_rowid = false;
+                  rt.fast_columns_ready = false;
+                  ready = true;
+                }
+              }
+            }
+            if (ready) {
+              const bool already_reset =
+                  rt.fast_columns_ready || (rt.column_cache_status == column_cache_counter_);
+              const FastRecordScalar col = rt.columns.TryReadLocalScalar(
+                  rt.row_bytes, src.record_field, already_reset, allow_format4_ints);
+              if (col.kind == FastRecordScalarKind::kInteger) {
+                rt.fast_columns_ready = true;
+                SqlValueAccess::SetInteger(regs[op.output.value()], col.integer_value);
+                continue;
+              }
+              if (col.kind == FastRecordScalarKind::kNull) {
+                rt.fast_columns_ready = true;
+                SqlValueAccess::SetNull(regs[op.output.value()]);
+                continue;
+              }
+              if (col.kind == FastRecordScalarKind::kReal) {
+                rt.fast_columns_ready = true;
+                SqlValueAccess::SetReal(regs[op.output.value()], col.real_value);
+                continue;
+              }
+            }
+          } else if (src.kind == CursorFieldSourceKind::kRowId) {
+            if (rt.has_fast_rowid && rt.fast_row_counter == fast_row_epoch_) {
+              SqlValueAccess::SetInteger(regs[op.output.value()], rt.fast_rowid);
+              continue;
+            }
+            if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+              ByteView local{};
+              std::int64_t rid = 0;
+              if (tbl->TryBorrowLocalPayload(local, &rid)) {
+                rt.columns.Invalidate();
+                rt.row_bytes = local;
+                rt.fast_rowid = rid;
+                rt.column_cache_status = 0;
+                rt.fast_row_counter = fast_row_epoch_;
+                rt.has_fast_local_row = true;
+                rt.has_fast_rowid = true;
+                rt.fast_columns_ready = false;
+                SqlValueAccess::SetInteger(regs[op.output.value()], rid);
+                continue;
+              }
+            }
+          } else if (src.kind == CursorFieldSourceKind::kNull) {
+            SqlValueAccess::SetNull(regs[op.output.value()]);
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::kReadRowId: {
+        const auto& op = std::get<ReadRowIdInstruction>(instruction);
+        RuntimeCursor& rt = cursors_[op.cursor.value()];
+        if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
+          if (rt.has_fast_rowid && rt.fast_row_counter == fast_row_epoch_) {
+            SqlValueAccess::SetInteger(regs[op.output.value()], rt.fast_rowid);
+            continue;
+          }
+          if (const auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+            ByteView local{};
+            std::int64_t rid = 0;
+            if (tbl->TryBorrowLocalPayload(local, &rid)) {
+              rt.columns.Invalidate();
+              rt.row_bytes = local;
+              rt.fast_rowid = rid;
+              rt.column_cache_status = 0;
+              rt.fast_row_counter = fast_row_epoch_;
+              rt.has_fast_local_row = true;
+              rt.has_fast_rowid = true;
+              rt.fast_columns_ready = false;
+              SqlValueAccess::SetInteger(regs[op.output.value()], rid);
+              continue;
+            }
+          }
+        }
+        break;
+      }
+      case InstructionKind::kStepAggregate: {
+        const auto& op = std::get<StepAggregateInstruction>(instruction);
+        RuntimeAggregate& rt = aggregates_[op.aggregate.value()];
+        if (rt.function != nullptr && rt.state.has_value()) {
+          const AggregateDescriptor& desc = program_->aggregate(op.aggregate);
+          const std::span<const SqlValue> args =
+              desc.argument_count == 0U
+                  ? std::span<const SqlValue>{}
+                  : std::span<const SqlValue>{regs + op.first_argument.value(),
+                                              desc.argument_count};
+          AggregateStepEffect effect = AggregateStepEffect::kNoRepresentativePreference;
+          if (rt.function->TryStepFast(*rt.state, args, effect)) {
+            MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Step);
+            if (op.effect_output.has_value()) {
+              BytecodeAggregateStepEffect out =
+                  BytecodeAggregateStepEffect::kNoRepresentativePreference;
+              if (effect == AggregateStepEffect::kKeepRepresentative) {
+                out = BytecodeAggregateStepEffect::kKeepRepresentative;
+              } else if (effect == AggregateStepEffect::kReplaceRepresentative) {
+                out = BytecodeAggregateStepEffect::kReplaceRepresentative;
+              }
+              SqlValueAccess::SetInteger(regs[op.effect_output->value()],
+                                         static_cast<std::int64_t>(out));
+            }
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::kCheckTopN: {
+        const auto& op = std::get<CheckTopNInstruction>(instruction);
+        std::optional<BoundedTopN>& rt = top_ns_[op.top_n.value()];
+        if (rt.has_value()) {
+          const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
+          auto checked = rt->CheckCandidateValues(key);
+          if (!checked.has_value()) {
+            return Fail(std::move(checked.error()));
+          }
+          if (*checked == TopNCheckResult::kRejected) {
+            program_counter_ = op.rejected_target.value();
+          }
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::kResultRow: {
+        const auto& op = std::get<ResultRowInstruction>(instruction);
+        column_cache_counter_ = (column_cache_counter_ + 2U) | 1U;
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        row_first_ = op.first.value();
+        row_count_ = op.count;
+        state_ = VmState::kRow;
+        return VmStep::kRow;
+      }
+      case InstructionKind::kHalt:
+        ClearExecution();
+        state_ = VmState::kDone;
+        return VmStep::kDone;
+      default:
+        break;
+    }
+
     DispatchResult result = Dispatch(address, instruction);
     if (!result.has_value()) {
       return Fail(std::move(result.error()));
+    }
+    if (kind != InstructionKind::kReadField && kind != InstructionKind::kReadRowId) {
+      fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
     }
     if (result->has_value()) {
       return **result;
@@ -395,6 +922,7 @@ Status Vm::Impl::Reset() {
   writer_ = nullptr;
   temporary_storage_ = nullptr;
   interrupt_flag_ = nullptr;
+  attached_data_version_.reset();
   return {};
 }
 std::span<const SqlValue> Vm::Impl::row() const noexcept {

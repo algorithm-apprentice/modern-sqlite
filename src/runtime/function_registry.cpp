@@ -1408,12 +1408,14 @@ AggregateState::AggregateState(const AggregateFunction& function) noexcept : fun
 AggregateState::AggregateState(AggregateState&& other) noexcept
     : function_(std::exchange(other.function_, nullptr)),
       impl_(std::move(other.impl_)),
+      fast_(std::exchange(other.fast_, FastAccum{})),
       finalized_(std::exchange(other.finalized_, false)) {}
 
 AggregateState& AggregateState::operator=(AggregateState&& other) noexcept {
   if (this != &other) {
     function_ = std::exchange(other.function_, nullptr);
     impl_ = std::move(other.impl_);
+    fast_ = std::exchange(other.fast_, FastAccum{});
     finalized_ = std::exchange(other.finalized_, false);
   }
   return *this;
@@ -1423,12 +1425,15 @@ AggregateState::~AggregateState() = default;
 
 bool AggregateState::valid() const noexcept { return function_ != nullptr; }
 
-bool AggregateState::initialized() const noexcept { return valid() && impl_ != nullptr; }
+bool AggregateState::initialized() const noexcept {
+  return valid() && (impl_ != nullptr || fast_.active);
+}
 
 bool AggregateState::finalized() const noexcept { return valid() && finalized_; }
 
 void AggregateState::Reset() noexcept {
   impl_.reset();
+  fast_ = FastAccum{};
   finalized_ = false;
 }
 
@@ -1469,6 +1474,21 @@ Result<AggregateStepEffect> AggregateFunction::Step(AggregateState& state,
       if (state.impl_ == nullptr) {
         auto impl = std::make_unique<AggregateState::Impl>();
         impl->payload.template emplace<State>();
+        if (state.fast_.active) {
+          if constexpr (std::is_same_v<State, CountAggregateState>) {
+            std::get<CountAggregateState>(impl->payload).count = state.fast_.count;
+          } else if constexpr (std::is_same_v<State, NumericAggregateState>) {
+            auto& num = std::get<NumericAggregateState>(impl->payload);
+            num.integer_sum = state.fast_.value;
+            num.count = state.fast_.count;
+          } else if constexpr (std::is_same_v<State, MinMaxAggregateState>) {
+            if (state.fast_.has_value) {
+              std::get<MinMaxAggregateState>(impl->payload)
+                  .best.emplace(SqlValue::Integer(state.fast_.value));
+            }
+          }
+          state.fast_ = AggregateState::FastAccum{};
+        }
         state.impl_ = std::move(impl);
       }
       auto* const payload = std::get_if<State>(&state.impl_->payload);
@@ -1571,7 +1591,32 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
   try {
     Result<SqlValue> result = SqlValue{};
     if (state.impl_ == nullptr) {
-      if (kind_ == Kind::kCount) {
+      if (state.fast_.active) {
+        switch (kind_) {
+          case Kind::kCount:
+            result = SqlValue::Integer(state.fast_.count);
+            break;
+          case Kind::kSum:
+            result = state.fast_.count == 0 ? SqlValue{} : SqlValue::Integer(state.fast_.value);
+            break;
+          case Kind::kTotal:
+            result = SqlValue::Real(
+                state.fast_.count == 0 ? 0.0 : static_cast<double>(state.fast_.value));
+            break;
+          case Kind::kAverage:
+            result = state.fast_.count == 0
+                         ? SqlValue{}
+                         : SqlValue::Real(static_cast<double>(state.fast_.value) /
+                                          static_cast<double>(state.fast_.count));
+            break;
+          case Kind::kMinimum:
+          case Kind::kMaximum:
+            result = state.fast_.has_value ? SqlValue::Integer(state.fast_.value) : SqlValue{};
+            break;
+          default:
+            break;
+        }
+      } else if (kind_ == Kind::kCount) {
         result = SqlValue::Integer(0);
       } else if (kind_ == Kind::kTotal) {
         result = SqlValue::Real(0.0);
@@ -1666,14 +1711,17 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
       }
     }
     state.impl_.reset();
+    state.fast_ = AggregateState::FastAccum{};
     state.finalized_ = true;
     return result;
   } catch (const std::bad_alloc&) {
     state.impl_.reset();
+    state.fast_ = AggregateState::FastAccum{};
     state.finalized_ = true;
     return std::unexpected(Error::OutOfMemory());
   } catch (const std::length_error&) {
     state.impl_.reset();
+    state.fast_ = AggregateState::FastAccum{};
     state.finalized_ = true;
     return std::unexpected(Error::OutOfMemory());
   }
@@ -1692,6 +1740,26 @@ Result<SqlValue> AggregateFunction::CurrentValue(const AggregateState& state) co
       return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is finalized"));
     }
     if (state.impl_ == nullptr) {
+      if (state.fast_.active) {
+        switch (kind_) {
+          case Kind::kCount:
+            return SqlValue::Integer(state.fast_.count);
+          case Kind::kSum:
+            return state.fast_.count == 0 ? SqlValue{} : SqlValue::Integer(state.fast_.value);
+          case Kind::kTotal:
+            return SqlValue::Real(state.fast_.count == 0 ? 0.0
+                                                         : static_cast<double>(state.fast_.value));
+          case Kind::kAverage:
+            return state.fast_.count == 0 ? SqlValue{}
+                                          : SqlValue::Real(static_cast<double>(state.fast_.value) /
+                                                           static_cast<double>(state.fast_.count));
+          case Kind::kMinimum:
+          case Kind::kMaximum:
+            return state.fast_.has_value ? SqlValue::Integer(state.fast_.value) : SqlValue{};
+          default:
+            break;
+        }
+      }
       if (kind_ == Kind::kCount) {
         return SqlValue::Integer(0);
       }

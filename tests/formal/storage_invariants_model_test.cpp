@@ -840,7 +840,10 @@ TEST(FormalStorageInvariants, BoundedTopNCheckCandidateValuesMatchesFullReferenc
                                      IndexNullPlacement::kFirst},
                 },
         };
+        RecordSorterDescriptor heap_desc = desc;
+        heap_desc.prefer_in_memory_heap = true;
         auto top_n_fast = Must(storage.CreateTopN(desc, bound), "topn fast");
+        auto top_n_heap = Must(storage.CreateTopN(heap_desc, bound), "topn heap");
         auto top_n_ref = Must(storage.CreateTopN(desc, bound), "topn ref");
 
         struct Item {
@@ -858,21 +861,25 @@ TEST(FormalStorageInvariants, BoundedTopNCheckCandidateValuesMatchesFullReferenc
 
           const std::span<const SqlValue> key_span{row.data(), 2U};
           const auto fast_res = Must(top_n_fast.CheckCandidateValues(key_span), "fast check");
+          const auto heap_res = Must(top_n_heap.CheckCandidateValues(key_span), "heap check");
           const ByteBuffer key_buf = Must(EncodeRecord(key_span), "enc key");
           const auto ref_res =
               Must(top_n_ref.CheckCandidate(ByteBuffer::CopyOf(key_buf.view())), "ref check");
           ASSERT_EQ(fast_res, ref_res);
+          ASSERT_EQ(heap_res, ref_res);
 
           if (fast_res == TopNCheckResult::kAccepted) {
             const ByteBuffer rec_buf = Must(EncodeRecord(row), "enc rec");
             MustOk(top_n_fast.InsertEncoded(rec_buf.view()), "ins fast");
+            MustOk(top_n_heap.InsertEncoded(rec_buf.view()), "ins heap");
             MustOk(top_n_ref.InsertEncoded(rec_buf.view()), "ins ref");
           }
           all_items.push_back(Item{.vals = std::move(row), .seq = i});
         }
 
-        // Compare top_n_fast vs top_n_ref AND vs full stable_sort
+        // Compare top_n_fast & top_n_heap vs top_n_ref AND vs full stable_sort
         MustOk(top_n_fast.Rewind(), "rewind fast");
+        MustOk(top_n_heap.Rewind(), "rewind heap");
         MustOk(top_n_ref.Rewind(), "rewind ref");
         const std::array<RecordValueComparisonKey, 2> cmp_keys = {
             RecordValueComparisonKey{.field_index = 0, .ordering = desc.key_columns[0]},
@@ -886,10 +893,13 @@ TEST(FormalStorageInvariants, BoundedTopNCheckCandidateValuesMatchesFullReferenc
         const std::size_t expected_count = std::min(bound, all_items.size());
         for (std::size_t pos = 0U; pos < expected_count; ++pos) {
           ASSERT_EQ(BoundedTopNState::kPositioned, top_n_fast.state());
+          ASSERT_EQ(BoundedTopNState::kPositioned, top_n_heap.state());
           ASSERT_EQ(BoundedTopNState::kPositioned, top_n_ref.state());
           const RecordView rec_f = Must(top_n_fast.current_record(), "cur fast");
+          const RecordView rec_h = Must(top_n_heap.current_record(), "cur heap");
           const RecordView rec_r = Must(top_n_ref.current_record(), "cur ref");
           ASSERT_TRUE(std::ranges::equal(rec_f.encoded(), rec_r.encoded()));
+          ASSERT_TRUE(std::ranges::equal(rec_h.encoded(), rec_r.encoded()));
 
           const auto decoded = Must(DecodeRecord(rec_f.encoded()), "decode topn");
           ASSERT_EQ(3U, decoded.size());
@@ -898,11 +908,14 @@ TEST(FormalStorageInvariants, BoundedTopNCheckCandidateValuesMatchesFullReferenc
               << "bound=" << bound << " pos=" << pos;
 
           const bool nf = Must(top_n_fast.Next(), "next fast");
+          const bool nh = Must(top_n_heap.Next(), "next heap");
           const bool nr = Must(top_n_ref.Next(), "next ref");
           ASSERT_EQ(nf, nr);
+          ASSERT_EQ(nh, nr);
           ASSERT_EQ(pos + 1U < expected_count, nf);
         }
         EXPECT_EQ(BoundedTopNState::kExhausted, top_n_fast.state());
+        EXPECT_EQ(BoundedTopNState::kExhausted, top_n_heap.state());
       }
     }
   }
