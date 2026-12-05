@@ -221,7 +221,7 @@ struct RecordHeader {
   if (initial.size() > complete_size) {
     return std::unexpected(Corruption("record input exceeds the declared complete size"));
   }
-  const auto decoded = DecodeSqliteVarint(initial);
+  const auto decoded = DecodeSqliteVarintFast(initial);
   if (!decoded.has_value()) {
     return std::unexpected(Corruption("record header size varint is truncated"));
   }
@@ -265,7 +265,7 @@ struct RecordHeader {
   std::size_t body_offset = header->header_size;
   while (header_offset < header->header_size) {
     const auto decoded_serial_type =
-        DecodeSqliteVarint(encoded.subspan(header_offset, header->header_size - header_offset));
+        DecodeSqliteVarintFast(encoded.subspan(header_offset, header->header_size - header_offset));
     if (!decoded_serial_type.has_value()) {
       return std::unexpected(Corruption("record serial type varint is truncated"));
     }
@@ -746,7 +746,7 @@ std::optional<RecordFieldView> RecordCursor::Next() noexcept {
     return std::nullopt;
   }
   const auto decoded_serial_type =
-      DecodeSqliteVarint(encoded_.subspan(header_offset_, header_end_ - header_offset_));
+      DecodeSqliteVarintFast(encoded_.subspan(header_offset_, header_end_ - header_offset_));
   assert(decoded_serial_type.has_value());
   const std::uint64_t code = decoded_serial_type->value;
   header_offset_ += decoded_serial_type->bytes_consumed.value();
@@ -813,7 +813,7 @@ Result<std::optional<RecordColumnField>> RecordColumnLayout::field(std::size_t i
     std::uint32_t parsed = parsed_fields_;
     std::uint64_t offset = data_offset_;
     do {
-      auto decoded = DecodeSqliteVarint(header.subspan(position, header_size_ - position));
+      auto decoded = DecodeSqliteVarintFast(header.subspan(position, header_size_ - position));
       if (!decoded.has_value()) {
         return std::unexpected(Corruption("column serial type varint is truncated"));
       }

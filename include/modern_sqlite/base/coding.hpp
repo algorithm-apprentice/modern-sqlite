@@ -100,6 +100,27 @@ struct DecodedVarint {
 }
 
 [[nodiscard]] CodingResult<DecodedVarint> DecodeSqliteVarint(ByteView input) noexcept;
+
+[[nodiscard]] inline CodingResult<DecodedVarint> DecodeSqliteVarintFast(ByteView input) noexcept {
+  if (input.empty()) {
+    return std::unexpected(CodingError::kInputTooShort);
+  }
+  const auto first = std::to_integer<std::uint8_t>(input[0]);
+  if (first < 0x80U) {
+    return DecodedVarint{.value = first, .bytes_consumed = ByteCount{1}};
+  }
+  if (input.size() >= 2U) {
+    const auto second = std::to_integer<std::uint8_t>(input[1]);
+    if (second < 0x80U) {
+      return DecodedVarint{
+          .value = (static_cast<std::uint64_t>(first & 0x7fU) << 7U) | second,
+          .bytes_consumed = ByteCount{2},
+      };
+    }
+  }
+  return DecodeSqliteVarint(input);
+}
+
 [[nodiscard]] CodingResult<ByteCount> EncodeSqliteVarint(std::uint64_t value,
                                                          MutableByteView output) noexcept;
 

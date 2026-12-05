@@ -97,8 +97,11 @@ Result<std::size_t> MutationPageOwner::AcquireRead(PageNumber page_number) {
   OwnedPage& page = pages_[*slot];
   page.page_number = page_number;
   page.pin.emplace<ReadPagePin>(std::move(*pin));
-  page.staged_cells.fill(std::nullopt);
-  page.staged_count = 0U;
+  if (page.staged_count != 0U) {
+    page.staged_cells.fill(std::nullopt);
+    page.staged_count = 0U;
+  }
+  occupied_mask_ |= (std::uint32_t{1} << *slot);
   ++size_;
   return *slot;
 }
@@ -122,8 +125,11 @@ Result<std::size_t> MutationPageOwner::AcquireWrite(PageNumber page_number) {
   OwnedPage& page = pages_[*slot];
   page.page_number = page_number;
   page.pin.emplace<WritePagePin>(std::move(*pin));
-  page.staged_cells.fill(std::nullopt);
-  page.staged_count = 0U;
+  if (page.staged_count != 0U) {
+    page.staged_cells.fill(std::nullopt);
+    page.staged_count = 0U;
+  }
+  occupied_mask_ |= (std::uint32_t{1} << *slot);
   ++size_;
   return *slot;
 }
@@ -137,7 +143,9 @@ Status MutationPageOwner::DemoteWrites(std::uint64_t mutation_checkpoint) {
   if (!active.has_value()) {
     return fail(std::move(active.error()));
   }
-  for (const OwnedPage& page : pages_) {
+  for (std::uint32_t mask = occupied_mask_; mask != 0U; mask &= mask - 1U) {
+    const auto slot = static_cast<std::size_t>(std::countr_zero(mask));
+    const OwnedPage& page = pages_[slot];
     if (page.staged_count != 0U) {
       return fail(Misuse("write handoff requires all staged cells to be consumed"));
     }
@@ -146,7 +154,9 @@ Status MutationPageOwner::DemoteWrites(std::uint64_t mutation_checkpoint) {
       return fail(Misuse("write handoff requires live exclusive page pins"));
     }
   }
-  for (OwnedPage& page : pages_) {
+  for (std::uint32_t mask = occupied_mask_; mask != 0U; mask &= mask - 1U) {
+    const auto slot = static_cast<std::size_t>(std::countr_zero(mask));
+    OwnedPage& page = pages_[slot];
     auto* write = std::get_if<WritePagePin>(&page.pin);
     if (write == nullptr) {
       continue;
@@ -155,6 +165,7 @@ Status MutationPageOwner::DemoteWrites(std::uint64_t mutation_checkpoint) {
     if (!read.has_value()) {
       page.pin.emplace<std::monostate>();
       page.page_number = PageNumber{};
+      occupied_mask_ &= ~(std::uint32_t{1} << slot);
       --size_;
       return fail(std::move(read.error()));
     }
@@ -179,8 +190,11 @@ Result<std::size_t> MutationPageOwner::AllocatePage() {
   OwnedPage& page = pages_[*slot];
   page.page_number = pin->frame().page_number();
   page.pin.emplace<WritePagePin>(std::move(*pin));
-  page.staged_cells.fill(std::nullopt);
-  page.staged_count = 0U;
+  if (page.staged_count != 0U) {
+    page.staged_cells.fill(std::nullopt);
+    page.staged_count = 0U;
+  }
+  occupied_mask_ |= (std::uint32_t{1} << *slot);
   ++size_;
   return *slot;
 }
@@ -218,8 +232,11 @@ Status MutationPageOwner::Promote(std::size_t slot) {
   ReadPagePin read_pin = std::move(*read);
   page.pin.emplace<std::monostate>();
   page.page_number = PageNumber{};
-  page.staged_cells.fill(std::nullopt);
-  page.staged_count = 0U;
+  if (page.staged_count != 0U) {
+    page.staged_cells.fill(std::nullopt);
+    page.staged_count = 0U;
+  }
+  occupied_mask_ &= ~(std::uint32_t{1} << slot);
   --size_;
 
   auto promoted = pager_->WritePage(std::move(read_pin));
@@ -228,6 +245,7 @@ Status MutationPageOwner::Promote(std::size_t slot) {
   }
   page.page_number = page_number;
   page.pin.emplace<WritePagePin>(std::move(*promoted));
+  occupied_mask_ |= (std::uint32_t{1} << slot);
   ++size_;
   return {};
 }
@@ -313,6 +331,7 @@ void MutationPageOwner::Release(std::size_t slot) noexcept {
   assert(size_ > 0U);
   page.pin = std::monostate{};
   page.page_number = PageNumber{};
+  occupied_mask_ &= ~(std::uint32_t{1} << slot);
   --size_;
 }
 
@@ -346,9 +365,9 @@ Result<MutableByteView> MutationPageOwner::MutableBytes(std::size_t slot) {
 }
 
 std::optional<std::size_t> MutationPageOwner::Find(PageNumber page_number) const noexcept {
-  for (std::size_t slot = 0; slot < pages_.size(); ++slot) {
-    if (!std::holds_alternative<std::monostate>(pages_[slot].pin) &&
-        pages_[slot].page_number == page_number) {
+  for (std::uint32_t mask = occupied_mask_; mask != 0U; mask &= mask - 1U) {
+    const auto slot = static_cast<std::size_t>(std::countr_zero(mask));
+    if (pages_[slot].page_number == page_number) {
       return slot;
     }
   }
@@ -367,12 +386,10 @@ void MutationPageOwner::MarkRollbackRequiredAfter(ErrorCode code,
 }
 
 Result<std::size_t> MutationPageOwner::EmptySlot() const {
-  for (std::size_t slot = 0; slot < pages_.size(); ++slot) {
-    if (std::holds_alternative<std::monostate>(pages_[slot].pin)) {
-      return slot;
-    }
+  if (occupied_mask_ == 0xffffffffU) {
+    return std::unexpected(TooLarge("mutation operation exceeded its bounded page ownership"));
   }
-  return std::unexpected(TooLarge("mutation operation exceeded its bounded page ownership"));
+  return static_cast<std::size_t>(std::countr_one(occupied_mask_));
 }
 
 Result<AllocatedBtreePage> AllocateBtreePage(MutationPageOwner& owner, BtreePageGeometry geometry,
@@ -996,12 +1013,24 @@ Result<MutableBtreePage> MutableBtreePage::Open(MutationPageOwner& owner, std::s
   if (!page.has_value()) {
     return std::unexpected(std::move(page.error()));
   }
-  auto free = page->AnalyzeFreeSpace();
-  if (!free.has_value()) {
-    return std::unexpected(std::move(free.error()));
-  }
   const std::size_t header_offset = frame->get().page_number() == PageNumber{1} ? 100U : 0U;
   const std::size_t cell_pointer_offset = header_offset + (page->is_leaf() ? 8U : 12U);
+  std::size_t total_free = 0U;
+  if (page->first_freeblock() == 0U) {
+    const std::size_t pointer_end = cell_pointer_offset + page->cell_count() * 2U;
+    const std::size_t content_plus_frag =
+        page->cell_content_offset().value() + page->fragmented_free_bytes().value();
+    if (content_plus_frag > geometry.usable_size().value() || content_plus_frag < pointer_end) {
+      return std::unexpected(Corruption("B-tree free-space accounting is inconsistent"));
+    }
+    total_free = content_plus_frag - pointer_end;
+  } else {
+    auto free = page->AnalyzeFreeSpace();
+    if (!free.has_value()) {
+      return std::unexpected(std::move(free.error()));
+    }
+    total_free = free->total().value();
+  }
   return MutableBtreePage{
       owner,
       owner_slot,
@@ -1012,7 +1041,7 @@ Result<MutableBtreePage> MutableBtreePage::Open(MutationPageOwner& owner, std::s
           .header_offset = header_offset,
           .cell_pointer_offset = cell_pointer_offset,
           .cell_count = page->cell_count(),
-          .free_bytes = free->total().value(),
+          .free_bytes = total_free,
       },
   };
 }
@@ -1534,13 +1563,16 @@ Status MutableBtreePage::OverwritePayload(std::size_t index, ByteView payload,
 
 Status MutableBtreePage::InsertCell(std::size_t index, ByteView cell,
                                     std::optional<PageNumber> left_child,
-                                    MutableByteView staged_copy, BtreeWriteWorkspace& workspace) {
+                                    MutableByteView staged_copy, BtreeWriteWorkspace& workspace,
+                                    bool cell_trusted) {
   if (index > cell_count_ + staged_count_) {
     return std::unexpected(Misuse("inserted B-tree cell index is out of range"));
   }
-  auto valid = ValidateCellImage(cell, left_child);
-  if (!valid.has_value()) {
-    return valid;
+  if (!cell_trusted) {
+    auto valid = ValidateCellImage(cell, left_child);
+    if (!valid.has_value()) {
+      return valid;
+    }
   }
 
   if (staged_count_ != 0U || cell.size() + 2U > free_bytes_) {
@@ -1650,7 +1682,8 @@ Status MutableBtreePage::Rebuild(const CellArray& cells, std::size_t first, std:
 }
 
 Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t first,
-                                             std::size_t count, ByteView target_copy) {
+                                             std::size_t count, ByteView target_copy,
+                                             bool verified_cells) {
   if (cells.geometry_.page_size() != geometry_.page_size() ||
       cells.geometry_.usable_size() != geometry_.usable_size()) {
     return std::unexpected(Misuse("rebuilt B-tree cells use different page geometry"));
@@ -1672,26 +1705,36 @@ Status MutableBtreePage::RebuildFromSnapshot(const CellArray& cells, std::size_t
   const ByteView target{*bytes};
   const std::size_t pointer_end = cell_pointer_offset_ + count * 2U;
   std::size_t total_size = 0U;
-  for (std::size_t index = 0U; index < count; ++index) {
-    auto resolved = cells.ResolveForTarget(first + index, target, target_copy);
-    if (!resolved.has_value()) {
-      return std::unexpected(std::move(resolved.error()));
-    }
-    std::optional<PageNumber> left_child;
-    if (!is_leaf()) {
-      if (resolved->size() < sizeof(std::uint32_t)) {
-        return std::unexpected(Corruption("rebuilt interior B-tree cell is truncated"));
+  if (verified_cells) {
+    for (std::size_t index = 0U; index < count; ++index) {
+      const std::size_t cell_size = cells.locator(first + index).size;
+      if (cell_size > geometry_.usable_size().value() - total_size) {
+        return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
       }
-      left_child = PageNumber{Load32(*resolved, 0U)};
+      total_size += cell_size;
     }
-    auto valid = ValidateCellImage(*resolved, left_child);
-    if (!valid.has_value()) {
-      return valid;
+  } else {
+    for (std::size_t index = 0U; index < count; ++index) {
+      auto resolved = cells.ResolveForTarget(first + index, target, target_copy);
+      if (!resolved.has_value()) {
+        return std::unexpected(std::move(resolved.error()));
+      }
+      std::optional<PageNumber> left_child;
+      if (!is_leaf()) {
+        if (resolved->size() < sizeof(std::uint32_t)) {
+          return std::unexpected(Corruption("rebuilt interior B-tree cell is truncated"));
+        }
+        left_child = PageNumber{Load32(*resolved, 0U)};
+      }
+      auto valid = ValidateCellImage(*resolved, left_child);
+      if (!valid.has_value()) {
+        return valid;
+      }
+      if (resolved->size() > geometry_.usable_size().value() - total_size) {
+        return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
+      }
+      total_size += resolved->size();
     }
-    if (resolved->size() > geometry_.usable_size().value() - total_size) {
-      return std::unexpected(Corruption("rebuilt B-tree cells exceed the usable page"));
-    }
-    total_size += resolved->size();
   }
   if (pointer_end > geometry_.usable_size().value() ||
       total_size > geometry_.usable_size().value() - pointer_end) {

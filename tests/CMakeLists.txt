@@ -1497,6 +1497,7 @@ set(_modern_sqlite_slt_corpus_files
   09_json1_and_tvfs
   10_sqllogictest_random_stress
   11_sqllogictest_multiway_and_collations
+  12_v1_formal_hardening
 )
 foreach(_modern_sqlite_slt_suite IN LISTS _modern_sqlite_slt_corpus_files)
   add_test(
@@ -1553,6 +1554,40 @@ set_tests_properties(
     LABELS unit
     TIMEOUT 10
 )
+
+add_executable(
+  modern_sqlite_formal_verification_tests
+  formal/storage_invariants_model_test.cpp
+  formal/metamorphic_query_test.cpp
+  formal/stateful_engine_model_test.cpp
+)
+target_link_libraries(
+  modern_sqlite_formal_verification_tests
+  PRIVATE
+    modern_sqlite::modern_sqlite
+    GTest::gtest_main
+)
+modern_sqlite_set_project_warnings(modern_sqlite_formal_verification_tests PRIVATE)
+modern_sqlite_enable_sanitizers(modern_sqlite_formal_verification_tests)
+modern_sqlite_enable_clang_tidy(modern_sqlite_formal_verification_tests)
+
+foreach(_modern_sqlite_formal_suite IN ITEMS
+    FormalStorageInvariants
+    FormalMetamorphicQueries
+    FormalStatefulModel)
+  add_test(
+    NAME formal.${_modern_sqlite_formal_suite}
+    COMMAND modern_sqlite_formal_verification_tests
+      "--gtest_filter=${_modern_sqlite_formal_suite}.*"
+      --gtest_brief=1
+  )
+  set_tests_properties(
+    formal.${_modern_sqlite_formal_suite}
+    PROPERTIES
+      LABELS "unit;model"
+      TIMEOUT ${_modern_sqlite_slt_timeout}
+  )
+endforeach()
 
 find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
 add_test(

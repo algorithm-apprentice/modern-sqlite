@@ -322,6 +322,7 @@ Status PageCache::Clear() {
   synced_candidate_ = nullptr;
   active_page_count_ = 0;
   dirty_page_count_ = 0;
+  synced_dirty_count_ = 0;
   return {};
 }
 
@@ -350,6 +351,7 @@ void PageCache::ClearSyncFlags() noexcept {
   for (Entry* entry = dirty_oldest_; entry != nullptr; entry = entry->dirty_next) {
     entry->needs_sync = false;
   }
+  synced_dirty_count_ = dirty_page_count_;
   synced_candidate_ = dirty_oldest_;
 }
 
@@ -366,6 +368,9 @@ PageCachePressure PageCache::pressure() const noexcept {
 
 std::optional<PageWritebackRequest> PageCache::writeback_candidate() const noexcept {
   Entry* candidate = synced_candidate_;
+  if (candidate == nullptr && synced_dirty_count_ > 0U) {
+    candidate = dirty_oldest_;
+  }
   while (candidate != nullptr && (candidate->pin_count != 0 || candidate->needs_sync)) {
     candidate = candidate->dirty_next;
   }
@@ -527,6 +532,9 @@ void PageCache::MarkDirtyForPager(PageNumber page_number) noexcept {
     RemoveClean(*entry);
   }
   entry->frame.dirty_ = true;
+  if (!entry->needs_sync) {
+    ++synced_dirty_count_;
+  }
   AppendDirtyNewest(*entry);
   ++dirty_page_count_;
 }
@@ -632,6 +640,9 @@ void PageCache::MarkDirty(Entry& entry) noexcept {
 
   assert(!entry.in_clean_list);
   entry.frame.dirty_ = true;
+  if (!entry.needs_sync) {
+    ++synced_dirty_count_;
+  }
   AppendDirtyNewest(entry);
   ++dirty_page_count_;
 }
@@ -644,6 +655,10 @@ void PageCache::MarkClean(Entry& entry) noexcept {
     return;
   }
 
+  if (!entry.needs_sync) {
+    assert(synced_dirty_count_ > 0U);
+    --synced_dirty_count_;
+  }
   RemoveDirty(entry);
   entry.frame.dirty_ = false;
   entry.needs_sync = false;
@@ -657,12 +672,20 @@ void PageCache::MarkNeedsSync(Entry& entry) noexcept {
     return;
   }
   entry.needs_sync = true;
-  if (entry.in_dirty_list && synced_candidate_ == &entry) {
-    Entry* candidate = entry.dirty_next;
-    while (candidate != nullptr && candidate->needs_sync) {
-      candidate = candidate->dirty_next;
+  if (entry.in_dirty_list) {
+    assert(synced_dirty_count_ > 0U);
+    --synced_dirty_count_;
+    if (synced_candidate_ == &entry) {
+      if (synced_dirty_count_ == 0U) {
+        synced_candidate_ = nullptr;
+      } else {
+        Entry* candidate = entry.dirty_next;
+        while (candidate != nullptr && candidate->needs_sync) {
+          candidate = candidate->dirty_next;
+        }
+        synced_candidate_ = candidate;
+      }
     }
-    synced_candidate_ = candidate;
   }
 }
 
@@ -825,6 +848,10 @@ void PageCache::RemoveActive(Entry& entry) noexcept {
   assert(entry.active);
   assert(entry.pin_count == 0U);
   if (entry.frame.dirty_) {
+    if (!entry.needs_sync) {
+      assert(synced_dirty_count_ > 0U);
+      --synced_dirty_count_;
+    }
     RemoveDirty(entry);
     assert(dirty_page_count_ > 0U);
     --dirty_page_count_;
@@ -907,8 +934,8 @@ void PageCache::AppendDirtyNewest(Entry& entry) noexcept {
   }
   dirty_newest_ = &entry;
   entry.in_dirty_list = true;
-  if (synced_candidate_ == nullptr) {
-    RepairSyncedCandidate();
+  if (synced_candidate_ == nullptr && !entry.needs_sync) {
+    synced_candidate_ = &entry;
   }
 }
 
@@ -931,9 +958,13 @@ void PageCache::RemoveDirty(Entry& entry) noexcept {
   entry.dirty_next = nullptr;
   entry.in_dirty_list = false;
   if (synced_candidate_ == &entry) {
-    synced_candidate_ = next;
-    while (synced_candidate_ != nullptr && synced_candidate_->needs_sync) {
-      synced_candidate_ = synced_candidate_->dirty_next;
+    if (synced_dirty_count_ == 0U) {
+      synced_candidate_ = nullptr;
+    } else {
+      synced_candidate_ = next;
+      while (synced_candidate_ != nullptr && synced_candidate_->needs_sync) {
+        synced_candidate_ = synced_candidate_->dirty_next;
+      }
     }
   }
 }
@@ -942,8 +973,8 @@ void PageCache::RefreshDirtyRecency(Entry& entry) noexcept {
   assert(entry.frame.dirty_);
   assert(entry.in_dirty_list);
   if (dirty_newest_ == &entry) {
-    if (synced_candidate_ == nullptr) {
-      RepairSyncedCandidate();
+    if (synced_candidate_ == nullptr && !entry.needs_sync) {
+      synced_candidate_ = &entry;
     }
     return;
   }
@@ -952,6 +983,10 @@ void PageCache::RefreshDirtyRecency(Entry& entry) noexcept {
 }
 
 void PageCache::RepairSyncedCandidate() noexcept {
+  if (synced_dirty_count_ == 0U) {
+    synced_candidate_ = nullptr;
+    return;
+  }
   synced_candidate_ = dirty_oldest_;
   while (synced_candidate_ != nullptr && synced_candidate_->needs_sync) {
     synced_candidate_ = synced_candidate_->dirty_next;

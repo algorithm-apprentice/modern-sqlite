@@ -634,6 +634,9 @@ LoweringResult<void> PlanLowerer::EmitUniquenessChecks(
         if (!marked.has_value()) {
           return marked;
         }
+        if (target.indexes.empty() && !target.autoincrement) {
+          return {};
+        }
         return Append(CheckInsertRowIdInstruction{
             .cursor = AssumeValue(write_cursor_),
             .rowid = new_rowid_register,

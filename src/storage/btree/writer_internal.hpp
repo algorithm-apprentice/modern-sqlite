@@ -89,6 +89,7 @@ class MutationPageOwner final {
   std::uint64_t generation_;
   std::uint64_t operation_checkpoint_ = 0;
   std::array<OwnedPage, kMaximumMutationPages> pages_{};
+  std::uint32_t occupied_mask_ = 0;
   std::size_t size_ = 0;
   std::uint64_t mutation_sequence_ = 0;
 };
@@ -219,7 +220,7 @@ class MutableBtreePage final {
                                         BtreeWriteWorkspace& workspace);
   [[nodiscard]] Status InsertCell(std::size_t index, ByteView cell,
                                   std::optional<PageNumber> left_child, MutableByteView staged_copy,
-                                  BtreeWriteWorkspace& workspace);
+                                  BtreeWriteWorkspace& workspace, bool cell_trusted = false);
   [[nodiscard]] Status SetRightmostChild(PageNumber child);
   [[nodiscard]] Status Rebuild(const CellArray& cells, std::size_t first, std::size_t count,
                                BtreeWriteWorkspace& workspace);
@@ -268,8 +269,12 @@ class MutableBtreePage final {
   [[nodiscard]] Result<ByteView> LogicalCell(std::size_t index) const;
   [[nodiscard]] Status DropLogicalCell(std::size_t index);
   [[nodiscard]] Status SetChildAt(std::size_t child_index, PageNumber child);
+  [[nodiscard]] Status EditImpl(const CellArray& cells, std::size_t old_first,
+                                std::size_t new_first, std::size_t count,
+                                BtreeWriteWorkspace& workspace, bool verified_cells);
   [[nodiscard]] Status RebuildFromSnapshot(const CellArray& cells, std::size_t first,
-                                           std::size_t count, ByteView target_copy);
+                                           std::size_t count, ByteView target_copy,
+                                           bool verified_cells = false);
   [[nodiscard]] Status ValidateCellImage(ByteView cell, std::optional<PageNumber> left_child) const;
   [[nodiscard]] Result<std::optional<std::size_t>> FindFreeblock(std::size_t size);
 

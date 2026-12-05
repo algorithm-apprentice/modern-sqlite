@@ -87,17 +87,6 @@ constexpr std::uint64_t kMaximumPayloadSize = 0x7fffffffULL;
   return page_number;
 }
 
-[[nodiscard]] Result<DecodedVarint> DecodeCellVarint(ByteView cell, std::size_t offset) {
-  if (offset >= cell.size()) {
-    return std::unexpected(Corruption("B-tree cell varint is truncated"));
-  }
-  const auto decoded = DecodeSqliteVarint(cell.subspan(offset));
-  if (!decoded.has_value()) {
-    return std::unexpected(Corruption("B-tree cell varint is truncated"));
-  }
-  return *decoded;
-}
-
 [[nodiscard]] std::size_t LocalPayloadSize(BtreePageGeometry geometry, BtreePageType type,
                                            std::size_t payload_size) noexcept {
   const std::size_t maximum = type == BtreePageType::kLeafTable
@@ -264,24 +253,52 @@ Result<BtreePageSearchResult> BtreePageView::SearchRowid(std::int64_t rowid) con
   if (cell_count_ == 0U) {
     return BtreePageSearchResult{.cell_index = 0, .insertion_index = 0, .comparison = -1};
   }
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const bool leaf = type_ == BtreePageType::kLeafTable;
+  const std::size_t minimum_cell_size = leaf ? 4U : 5U;
+  const std::size_t max_offset = usable_size - minimum_cell_size;
   std::int32_t lower = 0;
   std::int32_t upper = static_cast<std::int32_t>(cell_count_) - 1;
   std::int32_t index = upper / 2;
   while (true) {
-    auto candidate = cell(static_cast<std::size_t>(index));
-    if (!candidate.has_value()) {
-      return std::unexpected(std::move(candidate.error()));
+    MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
+    const std::size_t offset =
+        Load16(page_, cell_pointer_array_offset_ + static_cast<std::size_t>(index) * 2U);
+    if (offset < cell_content_offset_ || offset > max_offset) {
+      return std::unexpected(Corruption("B-tree cell offset is outside the content area"));
     }
-    const auto key = candidate->rowid();
-    if (!key.has_value()) {
-      return std::unexpected(Corruption("table B-tree cell is missing its rowid"));
+    const ByteView cell_bytes = page_.subspan(offset, usable_size - offset);
+    std::size_t cursor = 0U;
+    if (!leaf) {
+      const PageNumber child{Load32(cell_bytes, 0U)};
+      if (!IsValidPageReference(child, geometry_)) {
+        return std::unexpected(Corruption("B-tree interior cell has an invalid left child"));
+      }
+      cursor = 4U;
+    } else {
+      const auto decoded_payload = DecodeSqliteVarintFast(cell_bytes);
+      if (!decoded_payload.has_value()) {
+        return std::unexpected(Corruption("B-tree cell varint is truncated"));
+      }
+      if (decoded_payload->value > kMaximumPayloadSize) {
+        return std::unexpected(Corruption("B-tree cell payload size exceeds SQLite's limit"));
+      }
+      cursor = decoded_payload->bytes_consumed.value();
     }
+    if (cursor >= cell_bytes.size()) {
+      return std::unexpected(Corruption("B-tree cell varint is truncated"));
+    }
+    const auto decoded_rowid = DecodeSqliteVarintFast(cell_bytes.subspan(cursor));
+    if (!decoded_rowid.has_value()) {
+      return std::unexpected(Corruption("B-tree cell varint is truncated"));
+    }
+    const auto key = std::bit_cast<std::int64_t>(decoded_rowid->value);
     MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, 1);
     int comparison = 0;
-    if (*key < rowid) {
+    if (key < rowid) {
       lower = index + 1;
       comparison = -1;
-    } else if (*key > rowid) {
+    } else if (key > rowid) {
       upper = index - 1;
       comparison = 1;
     } else {
@@ -316,33 +333,113 @@ Result<ByteCount> BtreePageView::cell_offset(std::size_t index) const {
   return ByteCount{offset};
 }
 
+Result<BtreeCellSpan> BtreePageView::cell_span(std::size_t index) const {
+  MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
+  if (index >= cell_count_) {
+    return std::unexpected(OutOfRange("B-tree cell index is out of range"));
+  }
+  const std::size_t offset = Load16(page_, cell_pointer_array_offset_ + index * 2U);
+  const bool leaf = is_leaf();
+  const std::size_t usable_size = geometry_.usable_size().value();
+  if (offset < cell_content_offset_ || offset > usable_size - (leaf ? 4U : 5U)) {
+    return std::unexpected(Corruption("B-tree cell offset is outside the content area"));
+  }
+  const ByteView cell_bytes = page_.subspan(offset, usable_size - offset);
+  std::size_t cursor = 0U;
+  if (!leaf) {
+    const PageNumber child{Load32(cell_bytes, 0U)};
+    if (!IsValidPageReference(child, geometry_)) {
+      return std::unexpected(Corruption("B-tree interior cell has an invalid left child"));
+    }
+    cursor = 4U;
+  }
+  if (type_ == BtreePageType::kInteriorTable) {
+    const auto decoded_rowid = DecodeSqliteVarintFast(cell_bytes.subspan(cursor));
+    if (!decoded_rowid.has_value()) {
+      return std::unexpected(Corruption("B-tree cell varint is truncated"));
+    }
+    cursor += decoded_rowid->bytes_consumed.value();
+    return BtreeCellSpan{.offset = ByteCount{offset}, .encoded_size = ByteCount{cursor}};
+  }
+  const auto decoded_payload_size = DecodeSqliteVarintFast(cell_bytes.subspan(cursor));
+  if (!decoded_payload_size.has_value()) {
+    return std::unexpected(Corruption("B-tree cell varint is truncated"));
+  }
+  if (decoded_payload_size->value > kMaximumPayloadSize) {
+    return std::unexpected(Corruption("B-tree cell payload size exceeds SQLite's limit"));
+  }
+  cursor += decoded_payload_size->bytes_consumed.value();
+  const auto payload_size = static_cast<std::size_t>(decoded_payload_size->value);
+  if (type_ == BtreePageType::kLeafTable) {
+    if (cursor >= cell_bytes.size()) {
+      return std::unexpected(Corruption("B-tree cell varint is truncated"));
+    }
+    const auto decoded_rowid = DecodeSqliteVarintFast(cell_bytes.subspan(cursor));
+    if (!decoded_rowid.has_value()) {
+      return std::unexpected(Corruption("B-tree cell varint is truncated"));
+    }
+    cursor += decoded_rowid->bytes_consumed.value();
+  }
+  const std::size_t max_local = type_ == BtreePageType::kLeafTable
+                                    ? geometry_.maximum_table_leaf_local_payload().value()
+                                    : geometry_.maximum_index_local_payload().value();
+  if (payload_size <= max_local) {
+    if (cursor > cell_bytes.size() || payload_size > cell_bytes.size() - cursor) {
+      return std::unexpected(Corruption("B-tree cell body exceeds the usable page region"));
+    }
+    cursor += payload_size;
+  } else {
+    const std::size_t local_payload_size = LocalPayloadSize(geometry_, type_, payload_size);
+    if (cursor > cell_bytes.size() || local_payload_size > cell_bytes.size() - cursor ||
+        4U > cell_bytes.size() - cursor - local_payload_size) {
+      return std::unexpected(Corruption("B-tree cell body exceeds the usable page region"));
+    }
+    cursor += local_payload_size;
+    const PageNumber first_overflow{Load32(cell_bytes, cursor)};
+    if (!IsValidPageReference(first_overflow, geometry_)) {
+      return std::unexpected(Corruption("B-tree cell has an invalid first overflow page"));
+    }
+    cursor += 4U;
+  }
+  if (leaf) {
+    cursor = std::max(cursor, std::size_t{4});
+    if (cursor > cell_bytes.size()) {
+      return std::unexpected(Corruption("B-tree leaf cell does not contain its four-byte minimum"));
+    }
+  }
+  return BtreeCellSpan{.offset = ByteCount{offset}, .encoded_size = ByteCount{cursor}};
+}
+
 Result<BtreeCellView> BtreePageView::cell(std::size_t index) const {
   MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
-  auto decoded_offset = cell_offset(index);
-  if (!decoded_offset.has_value()) {
-    return std::unexpected(std::move(decoded_offset.error()));
+  if (index >= cell_count_) {
+    return std::unexpected(OutOfRange("B-tree cell index is out of range"));
+  }
+  const std::size_t offset = Load16(page_, cell_pointer_array_offset_ + index * 2U);
+  const bool leaf = is_leaf();
+  const std::size_t usable_size = geometry_.usable_size().value();
+  if (offset < cell_content_offset_ || offset > usable_size - (leaf ? 4U : 5U)) {
+    return std::unexpected(Corruption("B-tree cell offset is outside the content area"));
   }
 
-  const std::size_t offset = decoded_offset->value();
-  const ByteView cell_bytes = page_.subspan(offset, geometry_.usable_size().value() - offset);
+  const ByteView cell_bytes = page_.subspan(offset, usable_size - offset);
   std::size_t cursor = 0;
   std::optional<PageNumber> left_child;
   std::optional<std::int64_t> rowid;
 
-  if (!is_leaf()) {
-    auto child = DecodeRequiredPageReference(Load32(cell_bytes, 0), geometry_,
-                                             "B-tree interior cell has an invalid left child");
-    if (!child.has_value()) {
-      return std::unexpected(std::move(child.error()));
+  if (!leaf) {
+    const PageNumber child{Load32(cell_bytes, 0)};
+    if (!IsValidPageReference(child, geometry_)) {
+      return std::unexpected(Corruption("B-tree interior cell has an invalid left child"));
     }
-    left_child = *child;
+    left_child = child;
     cursor = 4;
   }
 
   if (type_ == BtreePageType::kInteriorTable) {
-    auto decoded_rowid = DecodeCellVarint(cell_bytes, cursor);
+    const auto decoded_rowid = DecodeSqliteVarintFast(cell_bytes.subspan(cursor));
     if (!decoded_rowid.has_value()) {
-      return std::unexpected(std::move(decoded_rowid.error()));
+      return std::unexpected(Corruption("B-tree cell varint is truncated"));
     }
     cursor += decoded_rowid->bytes_consumed.value();
     return BtreeCellView{
@@ -352,9 +449,9 @@ Result<BtreeCellView> BtreePageView::cell(std::size_t index) const {
     };
   }
 
-  auto decoded_payload_size = DecodeCellVarint(cell_bytes, cursor);
+  const auto decoded_payload_size = DecodeSqliteVarintFast(cell_bytes.subspan(cursor));
   if (!decoded_payload_size.has_value()) {
-    return std::unexpected(std::move(decoded_payload_size.error()));
+    return std::unexpected(Corruption("B-tree cell varint is truncated"));
   }
   if (decoded_payload_size->value > kMaximumPayloadSize) {
     return std::unexpected(Corruption("B-tree cell payload size exceeds SQLite's limit"));
@@ -363,36 +460,53 @@ Result<BtreeCellView> BtreePageView::cell(std::size_t index) const {
   const auto payload_size = static_cast<std::size_t>(decoded_payload_size->value);
 
   if (type_ == BtreePageType::kLeafTable) {
-    auto decoded_rowid = DecodeCellVarint(cell_bytes, cursor);
+    if (cursor >= cell_bytes.size()) {
+      return std::unexpected(Corruption("B-tree cell varint is truncated"));
+    }
+    const auto decoded_rowid = DecodeSqliteVarintFast(cell_bytes.subspan(cursor));
     if (!decoded_rowid.has_value()) {
-      return std::unexpected(std::move(decoded_rowid.error()));
+      return std::unexpected(Corruption("B-tree cell varint is truncated"));
     }
     rowid = std::bit_cast<std::int64_t>(decoded_rowid->value);
     cursor += decoded_rowid->bytes_consumed.value();
   }
 
+  const std::size_t max_local = type_ == BtreePageType::kLeafTable
+                                    ? geometry_.maximum_table_leaf_local_payload().value()
+                                    : geometry_.maximum_index_local_payload().value();
+  if (payload_size <= max_local) {
+    if (cursor > cell_bytes.size() || payload_size > cell_bytes.size() - cursor) {
+      return std::unexpected(Corruption("B-tree cell body exceeds the usable page region"));
+    }
+    const ByteView local_payload = cell_bytes.subspan(cursor, payload_size);
+    cursor += payload_size;
+    if (leaf) {
+      cursor = std::max(cursor, std::size_t{4});
+      if (cursor > cell_bytes.size()) {
+        return std::unexpected(
+            Corruption("B-tree leaf cell does not contain its four-byte minimum"));
+      }
+    }
+    return BtreeCellView{
+        left_child, rowid, ByteCount{payload_size}, local_payload, std::nullopt, ByteCount{cursor},
+    };
+  }
+
   const std::size_t local_payload_size = LocalPayloadSize(geometry_, type_, payload_size);
-  const bool has_overflow = local_payload_size < payload_size;
-  const std::size_t overflow_pointer_size = has_overflow ? 4U : 0U;
   if (cursor > cell_bytes.size() || local_payload_size > cell_bytes.size() - cursor ||
-      overflow_pointer_size > cell_bytes.size() - cursor - local_payload_size) {
+      4U > cell_bytes.size() - cursor - local_payload_size) {
     return std::unexpected(Corruption("B-tree cell body exceeds the usable page region"));
   }
 
   const ByteView local_payload = cell_bytes.subspan(cursor, local_payload_size);
   cursor += local_payload_size;
-  std::optional<PageNumber> first_overflow_page;
-  if (has_overflow) {
-    auto decoded_overflow = DecodeRequiredPageReference(
-        Load32(cell_bytes, cursor), geometry_, "B-tree cell has an invalid first overflow page");
-    if (!decoded_overflow.has_value()) {
-      return std::unexpected(std::move(decoded_overflow.error()));
-    }
-    first_overflow_page = *decoded_overflow;
-    cursor += 4U;
+  const PageNumber first_overflow{Load32(cell_bytes, cursor)};
+  if (!IsValidPageReference(first_overflow, geometry_)) {
+    return std::unexpected(Corruption("B-tree cell has an invalid first overflow page"));
   }
+  cursor += 4U;
 
-  if (is_leaf()) {
+  if (leaf) {
     cursor = std::max(cursor, std::size_t{4});
     if (cursor > cell_bytes.size()) {
       return std::unexpected(Corruption("B-tree leaf cell does not contain its four-byte minimum"));
@@ -400,8 +514,7 @@ Result<BtreeCellView> BtreePageView::cell(std::size_t index) const {
   }
 
   return BtreeCellView{
-      left_child,        rowid, ByteCount{payload_size}, local_payload, first_overflow_page,
-      ByteCount{cursor},
+      left_child, rowid, ByteCount{payload_size}, local_payload, first_overflow, ByteCount{cursor},
   };
 }
 

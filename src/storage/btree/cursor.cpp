@@ -148,7 +148,8 @@ class CursorCore final : public btree_internal::CursorState {
   CursorCore& operator=(CursorCore&&) = delete;
   ~CursorCore() override { Detach(); }
 
-  [[nodiscard]] static Result<CursorCore> Open(
+  template <typename Impl>
+  [[nodiscard]] static Result<std::unique_ptr<Impl>> OpenInto(
       BtreeDatabase& database, PageNumber root_page, bool table,
       std::optional<IndexComparisonInfo> index_info = std::nullopt,
       RecordCodecOptions options = {}) {
@@ -166,7 +167,8 @@ class CursorCore final : public btree_internal::CursorState {
         return std::unexpected(
             Corruption("an empty database contains only an empty table root at page one"));
       }
-      return CursorCore{database, root_page, table, data_version, std::nullopt, true};
+      return std::make_unique<Impl>(database, root_page, table, data_version, std::nullopt, true,
+                                    std::nullopt, RecordCodecOptions{});
     }
 
     const DatabaseHeader* header = pager.header();
@@ -182,12 +184,12 @@ class CursorCore final : public btree_internal::CursorState {
     if (!root.has_value()) {
       return std::unexpected(std::move(root.error()));
     }
-    CursorCore core{
-        database, root_page, table, data_version, *geometry, false, std::move(index_info), options};
-    core.frames_[0].emplace<Frame>(std::move(root->pin));
-    core.frame_count_ = 1;
-    core.page_view_.emplace(root->view);
-    return core;
+    auto impl = std::make_unique<Impl>(database, root_page, table, data_version, *geometry, false,
+                                       std::move(index_info), options);
+    impl->core.frames_[0].emplace(std::move(root->pin));
+    impl->core.frame_count_ = 1;
+    impl->core.page_view_.emplace(root->view);
+    return impl;
   }
 
   [[nodiscard]] bool valid() const noexcept { return state_ == BtreeCursorPhase::Valid; }
@@ -251,6 +253,18 @@ class CursorCore final : public btree_internal::CursorState {
 
   [[nodiscard]] Result<bool> Next() {
     cell_view_.reset();
+    if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() && page_view_->is_leaf() &&
+        pager_->in_read_transaction() && pager_->data_version() == data_version_ &&
+        frame_count_ > 0U) {
+      if (auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
+        const std::size_t next_index = opt->index + 1U;
+        if (next_index < page_view_->cell_count()) {
+          InvalidateOverflowPages();
+          opt->index = next_index;
+          return true;
+        }
+      }
+    }
     auto prepared = PrepareStep(true);
     if (!prepared.has_value()) {
       return FailMovement(std::move(prepared.error()));
@@ -315,6 +329,18 @@ class CursorCore final : public btree_internal::CursorState {
   }
 
   [[nodiscard]] Result<const BtreeCellView*> CurrentCell() {
+    if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() &&
+        pager_->in_read_transaction() && pager_->data_version() == data_version_ &&
+        frame_count_ > 0U) {
+      if (!cell_view_.has_value()) {
+        auto cell = page_view_->cell(CurrentFrame().index);
+        if (!cell.has_value()) {
+          return std::unexpected(std::move(cell.error()));
+        }
+        cell_view_.emplace(*cell);
+      }
+      return &*cell_view_;
+    }
     auto snapshot = CheckSnapshot();
     if (!snapshot.has_value()) {
       return std::unexpected(std::move(snapshot.error()));
@@ -660,6 +686,7 @@ class CursorCore final : public btree_internal::CursorState {
     }
   }
 
+ public:
   CursorCore(BtreeDatabase& database, PageNumber root_page, bool table, std::uint64_t data_version,
              std::optional<BtreePageGeometry> geometry, bool empty_database,
              std::optional<IndexComparisonInfo> index_info = std::nullopt,
@@ -673,28 +700,27 @@ class CursorCore final : public btree_internal::CursorState {
         index_info_(std::move(index_info)),
         record_options_(options) {}
 
+ private:
   [[nodiscard]] Frame& CurrentFrame() {
     if (frame_count_ == 0) {
       std::terminate();
     }
-    const std::size_t index = frame_count_ - 1U;
-    Frame* frame = std::get_if<Frame>(&frames_[index]);
-    if (frame == nullptr) {
+    auto& slot = frames_[frame_count_ - 1U];
+    if (!slot.has_value()) {
       std::terminate();
     }
-    return *frame;
+    return *slot;
   }
 
   [[nodiscard]] const Frame& CurrentFrame() const {
     if (frame_count_ == 0) {
       std::terminate();
     }
-    const std::size_t index = frame_count_ - 1U;
-    const Frame* frame = std::get_if<Frame>(&frames_[index]);
-    if (frame == nullptr) {
+    const auto& slot = frames_[frame_count_ - 1U];
+    if (!slot.has_value()) {
       std::terminate();
     }
-    return *frame;
+    return *slot;
   }
 
   void SetCurrentIndex(std::size_t index) noexcept {
@@ -823,7 +849,7 @@ class CursorCore final : public btree_internal::CursorState {
   void ReleasePathPages() noexcept override {
     InvalidatePositionMetadata();
     for (std::size_t index = 0; index < frame_count_; ++index) {
-      frames_[index].emplace<std::monostate>();
+      frames_[index].reset();
     }
     frame_count_ = 0;
   }
@@ -838,10 +864,9 @@ class CursorCore final : public btree_internal::CursorState {
       page_view_.reset();
     }
     for (std::size_t index = 1; index < frame_count_; ++index) {
-      frames_[index].emplace<std::monostate>();
+      frames_[index].reset();
     }
-    Frame* root = std::get_if<Frame>(&frames_[0]);
-    if (root != nullptr) {
+    if (auto& root = frames_[0]; root.has_value()) {
       frame_count_ = 1;
       root->index = 0;
     } else {
@@ -872,7 +897,7 @@ class CursorCore final : public btree_internal::CursorState {
       if (!root.has_value()) {
         return std::unexpected(std::move(root.error()));
       }
-      frames_[0].emplace<Frame>(std::move(root->pin));
+      frames_[0].emplace(std::move(root->pin));
       frame_count_ = 1;
       page_view_.emplace(root->view);
     }
@@ -950,7 +975,7 @@ class CursorCore final : public btree_internal::CursorState {
 
     cell_view_.reset();
     page_view_.reset();
-    frames_[frame_count_].emplace<Frame>(std::move(*child_pin));
+    frames_[frame_count_].emplace(std::move(*child_pin));
     ++frame_count_;
     page_view_.emplace(*child);
     return {};
@@ -997,7 +1022,7 @@ class CursorCore final : public btree_internal::CursorState {
     InvalidateOverflowPages();
     cell_view_.reset();
     page_view_.reset();
-    frames_[frame_count_ - 1U].emplace<std::monostate>();
+    frames_[frame_count_ - 1U].reset();
     --frame_count_;
   }
 
@@ -1169,7 +1194,7 @@ class CursorCore final : public btree_internal::CursorState {
   bool empty_database_;
   std::optional<IndexComparisonInfo> index_info_;
   RecordCodecOptions record_options_;
-  std::array<std::variant<std::monostate, Frame>, kMaximumBtreeDepth> frames_;
+  std::array<std::optional<Frame>, kMaximumBtreeDepth> frames_;
   // End the current-frame borrow before releasing its owning pins.
   mutable std::optional<BtreePageView> page_view_;
   std::optional<BtreeCellView> cell_view_;
@@ -1183,13 +1208,15 @@ class CursorCore final : public btree_internal::CursorState {
 }  // namespace
 
 struct TableBtreeCursor::Impl {
-  explicit Impl(CursorCore cursor_core) noexcept : core(std::move(cursor_core)) {}
+  template <typename... Args>
+  explicit Impl(Args&&... args) noexcept : core(std::forward<Args>(args)...) {}
 
   CursorCore core;
 };
 
 struct IndexBtreeCursor::Impl {
-  explicit Impl(CursorCore cursor_core) noexcept : core(std::move(cursor_core)) {}
+  template <typename... Args>
+  explicit Impl(Args&&... args) noexcept : core(std::forward<Args>(args)...) {}
 
   CursorCore core;
 };
@@ -1203,11 +1230,11 @@ TableBtreeCursor& TableBtreeCursor::operator=(TableBtreeCursor&&) noexcept = def
 TableBtreeCursor::~TableBtreeCursor() = default;
 
 Result<TableBtreeCursor> TableBtreeCursor::Open(BtreeDatabase& database, PageNumber root_page) try {
-  auto core = CursorCore::Open(database, root_page, true);
-  if (!core.has_value()) {
-    return std::unexpected(std::move(core.error()));
+  auto impl = CursorCore::OpenInto<Impl>(database, root_page, true);
+  if (!impl.has_value()) {
+    return std::unexpected(std::move(impl.error()));
   }
-  return TableBtreeCursor{std::make_unique<Impl>(std::move(*core))};
+  return TableBtreeCursor{std::move(*impl)};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
 } catch (const std::length_error&) {
@@ -1363,12 +1390,13 @@ Result<IndexBtreeCursor> IndexBtreeCursor::Open(BtreeDatabase& database, PageNum
   if (!options.has_value()) {
     return std::unexpected(std::move(options.error()));
   }
-  auto core = CursorCore::Open(database, root_page, false, std::move(comparison_info), *options);
-  if (!core.has_value()) {
-    return std::unexpected(std::move(core.error()));
+  auto impl =
+      CursorCore::OpenInto<Impl>(database, root_page, false, std::move(comparison_info), *options);
+  if (!impl.has_value()) {
+    return std::unexpected(std::move(impl.error()));
   }
 
-  return IndexBtreeCursor{std::make_unique<Impl>(std::move(*core))};
+  return IndexBtreeCursor{std::move(*impl)};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
 } catch (const std::length_error&) {

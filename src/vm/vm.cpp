@@ -318,6 +318,7 @@ Result<VmStep> Vm::Impl::Step() {
 
   const bool first_step = state_ == VmState::kReady;
   state_ = VmState::Running;
+  execution_dirty_ = true;
   column_write_counter_ = 0;
   if (first_step) {
     vm_internal::AdvanceInvocationEpoch(invocation_epoch_, once_epochs_);
@@ -545,6 +546,10 @@ EphemeralRelationDescriptor Vm::Impl::RuntimeRelationDescriptor(
                                             : (queue ? EphemeralRelationPurpose::kQueue
                                                      : EphemeralRelationPurpose::kMembership))),
       .track_nulls = descriptor.track_nulls,
+      .prefer_in_memory_hash = descriptor.relation_purpose == RelationPurpose::kMembership ||
+                               descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
+                               descriptor.relation_purpose == RelationPurpose::ScopedMembership ||
+                               descriptor.relation_purpose == RelationPurpose::kMaterialized,
   };
   runtime.key_columns = RuntimeOrderingColumns(descriptor.key_columns);
   runtime.record_options = record_options_;

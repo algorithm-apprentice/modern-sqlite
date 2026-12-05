@@ -75,6 +75,7 @@ class TemporaryMemoryAccount final {
   [[nodiscard]] Status Release(ByteCount amount);
 
  private:
+  friend class EphemeralRelation;
   friend class RecordSorter;
   friend class StatementTemporaryStorage;
   friend struct temporary_storage_detail::StatementState;
@@ -177,6 +178,7 @@ struct EphemeralRelationDescriptor {
   RecordCodecOptions record_options{};
   EphemeralRelationPurpose purpose = EphemeralRelationPurpose::kMembership;
   bool track_nulls = false;
+  bool prefer_in_memory_hash = false;
 };
 
 enum class EphemeralInsertMode : std::uint8_t {
@@ -216,6 +218,9 @@ class EphemeralRelation final {
   [[nodiscard]] bool file_backed() const noexcept;
 
   [[nodiscard]] Result<EphemeralInsertResult> Insert(ByteBuffer record, EphemeralInsertMode mode);
+  // Borrows input only until return; retained records own their bytes.
+  [[nodiscard]] Result<EphemeralInsertResult> InsertEncoded(ByteView record,
+                                                            EphemeralInsertMode mode);
   [[nodiscard]] Status AppendRow(std::span<const SqlValue> values);
   [[nodiscard]] Status EnqueueRow(std::span<const SqlValue> values);
   [[nodiscard]] Result<bool> PopFirst(std::span<SqlValue> output);
@@ -332,6 +337,7 @@ class BoundedTopN final {
   [[nodiscard]] bool has_pending_candidate() const noexcept;
 
   [[nodiscard]] Result<TopNCheckResult> CheckCandidate(ByteBuffer key);
+  [[nodiscard]] Result<TopNCheckResult> CheckCandidateValues(std::span<const SqlValue> key);
   [[nodiscard]] Status Insert(ByteBuffer record);
   // Borrows input only until return; queue records own their bytes.
   [[nodiscard]] Status InsertEncoded(ByteView record);

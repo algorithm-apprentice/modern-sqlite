@@ -142,6 +142,11 @@ struct BtreePageSearchResult {
   int comparison;
 };
 
+struct BtreeCellSpan {
+  ByteCount offset;
+  ByteCount encoded_size;
+};
+
 class BtreePageView final {
  public:
   [[nodiscard]] static Result<BtreePageView> Parse(ByteView page, PageNumber page_number,
@@ -166,9 +171,13 @@ class BtreePageView final {
     return rightmost_child_;
   }
   [[nodiscard]] Result<ByteCount> cell_offset(std::size_t index) const;
+  [[nodiscard]] Result<BtreeCellSpan> cell_span(std::size_t index) const;
   [[nodiscard]] Result<BtreeCellView> cell(std::size_t index) const;
   [[nodiscard]] Result<BtreePageSearchResult> SearchRowid(std::int64_t rowid) const;
   [[nodiscard]] Result<BtreePageFreeSpace> AnalyzeFreeSpace() const;
+  [[nodiscard]] constexpr std::uint16_t first_freeblock() const noexcept {
+    return first_freeblock_;
+  }
 
  private:
   constexpr BtreePageView(ByteView page, PageNumber page_number, BtreePageGeometry geometry,
