@@ -230,9 +230,26 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
     return std::unexpected(
         VmError(ErrorCode::kMisuse, "write bytecode requires a transaction writer"));
   }
-  Status schema = ValidateSchema(*context.pager_, context.catalog_generation_);
-  if (!schema.has_value()) {
-    return schema;
+  const SchemaVersionRequirement expected = program_->schema_version();
+  bool schema_fast_ok = false;
+  if (context.catalog_generation_.has_value() &&
+      *context.catalog_generation_ == expected.generation &&
+      context.pager_->in_read_transaction()) {
+    const DatabaseHeader* header = context.pager_->header();
+    const std::uint32_t cookie = header == nullptr ? 0U : header->schema_cookie();
+    const std::uint32_t fmt = header == nullptr ? 0U : header->schema_format();
+    const std::uint32_t enc = header == nullptr ? 0U : header->text_encoding();
+    if (cookie == expected.schema_cookie && fmt == 4U && enc == 1U) {
+      schema_expired_ = false;
+      record_options_.schema_format = DatabaseSchemaFormat::kFour;
+      schema_fast_ok = true;
+    }
+  }
+  if (!schema_fast_ok) {
+    Status schema = ValidateSchema(*context.pager_, context.catalog_generation_);
+    if (!schema.has_value()) {
+      return schema;
+    }
   }
   database_ = context.database_;
   pager_ = context.pager_;
@@ -742,10 +759,13 @@ Result<VmStep> Vm::Impl::Step() {
       case InstructionKind::kNullRow: {
         const auto& op = std::get<NullRowInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
+        const bool can_park = !op.enabled && write_cursors_.empty() && pager_ != nullptr &&
+                              pager_->cache_page_count() < pager_->cache_capacity_pages();
         if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
           rt.ClearRecordCache();
-          auto cleared = tbl->ClearPosition();
-          if (!cleared.has_value()) {
+          if (can_park) {
+            tbl->ParkPosition();
+          } else if (auto cleared = tbl->ClearPosition(); !cleared.has_value()) {
             return Fail(std::move(cleared.error()));
           }
           rt.row_state =
@@ -754,8 +774,9 @@ Result<VmStep> Vm::Impl::Step() {
         }
         if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
           rt.ClearRecordCache();
-          auto cleared = idx->ClearPosition();
-          if (!cleared.has_value()) {
+          if (can_park) {
+            idx->ParkPosition();
+          } else if (auto cleared = idx->ClearPosition(); !cleared.has_value()) {
             return Fail(std::move(cleared.error()));
           }
           rt.row_state =
@@ -796,7 +817,6 @@ Result<VmStep> Vm::Impl::Step() {
             if (!found->found) {
               program_counter_ = op.missing_target.value();
             } else if (found->has_local) {
-              rt.columns.Invalidate();
               rt.row_bytes = found->local_payload;
               rt.fast_rowid = found->rowid;
               rt.column_cache_status = 0;
@@ -835,7 +855,6 @@ Result<VmStep> Vm::Impl::Step() {
                                   "index rowid does not resolve to a table record"));
             }
             if (found->has_local) {
-              rt.columns.Invalidate();
               rt.row_bytes = found->local_payload;
               rt.fast_rowid = found->rowid;
               rt.column_cache_status = 0;
@@ -884,7 +903,6 @@ Result<VmStep> Vm::Impl::Step() {
             if (!found->found) {
               program_counter_ = op.missing_target.value();
             } else if (found->has_local) {
-              rt.columns.Invalidate();
               rt.row_bytes = found->local_payload;
               rt.column_cache_status = 0;
               rt.fast_row_counter = fast_row_epoch_;
@@ -1592,51 +1610,6 @@ Result<VmStep> Vm::Impl::Fail(Error error) noexcept {
 void Vm::Impl::FailForException() noexcept {
   ClearExecution();
   state_ = VmState::kError;
-}
-Status Vm::Impl::ValidateSchema(const Pager& pager,
-                                std::optional<std::uint64_t> catalog_generation) {
-  const SchemaVersionRequirement expected = program_->schema_version();
-  if (!pager.in_read_transaction() && program_->requires_database_snapshot()) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "an active database snapshot is required"));
-  }
-  if (!catalog_generation.has_value() || *catalog_generation != expected.generation) {
-    schema_expired_ = true;
-    return std::unexpected(
-        VmError(ErrorCode::kSchemaChanged, "the bytecode catalog generation is stale"));
-  }
-  if (!pager.in_read_transaction()) {
-    schema_expired_ = false;
-    return {};
-  }
-  const DatabaseHeader* header = pager.header();
-  const std::uint32_t schema_cookie = header == nullptr ? 0U : header->schema_cookie();
-  if (schema_cookie != expected.schema_cookie) {
-    schema_expired_ = true;
-    return std::unexpected(
-        VmError(ErrorCode::kSchemaChanged, "the bytecode schema version is stale"));
-  }
-  schema_expired_ = false;
-
-  const std::uint32_t raw_schema_format = header == nullptr ? 0U : header->schema_format();
-  const std::uint32_t raw_encoding = header == nullptr ? 0U : header->text_encoding();
-  if (raw_schema_format == 4U && raw_encoding == 1U) {
-    record_options_.schema_format = DatabaseSchemaFormat::kFour;
-    return {};
-  }
-  auto schema_format = NormalizeSchemaFormat(raw_schema_format);
-  if (!schema_format.has_value()) {
-    return std::unexpected(std::move(schema_format.error()));
-  }
-  auto encoding = NormalizeTextEncoding(raw_encoding);
-  if (!encoding.has_value()) {
-    return std::unexpected(std::move(encoding.error()));
-  }
-  if (*encoding != DatabaseTextEncoding::kUtf8) {
-    return std::unexpected(
-        VmError(ErrorCode::kProtocol, "the VM currently supports only UTF-8 databases"));
-  }
-  record_options_.schema_format = *schema_format;
-  return {};
 }
 Result<const Collation*> Vm::Impl::RegisteredCollation(std::string_view name) const {
   for (const Collation* collation : available_collations_) {

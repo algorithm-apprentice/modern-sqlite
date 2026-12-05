@@ -1031,19 +1031,28 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
         !emitted.has_value()) {
       return emitted;
     }
-  } else if (auto copied = Append(CopyInstruction{
-                 .input = AssumeValue(source_rowid_register_),
-                 .output = AssumeValue(update_new_rowid_register_),
-             });
-             !copied.has_value()) {
-    return copied;
-  }
-  if (auto integer = Append(MustBeIntegerInstruction{
-          .input = AssumeValue(update_new_rowid_register_),
-          .output = AssumeValue(update_new_rowid_register_),
-      });
-      !integer.has_value()) {
-    return integer;
+    if (auto integer = Append(MustBeIntegerInstruction{
+            .input = AssumeValue(update_new_rowid_register_),
+            .output = AssumeValue(update_new_rowid_register_),
+        });
+        !integer.has_value()) {
+      return integer;
+    }
+  } else if (AssumeValue(update_new_rowid_register_) != AssumeValue(source_rowid_register_)) {
+    if (auto copied = Append(CopyInstruction{
+            .input = AssumeValue(source_rowid_register_),
+            .output = AssumeValue(update_new_rowid_register_),
+        });
+        !copied.has_value()) {
+      return copied;
+    }
+    if (auto integer = Append(MustBeIntegerInstruction{
+            .input = AssumeValue(update_new_rowid_register_),
+            .output = AssumeValue(update_new_rowid_register_),
+        });
+        !integer.has_value()) {
+      return integer;
+    }
   }
   for (std::size_t index = 0; index < target.columns.size(); ++index) {
     const BoundMutationColumn& column = target.columns[index];
@@ -1074,10 +1083,12 @@ LoweringResult<void> PlanLowerer::PrepareUpdateRecord(std::optional<Label> skip_
       if (!source.has_value()) {
         return std::unexpected(InternalFailure("UPDATE target has no source snapshot column"));
       }
-      if (auto copied =
-              Append(CopyInstruction{.input = AssumeValue(source), .output = destination});
-          !copied.has_value()) {
-        return copied;
+      if (AssumeValue(source) != destination) {
+        if (auto copied =
+                Append(CopyInstruction{.input = AssumeValue(source), .output = destination});
+            !copied.has_value()) {
+          return copied;
+        }
       }
     }
   }

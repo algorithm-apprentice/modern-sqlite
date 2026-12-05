@@ -245,6 +245,65 @@ class CoordinatorState final {
     return std::exchange(schema_reset_pending_, false);
   }
 
+  [[nodiscard]] bool TryBeginFastReadStatement(TransactionStatementOptions options,
+                                               std::uint64_t& token_out) noexcept {
+    if (terminal_phase_ != TerminalPhase::kNone || active_.has_value() ||
+        options.access != StatementAccess::kRead ||
+        options.rollback != StatementRollbackMode::kStatement ||
+        next_statement_token_ == std::numeric_limits<std::uint64_t>::max() ||
+        reusable_statement_ == nullptr) {
+      return false;
+    }
+    const bool implicit = transaction_state_ == TransactionState::kAutocommit;
+    if (pager_->state() == PagerState::kOpen) {
+      if (!pager_->TryBeginExclusiveMemoryRead()) {
+        return false;
+      }
+      ++counters_.pager_read_begins;
+    }
+    ++next_statement_token_;
+    token_out = next_statement_token_;
+    options.uses_statement_journal = false;
+    active_ = ActiveStatement{
+        .token = token_out,
+        .options = options,
+        .implicit = implicit,
+        .epoch_ended = false,
+        .savepoint = std::nullopt,
+    };
+    return true;
+  }
+
+  [[nodiscard]] bool TryBeginFastExplicitWriteStatement(
+      TransactionStatementOptions options, std::uint64_t& token_out,
+      std::unique_ptr<TransactionWriter>& writer_out) noexcept {
+    if (terminal_phase_ != TerminalPhase::kNone || active_.has_value() ||
+        options.access != StatementAccess::kWrite || options.read_only ||
+        (options.rollback != StatementRollbackMode::kStatement &&
+         options.rollback != StatementRollbackMode::kTransaction) ||
+        options.uses_statement_journal || transaction_state_ == TransactionState::kAutocommit ||
+        !pager_->writable() || !pager_->in_write_transaction() || !savepoints_.empty() ||
+        !writer_.has_value() || reusable_statement_ == nullptr || reusable_writer_ == nullptr ||
+        next_statement_token_ == std::numeric_limits<std::uint64_t>::max()) {
+      return false;
+    }
+    if (!writer_->TryBeginManagedStatementFast()) {
+      return false;
+    }
+    ++next_statement_token_;
+    token_out = next_statement_token_;
+    writer_out = std::move(reusable_writer_);
+    writer_out->token_ = token_out;
+    active_ = ActiveStatement{
+        .token = token_out,
+        .options = options,
+        .implicit = false,
+        .epoch_ended = false,
+        .savepoint = std::nullopt,
+    };
+    return true;
+  }
+
   [[nodiscard]] Result<std::uint64_t> ReserveStatementToken(TransactionStatementOptions options) {
     if (terminal_phase_ != TerminalPhase::kNone) {
       return std::unexpected(Misuse("transaction cleanup must finish before a new statement"));
@@ -562,9 +621,11 @@ class CoordinatorState final {
 
     if (options.access == StatementAccess::kRead) {
       if (began_read) {
-        auto read = pager_->BeginRead();
-        if (!read.has_value()) {
-          return read;
+        if (!pager_->TryBeginExclusiveMemoryRead()) {
+          auto read = pager_->BeginRead();
+          if (!read.has_value()) {
+            return read;
+          }
         }
         ++counters_.pager_read_begins;
       }
@@ -842,6 +903,11 @@ class CoordinatorState final {
   }
 
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(std::uint64_t token, PageNumber root_page) {
+    if (active_.has_value() && active_->token == token &&
+        active_->options.access == StatementAccess::kWrite && writer_.has_value() &&
+        !active_->epoch_ended) {
+      return writer_->OpenTableBtree(root_page);
+    }
     auto writer = WriterFor(token);
     if (!writer.has_value()) {
       return std::unexpected(std::move(writer.error()));
@@ -963,9 +1029,11 @@ class CoordinatorState final {
       active_.reset();
       return {};
     }
-    auto ended = pager_->EndRead();
-    if (!ended.has_value()) {
-      return ended;
+    if (!pager_->TryEndExclusiveMemoryRead()) {
+      auto ended = pager_->EndRead();
+      if (!ended.has_value()) {
+        return ended;
+      }
     }
     active_.reset();
     return {};
@@ -1534,6 +1602,28 @@ Result<TransactionStatement> TransactionCoordinator::BeginStatement(
     TransactionStatementOptions options) {
   if (state_ == nullptr) {
     return std::unexpected(Misuse("transaction coordinator is moved from"));
+  }
+  {
+    std::uint64_t fast_token = 0U;
+    if (options.access == StatementAccess::kRead &&
+        state_->TryBeginFastReadStatement(options, fast_token)) {
+      std::unique_ptr<TransactionStatement::Impl> impl = state_->TakeReusableStatement();
+      impl->state = state_;
+      impl->token = fast_token;
+      impl->access = StatementAccess::kRead;
+      impl->writer.reset();
+      return TransactionStatement{std::move(impl)};
+    }
+    std::unique_ptr<TransactionWriter> fast_writer;
+    if (options.access == StatementAccess::kWrite &&
+        state_->TryBeginFastExplicitWriteStatement(options, fast_token, fast_writer)) {
+      std::unique_ptr<TransactionStatement::Impl> impl = state_->TakeReusableStatement();
+      impl->state = state_;
+      impl->token = fast_token;
+      impl->access = StatementAccess::kWrite;
+      impl->writer = std::move(fast_writer);
+      return TransactionStatement{std::move(impl)};
+    }
   }
   bool reserved = false;
   try {

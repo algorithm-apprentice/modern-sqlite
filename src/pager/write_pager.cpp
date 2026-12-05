@@ -231,6 +231,9 @@ Status Pager::BeginWrite() {
   if (IsInterrupted()) {
     return std::unexpected(MakeError(ErrorCode::kInterrupted, "write transaction was interrupted"));
   }
+  if (!current_header_.has_value() && exclusive_snapshot_valid_) {
+    current_header_ = exclusive_cached_header_;
+  }
   if (current_header_.has_value()) {
     const bool rollback_ok = wal_ == nullptr && current_header_->write_version() == 1U &&
                              current_header_->read_version() == 1U;
@@ -1355,21 +1358,6 @@ Status Pager::PreparePageWrite(PageNumber page_number, PageCache::Pin& target,
     return journal;
   }
   return CaptureSector(page_number, target, logical_page_count);
-}
-
-std::optional<ErrorCode> Pager::write_failure_code() const noexcept {
-  if (write_coordinator_failure_.has_value()) {
-    return write_coordinator_failure_;
-  }
-  if (journal_transaction_ == nullptr) {
-    return std::nullopt;
-  }
-  const JournalTransactionState journal_state = journal_transaction_->state();
-  if (journal_state != JournalTransactionState::kFailed &&
-      journal_state != JournalTransactionState::kError) {
-    return std::nullopt;
-  }
-  return journal_transaction_->failure_code().value_or(ErrorCode::kInternal);
 }
 
 void Pager::ReportWriteCoordinatorFailure(ErrorCode code) noexcept {

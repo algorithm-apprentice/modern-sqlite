@@ -229,6 +229,28 @@ class Pager final {
   [[nodiscard]] Status BeginRead();
   [[nodiscard]] Status BeginRead(std::uint32_t& busy_attempts);
   [[nodiscard]] Status EndRead();
+  // Non-Result fast path for exclusive in-memory read snapshots.
+  [[nodiscard]] bool TryBeginExclusiveMemoryRead() noexcept {
+    if (state_ == PagerState::kOpen && options_.exclusive_in_memory && exclusive_snapshot_valid_ &&
+        wal_ == nullptr && database_lock_ == DatabaseLock::kNone) {
+      current_page_count_ = exclusive_cached_page_count_;
+      state_ = PagerState::kReader;
+      return true;
+    }
+    return false;
+  }
+  [[nodiscard]] bool TryEndExclusiveMemoryRead() noexcept {
+    if (state_ == PagerState::kReader && options_.exclusive_in_memory && wal_ == nullptr &&
+        database_lock_ == DatabaseLock::kNone && (cache_ == nullptr || cache_->pin_count() == 0U)) {
+      state_ = PagerState::kOpen;
+      current_page_count_ = 0U;
+      if (!exclusive_snapshot_valid_) {
+        current_header_.reset();
+      }
+      return true;
+    }
+    return false;
+  }
   [[nodiscard]] Status CleanupReadState();
   [[nodiscard]] Status BeginWrite();
   [[nodiscard]] Status AcquireExclusiveLock(std::uint32_t initial_busy_attempts = 0);
@@ -270,6 +292,8 @@ class Pager final {
   [[nodiscard]] Status TruncateImage(std::uint32_t page_count);
   [[nodiscard]] Status ValidatePageNumber(PageNumber page_number) const;
   [[nodiscard]] Result<ReadPagePin> ReadPage(PageNumber page_number);
+  // Non-Result cache-hit read path; returns std::nullopt on cache miss or slow/error pager state.
+  [[nodiscard]] std::optional<ReadPagePin> TryReadCachedPage(PageNumber page_number) noexcept;
   [[nodiscard]] Result<bool> ReadOverflowDirect(PageNumber page_number,
                                                 MutableByteView link_and_payload);
   // Mutable views from the consumed write pin must no longer be used.
@@ -323,7 +347,20 @@ class Pager final {
                                     : SynchronousMode::kExtra;
   }
   [[nodiscard]] std::uint8_t synchronous_level() const noexcept { return synchronous_level_; }
-  [[nodiscard]] std::optional<ErrorCode> write_failure_code() const noexcept;
+  [[nodiscard]] std::optional<ErrorCode> write_failure_code() const noexcept {
+    if (write_coordinator_failure_.has_value()) {
+      return write_coordinator_failure_;
+    }
+    if (journal_transaction_ == nullptr) {
+      return std::nullopt;
+    }
+    const JournalTransactionState journal_state = journal_transaction_->state();
+    if (journal_state != JournalTransactionState::kFailed &&
+        journal_state != JournalTransactionState::kError) {
+      return std::nullopt;
+    }
+    return journal_transaction_->failure_code().value_or(ErrorCode::kInternal);
+  }
   void ReportWriteCoordinatorFailure(ErrorCode code) noexcept;
   [[nodiscard]] Status MarkPageContentRequired(PageNumber page_number);
   [[nodiscard]] bool PageContentRequired(PageNumber page_number) const noexcept;

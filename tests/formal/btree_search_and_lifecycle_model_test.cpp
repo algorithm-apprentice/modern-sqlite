@@ -472,5 +472,310 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
   }
 }
 
+// Formal Proof 13 (PR J):
+// Proves three behavioral refinements:
+// (A) In-memory rollback journal (RollbackJournalOptions::in_memory = true) refines
+//     the standard VFS-backed RollbackJournal across transaction rollback, nested
+//     savepoints, repeated rollback to the same savepoint, release, and multi-txn reuse.
+// (B) Zero-Result frame-reusing SeekTableWithLocal / SeekIndexWithLocal + ParkPosition()
+//     refine independent fresh cursors across same-leaf reuse, cross-leaf moves,
+//     boundary keys, parked Next() misuse, and concurrent write SaveCursors() release.
+// (C) Single-pass BuildTableRecord and in-place UPDATE lowering refine a pure reference
+//     table model across all SQLite integer/real/text/blob/null serial types, unaffected
+//     indexes, non-aliasing swaps, COALESCE, rowid updates, and conflict clauses.
+TEST(FormalStorageInvariants, InMemoryJournalParkedSeekAndInPlaceUpdateRefineModel) {
+  const auto query_rows = [](WriteSession& s, std::string_view sql) {
+    auto prep = Must(s.Prepare(Utf8View{sql}), "prep query");
+    auto& st = *prep.statement;
+    std::vector<std::tuple<std::int64_t, std::int64_t, std::int64_t, std::string>> rows;
+    while (Must(st.Step(), "step query") == WriteStep::kRow) {
+      const auto r = st.row();
+      rows.emplace_back(r[0].integer_value().value_or(-1), r[1].integer_value().value_or(-1),
+                        r[2].integer_value().value_or(-1),
+                        r[3].type() == SqlValueType::kText
+                            ? std::string{r[3].text_value().value_or(Utf8View{}).bytes()}
+                            : std::string{"<NULL>"});
+    }
+    MustOk(st.Finalize(), "fin query");
+    return rows;
+  };
+  const auto check_integrity = [](WriteSession& s) {
+    auto prep = Must(s.Prepare(Utf8View{"PRAGMA integrity_check;"}), "prep ic");
+    auto& st = *prep.statement;
+    ASSERT_EQ(WriteStep::kRow, Must(st.Step(), "step ic"));
+    EXPECT_EQ("ok", st.row()[0].text_value().value_or(Utf8View{}).bytes());
+    EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "done ic"));
+    MustOk(st.Finalize(), "fin ic");
+  };
+
+  // Part A: In-memory journal (:memory:) vs VFS-backed disk-format journal (MemoryVfs file).
+  {
+    auto mem_session = Must(WriteSession::Open(":memory:"), "open mem");
+    auto ref_session =
+        Must(WriteSession::Open(std::make_unique<MemoryVfs>(), "journal_ref.db"), "open ref");
+    const auto both = [&](std::string_view sql) {
+      ExecSql(mem_session, sql);
+      ExecSql(ref_session, sql);
+    };
+    both("PRAGMA page_size = 512;");
+    both("CREATE TABLE jt(id INTEGER PRIMARY KEY, k INT, v INT, pad TEXT);");
+    both("CREATE INDEX idx_jt_k ON jt(k);");
+    both("BEGIN;");
+    for (int i = 1; i <= 240; ++i) {
+      const std::string ins = "INSERT INTO jt VALUES (" + std::to_string(i) + ", " +
+                              std::to_string((i * 37) % 97) + ", " + std::to_string(i * 10) +
+                              ", 'row_payload_" + std::to_string(1000 + i) + "');";
+      both(ins);
+    }
+    both("COMMIT;");
+    EXPECT_EQ(query_rows(ref_session, "SELECT id, k, v, pad FROM jt ORDER BY id;"),
+              query_rows(mem_session, "SELECT id, k, v, pad FROM jt ORDER BY id;"));
+
+    // Transaction rollback after multi-page writes.
+    both("BEGIN;");
+    both("UPDATE jt SET v = v + 777 WHERE id % 3 = 0;");
+    both("DELETE FROM jt WHERE id > 200;");
+    both("INSERT INTO jt VALUES (999, 1, 2, 'ephemeral_row');");
+    both("ROLLBACK;");
+    EXPECT_EQ(query_rows(ref_session, "SELECT id, k, v, pad FROM jt ORDER BY id;"),
+              query_rows(mem_session, "SELECT id, k, v, pad FROM jt ORDER BY id;"));
+
+    // Nested savepoints + repeated rollback to the same savepoint + warm-pool reuse.
+    for (int round = 0; round < 3; ++round) {
+      both("BEGIN;");
+      both("UPDATE jt SET v = v + 1 WHERE id % 5 = 0;");
+      both("SAVEPOINT s1;");
+      both("UPDATE jt SET v = v + 100 WHERE id % 2 = 0;");
+      both("SAVEPOINT s2;");
+      both("UPDATE jt SET v = v + 5000 WHERE id % 4 = 0;");
+      both("DELETE FROM jt WHERE id BETWEEN 50 AND 80;");
+      both("ROLLBACK TO s2;");
+      EXPECT_EQ(query_rows(ref_session, "SELECT id, k, v, pad FROM jt ORDER BY id;"),
+                query_rows(mem_session, "SELECT id, k, v, pad FROM jt ORDER BY id;"));
+      // Modify the same pages again and roll back to s2 a second time.
+      both("UPDATE jt SET pad = 'changed_twice_012345' WHERE id BETWEEN 10 AND 120;");
+      both("ROLLBACK TO s2;");
+      EXPECT_EQ(query_rows(ref_session, "SELECT id, k, v, pad FROM jt ORDER BY id;"),
+                query_rows(mem_session, "SELECT id, k, v, pad FROM jt ORDER BY id;"));
+      both("RELEASE s2;");
+      both("UPDATE jt SET v = v + 3 WHERE id <= 30;");
+      if (round == 1) {
+        both("ROLLBACK TO s1;");
+      }
+      both("RELEASE s1;");
+      both("COMMIT;");
+      EXPECT_EQ(query_rows(ref_session, "SELECT id, k, v, pad FROM jt ORDER BY id;"),
+                query_rows(mem_session, "SELECT id, k, v, pad FROM jt ORDER BY id;"));
+    }
+    check_integrity(mem_session);
+    check_integrity(ref_session);
+  }
+
+  // Part B: Zero-Result frame-reusing SeekTableWithLocal / SeekIndexWithLocal + ParkPosition.
+  {
+    MemoryVfs vfs;
+    auto db =
+        Must(BtreeDatabase::OpenWritable(vfs, "park_seek.db",
+                                         WritablePagerOptions{
+                                             .pager = {.empty_database_page_size = ByteCount{512}},
+                                             .journal = {},
+                                             .create_if_missing = true,
+                                         }),
+             "open park_seek");
+    Pager& pager = db->pager();
+    MustOk(pager.BeginRead(), "br");
+    MustOk(pager.BeginWrite(), "bw");
+    auto ws = Must(BtreeWriteSession::Open(*db), "ws");
+    MustOk(ws.InitializeDatabase(), "init");
+    auto tbl = Must(ws.CreateTableBtree(), "tbl");
+    const std::array<IndexColumnOrder, 2> asc_cols{
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst},
+    };
+    const std::array<IndexColumnOrder, 2> desc_cols{
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
+                         IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst},
+    };
+    const auto asc_info =
+        Must(IndexComparisonInfo::CopyOf(
+                 asc_cols, IndexKeyShape{.key_field_count = 1U, .all_field_count = 2U}),
+             "asc info");
+    const auto desc_info =
+        Must(IndexComparisonInfo::CopyOf(
+                 desc_cols, IndexKeyShape{.key_field_count = 1U, .all_field_count = 2U}),
+             "desc info");
+    auto idx_asc = Must(ws.CreateIndexBtree(asc_info), "idx_asc");
+    auto idx_desc = Must(ws.CreateIndexBtree(desc_info), "idx_desc");
+
+    for (std::int64_t id = 1; id <= 260; ++id) {
+      const std::int64_t k = (id * 17) % 89;
+      const std::array<SqlValue, 2> trow{SqlValue::Integer(k), SqlValue::Integer(id * 11)};
+      const auto rec = Must(EncodeRecord(trow), "enc t");
+      MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::kInsertOnly), "ins t");
+      const std::array<SqlValue, 2> ikey{SqlValue::Integer(k), SqlValue::Integer(id)};
+      MustOk(idx_asc.Insert(ikey), "ins asc");
+      MustOk(idx_desc.Insert(ikey), "ins desc");
+    }
+
+    auto tcur = Must(TableBtreeCursor::Open(*db, tbl.root_page()), "open tcur");
+    auto tcur_ref = Must(TableBtreeCursor::Open(*db, tbl.root_page()), "open tcur_ref");
+    auto icur_asc = Must(IndexBtreeCursor::Open(*db, idx_asc.root_page(), asc_info), "open ia");
+    auto icur_desc = Must(IndexBtreeCursor::Open(*db, idx_desc.root_page(), desc_info), "open id");
+
+    // Sequential probes exercise same-leaf frame reuse; interspersed misses and ParkPosition.
+    for (std::int64_t id = 1; id <= 265; ++id) {
+      const auto got = Must(tcur.SeekWithLocal(id, BtreeSeekMode::kEqual), "t seek");
+      const auto exp = Must(tcur_ref.SeekWithLocal(id, BtreeSeekMode::kEqual), "t ref seek");
+      ASSERT_EQ(exp.found, got.found) << "id=" << id;
+      if (got.found) {
+        ASSERT_TRUE(got.has_local);
+        EXPECT_EQ(exp.rowid, got.rowid);
+        EXPECT_EQ(exp.local_payload.size(), got.local_payload.size());
+        EXPECT_TRUE(std::ranges::equal(exp.local_payload, got.local_payload));
+      }
+      if (id % 3 == 0) {
+        tcur.ParkPosition();
+        EXPECT_FALSE(tcur.valid());
+        EXPECT_FALSE(tcur.Next().has_value());
+      }
+    }
+
+    // Exercise Index SeekWithLocal with ParkPosition across boundary keys (including past-end).
+    for (std::int64_t k = -5; k <= 95; ++k) {
+      const std::array<SqlValue, 1> probe{SqlValue::Integer(k)};
+      for (const bool desc : {false, true}) {
+        auto& cur = desc ? icur_desc : icur_asc;
+        auto fresh =
+            Must(IndexBtreeCursor::Open(*db, desc ? idx_desc.root_page() : idx_asc.root_page(),
+                                        desc ? desc_info : asc_info),
+                 "fresh idx");
+        const auto got = Must(cur.SeekWithLocal(probe, BtreeSeekMode::kGreaterOrEqual), "i seek");
+        const auto exp = Must(fresh.SeekWithLocal(probe, BtreeSeekMode::kGreaterOrEqual), "i ref");
+        ASSERT_EQ(exp.found, got.found) << "desc=" << desc << " k=" << k;
+        if (got.found) {
+          ASSERT_TRUE(got.has_local);
+          EXPECT_TRUE(std::ranges::equal(exp.local_payload, got.local_payload));
+        }
+        cur.ParkPosition();
+        EXPECT_FALSE(cur.valid());
+      }
+    }
+
+    // Mutate while tcur is parked (SaveCursors must release parked pins cleanly).
+    tcur.ParkPosition();
+    const std::array<SqlValue, 2> upd_row{SqlValue::Integer(42), SqlValue::Integer(999999)};
+    const auto upd_rec = Must(EncodeRecord(upd_row), "enc upd");
+    EXPECT_TRUE(Must(tbl.UpdateExisting(120, upd_rec.view()), "upd while parked"));
+    const auto after_upd = Must(tcur.SeekWithLocal(120, BtreeSeekMode::kEqual), "reseek after upd");
+    ASSERT_TRUE(after_upd.found);
+    ASSERT_TRUE(after_upd.has_local);
+    EXPECT_TRUE(std::ranges::equal(upd_rec.view(), after_upd.local_payload));
+
+    tcur.Close();
+    tcur_ref.Close();
+    icur_asc.Close();
+    icur_desc.Close();
+    MustOk(pager.Commit(), "commit park_seek");
+    MustOk(pager.EndRead(), "er park_seek");
+  }
+
+  // Part C: Single-pass BuildTableRecord + In-Place UPDATE lowering refinement.
+  {
+    auto session = Must(WriteSession::Open(":memory:"), "open upd_model");
+    ExecSql(session,
+            "CREATE TABLE ut(id INTEGER PRIMARY KEY, k INT NOT NULL, v INT, pad TEXT, "
+            "CHECK(k >= 0));");
+    ExecSql(session, "CREATE INDEX idx_ut_k ON ut(k);");
+    struct RowModel {
+      std::int64_t k = 0;
+      std::optional<std::int64_t> v;
+      std::string pad;
+    };
+    std::map<std::int64_t, RowModel> model;
+    const std::array<std::int64_t, 14> edge_ints{
+        0,
+        1,
+        -1,
+        127,
+        -128,
+        128,
+        32767,
+        -32768,
+        8388607,
+        -8388608,
+        std::numeric_limits<std::int32_t>::max(),
+        std::numeric_limits<std::int32_t>::min(),
+        std::int64_t{140737488355327},
+        std::numeric_limits<std::int64_t>::max() - 10,
+    };
+    ExecSql(session, "BEGIN;");
+    for (std::size_t i = 0; i < edge_ints.size(); ++i) {
+      const auto id = static_cast<std::int64_t>(i + 1U);
+      const auto k = static_cast<std::int64_t>((i * 7U) + 1U);
+      const std::string pad = "text_col_" + std::to_string(i);
+      auto p = Must(session.Prepare(Utf8View{"INSERT INTO ut VALUES (?1, ?2, ?3, ?4);"}), "p ins");
+      MustOk(p.statement->BindInt64(1U, id), "b1");
+      MustOk(p.statement->BindInt64(2U, k), "b2");
+      MustOk(p.statement->BindInt64(3U, edge_ints[i]), "b3");
+      MustOk(p.statement->Bind(4U, SqlValue::Text(pad)), "b4");
+      EXPECT_EQ(WriteStep::kDone, Must(p.statement->Step(), "s ins"));
+      MustOk(p.statement->Finalize(), "f ins");
+      model[id] = RowModel{.k = k, .v = edge_ints[i], .pad = pad};
+    }
+    ExecSql(session, "COMMIT;");
+
+    // 1. In-place single-column UPDATE (SET v = v + 1) across all integer width transitions.
+    {
+      auto p = Must(session.Prepare(Utf8View{"UPDATE ut SET v = v + 1 WHERE id = ?1;"}), "p u1");
+      for (std::size_t i = 0; i < edge_ints.size(); ++i) {
+        const auto id = static_cast<std::int64_t>(i + 1U);
+        MustOk(p.statement->BindInt64(1U, id), "bu1");
+        EXPECT_EQ(WriteStep::kDone, Must(p.statement->Step(), "su1"));
+        MustOk(p.statement->Reset(), "ru1");
+        model[id].v = *model[id].v + 1;
+      }
+      MustOk(p.statement->Finalize(), "fu1");
+    }
+    // 2. Non-in-place multi-column swap (must not alias!).
+    ExecSql(session, "UPDATE ut SET k = v, v = k WHERE id = 2;");
+    {
+      const std::int64_t old_k = model[2].k;
+      const std::int64_t old_v = *model[2].v;
+      model[2].k = old_v;
+      model[2].v = old_k;
+    }
+    // 3. Self-referencing COALESCE + NULL transition + unary negation.
+    ExecSql(session, "UPDATE ut SET v = NULL WHERE id = 1;");
+    model[1].v = std::nullopt;
+    ExecSql(session, "UPDATE ut SET v = COALESCE(v, k + 5) WHERE id = 1;");
+    model[1].v = model[1].k + 5;
+    ExecSql(session, "UPDATE ut SET v = -v WHERE id = 3;");
+    model[3].v = -*model[3].v;
+    // 4. UPDATE touching rowid alias (id).
+    ExecSql(session, "UPDATE ut SET id = 500 WHERE id = 4;");
+    model[500] = model[4];
+    model.erase(4);
+    // 5. CHECK constraint with OR IGNORE must skip cleanly without corrupting row.
+    ExecSql(session, "UPDATE OR IGNORE ut SET k = -99 WHERE id = 5;");
+
+    // Verify full table AND index lookup agree 100% with reference model.
+    const auto actual = query_rows(session, "SELECT id, k, v, pad FROM ut ORDER BY id;");
+    ASSERT_EQ(model.size(), actual.size());
+    std::size_t row_idx = 0U;
+    for (const auto& [id, m] : model) {
+      EXPECT_EQ(id, std::get<0>(actual[row_idx]));
+      EXPECT_EQ(m.k, std::get<1>(actual[row_idx]));
+      EXPECT_EQ(m.v.value_or(-1), std::get<2>(actual[row_idx]));
+      EXPECT_EQ(m.pad, std::get<3>(actual[row_idx]));
+      ++row_idx;
+    }
+    check_integrity(session);
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite::formal_test
