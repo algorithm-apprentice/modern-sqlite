@@ -43,11 +43,30 @@ def run_verify_cli(*argv: str) -> subprocess.CompletedProcess[str]:
 
 def initialize_repository(root: Path, *, commit: bool = True) -> None:
     subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+    with (root / ".git/config").open("a", encoding="utf-8") as config:
+        config.write("\n[gc]\n\tauto = 0\n\tautoDetach = false\n[maintenance]\n\tauto = false\n")
     subprocess.run(["git", "-C", str(root), "add", "."], check=True)
     if commit:
         subprocess.run(
-            ["git", "-C", str(root), "-c", "user.name=Test",
-             "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "base"],
+            [
+                "git",
+                "-C",
+                str(root),
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "gc.autoDetach=false",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "base",
+            ],
             check=True,
         )
 
@@ -1043,6 +1062,18 @@ class SharedVerificationTest(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("identity", result.stderr.lower())
         self.assertEqual("failed", json.loads((self.root / "shared.json").read_text())["status"])
+
+    def test_template_repository_disables_background_git_maintenance(self) -> None:
+        for key, expected in (
+            ("gc.auto", "0"),
+            ("gc.autoDetach", "false"),
+            ("maintenance.auto", "false"),
+        ):
+            value = subprocess.check_output(
+                ["git", "-C", str(self.root), "config", "--local", "--get", key],
+                text=True,
+            ).strip()
+            self.assertEqual(expected, value, key)
 
 
 if __name__ == "__main__":
