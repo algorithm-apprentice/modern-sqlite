@@ -291,6 +291,8 @@ class RecordSorter final {
   // The returned view remains valid until Next(), Reset(), Close(), move
   // assignment, or destruction.
   [[nodiscard]] Result<RecordView> current_record() const;
+  [[nodiscard]] bool TryBorrowCurrentBytes(ByteView& out) const noexcept;
+  [[nodiscard]] bool TryNextInMemory(bool& advanced_out) noexcept;
   [[nodiscard]] Result<bool> Next();
   [[nodiscard]] Result<std::weak_ordering> CompareCurrent(const RecordView& record) const;
   [[nodiscard]] Status Reset();

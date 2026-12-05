@@ -1081,6 +1081,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     std::uint64_t key0 = 0U;
     std::uint64_t key1 = 0U;
     std::uint64_t exact_flag = 0U;
+    bool exact1 = false;
     RecordCursor rc = view.cursor();
     if (const auto f0 = rc.Next(); f0.has_value()) {
       key0 = ComputeSortablePrefix64(*f0, descriptor.key_columns[0], key0_is_binary);
@@ -1091,8 +1092,10 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     if (descriptor.key_field_count >= 2U) {
       if (const auto f1 = rc.Next(); f1.has_value()) {
         key1 = ComputeSortablePrefix64(*f1, descriptor.key_columns[1], key1_is_binary);
+        exact1 = IsExactSortableKey(*f1);
       }
     }
+    RecordBulkSortKey(key0, exact_flag != 0U, key1, exact1);
 
     const std::uint64_t offset = bulk_used;
     const MutableByteView arena = bulk_memory.mutable_view();
@@ -1113,6 +1116,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     }
     bulk_tail = offset;
     bulk_used = required;
+    ++bulk_record_count;
     ++count;
     return {};
   }
@@ -1142,11 +1146,15 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
                                                   descriptor.record_options);
     const std::uint64_t key0 =
         ComputeSortablePrefix64(values[0], descriptor.key_columns[0], key0_is_binary);
-    const std::uint64_t exact_flag = IsExactSortableKey(values[0]) ? 0x10U : 0U;
-    const std::uint64_t key1 =
-        descriptor.key_field_count >= 2U
-            ? ComputeSortablePrefix64(values[1], descriptor.key_columns[1], key1_is_binary)
-            : 0U;
+    const bool exact0 = IsExactSortableKey(values[0]);
+    const std::uint64_t exact_flag = exact0 ? 0x10U : 0U;
+    std::uint64_t key1 = 0U;
+    bool exact1 = false;
+    if (descriptor.key_field_count >= 2U) {
+      key1 = ComputeSortablePrefix64(values[1], descriptor.key_columns[1], key1_is_binary);
+      exact1 = IsExactSortableKey(values[1]);
+    }
+    RecordBulkSortKey(key0, exact0, key1, exact1);
     StoreBulkField(arena, offset, BulkHeaderField::Next, kNoBulkOffset);
     StoreBulkField(arena, offset, BulkHeaderField::SizeAndHeaderOffset,
                    (static_cast<std::uint64_t>(layout.encoded_size) << 8U) | exact_flag |
@@ -1163,6 +1171,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     }
     bulk_tail = offset;
     bulk_used = required;
+    ++bulk_record_count;
     ++count;
     return {};
   }
@@ -1239,6 +1248,40 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     return {};
   }
 
+  void ResetBulkSortMeta() noexcept {
+    bulk_record_count = 0U;
+    bulk_all_exact_key0 = true;
+    bulk_all_exact_key1 = true;
+    bulk_key1_nondecreasing = true;
+    bulk_last_key1 = 0U;
+    bulk_key0_or = 0U;
+    bulk_key0_and = ~std::uint64_t{0U};
+    bulk_key1_or = 0U;
+    bulk_key1_and = ~std::uint64_t{0U};
+  }
+
+  void RecordBulkSortKey(std::uint64_t key0, bool exact0, std::uint64_t key1,
+                         bool exact1) noexcept {
+    if (!exact0) {
+      bulk_all_exact_key0 = false;
+    }
+    bulk_key0_or |= key0;
+    bulk_key0_and &= key0;
+    if (descriptor.key_field_count == 2U) {
+      if (!exact1) {
+        bulk_all_exact_key1 = false;
+      }
+      if (bulk_record_count != 0U && key1 < bulk_last_key1) {
+        bulk_key1_nondecreasing = false;
+      }
+      bulk_last_key1 = key1;
+      bulk_key1_or |= key1;
+      bulk_key1_and &= key1;
+    } else if (descriptor.key_field_count > 2U) {
+      bulk_all_exact_key1 = false;
+    }
+  }
+
   void DestroyListWithoutAccounting() noexcept {
     if (UsesBulkArena()) {
       bulk_memory = ByteBuffer{};
@@ -1247,6 +1290,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       bulk_head = kNoBulkOffset;
       bulk_tail = kNoBulkOffset;
       bulk_current = kNoBulkOffset;
+      ResetBulkSortMeta();
       entry_memory_bytes = 0;
       return;
     }
@@ -1397,7 +1441,72 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     return merged;
   }
 
+  void RadixPassBulk(BulkHeaderField key_field, unsigned shift) noexcept {
+    const std::size_t key_field_offset =
+        static_cast<std::size_t>(key_field) * sizeof(std::uint64_t);
+    std::byte* const base = bulk_memory.mutable_view().data();
+    std::array<std::uint64_t, 256> heads{};
+    std::array<std::uint64_t, 256> tails{};
+    heads.fill(kNoBulkOffset);
+    tails.fill(kNoBulkOffset);
+    std::uint64_t cur = bulk_head;
+    while (cur != kNoBulkOffset) {
+      std::uint64_t next = kNoBulkOffset;
+      std::uint64_t key = 0U;
+      std::memcpy(&next, base + static_cast<std::size_t>(cur), sizeof(std::uint64_t));
+      std::memcpy(&key, base + static_cast<std::size_t>(cur) + key_field_offset,
+                  sizeof(std::uint64_t));
+      const auto bucket = static_cast<std::size_t>((key >> shift) & 0xffU);
+      if (heads[bucket] == kNoBulkOffset) {
+        heads[bucket] = cur;
+      } else {
+        std::memcpy(base + static_cast<std::size_t>(tails[bucket]), &cur, sizeof(std::uint64_t));
+      }
+      tails[bucket] = cur;
+      cur = next;
+    }
+    std::uint64_t new_head = kNoBulkOffset;
+    std::uint64_t new_tail = kNoBulkOffset;
+    for (std::size_t bucket = 0U; bucket < 256U; ++bucket) {
+      if (heads[bucket] == kNoBulkOffset) {
+        continue;
+      }
+      if (new_head == kNoBulkOffset) {
+        new_head = heads[bucket];
+      } else {
+        std::memcpy(base + static_cast<std::size_t>(new_tail), &heads[bucket],
+                    sizeof(std::uint64_t));
+      }
+      new_tail = tails[bucket];
+    }
+    if (new_tail != kNoBulkOffset) {
+      std::memcpy(base + static_cast<std::size_t>(new_tail), &kNoBulkOffset, sizeof(std::uint64_t));
+    }
+    bulk_head = new_head;
+  }
+
   void SortBulk() noexcept {
+    const bool radix_eligible = bulk_record_count >= 64U && bulk_all_exact_key0 &&
+                                (descriptor.key_field_count == 1U ||
+                                 (descriptor.key_field_count == 2U && bulk_all_exact_key1));
+    if (radix_eligible) {
+      if (descriptor.key_field_count == 2U && !bulk_key1_nondecreasing) {
+        const std::uint64_t diff1 = bulk_key1_or ^ bulk_key1_and;
+        for (unsigned shift = 0U; shift < 64U; shift += 8U) {
+          if (((diff1 >> shift) & 0xffU) != 0U) {
+            RadixPassBulk(BulkHeaderField::Key1Prefix, shift);
+          }
+        }
+      }
+      const std::uint64_t diff0 = bulk_key0_or ^ bulk_key0_and;
+      for (unsigned shift = 0U; shift < 64U; shift += 8U) {
+        if (((diff0 >> shift) & 0xffU) != 0U) {
+          RadixPassBulk(BulkHeaderField::Key0Prefix, shift);
+        }
+      }
+      bulk_tail = kNoBulkOffset;
+      return;
+    }
     std::array<std::uint64_t, kMergeRunCount> sort_runs{};
     sort_runs.fill(kNoBulkOffset);
     while (bulk_head != kNoBulkOffset) {
@@ -1802,6 +1911,12 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   std::uint64_t bulk_head = kNoBulkOffset;
   std::uint64_t bulk_tail = kNoBulkOffset;
   std::uint64_t bulk_current = kNoBulkOffset;
+  std::size_t bulk_record_count = 0U;
+  std::uint64_t bulk_last_key1 = 0U;
+  std::uint64_t bulk_key0_or = 0U;
+  std::uint64_t bulk_key0_and = ~std::uint64_t{0U};
+  std::uint64_t bulk_key1_or = 0U;
+  std::uint64_t bulk_key1_and = ~std::uint64_t{0U};
   std::size_t count = 0;
   std::size_t entry_memory_bytes = 0;
   std::unique_ptr<PmaRun> runs;
@@ -1813,6 +1928,9 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   std::unique_ptr<MergeCursor> merge;
   bool key0_is_binary = false;
   bool key1_is_binary = false;
+  bool bulk_all_exact_key0 = true;
+  bool bulk_all_exact_key1 = true;
+  bool bulk_key1_nondecreasing = true;
   bool spilled = false;
   RecordSorterState state = RecordSorterState::kWriting;
 };
@@ -2161,6 +2279,54 @@ Result<RecordView> RecordSorter::current_record() const {
     return std::unexpected(Misuse("sorter has no current record"));
   }
   return impl_->current->view;
+}
+
+bool RecordSorter::TryBorrowCurrentBytes(ByteView& out) const noexcept {
+  if (impl_ == nullptr || impl_->state != RecordSorterState::kPositioned ||
+      impl_->merge != nullptr ||
+      temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
+    return false;
+  }
+  if (impl_->UsesBulkArena()) {
+    if (impl_->bulk_current == Impl::kNoBulkOffset) {
+      return false;
+    }
+    out = impl_->BulkRecord(impl_->bulk_current);
+    return true;
+  }
+  if (impl_->current == nullptr) {
+    return false;
+  }
+  out = impl_->current->encoded();
+  return true;
+}
+
+bool RecordSorter::TryNextInMemory(bool& advanced_out) noexcept {
+  if (impl_ == nullptr || impl_->state != RecordSorterState::kPositioned ||
+      impl_->merge != nullptr) {
+    return false;
+  }
+  if (impl_->current == nullptr) {
+    if (!impl_->UsesBulkArena() || impl_->bulk_current == Impl::kNoBulkOffset) {
+      return false;
+    }
+    impl_->bulk_current = impl_->BulkNext(impl_->bulk_current);
+    if (impl_->bulk_current == Impl::kNoBulkOffset) {
+      impl_->state = RecordSorterState::kExhausted;
+      advanced_out = false;
+      return true;
+    }
+    advanced_out = true;
+    return true;
+  }
+  impl_->current = impl_->current->next.get();
+  if (impl_->current == nullptr) {
+    impl_->state = RecordSorterState::kExhausted;
+    advanced_out = false;
+    return true;
+  }
+  advanced_out = true;
+  return true;
 }
 
 Result<bool> RecordSorter::Next() {

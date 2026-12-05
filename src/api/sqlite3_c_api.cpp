@@ -312,6 +312,10 @@ void RefreshColumnMetadata(sqlite3_stmt& stmt) {
   if (!stmt.statement.has_value()) {
     return;
   }
+  const std::uint64_t version = stmt.statement->metadata_version();
+  if (stmt.cached_metadata_version == version) {
+    return;
+  }
   const auto cols = stmt.statement->result_columns();
   bool identical = cols.size() == stmt.column_names.size();
   if (identical) {
@@ -324,6 +328,7 @@ void RefreshColumnMetadata(sqlite3_stmt& stmt) {
     }
   }
   if (identical) {
+    stmt.cached_metadata_version = version;
     return;
   }
   stmt.column_names.clear();
@@ -334,6 +339,7 @@ void RefreshColumnMetadata(sqlite3_stmt& stmt) {
     stmt.column_names.push_back(col.name);
     stmt.column_decltypes.push_back(col.declared_type);
   }
+  stmt.cached_metadata_version = version;
 }
 
 void PopulateStatementMetadata(sqlite3_stmt& stmt) {
@@ -1012,7 +1018,9 @@ int sqlite3_reset(sqlite3_stmt* pStmt) {
   }
   pStmt->has_row = false;
   pStmt->column_values_populated = false;
-  pStmt->column_values.clear();
+  if (!pStmt->column_values.empty()) {
+    pStmt->column_values.clear();
+  }
   const int prior_rc = pStmt->last_rc;
   pStmt->last_rc = SQLITE_OK;
   if (!pStmt->statement.has_value()) {

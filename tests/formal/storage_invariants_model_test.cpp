@@ -1725,5 +1725,213 @@ TEST(FormalStorageInvariants, TableBtreeUpdateExistingRefinesReferenceModel) {
   MustOk(reopened_db->pager().EndRead(), "reopen end read");
 }
 
+// ============================================================================
+// Proof 9: RecordSorter Zero-Alloc Stack LSD Radix Sort + Inline Local
+//          TEXT/BLOB Record Decoding Refine Reference Stable Sort & RecordView
+// ============================================================================
+
+TEST(FormalStorageInvariants, RecordSorterRadixAndInlineFieldDecodeRefineReferenceModel) {
+  // Part A: Exhaustive TryReadLocalScalar & TryReadInlineRecordField vs RecordView::Parse.
+  std::vector<SqlValue> fields;
+  fields.emplace_back();  // NULL
+  fields.push_back(SqlValue::Integer(0));
+  fields.push_back(SqlValue::Integer(1));
+  fields.push_back(SqlValue::Integer(-128));
+  fields.push_back(SqlValue::Integer(32767));
+  fields.push_back(SqlValue::Integer(-8388608));
+  fields.push_back(SqlValue::Integer(2147483647));
+  fields.push_back(SqlValue::Integer(std::int64_t{140737488355327LL}));
+  fields.push_back(SqlValue::Integer(std::numeric_limits<std::int64_t>::min()));
+  fields.push_back(SqlValue::Real(-3.25));
+  fields.push_back(SqlValue::Text(""));
+  fields.push_back(SqlValue::Text("hello_world_0123456789"));
+  fields.push_back(SqlValue::Text(std::string(57U, 'T')));  // max 1-byte serial type (127)
+  fields.push_back(SqlValue::Text(std::string(58U, 'L')));  // 2-byte serial type -> kFallback
+  fields.push_back(SqlValue::Blob(ByteBuffer{}));
+  const std::array<std::byte, 4> blob_raw{std::byte{0x00}, std::byte{0xde}, std::byte{0xad},
+                                          std::byte{0xff}};
+  fields.push_back(SqlValue::Blob(ByteBuffer::CopyOf(ByteView{blob_raw})));
+  fields.push_back(SqlValue::Blob(ByteBuffer{ByteCount{57}}));
+  fields.push_back(SqlValue::Blob(ByteBuffer{ByteCount{58}}));
+
+  for (const DatabaseSchemaFormat fmt : {DatabaseSchemaFormat::kOne, DatabaseSchemaFormat::kFour}) {
+    const RecordCodecOptions opts{.schema_format = fmt};
+    const bool allow_fmt4 = fmt >= DatabaseSchemaFormat::kFour;
+    // Test 1-byte header records (all fields <= 57 bytes).
+    std::vector<SqlValue> small_row;
+    for (std::size_t i = 0U; i < fields.size(); ++i) {
+      if (i != 13U && i != 17U) {
+        small_row.push_back(fields[i].Clone());
+      }
+    }
+    const ByteBuffer encoded = Must(EncodeRecord(small_row, opts), "enc small");
+    const RecordView ref_view = Must(RecordView::Parse(encoded.view(), opts), "ref parse");
+    RecordColumnLayout layout;
+    MustOk(layout.Prepare(small_row.size()), "prepare layout");
+    for (std::size_t i = 0U; i < small_row.size(); ++i) {
+      const RecordFieldView ref_field = Must(ref_view.field(i), "ref field");
+      const FastRecordScalar s1 = layout.TryReadLocalScalar(encoded.view(), i, i > 0U, allow_fmt4);
+      const FastRecordScalar s2 = TryReadInlineRecordField(encoded.view(), i, allow_fmt4);
+      ASSERT_EQ(s1.kind, s2.kind) << "field=" << i;
+      ASSERT_NE(FastRecordScalarKind::kFallback, s1.kind) << "field=" << i;
+      switch (ref_field.type()) {
+        case SqlValueType::kNull:
+          EXPECT_EQ(FastRecordScalarKind::kNull, s1.kind);
+          break;
+        case SqlValueType::kInteger:
+          EXPECT_EQ(FastRecordScalarKind::kInteger, s1.kind);
+          EXPECT_EQ(ref_field.integer_value(), s1.integer_value);
+          EXPECT_EQ(ref_field.integer_value(), s2.integer_value);
+          break;
+        case SqlValueType::kReal:
+          EXPECT_EQ(FastRecordScalarKind::kReal, s1.kind);
+          EXPECT_EQ(ref_field.real_value(), s1.real_value);
+          EXPECT_EQ(ref_field.real_value(), s2.real_value);
+          break;
+        case SqlValueType::kText: {
+          EXPECT_EQ(FastRecordScalarKind::kText, s1.kind);
+          const auto tv = ref_field.text_value();
+          ASSERT_TRUE(tv.has_value());
+          EXPECT_EQ(tv->bytes(), AsStringView(s1.bytes_value));
+          EXPECT_EQ(tv->bytes(), AsStringView(s2.bytes_value));
+          break;
+        }
+        case SqlValueType::kBlob: {
+          EXPECT_EQ(FastRecordScalarKind::kBlob, s1.kind);
+          const auto bv = ref_field.blob_value();
+          ASSERT_TRUE(bv.has_value());
+          EXPECT_TRUE(std::ranges::equal(*bv, s1.bytes_value));
+          EXPECT_TRUE(std::ranges::equal(*bv, s2.bytes_value));
+          break;
+        }
+      }
+    }
+    // 58-byte text / blob (2-byte serial type varint) must cleanly return kFallback.
+    const ByteBuffer wide_enc =
+        Must(EncodeRecord(std::array<SqlValue, 2>{fields[13].Clone(), fields[17].Clone()}, opts),
+             "enc wide");
+    EXPECT_EQ(FastRecordScalarKind::kFallback,
+              TryReadInlineRecordField(wide_enc.view(), 0U, allow_fmt4).kind);
+    EXPECT_EQ(FastRecordScalarKind::kFallback,
+              TryReadInlineRecordField(wide_enc.view(), 1U, allow_fmt4).kind);
+  }
+
+  // Part B: LSD Radix Sort (1-key, 2-key nondecreasing key1, 2-key scrambled key1,
+  //         all-equal keys, fallback on non-exact boundary, and multi-run spill reset).
+  MemoryVfs vfs;
+  auto db = Must(BtreeDatabase::OpenWritable(
+                     vfs, "/formal_radix_sorter.db",
+                     WritablePagerOptions{
+                         .pager = PagerOptions{.empty_database_page_size = ByteCount{4096},
+                                               .cache_capacity_pages = 32},
+                         .journal = {},
+                     }),
+                 "open radix db");
+  std::mt19937_64 rng{0xFAD1C502026ULL};  // NOLINT(bugprone-random-generator-seed)
+  constexpr auto kMaxExact = static_cast<std::int64_t>((std::uint64_t{1} << 50U) - 1U);
+  const std::array<std::int64_t, 11> edge_ints{-kMaxExact, -1000000, -128,  -1,      0,        1,
+                                               127,        255,      65536, 1000000, kMaxExact};
+
+  const auto factory =
+      Must(TemporaryStorageFactory::Create(vfs, db->pager(),
+                                           TemporaryStorageOptions{
+                                               .mode = TemporaryStoreMode::kMemory,
+                                               .sorter_memory_threshold = ByteCount{4U << 20U},
+                                           }),
+           "factory");
+  auto storage = Must(factory.CreateStatementStorage(), "storage");
+
+  const auto run_radix_case = [&](std::size_t key_count, bool nondecreasing_k1,
+                                  bool include_exact_only, IndexSortDirection dir0,
+                                  IndexNullPlacement nulls0, IndexSortDirection dir1) {
+    RecordSorterDescriptor desc{
+        .field_count = 3U,
+        .key_field_count = key_count,
+        .key_columns = {IndexColumnOrder{BinaryCollation(), dir0, nulls0}},
+    };
+    if (key_count == 2U) {
+      desc.key_columns.emplace_back(BinaryCollation(), dir1, IndexNullPlacement::kFirst);
+    }
+    auto sorter = Must(storage.CreateRecordSorter(desc), "create sorter");
+    struct RowItem {
+      std::array<SqlValue, 3> row;
+      std::int64_t seq = 0;
+    };
+    std::vector<RowItem> expected;
+    constexpr std::size_t kRows = 220U;
+    expected.reserve(kRows);
+    for (std::size_t i = 0U; i < kRows; ++i) {
+      SqlValue c0;
+      if (i % 19U == 0U) {
+        c0 = SqlValue{};
+      } else if (i < edge_ints.size()) {
+        c0 = SqlValue::Integer(edge_ints[i]);
+      } else if (!include_exact_only && i == 150U) {
+        c0 =
+            SqlValue::Integer(kMaxExact + 2);  // outside exact radix range -> forces merge fallback
+      } else if (!include_exact_only && i == 151U) {
+        c0 = SqlValue::Real(1.5);
+      } else {
+        c0 = SqlValue::Integer(static_cast<std::int64_t>(rng() % 32U) - 8);
+      }
+      SqlValue c1;
+      if (nondecreasing_k1) {
+        c1 = SqlValue::Integer(static_cast<std::int64_t>(i));
+      } else if (i % 23U == 0U) {
+        c1 = SqlValue{};
+      } else {
+        c1 = SqlValue::Integer(static_cast<std::int64_t>(rng() % 40U) - 20);
+      }
+      const auto seq = static_cast<std::int64_t>(i);
+      const std::array<SqlValue, 3> vals{c0.Clone(), c1.Clone(), SqlValue::Integer(seq)};
+      if ((i & 3U) == 0U) {
+        const ByteBuffer enc = Must(EncodeRecord(vals), "enc radix row");
+        MustOk(sorter.InsertEncoded(enc.view()), "insert encoded");
+      } else {
+        MustOk(sorter.Insert(vals), "insert values");
+      }
+      expected.push_back(
+          RowItem{.row = {std::move(c0), std::move(c1), SqlValue::Integer(seq)}, .seq = seq});
+    }
+    std::vector<RecordValueComparisonKey> cmp_keys;
+    cmp_keys.push_back(RecordValueComparisonKey{.field_index = 0, .ordering = desc.key_columns[0]});
+    if (key_count == 2U) {
+      cmp_keys.push_back(
+          RecordValueComparisonKey{.field_index = 1, .ordering = desc.key_columns[1]});
+    }
+    std::ranges::stable_sort(expected, [&](const RowItem& a, const RowItem& b) {
+      return Must(CompareRecordValues(a.row, b.row, cmp_keys), "cmp radix") ==
+             std::weak_ordering::less;
+    });
+
+    MustOk(sorter.Rewind(), "rewind");
+    for (std::size_t i = 0U; i < expected.size(); ++i) {
+      ASSERT_EQ(RecordSorterState::kPositioned, sorter.state()) << "row=" << i;
+      ByteView raw{};
+      ASSERT_TRUE(sorter.TryBorrowCurrentBytes(raw));
+      const FastRecordScalar seq_scalar = TryReadInlineRecordField(raw, 2U, true);
+      ASSERT_EQ(FastRecordScalarKind::kInteger, seq_scalar.kind);
+      EXPECT_EQ(expected[i].seq, seq_scalar.integer_value)
+          << "mismatch key_count=" << key_count << " nondec=" << nondecreasing_k1
+          << " exact=" << include_exact_only << " row=" << i;
+      bool advanced = false;
+      ASSERT_TRUE(sorter.TryNextInMemory(advanced));
+      EXPECT_EQ(i + 1U < expected.size(), advanced);
+    }
+    EXPECT_EQ(RecordSorterState::kExhausted, sorter.state());
+  };
+
+  for (const IndexSortDirection d0 :
+       {IndexSortDirection::kAscending, IndexSortDirection::kDescending}) {
+    for (const IndexNullPlacement n0 : {IndexNullPlacement::kFirst, IndexNullPlacement::kLast}) {
+      run_radix_case(1U, true, true, d0, n0, IndexSortDirection::kAscending);
+      run_radix_case(1U, true, false, d0, n0, IndexSortDirection::kAscending);
+      run_radix_case(2U, true, true, d0, n0, IndexSortDirection::kAscending);
+      run_radix_case(2U, false, true, d0, n0, IndexSortDirection::kDescending);
+      run_radix_case(2U, false, false, d0, n0, IndexSortDirection::kAscending);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite::formal_test

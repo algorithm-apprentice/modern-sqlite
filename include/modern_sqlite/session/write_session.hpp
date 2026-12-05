@@ -48,6 +48,7 @@ class WriteStatement final {
   [[nodiscard]] std::size_t parameter_index(std::string_view parameter_name) const noexcept;
 
   [[nodiscard]] std::span<const ResultColumnMetadata> result_columns() const noexcept;
+  [[nodiscard]] std::uint64_t metadata_version() const noexcept;
   [[nodiscard]] std::span<const SqlValue> row() const noexcept;
 
   [[nodiscard]] Status Bind(std::size_t parameter_index, const SqlValue& value);

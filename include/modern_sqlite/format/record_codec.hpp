@@ -194,12 +194,15 @@ enum class FastRecordScalarKind : std::uint8_t {
   kNull,
   kInteger,
   kReal,
+  kText,
+  kBlob,
 };
 
 struct FastRecordScalar {
   FastRecordScalarKind kind = FastRecordScalarKind::kFallback;
   std::int64_t integer_value = 0;
   double real_value = 0.0;
+  ByteView bytes_value{};
 };
 
 class RecordColumnLayout final {
@@ -322,6 +325,13 @@ class RecordColumnLayout final {
       }
       return FastRecordScalar{.kind = FastRecordScalarKind::kReal, .real_value = dv};
     }
+    if (st >= 12U) {
+      const auto byte_len = static_cast<std::size_t>((st - 12U) >> 1U);
+      return FastRecordScalar{
+          .kind = (st & 1U) != 0U ? FastRecordScalarKind::kText : FastRecordScalarKind::kBlob,
+          .bytes_value = ByteView{base + e.offset, byte_len},
+      };
+    }
     return {};
   }
 
@@ -339,6 +349,78 @@ class RecordColumnLayout final {
   std::uint32_t parsed_fields_ = 0;
   bool ready_ = false;
 };
+
+[[nodiscard]] inline FastRecordScalar TryReadInlineRecordField(
+    ByteView encoded, std::size_t index, bool allow_format4_ints = true) noexcept {
+  const std::byte* const base = encoded.data();
+  const std::size_t len = encoded.size();
+  if (len < 2U) {
+    return {};
+  }
+  const std::uint8_t hdr = std::to_integer<std::uint8_t>(base[0]);
+  if (hdr >= 0x80U || hdr < 2U || hdr > len) {
+    return {};
+  }
+  std::size_t pos = 1U;
+  std::size_t offset = hdr;
+  std::size_t field = 0U;
+  while (pos < hdr) {
+    const std::uint8_t st = std::to_integer<std::uint8_t>(base[pos]);
+    if (st >= 0x80U || st == 10U || st == 11U || (!allow_format4_ints && (st == 8U || st == 9U))) {
+      return {};
+    }
+    std::size_t sz = 0U;
+    if (st >= 12U) {
+      sz = static_cast<std::size_t>((st - 12U) >> 1U);
+    } else {
+      static constexpr std::uint8_t kSizes[10] = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
+      sz = kSizes[st];
+    }
+    if (offset + sz > len) {
+      return {};
+    }
+    if (field == index) {
+      if (st == 0U) {
+        return FastRecordScalar{.kind = FastRecordScalarKind::kNull};
+      }
+      if (st == 8U || st == 9U) {
+        return FastRecordScalar{
+            .kind = FastRecordScalarKind::kInteger,
+            .integer_value = static_cast<std::int64_t>(st - 8U),
+        };
+      }
+      if (st <= 6U) {
+        const std::byte* const p = base + offset;
+        std::int64_t v = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0]));
+        for (std::size_t i = 1U; i < sz; ++i) {
+          v = static_cast<std::int64_t>((static_cast<std::uint64_t>(v) << 8U) |
+                                        std::to_integer<std::uint8_t>(p[i]));
+        }
+        return FastRecordScalar{.kind = FastRecordScalarKind::kInteger, .integer_value = v};
+      }
+      if (st == 7U) {
+        const std::byte* const p = base + offset;
+        std::uint64_t bits = 0U;
+        for (std::size_t i = 0U; i < 8U; ++i) {
+          bits = (bits << 8U) | std::to_integer<std::uint8_t>(p[i]);
+        }
+        const double dv = std::bit_cast<double>(bits);
+        if (dv != dv) {
+          return FastRecordScalar{.kind = FastRecordScalarKind::kNull};
+        }
+        return FastRecordScalar{.kind = FastRecordScalarKind::kReal, .real_value = dv};
+      }
+      return FastRecordScalar{
+          .kind = (st & 1U) != 0U ? FastRecordScalarKind::kText : FastRecordScalarKind::kBlob,
+          .bytes_value = ByteView{base + offset, sz},
+      };
+    }
+    offset += sz;
+    ++pos;
+    ++field;
+  }
+  return {};
+}
 
 [[nodiscard]] Result<ByteCount> EncodedRecordSize(std::span<const SqlValue> values,
                                                   RecordCodecOptions options = {});
