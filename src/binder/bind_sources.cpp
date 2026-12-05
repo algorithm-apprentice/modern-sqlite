@@ -970,6 +970,44 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   }
 
   if (const auto subquery = source.subquery; subquery.has_value()) {
+    if (source.is_parenthesized_join) {
+      const PreparedQuerySources& sub_prepared = query_source_preparations_[subquery->value];
+      const std::span<const PreparedTableSource> sub_sources{sub_prepared.first.sources};
+      std::vector<std::string> columns;
+      std::vector<std::string> qualifiers;
+      columns.reserve(sub_prepared.first.column_count);
+      qualifiers.reserve(sub_prepared.first.column_count);
+      auto visited = VisitWildcardColumns(
+          std::nullopt, sub_sources,
+          [sub_sources](std::size_t owner, std::size_t column) {
+            return PreparedColumnIsMerged(sub_sources[owner], column) ||
+                   PreparedColumnIsHidden(sub_sources[owner], column);
+          },
+          [&](std::size_t owner, std::size_t column) -> BindExpected<void> {
+            columns.emplace_back(PreparedColumnName(sub_sources[owner], column));
+            const auto& def = sub_sources[owner].definition;
+            if (column < def.subquery_column_qualifiers.size()) {
+              qualifiers.push_back(def.subquery_column_qualifiers[column]);
+            } else if (def.alias.has_value()) {
+              qualifiers.push_back(*def.alias);
+            } else {
+              qualifiers.emplace_back(def.name);
+            }
+            return {};
+          });
+      if (!visited.has_value()) {
+        return std::unexpected(std::move(visited.error()));
+      }
+      return TableSourceDefinition{
+          .kind = BoundSourceKind::kSubquery,
+          .table = std::nullopt,
+          .subquery = subquery,
+          .name = {},
+          .alias = std::move(alias),
+          .subquery_columns = std::move(columns),
+          .subquery_column_qualifiers = std::move(qualifiers),
+      };
+    }
     auto columns = PrepareDerivedTableColumns(*subquery);
     if (!columns.has_value()) {
       return std::unexpected(std::move(columns.error()));
@@ -1164,6 +1202,31 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
   if (!source_id.has_value()) {
     return std::unexpected(std::move(source_id.error()));
   }
+  bool not_indexed = false;
+  std::optional<IndexId> indexed_by;
+  if (source.index_hint.kind == IndexHintKind::kNotIndexed) {
+    not_indexed = true;
+  } else if (source.index_hint.kind == IndexHintKind::kIndexedBy &&
+             source.index_hint.index_name.has_value()) {
+    BindExpected<std::string> requested_index = Dequote(*source.index_hint.index_name);
+    if (!requested_index.has_value()) {
+      return std::unexpected(std::move(requested_index.error()));
+    }
+    if (!definition.table.has_value()) {
+      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchIndex, source.index_hint.span,
+                                               "no such index: " + *requested_index));
+    }
+    for (const IndexId id : catalog_->table_indexes(*definition.table)) {
+      if (NamesEqual(catalog_->index(id).name, *requested_index)) {
+        indexed_by = id;
+        break;
+      }
+    }
+    if (!indexed_by.has_value()) {
+      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchIndex, source.index_hint.span,
+                                               "no such index: " + *requested_index));
+    }
+  }
   const std::size_t column_count =
       virtual_source
           ? definition.subquery_columns.size()
@@ -1181,6 +1244,7 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
       .virtual_without_rowid = definition.virtual_without_rowid,
       .source_column_begin = column_begin,
       .source_column_count = column_count,
+      .column_qualifiers = definition.subquery_column_qualifiers,
   });
   source_scope_.table_sources.push_back(BoundTableSource{
       .id = *source_id,
@@ -1195,6 +1259,8 @@ BindExpected<void> StatementBinder::BindTableSource(const TableSource& source,
       .virtual_without_rowid = definition.virtual_without_rowid,
       .span = source.span,
       .join = source.join,
+      .not_indexed = not_indexed,
+      .indexed_by = indexed_by,
       .source_column_begin = column_begin,
       .source_column_count = column_count,
   });

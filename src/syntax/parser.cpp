@@ -1209,9 +1209,96 @@ ExpressionResult Parser::ParseInExpression(ExpressionId operand, bool negated,
   if (negated) {
     last = Consume();
   }
-  if (Peek().kind != TokenKind::kLeftParenthesis ||
-      std::holds_alternative<WildcardExpression>(expressions_[operand.value].payload)) {
+  if (std::holds_alternative<WildcardExpression>(expressions_[operand.value].payload)) {
     return std::unexpected(Unsupported(first));
+  }
+  if (Peek().kind != TokenKind::kLeftParenthesis) {
+    NameResult table_name = ParseQualifiedName(2U, NameClass::kNm);
+    if (!table_name.has_value()) {
+      return std::unexpected(table_name.error());
+    }
+    bool is_table_function = false;
+    std::optional<SourceSpan> function_span;
+    std::vector<ExpressionId> function_arguments;
+    SourceSpan target_span = table_name->span;
+    if (ConsumeIf(TokenKind::kLeftParenthesis)) {
+      is_table_function = true;
+      if (Peek().kind != TokenKind::kRightParenthesis) {
+        while (true) {
+          if (function_arguments.size() >= options_.maximum_columns) {
+            return std::unexpected(ResourceLimit(Peek()));
+          }
+          auto arg = ParseExpression(0, ExpressionOptions{}, recursion_depth + 1U);
+          if (!arg.has_value()) {
+            return std::unexpected(arg.error());
+          }
+          function_arguments.push_back(*arg);
+          if (!ConsumeIf(TokenKind::kComma)) {
+            break;
+          }
+        }
+      }
+      auto right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kCommaOrRightParenthesis);
+      if (!right.has_value()) {
+        return std::unexpected(right.error());
+      }
+      function_span = MakeSpan(table_name->span.begin(), right->span.end());
+      target_span = *function_span;
+    }
+    auto wildcard =
+        AppendExpression(target_span, WildcardExpression{.asterisk = target_span}, 1U, first);
+    if (!wildcard.has_value()) {
+      return std::unexpected(wildcard.error());
+    }
+    SelectStatement query{
+        .span = target_span,
+        .first =
+            SelectCore{
+                .span = target_span,
+                .quantifier = SelectQuantifier::kDefault,
+                .result_columns =
+                    {
+                        ResultColumn{
+                            .span = target_span,
+                            .expression = *wildcard,
+                        },
+                    },
+                .from =
+                    {
+                        TableSource{
+                            .span = target_span,
+                            .name = std::move(*table_name),
+                            .is_table_function = is_table_function,
+                            .function_span = function_span,
+                            .function_arguments = std::move(function_arguments),
+                        },
+                    },
+            },
+    };
+    const std::size_t query_depth =
+        SelectExpressionHeight(query, [this](ExpressionId id) { return Depth(id); }) + 1U;
+    const SelectQueryId id{select_queries_.size()};
+    select_queries_.push_back(std::move(query));
+    auto subquery_expr = AppendExpression(
+        target_span, SubqueryExpression{.query = id, .kind = SubqueryKind::kMembership},
+        query_depth, first);
+    if (!subquery_expr.has_value()) {
+      return std::unexpected(subquery_expr.error());
+    }
+    std::vector<ExpressionId> values;
+    values.push_back(*subquery_expr);
+    const std::size_t depth = std::max(Depth(operand), Depth(*subquery_expr)) + (negated ? 2U : 1U);
+    const bool has_function = ExpressionHasLocalFunction(expressions_, operand);
+    return AppendExpression(MakeSpan(expressions_[operand.value].span.begin(), target_span.end()),
+                            InExpression{
+                                .operand = operand,
+                                .values = std::move(values),
+                                .operator_span = MakeSpan(first.span.begin(), last.span.end()),
+                                .list_span = target_span,
+                                .negated = negated,
+                                .has_local_function = has_function,
+                            },
+                            depth, first);
   }
   const Token left = Consume();
   std::vector<ExpressionId> values;
@@ -1482,7 +1569,6 @@ bool Parser::IsUnsupportedStatementStart(TokenKind kind) const noexcept {
     case TokenKind::kAttach:
     case TokenKind::kDetach:
     case TokenKind::kVacuum:
-    case TokenKind::kReindex:
     case TokenKind::kDrop:
       return true;
     default:
@@ -1525,6 +1611,9 @@ StatementResult Parser::ParseStatement() {
   }
   if (token.kind == TokenKind::kDrop) {
     return ParseDrop();
+  }
+  if (token.kind == TokenKind::kReindex) {
+    return ParseReindex();
   }
   if (token.kind == TokenKind::kPragma) {
     return ParsePragma();

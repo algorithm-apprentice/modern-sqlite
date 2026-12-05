@@ -260,22 +260,6 @@
     },
     {
       "database": "membership",
-      "expectation": "unsupported",
-      "feature": "in-query-rhs",
-      "id": "in-native-020",
-      "modern_rejection": {
-        "phase": "prepare",
-        "primary_code": "generic"
-      },
-      "operations": [
-        {
-          "op": "finalize"
-        }
-      ],
-      "sql_hex": "53454c454354203220494e20656d707479"
-    },
-    {
-      "database": "membership",
       "expectation": "compare",
       "feature": "in-expression-lists",
       "id": "in-native-021",

@@ -63,18 +63,23 @@ BindExpected<void> StatementBinder::AssignParameter(const ParameterOccurrence& o
   return {};
 }
 
+bool StatementBinder::NeedsConstructionNormalization() const {
+  if (HasMultirowValues()) {
+    return true;
+  }
+  return std::ranges::any_of(tree_.expressions(), [](const Expression& expression) {
+    const auto* binary = std::get_if<BinaryExpression>(&expression.payload);
+    return std::holds_alternative<FunctionCallExpression>(expression.payload) ||
+           std::holds_alternative<InExpression>(expression.payload) ||
+           std::holds_alternative<SubqueryExpression>(expression.payload) ||
+           (binary != nullptr &&
+            (binary->op == BinaryOperator::kAnd || binary->op == BinaryOperator::kIs ||
+             binary->op == BinaryOperator::kIsNot));
+  });
+}
+
 BindExpected<void> StatementBinder::AssignParameters() {
-  const bool needs_construction =
-      std::ranges::any_of(tree_.expressions(), [](const Expression& expression) {
-        const auto* binary = std::get_if<BinaryExpression>(&expression.payload);
-        return std::holds_alternative<FunctionCallExpression>(expression.payload) ||
-               std::holds_alternative<InExpression>(expression.payload) ||
-               std::holds_alternative<SubqueryExpression>(expression.payload) ||
-               (binary != nullptr &&
-                (binary->op == BinaryOperator::kAnd || binary->op == BinaryOperator::kIs ||
-                 binary->op == BinaryOperator::kIsNot));
-      });
-  if (needs_construction) {
+  if (NeedsConstructionNormalization()) {
     return NormalizeConstruction();
   }
   std::vector<ParameterOccurrence> occurrences;

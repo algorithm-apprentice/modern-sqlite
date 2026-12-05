@@ -60,6 +60,8 @@ struct CtasExecutionContext {
 [[nodiscard]] Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
                                                              const DropExecutionContext& ctx);
 
+[[nodiscard]] Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& ctx);
+
 [[nodiscard]] Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
                                                 const CtasExecutionContext& ctx);
 

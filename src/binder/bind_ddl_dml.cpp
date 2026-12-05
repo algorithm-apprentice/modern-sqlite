@@ -111,6 +111,13 @@ BindStatementResult StatementBinder::RunStatement() {
     }
     return BoundStatement{std::in_place_type<BoundSchemaDdl>, std::move(*ddl)};
   }
+  if (std::holds_alternative<ReindexStatement>(tree_.statement())) {
+    BindExpected<BoundReindex> reindex = RunReindex();
+    if (!reindex.has_value()) {
+      return std::unexpected(std::move(reindex.error()));
+    }
+    return BoundStatement{std::in_place_type<BoundReindex>, std::move(*reindex)};
+  }
   if (std::holds_alternative<PragmaStatement>(tree_.statement())) {
     BindExpected<BoundPragma> pragma = RunPragma();
     if (!pragma.has_value()) {
@@ -383,7 +390,7 @@ BindExpected<BoundUpdate> StatementBinder::RunUpdate() {
       return std::unexpected(std::move(pushed.error()));
     }
   }
-  BindExpected<BoundMutationTarget> target = ResolveMutationTarget(update.table);
+  BindExpected<BoundMutationTarget> target = ResolveMutationTarget(update.table, update.index_hint);
   if (!target.has_value()) {
     return std::unexpected(std::move(target.error()));
   }
@@ -511,7 +518,8 @@ BindExpected<BoundDelete> StatementBinder::RunDelete() {
       return std::unexpected(std::move(pushed.error()));
     }
   }
-  BindExpected<BoundMutationTarget> target = ResolveMutationTarget(delete_statement.table);
+  BindExpected<BoundMutationTarget> target =
+      ResolveMutationTarget(delete_statement.table, delete_statement.index_hint);
   if (!target.has_value()) {
     return std::unexpected(std::move(target.error()));
   }
@@ -1607,7 +1615,7 @@ BindExpected<void> StatementBinder::InitializeCommon() {
 }
 
 BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
-    const QualifiedName& name) {
+    const QualifiedName& name, const IndexHint& index_hint) {
   BindExpected<DecodedNameParts> parts = NameParts(name);
   if (!parts.has_value()) {
     return std::unexpected(std::move(parts.error()));
@@ -1653,6 +1661,27 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
     sequence_root_page = seq_table.root_page;
   }
 
+  bool not_indexed = false;
+  std::optional<IndexId> indexed_by;
+  if (index_hint.kind == IndexHintKind::kNotIndexed) {
+    not_indexed = true;
+  } else if (index_hint.kind == IndexHintKind::kIndexedBy && index_hint.index_name.has_value()) {
+    BindExpected<std::string> requested_index = Dequote(*index_hint.index_name);
+    if (!requested_index.has_value()) {
+      return std::unexpected(std::move(requested_index.error()));
+    }
+    for (const IndexId idx_id : catalog_->table_indexes(*table_id)) {
+      if (NamesEqual(catalog_->index(idx_id).name, *requested_index)) {
+        indexed_by = idx_id;
+        break;
+      }
+    }
+    if (!indexed_by.has_value()) {
+      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchIndex, index_hint.span,
+                                               "no such index: " + *requested_index));
+    }
+  }
+
   BoundMutationTarget target{
       .table = *table_id,
       .root_page = table.root_page,
@@ -1665,6 +1694,8 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
       .has_virtual_columns = table.has_virtual_columns,
       .stored_column_count = table.stored_column_count,
       .sequence_root_page = sequence_root_page,
+      .not_indexed = not_indexed,
+      .indexed_by = indexed_by,
   };
   target.columns.reserve(table.columns.size());
   for (std::size_t index = 0; index < table.columns.size(); ++index) {
@@ -1888,6 +1919,85 @@ bool StatementBinder::HasSqlitePrefix(std::string_view name) noexcept {
 
 bool StatementBinder::IsDefaultAbort(ConflictAction conflict) noexcept {
   return conflict == ConflictAction::kDefault || conflict == ConflictAction::kAbort;
+}
+
+BindExpected<BoundReindex> StatementBinder::RunReindex() {
+  const auto& reindex = std::get<ReindexStatement>(tree_.statement());
+  if (auto env = ValidateEnvironment(); !env.has_value()) {
+    return std::unexpected(std::move(env.error()));
+  }
+  const auto is_rebuildable_index = [&](IndexId id) {
+    const CatalogIndex& idx = catalog_->index(id);
+    const CatalogTable& tbl = catalog_->table(idx.table);
+    return !(tbl.without_rowid && idx.root_page == tbl.root_page);
+  };
+  const auto is_known_collation = [&](std::string_view name) {
+    if (NamesEqual(name, "BINARY") || NamesEqual(name, "NOCASE") || NamesEqual(name, "RTRIM")) {
+      return true;
+    }
+    for (const Collation* coll : environment_.collations()) {
+      if (coll != nullptr && NamesEqual(coll->name(), name)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  std::vector<IndexId> targets;
+  if (!reindex.target.has_value()) {
+    const std::span<const CatalogIndex> all = catalog_->indexes();
+    targets.reserve(all.size());
+    for (std::size_t i = 0U; i < all.size(); ++i) {
+      const IndexId id{i};
+      if (is_rebuildable_index(id)) {
+        targets.push_back(id);
+      }
+    }
+  } else {
+    BindExpected<DecodedNameParts> parts = NameParts(*reindex.target);
+    if (!parts.has_value()) {
+      return std::unexpected(std::move(parts.error()));
+    }
+    if (parts->empty() || parts->size() > 2U ||
+        (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
+      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, reindex.target->span,
+                                               "unable to identify the object to be reindexed"));
+    }
+    const std::string_view name = parts->back();
+    if (parts->size() == 1U && is_known_collation(name)) {
+      const std::span<const CatalogIndex> all = catalog_->indexes();
+      for (std::size_t i = 0U; i < all.size(); ++i) {
+        const IndexId id{i};
+        if (!is_rebuildable_index(id)) {
+          continue;
+        }
+        const CatalogIndex& idx = all[i];
+        const bool uses_coll = std::ranges::any_of(idx.terms, [&](const CatalogIndexTerm& term) {
+          return NamesEqual(term.collation_name, name);
+        });
+        if (uses_coll) {
+          targets.push_back(id);
+        }
+      }
+    } else if (const auto tid = catalog_->FindTable(name); tid.has_value()) {
+      for (const IndexId id : catalog_->table_indexes(*tid)) {
+        if (is_rebuildable_index(id)) {
+          targets.push_back(id);
+        }
+      }
+    } else if (const auto iid = catalog_->FindIndex(name); iid.has_value()) {
+      if (is_rebuildable_index(*iid)) {
+        targets.push_back(*iid);
+      }
+    } else {
+      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, reindex.target->span,
+                                               "unable to identify the object to be reindexed"));
+    }
+  }
+  return BoundReindex{
+      .catalog = catalog_,
+      .required_catalog_version = catalog_->version(),
+      .indexes = std::move(targets),
+  };
 }
 
 BindError StatementBinder::UnsupportedConflict(SourceSpan span) {

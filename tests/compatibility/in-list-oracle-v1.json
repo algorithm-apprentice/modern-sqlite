@@ -952,14 +952,6 @@
       }
     },
     {
-      "boundary": {
-        "first_step": "row",
-        "prepare": "statement"
-      },
-      "expectation": "unsupported",
-      "id": "in-native-020"
-    },
-    {
       "expectation": "compare",
       "id": "in-native-021",
       "outcome": {
@@ -5272,7 +5264,7 @@
     }
   ],
   "corpus_path": "tests/compatibility/in-list-corpus-v1.json",
-  "corpus_sha256": "11a113efdaafc7bc99188d3c37b2a2b643563eb7a36e8cec583b6446bf0d295c",
+  "corpus_sha256": "bfaef4c34076a093cac959b5358cd39cd75638e97b4eb6ae59084aa83bffe354",
   "databases": [
     {
       "id": "membership",

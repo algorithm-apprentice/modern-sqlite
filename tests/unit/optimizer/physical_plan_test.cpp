@@ -4233,6 +4233,39 @@ TEST(PhysicalPlan, SelectsOnlyIndexesWhoseCollationsAreRegistered) {
   EXPECT_EQ(31, constrained.selected_candidate()->cost.run_log_est);
 }
 
+TEST(PhysicalPlan, HonorsIndexedByAndNotIndexedHints) {
+  const CatalogSnapshotPtr catalog = IndexedCatalog();
+
+  // Baseline query uses items_category_score (IndexId{0}); NOT INDEXED forces a full table scan.
+  const PhysicalPlan natural =
+      OptimizeOrThrow("SELECT Category FROM Items WHERE Category=?1", catalog);
+  EXPECT_EQ(PhysicalAccessKind::kIndexScan, natural.selected_candidate()->kind);
+
+  const PhysicalPlan unindexed =
+      OptimizeOrThrow("SELECT Category FROM Items NOT INDEXED WHERE Category=?1", catalog);
+  EXPECT_EQ(PhysicalAccessKind::kTableScan, unindexed.selected_candidate()->kind);
+
+  // NOT INDEXED still permits INTEGER PRIMARY KEY rowid lookup (matching SQLite).
+  const PhysicalPlan unindexed_pk =
+      OptimizeOrThrow("SELECT Category FROM Items NOT INDEXED WHERE id=?1", catalog);
+  EXPECT_EQ(PhysicalAccessKind::kRowIdLookup, unindexed_pk.selected_candidate()->kind);
+
+  // INDEXED BY forces the named index even when no WHERE predicate targets it.
+  const PhysicalPlan forced =
+      OptimizeOrThrow("SELECT id, Flag FROM Items INDEXED BY items_flag", catalog);
+  EXPECT_EQ(PhysicalAccessKind::kIndexScan, forced.selected_candidate()->kind);
+  EXPECT_EQ(IndexId{2}, forced.selected_candidate()->index);
+
+  // INDEXED BY targeting an unsupported partial index fails optimization cleanly.
+  BindSelectResult partial_bound = BindSelectStatement(
+      ParseTree("SELECT Category FROM Items INDEXED BY items_partial WHERE Flag=1"), catalog);
+  ASSERT_TRUE(partial_bound.has_value());
+  BuildLogicalPlanResult partial_logical = BuildLogicalPlan(std::move(*partial_bound));
+  ASSERT_TRUE(partial_logical.has_value());
+  OptimizeLogicalPlanResult partial_physical = OptimizeLogicalPlan(std::move(*partial_logical));
+  EXPECT_FALSE(partial_physical.has_value());
+}
+
 TEST(PhysicalPlan, PreservesPriorGuardsWhenPredicateBecomesEmpty) {
   const CatalogSnapshotPtr catalog = TestCatalog();
   const PhysicalPlan guarded_empty = OptimizeOrThrow(

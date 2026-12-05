@@ -127,6 +127,8 @@ struct BoundTableSource {
   std::vector<BoundVirtualArgument> virtual_arguments{};
   SourceSpan span{};
   SourceJoinKind join = SourceJoinKind::kFirst;
+  bool not_indexed = false;
+  std::optional<IndexId> indexed_by{};
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
   std::optional<BoundExpressionId> on{};

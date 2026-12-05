@@ -35,6 +35,77 @@ std::expected<ResultColumn, ParseError> Parser::ParseResultColumn() {
       .alias = *alias,
   };
 }
+std::expected<IndexHint, ParseError> Parser::ParseOptionalIndexHint() {
+  if (Peek().kind == TokenKind::kNot && Peek(1).kind == TokenKind::kIndexed) {
+    const Token not_tok = Consume();
+    const Token idx_tok = Consume();
+    return IndexHint{
+        .kind = IndexHintKind::kNotIndexed,
+        .span = MakeSpan(not_tok.span.begin(), idx_tok.span.end()),
+    };
+  }
+  if (Peek().kind == TokenKind::kIndexed) {
+    const Token idx_tok = Consume();
+    auto by_tok = Expect(TokenKind::kBy, ParseExpectation::kName);
+    if (!by_tok.has_value()) {
+      return std::unexpected(by_tok.error());
+    }
+    auto index_name = ParseNameToken(NameClass::kNm);
+    if (!index_name.has_value()) {
+      return std::unexpected(index_name.error());
+    }
+    return IndexHint{
+        .kind = IndexHintKind::kIndexedBy,
+        .span = MakeSpan(idx_tok.span.begin(), index_name->span.end()),
+        .index_name = index_name->span,
+    };
+  }
+  return IndexHint{};
+}
+
+std::expected<void, ParseError> Parser::ParseOptionalJoinConstraint(
+    std::optional<ExpressionId>& on, std::optional<JoinUsingClause>& using_clause,
+    ByteOffset& end) {
+  if (ConsumeIf(TokenKind::kOn)) {
+    auto condition = ParseGeneralExpression();
+    if (!condition.has_value()) {
+      return std::unexpected(condition.error());
+    }
+    on = *condition;
+    end = expressions_[condition->value].span.end();
+  } else if (Peek().kind == TokenKind::kUsing) {
+    const Token keyword = Consume();
+    auto left = Expect(TokenKind::kLeftParenthesis, ParseExpectation::kExpression);
+    if (!left.has_value()) {
+      return std::unexpected(left.error());
+    }
+    std::vector<SourceSpan> columns;
+    while (true) {
+      if (columns.size() >= options_.maximum_columns) {
+        return std::unexpected(ResourceLimit(Peek()));
+      }
+      auto column = ParseNameToken(NameClass::kNm);
+      if (!column.has_value()) {
+        return std::unexpected(column.error());
+      }
+      columns.push_back(column->span);
+      if (!ConsumeIf(TokenKind::kComma)) {
+        break;
+      }
+    }
+    auto right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kCommaOrRightParenthesis);
+    if (!right.has_value()) {
+      return std::unexpected(right.error());
+    }
+    end = right->span.end();
+    using_clause = JoinUsingClause{
+        .span = MakeSpan(keyword.span.begin(), end),
+        .columns = std::move(columns),
+    };
+  }
+  return {};
+}
+
 std::expected<TableSource, ParseError> Parser::ParseTableSource() {
   QualifiedName name;
   std::optional<SelectQueryId> subquery;
@@ -105,44 +176,21 @@ std::expected<TableSource, ParseError> Parser::ParseTableSource() {
     return std::unexpected(alias.error());
   }
   ByteOffset end = alias->has_value() ? (*alias)->end() : target_span.end();
+  IndexHint index_hint{};
+  if (!subquery.has_value() && !is_table_function) {
+    auto parsed_hint = ParseOptionalIndexHint();
+    if (!parsed_hint.has_value()) {
+      return std::unexpected(parsed_hint.error());
+    }
+    index_hint = *parsed_hint;
+    if (index_hint.kind != IndexHintKind::kNone) {
+      end = index_hint.span.end();
+    }
+  }
   std::optional<ExpressionId> on;
   std::optional<JoinUsingClause> using_clause;
-  if (ConsumeIf(TokenKind::kOn)) {
-    auto condition = ParseGeneralExpression();
-    if (!condition.has_value()) {
-      return std::unexpected(condition.error());
-    }
-    on = *condition;
-    end = expressions_[condition->value].span.end();
-  } else if (Peek().kind == TokenKind::kUsing) {
-    const Token keyword = Consume();
-    auto left = Expect(TokenKind::kLeftParenthesis, ParseExpectation::kExpression);
-    if (!left.has_value()) {
-      return std::unexpected(left.error());
-    }
-    std::vector<SourceSpan> columns;
-    while (true) {
-      if (columns.size() >= options_.maximum_columns) {
-        return std::unexpected(ResourceLimit(Peek()));
-      }
-      auto column = ParseNameToken(NameClass::kNm);
-      if (!column.has_value()) {
-        return std::unexpected(column.error());
-      }
-      columns.push_back(column->span);
-      if (!ConsumeIf(TokenKind::kComma)) {
-        break;
-      }
-    }
-    auto right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kCommaOrRightParenthesis);
-    if (!right.has_value()) {
-      return std::unexpected(right.error());
-    }
-    end = right->span.end();
-    using_clause = JoinUsingClause{
-        .span = MakeSpan(keyword.span.begin(), end),
-        .columns = std::move(columns),
-    };
+  if (auto jc = ParseOptionalJoinConstraint(on, using_clause, end); !jc.has_value()) {
+    return std::unexpected(jc.error());
   }
   return TableSource{
       .span = MakeSpan(target_span.begin(), end),
@@ -153,9 +201,181 @@ std::expected<TableSource, ParseError> Parser::ParseTableSource() {
       .function_span = function_span,
       .function_arguments = std::move(function_arguments),
       .alias = *alias,
+      .index_hint = index_hint,
       .on = on,
       .using_clause = std::move(using_clause),
   };
+}
+
+std::expected<void, ParseError> Parser::ParseFromJoinList(std::vector<TableSource>& out,
+                                                          std::size_t depth) {
+  const auto parse_item = [&](SourceJoinKind join_kind, std::optional<SourceSpan> join_span,
+                              bool natural) -> std::expected<void, ParseError> {
+    if (Peek().kind == TokenKind::kLeftParenthesis && !IsQueryStart(Peek(1).kind)) {
+      const Token left = Peek();
+      if (depth + 1U >= RemainingParserDepth()) {
+        return std::unexpected(ParserDepth(left));
+      }
+      static_cast<void>(Consume());
+      std::vector<TableSource> inner;
+      if (auto parsed = ParseFromJoinList(inner, depth + 1U); !parsed.has_value()) {
+        return parsed;
+      }
+      auto right = Expect(TokenKind::kRightParenthesis, ParseExpectation::kRightParenthesis);
+      if (!right.has_value()) {
+        return std::unexpected(right.error());
+      }
+      auto alias = ParseOptionalAlias();
+      if (!alias.has_value()) {
+        return std::unexpected(alias.error());
+      }
+      const SourceSpan paren_span = MakeSpan(left.span.begin(), right->span.end());
+      ByteOffset end = alias->has_value() ? (*alias)->end() : paren_span.end();
+      std::optional<ExpressionId> on;
+      std::optional<JoinUsingClause> using_clause;
+      if (auto jc = ParseOptionalJoinConstraint(on, using_clause, end); !jc.has_value()) {
+        return std::unexpected(jc.error());
+      }
+      if (inner.size() == 1U) {
+        if (out.size() >= kMaximumSelectSources) {
+          return std::unexpected(ResourceLimit(left));
+        }
+        TableSource single = std::move(inner.front());
+        if (alias->has_value()) {
+          single.alias = *alias;
+        }
+        if ((single.on.has_value() || single.using_clause.has_value()) &&
+            (on.has_value() || using_clause.has_value())) {
+          return std::unexpected(Unexpected(left, ParseExpectation::kEndOfStatement));
+        }
+        if (on.has_value()) {
+          single.on = on;
+        }
+        if (using_clause.has_value()) {
+          single.using_clause = std::move(using_clause);
+        }
+        single.span = MakeSpan(paren_span.begin(), end);
+        single.join = join_kind;
+        single.join_span = join_span;
+        single.natural = natural;
+        out.push_back(std::move(single));
+        return {};
+      }
+      if (out.empty() && !alias->has_value() && !on.has_value() && !using_clause.has_value()) {
+        if (inner.size() > kMaximumSelectSources) {
+          return std::unexpected(ResourceLimit(left));
+        }
+        for (TableSource& src : inner) {
+          out.push_back(std::move(src));
+        }
+        return {};
+      }
+      if (out.size() >= kMaximumSelectSources) {
+        return std::unexpected(ResourceLimit(left));
+      }
+      const SourceSpan inner_span = MakeSpan(inner.front().span.begin(), inner.back().span.end());
+      auto wildcard =
+          AppendExpression(inner_span, WildcardExpression{.asterisk = inner_span}, 1U, left);
+      if (!wildcard.has_value()) {
+        return std::unexpected(wildcard.error());
+      }
+      SelectStatement synthetic_query{
+          .span = inner_span,
+          .first =
+              SelectCore{
+                  .span = inner_span,
+                  .quantifier = SelectQuantifier::kDefault,
+                  .result_columns =
+                      {
+                          ResultColumn{
+                              .span = inner_span,
+                              .expression = *wildcard,
+                          },
+                      },
+                  .from = std::move(inner),
+              },
+      };
+      const SelectQueryId id{select_queries_.size()};
+      select_queries_.push_back(std::move(synthetic_query));
+      out.push_back(TableSource{
+          .span = MakeSpan(paren_span.begin(), end),
+          .subquery = id,
+          .subquery_span = paren_span,
+          .is_parenthesized_join = true,
+          .alias = *alias,
+          .join = join_kind,
+          .join_span = join_span,
+          .on = on,
+          .natural = natural,
+          .using_clause = std::move(using_clause),
+      });
+      return {};
+    }
+    if (out.size() >= kMaximumSelectSources) {
+      return std::unexpected(ResourceLimit(Peek()));
+    }
+    auto source = ParseTableSource();
+    if (!source.has_value()) {
+      return std::unexpected(source.error());
+    }
+    source->join = join_kind;
+    source->join_span = join_span;
+    source->natural = natural;
+    out.push_back(std::move(*source));
+    return {};
+  };
+
+  if (auto first = parse_item(SourceJoinKind::kFirst, std::nullopt, false); !first.has_value()) {
+    return first;
+  }
+  while (Peek().kind == TokenKind::kComma || Peek().kind == TokenKind::kJoin ||
+         (Peek().kind == TokenKind::kJoinKeyword &&
+          (EqualsAsciiCaseInsensitive(Text(Peek()), "cross") ||
+           EqualsAsciiCaseInsensitive(Text(Peek()), "inner") ||
+           EqualsAsciiCaseInsensitive(Text(Peek()), "left") ||
+           EqualsAsciiCaseInsensitive(Text(Peek()), "right") ||
+           EqualsAsciiCaseInsensitive(Text(Peek()), "full") ||
+           EqualsAsciiCaseInsensitive(Text(Peek()), "natural")))) {
+    const Token operation = Consume();
+    const bool natural = operation.kind == TokenKind::kJoinKeyword &&
+                         EqualsAsciiCaseInsensitive(Text(operation), "natural");
+    Token modifier = operation;
+    if (natural && Peek().kind == TokenKind::kJoinKeyword) {
+      modifier = Consume();
+      if (!EqualsAsciiCaseInsensitive(Text(modifier), "cross") &&
+          !EqualsAsciiCaseInsensitive(Text(modifier), "inner") &&
+          !EqualsAsciiCaseInsensitive(Text(modifier), "left") &&
+          !EqualsAsciiCaseInsensitive(Text(modifier), "right") &&
+          !EqualsAsciiCaseInsensitive(Text(modifier), "full")) {
+        return std::unexpected(Unsupported(modifier));
+      }
+    }
+    const SourceJoinKind kind =
+        operation.kind == TokenKind::kComma                   ? SourceJoinKind::kComma
+        : operation.kind == TokenKind::kJoin                  ? SourceJoinKind::kInner
+        : EqualsAsciiCaseInsensitive(Text(modifier), "left")  ? SourceJoinKind::kLeft
+        : EqualsAsciiCaseInsensitive(Text(modifier), "right") ? SourceJoinKind::kRight
+        : EqualsAsciiCaseInsensitive(Text(modifier), "full")  ? SourceJoinKind::kFull
+        : EqualsAsciiCaseInsensitive(Text(modifier), "cross") ? SourceJoinKind::kCross
+                                                              : SourceJoinKind::kInner;
+    SourceSpan operator_span = operation.span;
+    if (operation.kind == TokenKind::kJoinKeyword) {
+      if ((SourceJoinPreservesLeft(kind) || SourceJoinPreservesRight(kind)) &&
+          Peek().kind == TokenKind::kJoinKeyword &&
+          EqualsAsciiCaseInsensitive(Text(Peek()), "outer")) {
+        static_cast<void>(Consume());
+      }
+      auto join = Expect(TokenKind::kJoin, ParseExpectation::kName);
+      if (!join.has_value()) {
+        return std::unexpected(join.error());
+      }
+      operator_span = MakeSpan(operation.span.begin(), join->span.end());
+    }
+    if (auto next = parse_item(kind, operator_span, natural); !next.has_value()) {
+      return next;
+    }
+  }
+  return {};
 }
 std::expected<LimitClause, ParseError> Parser::ParseLimitClause() {
   const Token limit_keyword = Consume();
@@ -326,65 +546,8 @@ QueryCoreResult Parser::ParseSimpleSelectCore() {
 
   std::vector<TableSource> from;
   if (ConsumeIf(TokenKind::kFrom)) {
-    auto source = ParseTableSource();
-    if (!source.has_value()) {
-      return std::unexpected(source.error());
-    }
-    from.push_back(std::move(*source));
-    while (Peek().kind == TokenKind::kComma || Peek().kind == TokenKind::kJoin ||
-           (Peek().kind == TokenKind::kJoinKeyword &&
-            (EqualsAsciiCaseInsensitive(Text(Peek()), "cross") ||
-             EqualsAsciiCaseInsensitive(Text(Peek()), "inner") ||
-             EqualsAsciiCaseInsensitive(Text(Peek()), "left") ||
-             EqualsAsciiCaseInsensitive(Text(Peek()), "right") ||
-             EqualsAsciiCaseInsensitive(Text(Peek()), "full") ||
-             EqualsAsciiCaseInsensitive(Text(Peek()), "natural")))) {
-      const Token operation = Consume();
-      const bool natural = operation.kind == TokenKind::kJoinKeyword &&
-                           EqualsAsciiCaseInsensitive(Text(operation), "natural");
-      Token modifier = operation;
-      if (natural && Peek().kind == TokenKind::kJoinKeyword) {
-        modifier = Consume();
-        if (!EqualsAsciiCaseInsensitive(Text(modifier), "cross") &&
-            !EqualsAsciiCaseInsensitive(Text(modifier), "inner") &&
-            !EqualsAsciiCaseInsensitive(Text(modifier), "left") &&
-            !EqualsAsciiCaseInsensitive(Text(modifier), "right") &&
-            !EqualsAsciiCaseInsensitive(Text(modifier), "full")) {
-          return std::unexpected(Unsupported(modifier));
-        }
-      }
-      const SourceJoinKind kind =
-          operation.kind == TokenKind::kComma                   ? SourceJoinKind::kComma
-          : operation.kind == TokenKind::kJoin                  ? SourceJoinKind::kInner
-          : EqualsAsciiCaseInsensitive(Text(modifier), "left")  ? SourceJoinKind::kLeft
-          : EqualsAsciiCaseInsensitive(Text(modifier), "right") ? SourceJoinKind::kRight
-          : EqualsAsciiCaseInsensitive(Text(modifier), "full")  ? SourceJoinKind::kFull
-          : EqualsAsciiCaseInsensitive(Text(modifier), "cross") ? SourceJoinKind::kCross
-                                                                : SourceJoinKind::kInner;
-      SourceSpan operator_span = operation.span;
-      if (operation.kind == TokenKind::kJoinKeyword) {
-        if ((SourceJoinPreservesLeft(kind) || SourceJoinPreservesRight(kind)) &&
-            Peek().kind == TokenKind::kJoinKeyword &&
-            EqualsAsciiCaseInsensitive(Text(Peek()), "outer")) {
-          static_cast<void>(Consume());
-        }
-        auto join = Expect(TokenKind::kJoin, ParseExpectation::kName);
-        if (!join.has_value()) {
-          return std::unexpected(join.error());
-        }
-        operator_span = MakeSpan(operation.span.begin(), join->span.end());
-      }
-      if (from.size() == kMaximumSelectSources) {
-        return std::unexpected(ResourceLimit(Peek()));
-      }
-      auto next = ParseTableSource();
-      if (!next.has_value()) {
-        return std::unexpected(next.error());
-      }
-      next->join = kind;
-      next->join_span = operator_span;
-      next->natural = natural;
-      from.push_back(std::move(*next));
+    if (auto parsed_from = ParseFromJoinList(from, 0U); !parsed_from.has_value()) {
+      return std::unexpected(parsed_from.error());
     }
     if (Peek().kind == TokenKind::kJoin || Peek().kind == TokenKind::kJoinKeyword ||
         Peek().kind == TokenKind::kIndexed ||
@@ -1065,9 +1228,12 @@ StatementResult Parser::ParseUpdate(std::optional<WithClause> with_clause) {
   if (!table.has_value()) {
     return std::unexpected(table.error());
   }
-  if (Peek().kind == TokenKind::kAs || Peek().kind == TokenKind::kIndexed ||
-      (Peek().kind == TokenKind::kNot && Peek(1).kind == TokenKind::kIndexed)) {
+  if (Peek().kind == TokenKind::kAs) {
     return std::unexpected(Unsupported(Peek()));
+  }
+  auto index_hint = ParseOptionalIndexHint();
+  if (!index_hint.has_value()) {
+    return std::unexpected(index_hint.error());
   }
   TokenResult set_keyword = Expect(TokenKind::kSet, ParseExpectation::kStatement);
   if (!set_keyword.has_value()) {
@@ -1124,6 +1290,7 @@ StatementResult Parser::ParseUpdate(std::optional<WithClause> with_clause) {
       .span = MakeSpan(statement_begin, last_consumed_end_),
       .conflict = *conflict,
       .table = std::move(*table),
+      .index_hint = *index_hint,
       .assignments = std::move(assignments),
       .where = where,
       .with_clause = std::move(with_clause),
@@ -1142,9 +1309,12 @@ StatementResult Parser::ParseDelete(std::optional<WithClause> with_clause) {
   if (!table.has_value()) {
     return std::unexpected(table.error());
   }
-  if (Peek().kind == TokenKind::kAs || Peek().kind == TokenKind::kIndexed ||
-      (Peek().kind == TokenKind::kNot && Peek(1).kind == TokenKind::kIndexed)) {
+  if (Peek().kind == TokenKind::kAs) {
     return std::unexpected(Unsupported(Peek()));
+  }
+  auto index_hint = ParseOptionalIndexHint();
+  if (!index_hint.has_value()) {
+    return std::unexpected(index_hint.error());
   }
   std::optional<ExpressionId> where;
   if (ConsumeIf(TokenKind::kWhere)) {
@@ -1164,6 +1334,7 @@ StatementResult Parser::ParseDelete(std::optional<WithClause> with_clause) {
   return Statement{DeleteStatement{
       .span = MakeSpan(statement_begin, last_consumed_end_),
       .table = std::move(*table),
+      .index_hint = *index_hint,
       .where = where,
       .with_clause = std::move(with_clause),
       .returning = std::move(*returning),

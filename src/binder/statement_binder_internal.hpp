@@ -213,6 +213,7 @@ struct TableSourceDefinition {
   std::string_view name;
   std::optional<std::string> alias;
   std::vector<std::string> subquery_columns{};
+  std::vector<std::string> subquery_column_qualifiers{};
 };
 
 struct SourceState {
@@ -226,6 +227,7 @@ struct SourceState {
   bool virtual_without_rowid = false;
   std::size_t source_column_begin = 0;
   std::size_t source_column_count = 0;
+  std::vector<std::string> column_qualifiers{};
 };
 
 struct SourceBindingScope {
@@ -887,6 +889,8 @@ class StatementBinder final {
 
   [[nodiscard]] BindExpected<BoundDropObject> RunDropIndex();
 
+  [[nodiscard]] BindExpected<BoundReindex> RunReindex();
+
   [[nodiscard]] BindExpected<BoundCreateVirtualTable> RunCreateVirtualTable();
 
   [[nodiscard]] BindExpected<BoundSchemaDdl> RunCreateView();
@@ -946,7 +950,8 @@ class StatementBinder final {
     output.query_owner.emplace(BoundSelect{std::move(owned_impl_)});
   }
 
-  [[nodiscard]] BindExpected<BoundMutationTarget> ResolveMutationTarget(const QualifiedName& name);
+  [[nodiscard]] BindExpected<BoundMutationTarget> ResolveMutationTarget(
+      const QualifiedName& name, const IndexHint& index_hint = {});
 
   [[nodiscard]] BindExpected<void> PublishMutationSource(const BoundMutationTarget& target);
 
@@ -1494,6 +1499,8 @@ class StatementBinder final {
 
   [[nodiscard]] bool HasMultirowValues() const;
 
+  [[nodiscard]] bool NeedsConstructionNormalization() const;
+
   [[nodiscard]] BindExpected<void> PrepareConstructionValuesRow(
       const ValuesCore& core, std::size_t row, BoundValuesProducerId producer,
       ExpressionPreparationPhase phase = ExpressionPreparationPhase::Ordinary);
@@ -1782,10 +1789,19 @@ class StatementBinder final {
       IsMerged&& is_merged, Visitor&& visitor) const {
     for (std::size_t owner_index = 0; owner_index < sources.size(); ++owner_index) {
       const Source& owner = sources[owner_index];
-      if (qualifier.has_value() && !WildcardQualifierMatches(owner, *qualifier)) {
+      const std::span<const std::string> col_qualifiers = SourceColumnQualifiers(owner);
+      const bool whole_match =
+          !qualifier.has_value() || WildcardQualifierMatches(owner, *qualifier);
+      if (!whole_match && col_qualifiers.empty()) {
         continue;
       }
       for (std::size_t index = 0; index < owner.source_column_count; ++index) {
+        if (!whole_match) {
+          if (index >= col_qualifiers.size() ||
+              !ColumnQualifierMatches(col_qualifiers[index], *qualifier)) {
+            continue;
+          }
+        }
         if (!qualifier.has_value() && is_merged(owner_index, index)) {
           continue;
         }
@@ -1795,6 +1811,27 @@ class StatementBinder final {
       }
     }
     return {};
+  }
+
+  [[nodiscard]] static std::span<const std::string> SourceColumnQualifiers(
+      const SourceState& source) noexcept {
+    return source.column_qualifiers;
+  }
+
+  [[nodiscard]] static std::span<const std::string> SourceColumnQualifiers(
+      const PreparedTableSource& source) noexcept {
+    return source.definition.subquery_column_qualifiers;
+  }
+
+  [[nodiscard]] bool ColumnQualifierMatches(std::string_view column_qualifier,
+                                            const DecodedNameParts& parts) const noexcept {
+    if (column_qualifier.empty() || parts.empty() || parts.size() > 2U) {
+      return false;
+    }
+    if (parts.size() == 2U && !NamesEqual(parts.front(), catalog_->schema_name())) {
+      return false;
+    }
+    return NamesEqual(parts.back(), column_qualifier);
   }
 
   [[nodiscard]] BindExpected<void> BindWildcardColumn(std::size_t owner_index,

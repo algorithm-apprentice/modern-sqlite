@@ -34,7 +34,7 @@ BindExpected<std::vector<std::string>> StatementBinder::PrepareViewColumns(ViewI
   if (auto with_ok = child.ValidateAllWithClauseDuplicates(); !with_ok.has_value()) {
     return std::unexpected(std::move(with_ok.error()));
   }
-  if (child.HasMultirowValues()) {
+  if (child.NeedsConstructionNormalization()) {
     if (auto norm = child.NormalizeConstruction(); !norm.has_value()) {
       return std::unexpected(std::move(norm.error()));
     }
@@ -127,7 +127,7 @@ BindExpected<BoundQueryId> StatementBinder::BindViewRootAsNestedQuery(SelectQuer
   active_syntax_function_flag_ = false;
   active_on_origin_.reset();
 
-  if (HasMultirowValues()) {
+  if (NeedsConstructionNormalization()) {
     if (auto norm = NormalizeConstruction(); !norm.has_value()) {
       return std::unexpected(std::move(norm.error()));
     }

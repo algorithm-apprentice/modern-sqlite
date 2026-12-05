@@ -497,29 +497,35 @@ class WhereLoopBuilder final {
     if (!source.rowid_eligible) {
       return false;
     }
-    ScanConstraints(
-        LoopColumnReference{}, nullptr,
-        [&](const Match& match) {
-          if (match.constraint.kind != IndexConstraintKind::kEquality ||
-              (!match.constraint.reject_null && IsNullLiteral(bound_, match.constraint.key))) {
-            return true;
-          }
-          plan_.loops.push_back(ReadAccessCandidate{
-              .published = AccessPathCandidate{.kind = PhysicalAccessKind::kRowIdLookup,
-                                               .cost = RowIdCost(source.estimated_rows, true)},
-              .payload = RowIdCandidatePlan{.key = match.constraint.key,
-                                            .selected_term = match.term,
-                                            .constraint = terms_[match.term]},
-              .single_row_shortcut = true,
-              .transitive = match.transitive,
-          });
-          return false;
-        },
-        0);
-    if (!plan_.loops.empty() || !source.table.has_value()) {
+    const BoundTableSource& first_decl = core_.table_sources.front();
+    if (!first_decl.indexed_by.has_value()) {
+      ScanConstraints(
+          LoopColumnReference{}, nullptr,
+          [&](const Match& match) {
+            if (match.constraint.kind != IndexConstraintKind::kEquality ||
+                (!match.constraint.reject_null && IsNullLiteral(bound_, match.constraint.key))) {
+              return true;
+            }
+            plan_.loops.push_back(ReadAccessCandidate{
+                .published = AccessPathCandidate{.kind = PhysicalAccessKind::kRowIdLookup,
+                                                 .cost = RowIdCost(source.estimated_rows, true)},
+                .payload = RowIdCandidatePlan{.key = match.constraint.key,
+                                              .selected_term = match.term,
+                                              .constraint = terms_[match.term]},
+                .single_row_shortcut = true,
+                .transitive = match.transitive,
+            });
+            return false;
+          },
+          0);
+    }
+    if (!plan_.loops.empty() || !source.table.has_value() || first_decl.not_indexed) {
       return !plan_.loops.empty();
     }
     VisitIndexes(*source.table, [&](IndexId id) {
+      if (first_decl.indexed_by.has_value() && *first_decl.indexed_by != id) {
+        return true;
+      }
       const auto& index = bound_.catalog()->index(id);
       const auto& table = bound_.catalog()->table(*source.table);
       if (!index.unique || index.key_term_count > kShortcutIndexTermLimit ||
@@ -1077,8 +1083,10 @@ class WhereLoopBuilder final {
   }
 
   bool AddAutomatic(std::size_t position, const SourceInfo& source, SourceMask prerequisites) {
+    const BoundTableSource& decl = core_.table_sources[position];
     if (!options_.allow_file_backed_automatic_indexes || core_.table_sources.size() < 2U ||
-        !source.table.has_value() || !source.rowid_eligible ||
+        !source.table.has_value() || !source.rowid_eligible || decl.not_indexed ||
+        decl.indexed_by.has_value() ||
         std::ranges::any_of(plan_.JoinKinds(core_.table_sources.size()),
                             SourceJoinPreservesRight)) {
       return true;
@@ -1220,6 +1228,38 @@ class WhereLoopBuilder final {
       }
       return true;
     }
+    const BoundTableSource& decl = core_.table_sources[position];
+    if (decl.indexed_by.has_value()) {
+      if (!source.rowid_eligible || !source.table.has_value()) {
+        const auto& index = bound_.catalog()->index(*decl.indexed_by);
+        error_ =
+            OptimizerFailure(OptimizerErrorCode::kInvalidInput, "cannot use index: " + index.name);
+        return false;
+      }
+      const auto& table = bound_.catalog()->table(*source.table);
+      const IndexId id = *decl.indexed_by;
+      const auto& index = bound_.catalog()->index(id);
+      if (!IsSupportedIndexShape(bound_, table, index)) {
+        error_ =
+            OptimizerFailure(OptimizerErrorCode::kInvalidInput, "cannot use index: " + index.name);
+        return false;
+      }
+      ReadAccessCandidate loop{
+          .payload = IndexTemplate(position, id),
+          .source_position = position,
+          .prerequisites = prerequisites,
+          .sort_index = order_candidates_ && !index.statistics.unordered ? id.value + 2U : 0U,
+      };
+      auto& candidate = std::get<IndexCandidatePlan>(loop.payload);
+      candidate.node.equalities.reserve(index.key_term_count);
+      SetCovering(candidate, source);
+      loop.published = PublishIndexCandidate(bound_, source, candidate);
+      AdjustOutput(loop, ToLogEst(source.estimated_rows));
+      if (!InsertWhereLoop(plan_, loop, budget_)) {
+        return false;
+      }
+      return AddIndexTerms(loop, source, PrefixEstimate(index, source, 0U));
+    }
     ReadAccessCandidate scan{
         .published = AccessPathCandidate{.kind = PhysicalAccessKind::kTableScan,
                                          .cost = ScanCost(source.estimated_rows)},
@@ -1237,7 +1277,7 @@ class WhereLoopBuilder final {
     if (!AddRowIdTerms(position, source, prerequisites)) {
       return false;
     }
-    if (!source.table.has_value()) {
+    if (!source.table.has_value() || decl.not_indexed) {
       return true;
     }
     const auto& table = bound_.catalog()->table(AssumePresent(source.table));

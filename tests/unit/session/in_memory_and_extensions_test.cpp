@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -165,6 +166,59 @@ TEST(InMemoryAndExtensions, MemoryVfsSemanticsAndWildcardBuiltInTombstone) {
   Exec(db, "CREATE TABLE nums(x INT)");
   Exec(db, "INSERT INTO nums VALUES (4), (2), (9)");
   EXPECT_EQ(QueryFirstColumn(db, "SELECT min(x) FROM nums"), (std::vector<std::string>{"2"}));
+}
+
+TEST(InMemoryAndExtensions, ReindexRebuildsIndexesAndRollsBackUniqueViolations) {
+  struct ToggleCollation final : Collation {
+    std::atomic<bool> collapse_all{false};
+    std::atomic<bool> reverse_order{false};
+
+    [[nodiscard]] std::string_view name() const noexcept override { return "TOGGLE"; }
+    [[nodiscard]] std::weak_ordering Compare(Utf8View left,
+                                             Utf8View right) const noexcept override {
+      if (collapse_all.load(std::memory_order_relaxed)) {
+        return std::weak_ordering::equivalent;
+      }
+      const std::string_view a = left.bytes();
+      const std::string_view b = right.bytes();
+      if (reverse_order.load(std::memory_order_relaxed)) {
+        return b <=> a;
+      }
+      return a <=> b;
+    }
+  };
+
+  auto db = Must(WriteSession::Open(":memory:"));
+  auto coll = std::make_shared<ToggleCollation>();
+  ASSERT_TRUE(db.RegisterCollation(coll).has_value());
+
+  Exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT COLLATE TOGGLE)");
+  Exec(db, "CREATE UNIQUE INDEX idx_t_k ON t(k)");
+  Exec(db, "INSERT INTO t VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')");
+
+  EXPECT_EQ(QueryFirstColumn(db, "SELECT k FROM t INDEXED BY idx_t_k ORDER BY k"),
+            (std::vector<std::string>{"alpha", "beta", "gamma"}));
+
+  // Reverse the collation order and REINDEX by collation name: index scan reflects the new order.
+  coll->reverse_order.store(true, std::memory_order_relaxed);
+  Exec(db, "REINDEX TOGGLE");
+  EXPECT_EQ(QueryFirstColumn(db, "SELECT k FROM t INDEXED BY idx_t_k ORDER BY k"),
+            (std::vector<std::string>{"gamma", "beta", "alpha"}));
+  EXPECT_EQ(QueryFirstColumn(db, "PRAGMA integrity_check"), (std::vector<std::string>{"ok"}));
+
+  // Collapsing all keys triggers UNIQUE failure on REINDEX and atomically rolls back cleanly.
+  coll->collapse_all.store(true, std::memory_order_relaxed);
+  {
+    auto prepared = Must(db.Prepare(Utf8View{"REINDEX idx_t_k"}));
+    ASSERT_TRUE(prepared.statement.has_value());
+    auto res = prepared.statement->Step();
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(ErrorCode::kConstraint, res.error().code());
+  }
+  coll->collapse_all.store(false, std::memory_order_relaxed);
+  EXPECT_EQ(QueryFirstColumn(db, "SELECT k FROM t INDEXED BY idx_t_k ORDER BY k"),
+            (std::vector<std::string>{"gamma", "beta", "alpha"}));
+  EXPECT_EQ(QueryFirstColumn(db, "PRAGMA integrity_check"), (std::vector<std::string>{"ok"}));
 }
 
 }  // namespace

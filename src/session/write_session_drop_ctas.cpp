@@ -1,5 +1,6 @@
 #include "write_session_drop_ctas.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "modern_sqlite/format/record_codec.hpp"
+#include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/storage/btree/writer.hpp"
@@ -659,6 +661,256 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
 
   if (auto cookie = ctx.writer->IncrementSchemaCookie(); !cookie.has_value()) {
     return std::unexpected(std::move(cookie.error()));
+  }
+  return {};
+}
+
+namespace {
+
+[[nodiscard]] const Collation& ResolveReindexCollation(const SessionRegistrationSnapshot* regs,
+                                                       std::string_view name) noexcept {
+  if (regs != nullptr) {
+    for (const Collation* coll : regs->bind_environment().collations()) {
+      if (coll != nullptr && CatalogNamesEqual(coll->name(), name)) {
+        return *coll;
+      }
+    }
+  }
+  if (CatalogNamesEqual(name, "NOCASE")) {
+    return NoCaseCollation();
+  }
+  if (CatalogNamesEqual(name, "RTRIM")) {
+    return RTrimCollation();
+  }
+  return BinaryCollation();
+}
+
+}  // namespace
+
+Status ExecuteReindex(const BoundReindex& reindex, const DropExecutionContext& ctx) {
+  if (ctx.database == nullptr || ctx.writer == nullptr || ctx.current_catalog == nullptr) {
+    return std::unexpected(DdlError(ErrorCode::kInternal, "REINDEX context is incomplete"));
+  }
+  if (reindex.indexes.empty()) {
+    return {};
+  }
+  auto record_options = RecordOptionsForSchemaFormat(ctx.schema_format);
+  if (!record_options.has_value()) {
+    return std::unexpected(std::move(record_options.error()));
+  }
+  const CatalogSnapshot& catalog = *ctx.current_catalog;
+
+  for (const IndexId idx_id : reindex.indexes) {
+    if (auto interrupted = CheckInterrupted(ctx.interrupted); !interrupted.has_value()) {
+      return interrupted;
+    }
+    const CatalogIndex& idx = catalog.index(idx_id);
+    const CatalogTable& tbl = catalog.table(idx.table);
+    if (tbl.without_rowid && idx.root_page == tbl.root_page) {
+      continue;
+    }
+
+    std::vector<IndexColumnOrder> orders;
+    orders.reserve(idx.terms.size());
+    for (const CatalogIndexTerm& term : idx.terms) {
+      const Collation& coll = ResolveReindexCollation(ctx.registrations, term.collation_name);
+      const bool desc = term.order == SortOrder::kDescending;
+      orders.emplace_back(coll,
+                          desc ? IndexSortDirection::kDescending : IndexSortDirection::kAscending,
+                          desc ? IndexNullPlacement::kLast : IndexNullPlacement::kFirst);
+    }
+    auto full_cmp = IndexComparisonInfo::CopyOf(orders, IndexKeyShape{
+                                                            .key_field_count = idx.terms.size(),
+                                                            .all_field_count = idx.terms.size(),
+                                                        });
+    if (!full_cmp.has_value()) {
+      return std::unexpected(std::move(full_cmp.error()));
+    }
+
+    bool needs_sql_eval = idx.partial_predicate.has_value() || tbl.without_rowid;
+    if (!needs_sql_eval) {
+      for (const CatalogIndexTerm& term : idx.terms) {
+        if (std::holds_alternative<SchemaExpression>(term.target)) {
+          needs_sql_eval = true;
+          break;
+        }
+        if (const auto* col_id = std::get_if<ColumnId>(&term.target);
+            col_id != nullptr && col_id->value < tbl.columns.size() &&
+            tbl.columns[col_id->value].is_virtual()) {
+          needs_sql_eval = true;
+          break;
+        }
+      }
+    }
+
+    std::vector<std::vector<SqlValue>> entries;
+    if (needs_sql_eval) {
+      std::string sql = "SELECT ";
+      for (std::size_t t = 0U; t < idx.terms.size(); ++t) {
+        if (t > 0U) {
+          sql.append(", ");
+        }
+        const CatalogIndexTerm& term = idx.terms[t];
+        if (const auto* col_id = std::get_if<ColumnId>(&term.target); col_id != nullptr) {
+          sql.append(trigger_internal::QuoteIdent(tbl.columns[col_id->value].name));
+        } else if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
+          sql.append("_rowid_");
+        } else {
+          const auto& expr = std::get<SchemaExpression>(term.target);
+          const SyntaxTree& def_tree = catalog.definition(expr.definition);
+          sql.push_back('(');
+          sql.append(
+              trigger_internal::SliceSpan(def_tree, def_tree.expression(expr.expression).span));
+          sql.push_back(')');
+        }
+      }
+      sql.append(" FROM ");
+      sql.append(QualifiedTargetSql(catalog, tbl.name));
+      sql.append(" NOT INDEXED");
+      if (idx.partial_predicate.has_value()) {
+        const auto& pred = *idx.partial_predicate;
+        const SyntaxTree& def_tree = catalog.definition(pred.definition);
+        sql.append(" WHERE (");
+        sql.append(
+            trigger_internal::SliceSpan(def_tree, def_tree.expression(pred.expression).span));
+        sql.push_back(')');
+      }
+      auto rows = trigger_internal::RunReadOnlyQuery(ctx.current_catalog, ctx.catalog_generation,
+                                                     *ctx.database, ctx.temporary_storage,
+                                                     ctx.interrupted, sql, {}, ctx.registrations);
+      if (!rows.has_value()) {
+        return std::unexpected(std::move(rows.error()));
+      }
+      entries = std::move(rows->rows);
+    } else {
+      auto tbl_cursor = TableBtreeCursor::Open(*ctx.database, PageNumber{tbl.root_page.value});
+      if (!tbl_cursor.has_value()) {
+        return std::unexpected(std::move(tbl_cursor.error()));
+      }
+      auto pos = tbl_cursor->First();
+      if (!pos.has_value()) {
+        return std::unexpected(std::move(pos.error()));
+      }
+      while (*pos) {
+        if (auto interrupted = CheckInterrupted(ctx.interrupted); !interrupted.has_value()) {
+          return interrupted;
+        }
+        auto rowid = tbl_cursor->rowid();
+        if (!rowid.has_value()) {
+          return std::unexpected(std::move(rowid.error()));
+        }
+        auto payload = tbl_cursor->CopyPayload();
+        if (!payload.has_value()) {
+          return std::unexpected(std::move(payload.error()));
+        }
+        auto decoded = DecodeRecord(payload->view(), *record_options);
+        if (!decoded.has_value()) {
+          return std::unexpected(std::move(decoded.error()));
+        }
+        std::vector<SqlValue> row_vals;
+        row_vals.reserve(idx.terms.size());
+        for (const CatalogIndexTerm& term : idx.terms) {
+          if (std::holds_alternative<RowIdIndexTerm>(term.target)) {
+            row_vals.push_back(SqlValue::Integer(*rowid));
+            continue;
+          }
+          const ColumnId col_id = std::get<ColumnId>(term.target);
+          if (tbl.rowid_alias.has_value() && tbl.rowid_alias->value == col_id.value) {
+            row_vals.push_back(SqlValue::Integer(*rowid));
+            continue;
+          }
+          const CatalogColumn& col = tbl.columns[col_id.value];
+          SqlValue val;
+          if (col.storage_index.has_value() && *col.storage_index < decoded->size()) {
+            val = (*decoded)[*col.storage_index].Clone();
+          } else if (col.missing_record_value != nullptr) {
+            val = col.missing_record_value->Clone();
+          }
+          if (col.affinity == TypeAffinity::kReal && val.type() == SqlValueType::kInteger) {
+            val = SqlValue::Real(static_cast<double>(*val.integer_value()));
+          }
+          row_vals.push_back(std::move(val));
+        }
+        entries.push_back(std::move(row_vals));
+        pos = tbl_cursor->Next();
+        if (!pos.has_value()) {
+          return std::unexpected(std::move(pos.error()));
+        }
+      }
+    }
+
+    const auto compare_entries = [&](const std::vector<SqlValue>& a, const std::vector<SqlValue>& b,
+                                     std::size_t count) noexcept -> std::weak_ordering {
+      for (std::size_t i = 0U; i < count; ++i) {
+        const auto& ord = orders[i];
+        std::weak_ordering c = CompareSqlValues(a[i], b[i], ord.collation());
+        if (ord.direction() == IndexSortDirection::kDescending) {
+          if (c == std::weak_ordering::less) {
+            c = std::weak_ordering::greater;
+          } else if (c == std::weak_ordering::greater) {
+            c = std::weak_ordering::less;
+          }
+        }
+        if (c != std::weak_ordering::equivalent) {
+          return c;
+        }
+      }
+      return std::weak_ordering::equivalent;
+    };
+
+    std::vector<std::size_t> entry_order(entries.size());
+    for (std::size_t i = 0U; i < entry_order.size(); ++i) {
+      entry_order[i] = i;
+    }
+    std::ranges::sort(entry_order, [&](std::size_t lhs, std::size_t rhs) {
+      return compare_entries(entries[lhs], entries[rhs], idx.terms.size()) ==
+             std::weak_ordering::less;
+    });
+
+    if (idx.unique && entry_order.size() >= 2U) {
+      for (std::size_t i = 1U; i < entry_order.size(); ++i) {
+        const auto& prev = entries[entry_order[i - 1U]];
+        const auto& curr = entries[entry_order[i]];
+        bool any_null = false;
+        for (std::size_t k = 0U; k < idx.key_term_count; ++k) {
+          if (curr[k].type() == SqlValueType::kNull || prev[k].type() == SqlValueType::kNull) {
+            any_null = true;
+            break;
+          }
+        }
+        if (!any_null &&
+            compare_entries(prev, curr, idx.key_term_count) == std::weak_ordering::equivalent) {
+          return std::unexpected(DdlError(ErrorCode::kConstraint,
+                                          "UNIQUE constraint failed: index '" + idx.name + "'"));
+        }
+      }
+    }
+
+    auto idx_writer =
+        ctx.writer->OpenIndexBtree(PageNumber{idx.root_page.value}, std::move(*full_cmp));
+    if (!idx_writer.has_value()) {
+      return std::unexpected(std::move(idx_writer.error()));
+    }
+    if (auto cleared = idx_writer->Clear(); !cleared.has_value()) {
+      return std::unexpected(std::move(cleared.error()));
+    }
+    auto appender = idx_writer->OpenAppendCursor();
+    if (!appender.has_value()) {
+      return std::unexpected(std::move(appender.error()));
+    }
+    for (const std::size_t entry_idx : entry_order) {
+      auto encoded = EncodeRecord(entries[entry_idx], *record_options);
+      if (!encoded.has_value()) {
+        return std::unexpected(std::move(encoded.error()));
+      }
+      auto parsed = RecordView::Parse(encoded->view());
+      if (!parsed.has_value()) {
+        return std::unexpected(std::move(parsed.error()));
+      }
+      if (auto app = appender->AppendSorted(*parsed); !app.has_value()) {
+        return std::unexpected(std::move(app.error()));
+      }
+    }
   }
   return {};
 }

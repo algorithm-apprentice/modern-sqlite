@@ -1498,6 +1498,7 @@ set(_modern_sqlite_slt_corpus_files
   10_sqllogictest_random_stress
   11_sqllogictest_multiway_and_collations
   12_v1_formal_hardening
+  13_official_slt_and_modern_parity
 )
 foreach(_modern_sqlite_slt_suite IN LISTS _modern_sqlite_slt_corpus_files)
   add_test(
@@ -1510,6 +1511,47 @@ foreach(_modern_sqlite_slt_suite IN LISTS _modern_sqlite_slt_corpus_files)
     PROPERTIES
       LABELS "unit;compatibility"
       TIMEOUT ${_modern_sqlite_slt_timeout}
+  )
+endforeach()
+
+set(_modern_sqlite_official_slt_timeout 60)
+if(MODERN_SQLITE_ENABLE_ASAN OR MODERN_SQLITE_ENABLE_UBSAN OR MODERN_SQLITE_ENABLE_TSAN)
+  set(_modern_sqlite_official_slt_timeout 180)
+endif()
+set(_modern_sqlite_official_slt_files
+  select1
+  select2
+  select3
+  select5
+  evidence/in1
+  evidence/in2
+  evidence/slt_lang_createtrigger
+  evidence/slt_lang_dropindex
+  evidence/slt_lang_droptable
+  evidence/slt_lang_droptrigger
+  evidence/slt_lang_dropview
+  evidence/slt_lang_reindex
+  evidence/slt_lang_replace
+  evidence/slt_lang_update
+  index/commute/10/slt_good_10
+  index/random/1000/slt_good_4
+  index/view/10/slt_good_6
+  random/aggregates/slt_good_129
+  random/groupby/slt_good_13
+  random/select/slt_good_124
+)
+foreach(_modern_sqlite_official_file IN LISTS _modern_sqlite_official_slt_files)
+  string(REPLACE "/" "." _modern_sqlite_official_name "${_modern_sqlite_official_file}")
+  add_test(
+    NAME sqllogictest.official.${_modern_sqlite_official_name}
+    COMMAND modern_sqlite_sqllogictest_runner --file
+      "${CMAKE_CURRENT_SOURCE_DIR}/sqllogictest/official/${_modern_sqlite_official_file}.test"
+  )
+  set_tests_properties(
+    sqllogictest.official.${_modern_sqlite_official_name}
+    PROPERTIES
+      LABELS "unit;compatibility"
+      TIMEOUT ${_modern_sqlite_official_slt_timeout}
   )
 endforeach()
 
