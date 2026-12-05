@@ -311,6 +311,39 @@ Status Pager::ClaimWriteCoordinator() {
 
 Result<WritePagePin> Pager::WritePage(PageNumber page_number) {
   try {
+    if (state_ == PagerState::kWriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
+        !write_failure_code().has_value() && page_number.value() != 0U &&
+        page_number.value() <= current_page_count_ && page_number.value() != cached_locking_page_ &&
+        cached_locking_page_ != 0U && cache_ != nullptr &&
+        journal_sector_size_.value() <= page_size().value() &&
+        (memory_ephemeral() || cache_->pressure().excess_pages == 0U)) {
+      auto pin = AcquirePage(page_number, true);
+      if (!pin.has_value()) {
+        return std::unexpected(std::move(pin.error()));
+      }
+      if (pin->frame().dirty() &&
+          (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr ||
+           (journal_transaction_ != nullptr && !journal_transaction_->NeedsCapture(page_number) &&
+            (pin->needs_sync() || !(page_number.value() > transaction_start_page_count_ &&
+                                    !journal_transaction_->journal_ever_synced()))))) {
+        auto dirty = pin->MarkDirty();
+        if (!dirty.has_value()) {
+          return std::unexpected(std::move(dirty.error()));
+        }
+        transaction_modified_ = true;
+        return WritePagePin{std::move(*pin)};
+      }
+      auto prepared = PreparePageWrite(page_number, *pin, current_page_count_);
+      if (!prepared.has_value()) {
+        return std::unexpected(std::move(prepared.error()));
+      }
+      auto dirty = pin->MarkDirty();
+      if (!dirty.has_value()) {
+        return std::unexpected(std::move(dirty.error()));
+      }
+      transaction_modified_ = true;
+      return WritePagePin{std::move(*pin)};
+    }
     if (state_ == PagerState::kError) {
       return std::unexpected(StoredError().error());
     }
@@ -381,6 +414,23 @@ Result<WritePagePin> Pager::WritePage(ReadPagePin&& read_pin) {
       return std::unexpected(Misuse("page promotion requires a pin from this pager"));
     }
     const PageNumber page_number = pin.frame().page_number();
+    if (state_ == PagerState::kWriterCacheModified && pin.frame().dirty() &&
+        journal_sector_size_.value() <= page_size().value() &&
+        (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr ||
+         (journal_transaction_ != nullptr && !journal_transaction_->NeedsCapture(page_number) &&
+          (pin.needs_sync() || !(page_number.value() > transaction_start_page_count_ &&
+                                 !journal_transaction_->journal_ever_synced()))))) {
+      auto promoted = cache_->PromoteExclusiveForPager(pin);
+      if (!promoted.has_value()) {
+        return std::unexpected(std::move(promoted.error()));
+      }
+      auto dirty = pin.MarkDirty();
+      if (!dirty.has_value()) {
+        return std::unexpected(std::move(dirty.error()));
+      }
+      transaction_modified_ = true;
+      return WritePagePin{std::move(pin)};
+    }
     auto valid = ValidatePageNumber(page_number);
     if (!valid.has_value()) {
       return std::unexpected(std::move(valid.error()));
@@ -1303,6 +1353,13 @@ Status Pager::CaptureSector(PageNumber page_number, PageCache::Pin& target,
   assert(journal_transaction_ != nullptr);
   const std::uint64_t page_size_value = page_size().value();
   const std::uint64_t sector_size_value = journal_sector_size_.value();
+  if (sector_size_value <= page_size_value && !journal_transaction_->NeedsCapture(page_number)) {
+    if (target.needs_sync() || !(page_number.value() > transaction_start_page_count_ &&
+                                 !journal_transaction_->journal_ever_synced())) {
+      return {};
+    }
+    return target.MarkNeedsSync();
+  }
   const std::uint64_t pages_per_sector =
       sector_size_value > page_size_value ? sector_size_value / page_size_value : 1U;
   const std::uint64_t requested = page_number.value();
@@ -1310,7 +1367,8 @@ Status Pager::CaptureSector(PageNumber page_number, PageCache::Pin& target,
   const std::uint64_t last = first + pages_per_sector - 1U;
   const std::uint64_t upper =
       std::min<std::uint64_t>(last, std::max(logical_page_count, transaction_start_page_count_));
-  const std::uint32_t locking_page = LockingPage(page_size());
+  const std::uint32_t locking_page =
+      cached_locking_page_ != 0U ? cached_locking_page_ : LockingPage(page_size());
 
   bool sector_needs_sync = page_number.value() > transaction_start_page_count_ &&
                            !journal_transaction_->journal_ever_synced();

@@ -22,6 +22,7 @@
 
 #include "../runtime/sql_value_access.hpp"
 #include "modern_sqlite/base/coding.hpp"
+#include "record_codec_internal.hpp"
 
 namespace modern_sqlite {
 namespace {
@@ -148,8 +149,84 @@ template <typename Value>
     return std::unexpected(TooLarge("record field count exceeds SQLite's hard limit"));
   }
 
+  const bool allow_const_ints = SupportsIntegerConstants(options.schema_format);
   std::size_t serial_type_bytes = 0;
   std::size_t body_size = 0;
+  bool fast_ok = (values.size() <= 64U);
+  if (fast_ok) {
+    for (const SqlValue& value : values) {
+      switch (value.type()) {
+        case SqlValueType::kNull:
+          ++serial_type_bytes;
+          break;
+        case SqlValueType::kInteger: {
+          ++serial_type_bytes;
+          const std::int64_t integer = Required(value.integer_value());
+          if (allow_const_ints && (integer == 0 || integer == 1)) {
+            break;
+          }
+          const auto u = static_cast<std::uint64_t>(integer);
+          const std::uint64_t mag = integer < 0 ? ~u : u;
+          if (mag <= 127U) {
+            body_size += 1U;
+          } else if (mag <= 32767U) {
+            body_size += 2U;
+          } else if (mag <= 8388607U) {
+            body_size += 3U;
+          } else if (mag <= 2147483647U) {
+            body_size += 4U;
+          } else if (mag <= 140737488355327ULL) {
+            body_size += 6U;
+          } else {
+            body_size += 8U;
+          }
+          break;
+        }
+        case SqlValueType::kReal:
+          ++serial_type_bytes;
+          body_size += 8U;
+          break;
+        case SqlValueType::kText: {
+          const std::size_t sz = Required(value.text_value()).size_bytes();
+          if (sz > 1'000'000U) {
+            fast_ok = false;
+            break;
+          }
+          const std::uint64_t code = (static_cast<std::uint64_t>(sz) * 2U) + 13U;
+          serial_type_bytes +=
+              code < 0x80U ? 1U : (code < 0x4000U ? 2U : SqliteVarintLength(code).value());
+          body_size += sz;
+          break;
+        }
+        case SqlValueType::kBlob: {
+          const std::size_t sz = Required(value.blob_value()).size();
+          if (sz > 1'000'000U) {
+            fast_ok = false;
+            break;
+          }
+          const std::uint64_t code = (static_cast<std::uint64_t>(sz) * 2U) + 12U;
+          serial_type_bytes +=
+              code < 0x80U ? 1U : (code < 0x4000U ? 2U : SqliteVarintLength(code).value());
+          body_size += sz;
+          break;
+        }
+      }
+      if (!fast_ok) {
+        break;
+      }
+    }
+  }
+  if (fast_ok) {
+    const std::size_t header_size =
+        (serial_type_bytes + 1U < 0x80U) ? (serial_type_bytes + 1U) : (serial_type_bytes + 2U);
+    return RecordMeasurements{
+        .header_size = header_size,
+        .total_size = header_size + body_size,
+    };
+  }
+
+  serial_type_bytes = 0;
+  body_size = 0;
   for (const SqlValue& value : values) {
     auto serial_type = SelectRecordSerialType(value, options);
     if (!serial_type.has_value()) {
@@ -480,50 +557,107 @@ template <typename KeyField>
 }
 
 void EncodeMeasuredRecord(std::span<const SqlValue> values, RecordCodecOptions options,
-                          const RecordMeasurements& measurements, MutableByteView output) {
-  auto encoded_header_size =
-      EncodeSqliteVarint(measurements.header_size, output.first(measurements.header_size));
-  assert(encoded_header_size.has_value());
-  std::size_t header_offset = encoded_header_size->value();
+                          const RecordMeasurements& measurements, MutableByteView output) noexcept {
+  std::byte* const dst = output.data();
+  std::size_t header_offset = 0;
+  if (measurements.header_size < 0x80U) {
+    dst[0] = static_cast<std::byte>(measurements.header_size);
+    header_offset = 1U;
+  } else {
+    auto encoded_header_size =
+        EncodeSqliteVarint(measurements.header_size, output.first(measurements.header_size));
+    assert(encoded_header_size.has_value());
+    header_offset = encoded_header_size->value();
+  }
   std::size_t body_offset = measurements.header_size;
+  const bool allow_const_ints = SupportsIntegerConstants(options.schema_format);
 
   for (const SqlValue& value : values) {
-    auto serial_type = SelectRecordSerialType(value, options);
-    assert(serial_type.has_value());
-    auto encoded_type = EncodeSqliteVarint(
-        serial_type->code(), output.subspan(header_offset, body_offset - header_offset));
-    assert(encoded_type.has_value());
-    header_offset += encoded_type->value();
-
-    const std::size_t payload_size = serial_type->payload_size().value();
-    const MutableByteView payload = output.subspan(body_offset, payload_size);
+    std::uint64_t code = 0;
+    std::size_t payload_size = 0;
     switch (value.type()) {
       case SqlValueType::kNull:
+        code = 0;
+        payload_size = 0;
         break;
-      case SqlValueType::kInteger:
-        if (payload_size != 0) {
-          WriteSignedInteger(payload, Required(value.integer_value()));
+      case SqlValueType::kInteger: {
+        const std::int64_t integer = Required(value.integer_value());
+        if (allow_const_ints && (integer == 0 || integer == 1)) {
+          code = static_cast<std::uint64_t>(8 + integer);
+          payload_size = 0;
+        } else {
+          const auto unsigned_integer = static_cast<std::uint64_t>(integer);
+          const std::uint64_t magnitude = integer < 0 ? ~unsigned_integer : unsigned_integer;
+          if (magnitude <= 127U) {
+            code = 1;
+            payload_size = 1;
+            dst[body_offset] = static_cast<std::byte>(unsigned_integer & 0xffU);
+          } else if (magnitude <= 32767U) {
+            code = 2;
+            payload_size = 2;
+            dst[body_offset] = static_cast<std::byte>((unsigned_integer >> 8U) & 0xffU);
+            dst[body_offset + 1U] = static_cast<std::byte>(unsigned_integer & 0xffU);
+          } else if (magnitude <= 8388607U) {
+            code = 3;
+            payload_size = 3;
+            dst[body_offset] = static_cast<std::byte>((unsigned_integer >> 16U) & 0xffU);
+            dst[body_offset + 1U] = static_cast<std::byte>((unsigned_integer >> 8U) & 0xffU);
+            dst[body_offset + 2U] = static_cast<std::byte>(unsigned_integer & 0xffU);
+          } else if (magnitude <= 2147483647U) {
+            code = 4;
+            payload_size = 4;
+            dst[body_offset] = static_cast<std::byte>((unsigned_integer >> 24U) & 0xffU);
+            dst[body_offset + 1U] = static_cast<std::byte>((unsigned_integer >> 16U) & 0xffU);
+            dst[body_offset + 2U] = static_cast<std::byte>((unsigned_integer >> 8U) & 0xffU);
+            dst[body_offset + 3U] = static_cast<std::byte>(unsigned_integer & 0xffU);
+          } else if (magnitude <= 140737488355327ULL) {
+            code = 5;
+            payload_size = 6;
+            WriteSignedInteger(output.subspan(body_offset, 6U), integer);
+          } else {
+            code = 6;
+            payload_size = 8;
+            WriteSignedInteger(output.subspan(body_offset, 8U), integer);
+          }
         }
         break;
+      }
       case SqlValueType::kReal: {
+        code = 7;
+        payload_size = sizeof(std::uint64_t);
         const auto bits = std::bit_cast<std::uint64_t>(Required(value.real_value()));
-        StoreBigEndian<std::uint64_t>(payload.first<sizeof(std::uint64_t)>(), bits);
+        StoreBigEndian<std::uint64_t>(
+            output.subspan(body_offset, sizeof(std::uint64_t)).first<sizeof(std::uint64_t)>(),
+            bits);
         break;
       }
       case SqlValueType::kText: {
         const ByteView source = AsBytes(Required(value.text_value()).bytes());
-        if (!source.empty()) {
-          std::memcpy(payload.data(), source.data(), source.size());
+        payload_size = source.size();
+        code = 13U + (payload_size * 2U);
+        if (payload_size != 0U) {
+          std::memcpy(dst + body_offset, source.data(), payload_size);
         }
         break;
       }
       case SqlValueType::kBlob: {
         const ByteView source = Required(value.blob_value());
-        if (!source.empty()) {
-          std::memcpy(payload.data(), source.data(), source.size());
+        payload_size = source.size();
+        code = 12U + (payload_size * 2U);
+        if (payload_size != 0U) {
+          std::memcpy(dst + body_offset, source.data(), payload_size);
         }
         break;
       }
+    }
+    if (code < 0x80U) {
+      dst[header_offset] = static_cast<std::byte>(code);
+      ++header_offset;
+    } else {
+      auto encoded_type = EncodeSqliteVarint(
+          code, output.subspan(header_offset, measurements.header_size - header_offset));
+      assert(encoded_type.has_value());
+      header_offset += encoded_type->value();
     }
     body_offset += payload_size;
   }
@@ -927,6 +1061,36 @@ Result<ByteCount> EncodedRecordSize(std::span<const SqlValue> values, RecordCode
   }
   return ByteCount{measurements->total_size};
 }
+
+namespace record_codec_detail {
+
+Result<ValidatedRecordLayout> MeasureRecordLayout(std::span<const SqlValue> values,
+                                                  RecordCodecOptions options) {
+  auto measurements = MeasureRecord(values, options);
+  if (!measurements.has_value()) {
+    return std::unexpected(std::move(measurements.error()));
+  }
+  const std::size_t header_offset = measurements->header_size < 0x80U
+                                        ? 1U
+                                        : SqliteVarintLength(measurements->header_size).value();
+  return ValidatedRecordLayout{
+      .encoded_size = measurements->total_size,
+      .header_offset = header_offset,
+      .header_end = measurements->header_size,
+      .field_count = values.size(),
+  };
+}
+
+void EncodeMeasuredRecordInto(std::span<const SqlValue> values, ValidatedRecordLayout layout,
+                              MutableByteView destination, RecordCodecOptions options) noexcept {
+  assert(destination.size() >= layout.encoded_size);
+  EncodeMeasuredRecord(
+      values, options,
+      RecordMeasurements{.header_size = layout.header_end, .total_size = layout.encoded_size},
+      destination.first(layout.encoded_size));
+}
+
+}  // namespace record_codec_detail
 
 Result<ByteCount> EncodeRecordInto(std::span<const SqlValue> values, MutableByteView destination,
                                    RecordCodecOptions options) {

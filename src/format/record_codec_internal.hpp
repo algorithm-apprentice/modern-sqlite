@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <span>
 
 #include "modern_sqlite/format/record_codec.hpp"
 
@@ -14,6 +15,13 @@ struct ValidatedRecordLayout {
   std::size_t header_end = 0;
   std::size_t field_count = 0;
 };
+
+[[nodiscard]] Result<ValidatedRecordLayout> MeasureRecordLayout(std::span<const SqlValue> values,
+                                                                RecordCodecOptions options = {});
+
+void EncodeMeasuredRecordInto(std::span<const SqlValue> values, ValidatedRecordLayout layout,
+                              MutableByteView destination,
+                              RecordCodecOptions options = {}) noexcept;
 
 class ValidatedRecordAccess final {
  public:

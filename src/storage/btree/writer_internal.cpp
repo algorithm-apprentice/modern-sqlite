@@ -174,6 +174,39 @@ Status MutationPageOwner::DemoteWrites(std::uint64_t mutation_checkpoint) {
   return {};
 }
 
+Status MutationPageOwner::DemoteSlot(SlotDemotion request) {
+  const std::size_t slot = request.slot;
+  const std::uint64_t mutation_checkpoint = request.mutation_checkpoint;
+  const auto fail = [this, mutation_checkpoint](Error error) -> Status {
+    MarkRollbackRequiredAfter(error.code(), mutation_checkpoint);
+    return std::unexpected(std::move(error));
+  };
+  if (slot >= pages_.size()) {
+    return fail(Misuse("mutation page slot is out of range"));
+  }
+  OwnedPage& page = pages_[slot];
+  if (page.staged_count != 0U) {
+    return fail(Misuse("write handoff requires all staged cells to be consumed"));
+  }
+  auto* write = std::get_if<WritePagePin>(&page.pin);
+  if (write == nullptr) {
+    return {};
+  }
+  if (!write->sole()) {
+    return fail(Misuse("write handoff requires live exclusive page pins"));
+  }
+  auto read = pager_->ReadPage(std::move(*write));
+  if (!read.has_value()) {
+    page.pin.emplace<std::monostate>();
+    page.page_number = PageNumber{};
+    occupied_mask_ &= ~(std::uint32_t{1} << slot);
+    --size_;
+    return fail(std::move(read.error()));
+  }
+  page.pin.emplace<ReadPagePin>(std::move(*read));
+  return {};
+}
+
 Result<std::size_t> MutationPageOwner::AllocatePage() {
   auto active = CheckActive();
   if (!active.has_value()) {

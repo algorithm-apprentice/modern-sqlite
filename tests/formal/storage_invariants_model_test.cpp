@@ -1004,5 +1004,253 @@ TEST(FormalStorageInvariants, EphemeralRelationCooperativelySpillsUnderSiblingSo
   EXPECT_EQ(80U, r2_count);
 }
 
+// ============================================================================
+// Proof 5: RecordSorter 64-bit Sortable Prefix Refinement Across All SQL Types
+// ============================================================================
+
+TEST(FormalStorageInvariants, RecordSorterSortablePrefixMatchesReferenceStableSortAcrossAllTypes) {
+  MemoryVfs vfs;
+  auto db = Must(BtreeDatabase::OpenEphemeralMemory(vfs, PagerOptions{.cache_capacity_pages = 256}),
+                 "open mem db");
+  MustOk(db->pager().BeginRead(), "BeginRead");
+  MustOk(db->pager().BeginWrite(), "BeginWrite");
+  auto ws = Must(BtreeWriteSession::Open(*db), "Open ws");
+  MustOk(ws.InitializeDatabase(), "InitDb");
+
+  std::vector<SqlValue> boundary_pool;
+  boundary_pool.emplace_back();  // NULL
+  boundary_pool.push_back(SqlValue::Integer(std::numeric_limits<std::int64_t>::min()));
+  boundary_pool.push_back(SqlValue::Integer(-(std::int64_t{1} << 53) - 1));
+  boundary_pool.push_back(SqlValue::Integer(-(std::int64_t{1} << 53)));
+  boundary_pool.push_back(SqlValue::Integer(-(std::int64_t{1} << 50)));
+  boundary_pool.push_back(SqlValue::Integer(-1));
+  boundary_pool.push_back(SqlValue::Integer(0));
+  boundary_pool.push_back(SqlValue::Integer(1));
+  boundary_pool.push_back(SqlValue::Integer(std::int64_t{1} << 50));
+  boundary_pool.push_back(SqlValue::Integer((std::int64_t{1} << 53) - 1));
+  boundary_pool.push_back(SqlValue::Integer(std::int64_t{1} << 53));
+  boundary_pool.push_back(SqlValue::Integer((std::int64_t{1} << 53) + 1));
+  boundary_pool.push_back(SqlValue::Integer(std::numeric_limits<std::int64_t>::max()));
+  boundary_pool.push_back(SqlValue::Real(-std::numeric_limits<double>::infinity()));
+  boundary_pool.push_back(SqlValue::Real(-1e300));
+  boundary_pool.push_back(SqlValue::Real(-1.5));
+  boundary_pool.push_back(SqlValue::Real(-1.0));
+  boundary_pool.push_back(SqlValue::Real(-std::numeric_limits<double>::denorm_min()));
+  boundary_pool.push_back(SqlValue::Real(-0.0));
+  boundary_pool.push_back(SqlValue::Real(0.0));
+  boundary_pool.push_back(SqlValue::Real(std::numeric_limits<double>::denorm_min()));
+  boundary_pool.push_back(SqlValue::Real(1.0));
+  boundary_pool.push_back(SqlValue::Real(9223372036854775808.0));  // 2^63 > INT64_MAX
+  boundary_pool.push_back(SqlValue::Real(std::numeric_limits<double>::infinity()));
+  boundary_pool.push_back(SqlValue::Text(""));
+  boundary_pool.push_back(SqlValue::Text(std::string("\0", 1)));
+  boundary_pool.push_back(SqlValue::Text("a"));
+  boundary_pool.push_back(SqlValue::Text(std::string("a\0", 2)));
+  boundary_pool.push_back(SqlValue::Text("a "));
+  boundary_pool.push_back(SqlValue::Text("A"));
+  boundary_pool.push_back(SqlValue::Text("prefix7_alpha"));
+  boundary_pool.push_back(SqlValue::Text("prefix7_beta"));
+  boundary_pool.push_back(SqlValue::Blob(ByteBuffer::CopyOf(ByteView{})));
+  {
+    const std::array<std::byte, 8> b1{std::byte{0xff}, std::byte{0xff}, std::byte{0xff},
+                                      std::byte{0xff}, std::byte{0xff}, std::byte{0xff},
+                                      std::byte{0xff}, std::byte{0x00}};
+    const std::array<std::byte, 8> b2{std::byte{0xff}, std::byte{0xff}, std::byte{0xff},
+                                      std::byte{0xff}, std::byte{0xff}, std::byte{0xff},
+                                      std::byte{0xff}, std::byte{0x01}};
+    boundary_pool.push_back(SqlValue::Blob(ByteBuffer::CopyOf(b1)));
+    boundary_pool.push_back(SqlValue::Blob(ByteBuffer::CopyOf(b2)));
+  }
+
+  std::mt19937_64 rng(0x5047'2026ULL);
+  for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
+    const auto factory =
+        Must(TemporaryStorageFactory::Create(vfs, db->pager(),
+                                             TemporaryStorageOptions{
+                                                 .mode = mode,
+                                                 .sorter_memory_threshold = ByteCount{4U << 20U},
+                                             }),
+             "factory");
+    auto storage = Must(factory.CreateStatementStorage(), "storage");
+    for (const Collation* coll : {&BinaryCollation(), &NoCaseCollation(), &RTrimCollation()}) {
+      for (const IndexSortDirection dir :
+           {IndexSortDirection::kAscending, IndexSortDirection::kDescending}) {
+        for (const IndexNullPlacement nulls :
+             {IndexNullPlacement::kFirst, IndexNullPlacement::kLast}) {
+          const RecordSorterDescriptor desc{
+              .field_count = 3,
+              .key_field_count = 2,
+              .key_columns =
+                  {
+                      IndexColumnOrder{*coll, dir, nulls},
+                      IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                                       IndexNullPlacement::kFirst},
+                  },
+          };
+          auto sorter = Must(storage.CreateRecordSorter(desc), "create sorter");
+          struct Item {
+            std::vector<SqlValue> row;
+          };
+          std::vector<Item> items;
+          items.reserve(256U);
+          for (std::size_t i = 0U; i < 256U; ++i) {
+            std::vector<SqlValue> row;
+            row.push_back(boundary_pool[rng() % boundary_pool.size()].Clone());
+            row.push_back(boundary_pool[rng() % boundary_pool.size()].Clone());
+            row.push_back(SqlValue::Integer(static_cast<std::int64_t>(i)));
+            if ((i & 1U) == 0U) {
+              MustOk(sorter.Insert(row), "insert span");
+            } else {
+              const ByteBuffer enc = Must(EncodeRecord(row), "enc");
+              MustOk(sorter.InsertEncoded(enc.view()), "insert encoded");
+            }
+            items.push_back(Item{.row = std::move(row)});
+          }
+          const std::array<RecordValueComparisonKey, 2> cmp_keys = {
+              RecordValueComparisonKey{.field_index = 0, .ordering = desc.key_columns[0]},
+              RecordValueComparisonKey{.field_index = 1, .ordering = desc.key_columns[1]},
+          };
+          std::ranges::stable_sort(items, [&](const Item& a, const Item& b) {
+            return Must(CompareRecordValues(a.row, b.row, cmp_keys), "cmp") ==
+                   std::weak_ordering::less;
+          });
+          MustOk(sorter.Rewind(), "rewind");
+          for (std::size_t pos = 0U; pos < items.size(); ++pos) {
+            ASSERT_EQ(RecordSorterState::kPositioned, sorter.state());
+            const RecordView rec = Must(sorter.current_record(), "cur");
+            const auto dec = Must(DecodeRecord(rec.encoded()), "dec");
+            ASSERT_EQ(3U, dec.size());
+            ASSERT_EQ(items[pos].row[2].integer_value().value_or(-1),
+                      dec[2].integer_value().value_or(-2))
+                << "pos=" << pos;
+            const bool has_next = Must(sorter.Next(), "next");
+            ASSERT_EQ(pos + 1U < items.size(), has_next);
+          }
+          EXPECT_EQ(RecordSorterState::kExhausted, sorter.state());
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Proof 6: Rightmost-Leaf Table Insert & Fast Index Append Refinement vs std::map
+// ============================================================================
+
+TEST(FormalStorageInvariants, RightmostLeafTableInsertAndFastIndexAppendRefineStdMap) {
+  MemoryVfs vfs;
+  auto db = Must(BtreeDatabase::OpenWritable(
+                     vfs, "/rightmost_model.db",
+                     WritablePagerOptions{.pager = PagerOptions{.cache_capacity_pages = 512}}),
+                 "open writable");
+  MustOk(db->pager().BeginRead(), "BeginRead");
+  MustOk(db->pager().BeginWrite(), "BeginWrite");
+  auto ws = Must(BtreeWriteSession::Open(*db), "Open ws");
+  MustOk(ws.InitializeDatabase(), "InitDb");
+  auto tbl = Must(ws.CreateTableBtree(), "CreateTable");
+  const auto idx_info = Must(IndexComparisonInfo::CopyOf(std::array<IndexColumnOrder, 2>{
+                                 IndexColumnOrder{}, IndexColumnOrder{}}),
+                             "idx info");
+  auto idx = Must(ws.CreateIndexBtree(idx_info), "CreateIndex");
+
+  std::map<std::int64_t, std::string> model;
+  // Phase 1: 1,200 sequential rightmost appends spanning multiple leaf splits & tree depth growth.
+  for (std::int64_t id = 1; id <= 1200; ++id) {
+    const std::string payload = "row_" + std::to_string(id) + "_payload_0123456789";
+    const ByteBuffer rec = Must(
+        EncodeRecord(std::array<SqlValue, 2>{SqlValue::Integer(id * 7), SqlValue::Text(payload)}),
+        "enc");
+    MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::kInsertOnly), "seq insert");
+    model[id] = payload;
+  }
+  // Phase 2: Interleave non-rightmost delete, savepoint rollback, and more rightmost appends.
+  const auto sp = Must(db->pager().CreateSavepoint(), "sp");
+  for (std::int64_t id = 1201; id <= 1350; ++id) {
+    const ByteBuffer rec =
+        Must(EncodeRecord(std::array<SqlValue, 2>{SqlValue::Integer(id), SqlValue::Text("tmp")}),
+             "enc tmp");
+    MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::kInsertOnly), "sp insert");
+  }
+  MustOk(db->RollbackToSavepoint(sp), "rollback sp");
+  // Savepoint rollback advances write generation; reopen writer session and handles.
+  const PageNumber tbl_root = tbl.root_page();
+  const PageNumber idx_root = idx.root_page();
+  ws = Must(BtreeWriteSession::Open(*db), "reopen ws");
+  tbl = Must(ws.OpenTableBtree(tbl_root), "reopen tbl");
+  idx = Must(ws.OpenIndexBtree(idx_root, idx_info), "reopen idx");
+  for (std::int64_t id = 1201; id <= 1250; ++id) {
+    const std::string payload = "post_sp_" + std::to_string(id);
+    const ByteBuffer rec = Must(
+        EncodeRecord(std::array<SqlValue, 2>{SqlValue::Integer(id * 7), SqlValue::Text(payload)}),
+        "enc post sp");
+    MustOk(tbl.Insert(id, rec.view(), BtreeInsertMode::kInsertOnly), "post sp insert");
+    model[id] = payload;
+  }
+  // Delete some rows including the max rowid, then re-append.
+  ASSERT_TRUE(Must(tbl.Delete(1250), "del max"));
+  model.erase(1250);
+  ASSERT_TRUE(Must(tbl.Delete(500), "del mid"));
+  model.erase(500);
+  {
+    const std::string payload = "re_1250";
+    const ByteBuffer rec = Must(
+        EncodeRecord(std::array<SqlValue, 2>{SqlValue::Integer(1250 * 7), SqlValue::Text(payload)}),
+        "enc re");
+    MustOk(tbl.Insert(1250, rec.view(), BtreeInsertMode::kInsertOnly), "re insert");
+    model[1250] = payload;
+  }
+
+  // Verify table B-tree matches std::map row-for-row.
+  {
+    auto cur = Must(TableBtreeCursor::Open(*db, tbl.root_page()), "open tbl cur");
+    ASSERT_TRUE(Must(cur.First(), "first"));
+    auto it = model.begin();
+    while (true) {
+      ASSERT_NE(it, model.end());
+      EXPECT_EQ(it->first, Must(cur.rowid(), "rowid"));
+      const ByteBuffer pay = Must(cur.CopyPayload(), "copy");
+      const auto dec = Must(DecodeRecord(pay.view()), "dec");
+      ASSERT_EQ(2U, dec.size());
+      EXPECT_EQ(it->second, dec[1].text_value().value_or(Utf8View{}).bytes());
+      ++it;
+      if (!Must(cur.Next(), "next")) {
+        break;
+      }
+    }
+    EXPECT_EQ(it, model.end());
+  }
+
+  // Phase 3: IndexBtreeAppendCursor fast leaf append across 1,500 sorted entries (multiple splits).
+  {
+    auto app = Must(idx.OpenAppendCursor(), "open append");
+    for (std::int64_t i = 1; i <= 1500; ++i) {
+      const ByteBuffer rec = Must(
+          EncodeRecord(std::array<SqlValue, 2>{SqlValue::Integer(i / 3), SqlValue::Integer(i)}),
+          "enc idx");
+      const RecordView view = Must(RecordView::Parse(rec.view()), "parse idx");
+      MustOk(app.AppendSorted(view), "append sorted");
+    }
+  }
+  {
+    auto icur = Must(IndexBtreeCursor::Open(*db, idx.root_page(), idx_info), "open idx cur");
+    ASSERT_TRUE(Must(icur.First(), "idx first"));
+    std::int64_t expected_i = 1;
+    while (true) {
+      const ByteBuffer pay = Must(icur.CopyPayload(), "idx copy");
+      const auto dec = Must(DecodeRecord(pay.view()), "idx dec");
+      ASSERT_EQ(2U, dec.size());
+      EXPECT_EQ(expected_i / 3, dec[0].integer_value().value_or(-1));
+      EXPECT_EQ(expected_i, dec[1].integer_value().value_or(-1));
+      ++expected_i;
+      if (!Must(icur.Next(), "idx next")) {
+        break;
+      }
+    }
+    EXPECT_EQ(1501, expected_i);
+  }
+  MustOk(db->pager().Commit(), "commit");
+  MustOk(db->pager().EndRead(), "end read");
+}
+
 }  // namespace
 }  // namespace modern_sqlite::formal_test

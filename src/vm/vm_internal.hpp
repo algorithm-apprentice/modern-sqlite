@@ -440,6 +440,9 @@ struct RuntimeIndexRefill {
   IndexBtreeAppendCursor cursor;
   ByteBuffer previous_record{};
   std::size_t previous_size = 0;
+  std::int64_t previous_rowid = 0;
+  std::int64_t previous_int_key = 0;
+  bool has_previous_int_key = false;
 };
 
 struct RuntimeWriteCursor {
@@ -1124,6 +1127,8 @@ struct Vm::Impl {
   std::optional<std::int64_t> last_insert_rowid_event_;
   std::optional<std::uint64_t> execution_data_version_;
   std::optional<std::uint64_t> attached_data_version_;
+  std::vector<SqlValue> record_build_scratch_{};
+  ByteBuffer record_build_buffer_{};
   std::uint32_t column_cache_counter_ = 1U;
   std::uint32_t fast_row_epoch_ = 1U;
   std::uint32_t column_write_counter_ = 0;
