@@ -1254,7 +1254,7 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
     return PhysicalDistinctStrategy::kEphemeralMembership;
   }
 
-  std::vector<std::optional<DirectSourceIdentity>> identities(results.size());
+  std::vector<ColumnId> column_ids(results.size());
   std::vector<bool> fixed(results.size(), false);
   bool fixed_by_equality = false;
   for (std::size_t i = 0; i < results.size(); ++i) {
@@ -1266,20 +1266,26 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
       fixed[i] = true;
       continue;
     }
-    identities[i] = ResolveDirectSourceIdentity(bound_select, access.source, expr);
-    if (!identities[i].has_value()) {
+    const std::optional<DirectSourceIdentity> identity =
+        ResolveDirectSourceIdentity(bound_select, access.source, expr);
+    if (!identity.has_value()) {
       return PhysicalDistinctStrategy::kEphemeralMembership;
     }
-    if (identities[i]->rowid) {
+    if (identity->rowid) {
       if (access.source.rowid_eligible) {
         return PhysicalDistinctStrategy::kOrderedStream;
       }
       return PhysicalDistinctStrategy::kEphemeralMembership;
     }
+    if (!identity->column.has_value()) {
+      return PhysicalDistinctStrategy::kEphemeralMembership;
+    }
+    const ColumnId col = *identity->column;
+    column_ids[i] = col;
     const std::string& dist_collation = bound_select.collations()[node.collations[i].value()].name;
     const bool eq_fixed = std::ranges::any_of(
         index_plan->node.equalities, [&](const PhysicalIndexEquality& equality) {
-          return equality.column == *identities[i]->column &&
+          return equality.column == col &&
                  CatalogNamesEqual(equality.collation_name, dist_collation);
         });
     if (eq_fixed) {
@@ -1320,7 +1326,7 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
       }
       const std::string& dist_collation =
           bound_select.collations()[node.collations[col_idx].value()].name;
-      if (identities[col_idx]->column == *column &&
+      if (column_ids[col_idx] == *column &&
           CatalogNamesEqual(dist_collation, catalog_term.collation_name)) {
         matched[col_idx] = true;
         ++matched_count;
