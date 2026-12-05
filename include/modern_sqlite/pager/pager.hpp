@@ -259,6 +259,9 @@ class Pager final {
   [[nodiscard]] Result<WritePagePin> WritePage(PageNumber page_number);
   [[nodiscard]] Result<WritePagePin> WritePage(ReadPagePin&& pin);
   [[nodiscard]] Status WritePage(WritePagePin& pin);
+  // Borrows writable bytes directly from a sole dirty read pin when no journaling or cache
+  // maintenance is required; returns an empty view to request normal WritePage() promotion.
+  [[nodiscard]] MutableByteView TryBorrowAlreadyWritableBytes(const ReadPagePin& pin) noexcept;
   [[nodiscard]] Status MarkPageDontWrite(WritePagePin& pin);
   [[nodiscard]] Status MarkPageDontWrite(PageNumber page_number);
   [[nodiscard]] Status PermutePageNumbers(std::span<const PageNumberRekey> pages);

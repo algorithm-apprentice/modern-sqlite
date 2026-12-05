@@ -489,6 +489,30 @@ Result<ReadPagePin> Pager::ReadPage(WritePagePin&& write_pin) {
   }
 }
 
+MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin) noexcept {
+  if (state_ != PagerState::kWriterCacheModified || write_attempt_sealed_ || final_image_ ||
+      write_failure_code().has_value() || cache_ == nullptr ||
+      journal_sector_size_.value() > page_size().value() ||
+      !cache_->OwnsPinForPager(read_pin.pin_) || !read_pin.pin_.sole() ||
+      !read_pin.frame().dirty() || read_pin.pin_.dont_write()) {
+    return {};
+  }
+  const PageNumber page_number = read_pin.frame().page_number();
+  const bool capture_clear =
+      storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr ||
+      (journal_transaction_ != nullptr && !journal_transaction_->NeedsCapture(page_number) &&
+       (read_pin.pin_.needs_sync() || !(page_number.value() > transaction_start_page_count_ &&
+                                        !journal_transaction_->journal_ever_synced())));
+  if (!capture_clear) {
+    return {};
+  }
+  const MutableByteView writable = read_pin.pin_.MutableBytesForSoleDirtyPager();
+  if (!writable.empty()) {
+    transaction_modified_ = true;
+  }
+  return writable;
+}
+
 Status Pager::WritePage(WritePagePin& write_pin) {
   if (state_ == PagerState::kError) {
     return StoredError();

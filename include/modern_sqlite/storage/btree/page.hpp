@@ -149,6 +149,14 @@ struct IndexInt64ProbeOptions {
   bool allow_const_ints = true;
 };
 
+struct IndexTwoInt64ProbeOptions {
+  std::int64_t target0 = 0;
+  std::int64_t target1 = 0;
+  bool descending0 = false;
+  bool descending1 = false;
+  bool allow_const_ints = true;
+};
+
 struct BtreeCellSpan {
   ByteCount offset;
   ByteCount encoded_size;
@@ -158,6 +166,29 @@ class BtreePageView final {
  public:
   [[nodiscard]] static Result<BtreePageView> Parse(ByteView page, PageNumber page_number,
                                                    BtreePageGeometry geometry);
+  [[nodiscard]] static constexpr std::uint64_t HeaderHintKey(PageNumber page_number,
+                                                             BtreePageGeometry geometry) noexcept {
+    return (static_cast<std::uint64_t>(page_number.value()) << 32U) |
+           (static_cast<std::uint64_t>(geometry.usable_size().value() - 1U) << 16U) |
+           static_cast<std::uint64_t>(geometry.page_size().value() - 1U);
+  }
+  [[nodiscard]] static BtreePageView FromCachedHeader(ByteView page, PageNumber page_number,
+                                                      BtreePageGeometry geometry,
+                                                      std::uint64_t word0,
+                                                      std::uint64_t word1) noexcept;
+  void EncodeHeaderHint(std::uint64_t& word0_out, std::uint64_t& word1_out) const noexcept {
+    const std::uint64_t raw_content =
+        cell_content_offset_ == 65536U ? 0U : static_cast<std::uint64_t>(cell_content_offset_);
+    word0_out = static_cast<std::uint64_t>(static_cast<std::uint8_t>(type_)) |
+                (static_cast<std::uint64_t>(fragmented_free_bytes_) << 8U) |
+                (static_cast<std::uint64_t>(first_freeblock_) << 16U) |
+                (static_cast<std::uint64_t>(cell_count_) << 32U) | (raw_content << 48U);
+    word1_out =
+        (rightmost_child_.has_value()
+             ? (static_cast<std::uint64_t>(rightmost_child_->value()) | (std::uint64_t{1} << 32U))
+             : 0U) |
+        (static_cast<std::uint64_t>(cell_pointer_array_offset_) << 33U);
+  }
 
   [[nodiscard]] constexpr PageNumber page_number() const noexcept { return page_number_; }
   [[nodiscard]] constexpr BtreePageType type() const noexcept { return type_; }
@@ -188,6 +219,8 @@ class BtreePageView final {
                                           PageNumber& child_out) const noexcept;
   [[nodiscard]] bool TrySearchIndexInt64(IndexInt64ProbeOptions options,
                                          BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TrySearchIndexTwoInt64(IndexTwoInt64ProbeOptions options,
+                                            BtreePageSearchResult& result) const noexcept;
   [[nodiscard]] bool TryCompareIndexCellInt64(std::size_t index, IndexInt64ProbeOptions options,
                                               int& cmp_out) const noexcept;
   [[nodiscard]] Result<BtreePageSearchResult> SearchRowid(std::int64_t rowid) const;

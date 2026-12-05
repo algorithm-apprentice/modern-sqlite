@@ -122,13 +122,38 @@ class CursorCore final : public btree_internal::CursorState {
     BtreePageView view;
   };
 
+  [[nodiscard]] static Result<BtreePageView> ParseCachedPage(const PageFrame& frame,
+                                                             PageNumber expected_page,
+                                                             BtreePageGeometry geometry) {
+    const ByteView bytes = frame.bytes();
+    if (bytes.size() == geometry.page_size().value() && expected_page.value() != 0U &&
+        frame.page_number() == expected_page) {
+      const std::uint64_t key = BtreePageView::HeaderHintKey(expected_page, geometry);
+      const PageFrame::HeaderHint& hint = frame.header_hint();
+      if (hint.key == key) {
+        return BtreePageView::FromCachedHeader(bytes, expected_page, geometry, hint.word0,
+                                               hint.word1);
+      }
+      auto parsed = BtreePageView::Parse(bytes, expected_page, geometry);
+      if (!parsed.has_value()) {
+        return std::unexpected(std::move(parsed.error()));
+      }
+      std::uint64_t w0 = 0U;
+      std::uint64_t w1 = 0U;
+      parsed->EncodeHeaderHint(w0, w1);
+      frame.SetHeaderHint(PageFrame::HeaderHint{.key = key, .word0 = w0, .word1 = w1});
+      return *parsed;
+    }
+    return BtreePageView::Parse(bytes, expected_page, geometry);
+  }
+
   [[nodiscard]] static Result<RootPage> LoadRoot(Pager& pager, PageNumber root_page,
                                                  BtreePageGeometry geometry, bool table) {
     auto pin = pager.ReadPage(root_page);
     if (!pin.has_value()) {
       return std::unexpected(std::move(pin.error()));
     }
-    auto page = BtreePageView::Parse(pin->frame().bytes(), root_page, geometry);
+    auto page = ParseCachedPage(pin->frame(), root_page, geometry);
     if (!page.has_value()) {
       return std::unexpected(std::move(page.error()));
     }
@@ -604,6 +629,18 @@ class CursorCore final : public btree_internal::CursorState {
         found_pos = *search;
       }
       if (found_pos.comparison == 0 || page.is_leaf()) {
+        if (page.is_leaf() && found_pos.comparison < 0 && mode == BtreeSeekMode::kGreaterOrEqual &&
+            found_pos.insertion_index < page.cell_count()) {
+          SetCurrentIndex(found_pos.insertion_index);
+          state_ = BtreeCursorPhase::Valid;
+          return true;
+        }
+        if (page.is_leaf() && found_pos.comparison > 0 && mode == BtreeSeekMode::kLessOrEqual &&
+            found_pos.cell_index > 0U) {
+          SetCurrentIndex(found_pos.cell_index - 1U);
+          state_ = BtreeCursorPhase::Valid;
+          return true;
+        }
         SetCurrentIndex(found_pos.cell_index);
         state_ = BtreeCursorPhase::Valid;
         return ApplySeekMode(found_pos.comparison, mode);
@@ -1082,8 +1119,8 @@ class CursorCore final : public btree_internal::CursorState {
         return std::unexpected(Corruption("B-tree cursor is missing page geometry"));
       }
       const Frame& frame = CurrentFrame();
-      auto page = BtreePageView::Parse(frame.pin.frame().bytes(), frame.pin.frame().page_number(),
-                                       geometry_.value());
+      auto page =
+          ParseCachedPage(frame.pin.frame(), frame.pin.frame().page_number(), geometry_.value());
       if (!page.has_value()) {
         return std::unexpected(std::move(page.error()));
       }
@@ -1314,8 +1351,7 @@ class CursorCore final : public btree_internal::CursorState {
     if (!geometry_.has_value()) {
       return std::unexpected(Corruption("B-tree cursor is missing page geometry"));
     }
-    auto child =
-        BtreePageView::Parse(child_pin->frame().bytes(), child_page_number, geometry_.value());
+    auto child = ParseCachedPage(child_pin->frame(), child_page_number, geometry_.value());
     if (!child.has_value()) {
       return std::unexpected(std::move(child.error()));
     }

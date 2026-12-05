@@ -2221,5 +2221,258 @@ TEST(FormalStorageInvariants, BtreeFastLookupsHintsAndAppendEncodedRefineReferen
   MustOk(db->pager().EndRead(), "end read");
 }
 
+// ============================================================================
+// Proof 11: PageFrame Header Hint Cache + Pager Sole-Dirty Writable Borrow +
+//           RecordSorter 1-Pass Small Bulk Insert + TrySearchIndexTwoInt64 /
+//           Leaf Seek Shortcuts Refine Reference Models
+// ============================================================================
+
+TEST(FormalStorageInvariants, PageFrameHeaderCacheWritableBorrowAndTwoInt64IndexRefineModel) {
+  MemoryVfs vfs;
+  WritablePagerOptions opts{};
+  opts.pager.empty_database_page_size = ByteCount{512};
+  opts.pager.cache_capacity_pages = 32;
+  auto db = Must(BtreeDatabase::OpenWritable(vfs, "/formal_prh.db", opts), "open prh db");
+  MustOk(db->pager().BeginRead(), "begin read");
+  MustOk(db->pager().BeginWrite(), "begin write");
+  auto writer = Must(BtreeWriteSession::Open(*db), "open writer");
+  MustOk(writer.InitializeDatabase(), "init db");
+  auto tbl = Must(writer.CreateTableBtree(), "create tbl");
+  const PageNumber t_root = tbl.root_page();
+
+  for (std::int64_t r = 1; r <= 120; ++r) {
+    const std::array<SqlValue, 2> vals{SqlValue{}, SqlValue::Integer(r * 7)};
+    const ByteBuffer enc = Must(EncodeRecord(vals), "enc tbl");
+    MustOk(tbl.Insert(r, enc.view()), "ins tbl");
+  }
+  MustOk(db->pager().Commit(), "commit initial");
+
+  // Part A & B: PageFrame header hint round-trip & invalidation + TryBorrowAlreadyWritableBytes.
+  const auto geom =
+      Must(BtreePageGeometry::Create(db->pager().page_size(), db->pager().header()->usable_size()),
+           "geom");
+  {
+    const auto rpin = Must(db->pager().ReadPage(t_root), "read root");
+    const auto ref_view = Must(BtreePageView::Parse(rpin.frame().bytes(), t_root, geom), "parse");
+    std::uint64_t w0 = 0U;
+    std::uint64_t w1 = 0U;
+    ref_view.EncodeHeaderHint(w0, w1);
+    const BtreePageView cached =
+        BtreePageView::FromCachedHeader(rpin.frame().bytes(), t_root, geom, w0, w1);
+    EXPECT_EQ(ref_view.type(), cached.type());
+    EXPECT_EQ(ref_view.cell_count(), cached.cell_count());
+    EXPECT_EQ(ref_view.cell_content_offset(), cached.cell_content_offset());
+    EXPECT_EQ(ref_view.first_freeblock(), cached.first_freeblock());
+    EXPECT_EQ(ref_view.fragmented_free_bytes(), cached.fragmented_free_bytes());
+    EXPECT_EQ(ref_view.rightmost_child(), cached.rightmost_child());
+    // Clean read transaction: TryBorrowAlreadyWritableBytes MUST refuse.
+    EXPECT_TRUE(db->pager().TryBorrowAlreadyWritableBytes(rpin).empty());
+  }
+
+  MustOk(db->pager().BeginWrite(), "begin write 2");
+  {
+    // Clean page inside write transaction: TryBorrowAlreadyWritableBytes MUST refuse before
+    // capture.
+    const auto rpin_clean = Must(db->pager().ReadPage(t_root), "read clean in write tx");
+    EXPECT_TRUE(db->pager().TryBorrowAlreadyWritableBytes(rpin_clean).empty());
+  }
+  {
+    // Promote & dirty a page once so it is journal-captured; demote back to ReadPagePin.
+    auto wpin = Must(db->pager().WritePage(t_root), "promote root");
+    const auto mb = Must(wpin.mutable_bytes(), "mutable root");
+    EXPECT_EQ(512U, mb.size());
+    EXPECT_EQ(0U, wpin.frame().header_hint().key);
+    const auto rpin = Must(db->pager().ReadPage(std::move(wpin)), "demote root");
+    const std::uint64_t key = BtreePageView::HeaderHintKey(t_root, geom);
+    rpin.frame().SetHeaderHint(PageFrame::HeaderHint{.key = key, .word0 = 1U, .word1 = 2U});
+    // While another pin exists on the same page, sole() is false -> MUST refuse!
+    {
+      const auto rpin2 = Must(db->pager().ReadPage(t_root), "second pin");
+      EXPECT_TRUE(db->pager().TryBorrowAlreadyWritableBytes(rpin).empty());
+      EXPECT_EQ(key, rpin.frame().header_hint().key);
+    }
+    // Sole dirty capture-clear ReadPagePin -> MUST succeed, clear header hint, keep 0 exclusive
+    // pins.
+    const MutableByteView borrowed = db->pager().TryBorrowAlreadyWritableBytes(rpin);
+    EXPECT_EQ(512U, borrowed.size());
+    EXPECT_EQ(0U, rpin.frame().header_hint().key);
+  }
+  // Savepoint rollback must restore page bytes and clear cached header hints cleanly.
+  {
+    const auto sp = Must(db->pager().CreateSavepoint(), "sp");
+    auto w2 = Must(BtreeWriteSession::Open(*db), "w2");
+    auto t2 = Must(w2.OpenTableBtree(t_root), "t2");
+    const std::array<SqlValue, 2> vals{SqlValue{}, SqlValue::Integer(999999)};
+    const ByteBuffer enc = Must(EncodeRecord(vals), "enc upd");
+    ASSERT_TRUE(Must(t2.UpdateExisting(10, enc.view()), "upd 10"));
+    MustOk(db->RollbackToSavepoint(sp), "rollback sp");
+    MustOk(db->pager().ReleaseSavepoint(sp), "release sp");
+    auto cur = Must(TableBtreeCursor::Open(*db, t_root), "cur verify");
+    const auto sk = Must(cur.SeekWithLocal(10, BtreeSeekMode::kEqual), "seek 10");
+    ASSERT_TRUE(sk.found && sk.has_local);
+    const FastRecordScalar f1 = TryReadInlineRecordField(sk.local_payload, 1U, true);
+    ASSERT_EQ(FastRecordScalarKind::kInteger, f1.kind);
+    EXPECT_EQ(70, f1.integer_value);
+  }
+
+  // Part C: RecordSorter 1-pass small bulk insert matches InsertEncoded across formats 1 & 4.
+  {
+    const auto temp_factory =
+        Must(TemporaryStorageFactory::Create(
+                 vfs, db->pager(), TemporaryStorageOptions{.mode = TemporaryStoreMode::kMemory}),
+             "temp factory");
+    auto stmt_temp = Must(temp_factory.CreateStatementStorage(), "stmt temp");
+    for (const DatabaseSchemaFormat fmt :
+         {DatabaseSchemaFormat::kOne, DatabaseSchemaFormat::kFour}) {
+      RecordSorterDescriptor desc{};
+      desc.field_count = 3;
+      desc.key_field_count = 2;
+      desc.record_options = RecordCodecOptions{.schema_format = fmt};
+      desc.key_columns = {
+          IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                           IndexNullPlacement::kFirst},
+          IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending,
+                           IndexNullPlacement::kLast},
+      };
+      auto s_fast = Must(stmt_temp.CreateRecordSorter(desc), "s_fast");
+      auto s_ref = Must(stmt_temp.CreateRecordSorter(desc), "s_ref");
+      const auto kInt48Half = static_cast<std::int64_t>(std::uint64_t{1} << 47U);
+      const std::array<std::int64_t, 12> kVals{std::numeric_limits<std::int64_t>::min(),
+                                               -kInt48Half,
+                                               std::int64_t{-32769},
+                                               std::int64_t{-128},
+                                               std::int64_t{0},
+                                               std::int64_t{1},
+                                               std::int64_t{127},
+                                               std::int64_t{32768},
+                                               std::int64_t{8388608},
+                                               kInt48Half - 1,
+                                               std::numeric_limits<std::int64_t>::max(),
+                                               std::int64_t{-1}};
+      for (std::size_t i = 0U; i < 120U; ++i) {
+        std::array<SqlValue, 3> row{
+            SqlValue::Integer(kVals[i % kVals.size()]),
+            SqlValue::Integer(static_cast<std::int64_t>(120U - i)),
+            (i % 5U == 0U)
+                ? SqlValue{}
+                : ((i % 5U == 1U)
+                       ? SqlValue::Real(static_cast<double>(i) * 0.5)
+                       : ((i % 5U == 2U) ? SqlValue::Text(std::string(i % 60U, 'x'))
+                                         : SqlValue::Blob(ByteBuffer{ByteCount{i % 60U}}))),
+        };
+        MustOk(s_fast.Insert(row), "s_fast insert");
+        const ByteBuffer enc = Must(EncodeRecord(row, desc.record_options), "enc ref row");
+        MustOk(s_ref.InsertEncoded(enc.view()), "s_ref insert");
+      }
+      MustOk(s_fast.Rewind(), "s_fast rewind");
+      MustOk(s_ref.Rewind(), "s_ref rewind");
+      for (std::size_t i = 0U; i < 120U; ++i) {
+        ByteView b_fast{};
+        ByteView b_ref{};
+        ASSERT_TRUE(s_fast.TryBorrowCurrentBytes(b_fast));
+        ASSERT_TRUE(s_ref.TryBorrowCurrentBytes(b_ref));
+        EXPECT_TRUE(std::ranges::equal(b_ref, b_fast)) << "row=" << i;
+        bool adv_fast = false;
+        bool adv_ref = false;
+        ASSERT_TRUE(s_fast.TryNextInMemory(adv_fast));
+        ASSERT_TRUE(s_ref.TryNextInMemory(adv_ref));
+        EXPECT_EQ(adv_ref, adv_fast);
+      }
+    }
+  }
+
+  // Part D: TrySearchIndexTwoInt64 + IndexBtreeWriter::Insert (stack-encoded) + leaf seek
+  // shortcuts.
+  auto w3 = Must(BtreeWriteSession::Open(*db), "w3");
+  for (const IndexSortDirection dir0 :
+       {IndexSortDirection::kAscending, IndexSortDirection::kDescending}) {
+    const std::array<IndexColumnOrder, 2> cols{
+        IndexColumnOrder{BinaryCollation(), dir0, IndexNullPlacement::kFirst},
+        IndexColumnOrder{BinaryCollation(), IndexSortDirection::kAscending,
+                         IndexNullPlacement::kFirst},
+    };
+    const auto info = Must(IndexComparisonInfo::CopyOf(cols), "info");
+    auto idx_w = Must(w3.CreateIndexBtree(info), "create idx_w");
+    const PageNumber idx_root = idx_w.root_page();
+
+    std::vector<std::pair<std::int64_t, std::int64_t>> ref_rows;
+    std::mt19937_64 rng(dir0 == IndexSortDirection::kAscending ? 101U : 202U);
+    for (std::int64_t rid = 1; rid <= 350; ++rid) {
+      const auto k = static_cast<std::int64_t>((rng() % 180U)) - 90;
+      const std::array<SqlValue, 2> vals{SqlValue::Integer(k), SqlValue::Integer(rid)};
+      MustOk(idx_w.Insert(vals), "idx insert");
+      ref_rows.emplace_back(k, rid);
+    }
+    std::ranges::sort(ref_rows, [dir0](const auto& a, const auto& b) {
+      if (a.first != b.first) {
+        return dir0 == IndexSortDirection::kAscending ? (a.first < b.first) : (a.first > b.first);
+      }
+      return a.second < b.second;
+    });
+
+    // Verify full scan matches reference order.
+    {
+      auto cur = Must(IndexBtreeCursor::Open(*db, idx_root, info), "scan idx");
+      bool has = Must(cur.First(), "first");
+      for (const auto& [ek, erid] : ref_rows) {
+        ASSERT_TRUE(has);
+        ByteView loc{};
+        ASSERT_TRUE(cur.TryBorrowLocalPayload(loc));
+        std::int64_t dk = 0;
+        std::int64_t drid = 0;
+        ASSERT_TRUE(TryDecodeTwoInt64Record(loc, dk, drid, true));
+        EXPECT_EQ(ek, dk);
+        EXPECT_EQ(erid, drid);
+        has = Must(cur.Next(), "next");
+      }
+      EXPECT_FALSE(has);
+    }
+
+    // Verify kGreaterOrEqual & kLessOrEqual leaf shortcuts across present, missing, and boundary
+    // keys.
+    {
+      auto cur = Must(IndexBtreeCursor::Open(*db, idx_root, info), "seek idx");
+      for (std::int64_t probe = -95; probe <= 95; probe += 3) {
+        const std::array<SqlValue, 1> key{SqlValue::Integer(probe)};
+        const auto sk_ge = Must(cur.SeekWithLocal(key, BtreeSeekMode::kGreaterOrEqual), "ge");
+        const auto it_ge = std::ranges::find_if(ref_rows, [probe, dir0](const auto& p) {
+          return dir0 == IndexSortDirection::kAscending ? (p.first >= probe) : (p.first <= probe);
+        });
+        ASSERT_EQ(it_ge != ref_rows.end(), sk_ge.found) << "ge probe=" << probe;
+        if (sk_ge.found) {
+          ASSERT_TRUE(sk_ge.has_local);
+          std::int64_t dk = 0;
+          std::int64_t drid = 0;
+          ASSERT_TRUE(TryDecodeTwoInt64Record(sk_ge.local_payload, dk, drid, true));
+          EXPECT_EQ(it_ge->first, dk);
+          EXPECT_EQ(it_ge->second, drid);
+        }
+
+        const auto sk_le = Must(cur.SeekWithLocal(key, BtreeSeekMode::kLessOrEqual), "le");
+        std::optional<std::pair<std::int64_t, std::int64_t>> expected_le;
+        for (const auto& p : ref_rows) {
+          const bool ok =
+              dir0 == IndexSortDirection::kAscending ? (p.first <= probe) : (p.first >= probe);
+          if (ok) {
+            expected_le = p;
+          }
+        }
+        ASSERT_EQ(expected_le.has_value(), sk_le.found) << "le probe=" << probe;
+        if (sk_le.found) {
+          ASSERT_TRUE(sk_le.has_local);
+          std::int64_t dk = 0;
+          std::int64_t drid = 0;
+          ASSERT_TRUE(TryDecodeTwoInt64Record(sk_le.local_payload, dk, drid, true));
+          EXPECT_EQ(expected_le->first, dk);
+          EXPECT_EQ(expected_le->second, drid);
+        }
+      }
+    }
+  }
+
+  MustOk(db->pager().Commit(), "commit final");
+  MustOk(db->pager().EndRead(), "end read final");
+}
+
 }  // namespace
 }  // namespace modern_sqlite::formal_test
