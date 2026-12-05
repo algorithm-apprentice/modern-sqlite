@@ -148,6 +148,7 @@ Result<TableSeekResult> WritableCursor::SeekTableImpl(std::int64_t rowid) {
     return std::unexpected(std::move(reset.error()));
   }
 
+  bool rightmost = true;
   while (true) {
     auto page = CurrentPage();
     if (!page.has_value()) {
@@ -162,6 +163,9 @@ Result<TableSeekResult> WritableCursor::SeekTableImpl(std::int64_t rowid) {
     }
 
     if (!page->is_leaf()) {
+      if (search->insertion_index != page->cell_count()) {
+        rightmost = false;
+      }
       auto descended = Descend(search->insertion_index, *page);
       if (!descended.has_value()) {
         EnterFault();
@@ -179,6 +183,7 @@ Result<TableSeekResult> WritableCursor::SeekTableImpl(std::int64_t rowid) {
           .comparison = -1,
           .exact = false,
           .tree_depth = frame_count_,
+          .rightmost = rightmost,
       };
     }
 
@@ -190,6 +195,7 @@ Result<TableSeekResult> WritableCursor::SeekTableImpl(std::int64_t rowid) {
         .comparison = search->comparison,
         .exact = search->comparison == 0,
         .tree_depth = frame_count_,
+        .rightmost = rightmost && search->insertion_index == count,
     };
   }
 }
@@ -646,7 +652,7 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
 }
 
 Status WritableCursor::InsertTable(std::int64_t rowid, ByteView payload, BtreeInsertMode mode,
-                                   BtreeWriteWorkspace& workspace) {
+                                   BtreeWriteWorkspace& workspace, PageNumber* rightmost_leaf_out) {
   if (!table_) {
     return std::unexpected(Misuse("table insertion requires a table B-tree cursor"));
   }
@@ -704,8 +710,16 @@ Status WritableCursor::InsertTable(std::int64_t rowid, ByteView payload, BtreeIn
   if (!formatted.has_value()) {
     return fail(std::move(formatted.error()));
   }
-  return InsertFormattedCell(std::move(page), seek->insertion_index, seek->exact, formatted->bytes,
-                             std::nullopt, workspace);
+  const PageNumber leaf_page = page.page_number_;
+  const bool can_cache_rightmost =
+      rightmost_leaf_out != nullptr && seek->rightmost && !seek->exact &&
+      formatted->bytes.size() + 2U <= page.free_bytes_ && page.staged_count_ == 0U;
+  auto inserted = InsertFormattedCell(std::move(page), seek->insertion_index, seek->exact,
+                                      formatted->bytes, std::nullopt, workspace);
+  if (inserted.has_value() && can_cache_rightmost) {
+    *rightmost_leaf_out = leaf_page;
+  }
+  return inserted;
 }
 
 Status WritableCursor::ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace& workspace) {
@@ -889,6 +903,92 @@ Status WritableCursor::BeginIndexAppend() {
   }
   bulk_load_ = true;
   return {};
+}
+
+Result<bool> WritableCursor::TryFastAppendIndexLeaf(ByteView record) {
+  if (owner_ == nullptr || table_ || !bulk_load_ || state_ != BtreeCursorPhase::Valid ||
+      frame_count_ == 0U || multiple()) {
+    return false;
+  }
+  if (record.size() > geometry_.maximum_index_local_payload().value()) {
+    return false;
+  }
+  const std::size_t slot = frames_[frame_count_ - 1U].owner_slot;
+  auto frame = owner_->Frame(slot);
+  if (!frame.has_value()) {
+    return false;
+  }
+  const PageNumber page_number = frame->get().page_number();
+  const ByteView ro_bytes = frame->get().bytes();
+  const std::size_t hdr = page_number == PageNumber{1} ? 100U : 0U;
+  const std::size_t usable_size = geometry_.usable_size().value();
+  if (ro_bytes.size() < usable_size || hdr + 8U > usable_size ||
+      ro_bytes[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::kLeafIndex)}) {
+    return false;
+  }
+  if (Load16(ro_bytes, hdr + 1U) != 0U) {
+    return false;
+  }
+  const std::size_t cell_count = Load16(ro_bytes, hdr + 3U);
+  std::size_t content_offset = Load16(ro_bytes, hdr + 5U);
+  if (content_offset == 0U && usable_size == 65536U) {
+    content_offset = 65536U;
+  }
+  const std::size_t pointer_end = hdr + 8U + (cell_count * 2U);
+  if (content_offset < pointer_end || content_offset > usable_size) {
+    return false;
+  }
+  const std::size_t varint_len =
+      record.size() < 0x80U ? 1U : SqliteVarintLength(record.size()).value();
+  const std::size_t unpadded = varint_len + record.size();
+  const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
+  if (cell_size + 2U > content_offset - pointer_end) {
+    return false;
+  }
+
+  const std::uint64_t checkpoint = owner_->mutation_sequence();
+  auto promoted = owner_->Promote(slot);
+  if (!promoted.has_value()) {
+    return std::unexpected(std::move(promoted.error()));
+  }
+  auto writable = owner_->MutableBytes(slot);
+  if (!writable.has_value()) {
+    owner_->MarkRollbackRequiredAfter(writable.error().code(), checkpoint);
+    EnterFault();
+    return std::unexpected(std::move(writable.error()));
+  }
+  const std::size_t new_offset = content_offset - cell_size;
+  std::byte* const dst = writable->data();
+  if (record.size() < 0x80U) {
+    dst[new_offset] = static_cast<std::byte>(record.size());
+  } else {
+    const auto encoded =
+        EncodeSqliteVarint(record.size(), writable->subspan(new_offset, varint_len));
+    if (!encoded.has_value()) {
+      owner_->MarkRollbackRequiredAfter(ErrorCode::kMisuse, checkpoint);
+      EnterFault();
+      return std::unexpected(Misuse("index payload size cannot be encoded"));
+    }
+  }
+  if (!record.empty()) {
+    std::memcpy(dst + new_offset + varint_len, record.data(), record.size());
+  }
+  if (unpadded < cell_size) {
+    std::memset(dst + new_offset + unpadded, 0, cell_size - unpadded);
+  }
+  Store16(*writable, BigEndian16{.offset = pointer_end, .value = new_offset});
+  Store16(*writable, BigEndian16{.offset = hdr + 3U, .value = cell_count + 1U});
+  Store16(*writable, BigEndian16{.offset = hdr + 5U, .value = new_offset});
+  owner_->NoteMutation();
+  SetCurrentIndex(cell_count);
+  frames_[frame_count_ - 1U].child_index = cell_count;
+
+  auto demoted = owner_->DemoteSlot({.slot = slot, .mutation_checkpoint = checkpoint});
+  if (!demoted.has_value()) {
+    EnterFault();
+    return std::unexpected(std::move(demoted.error()));
+  }
+  return true;
 }
 
 Status WritableCursor::AppendIndexRecord(const RecordView& record, BtreeWriteWorkspace& workspace) {

@@ -55,6 +55,11 @@ class MutationPageOwner final {
   [[nodiscard]] Result<std::size_t> Borrow(PageNumber page_number) const;
   [[nodiscard]] Status Promote(std::size_t slot);
   [[nodiscard]] Status DemoteWrites(std::uint64_t mutation_checkpoint);
+  struct SlotDemotion {
+    std::size_t slot;
+    std::uint64_t mutation_checkpoint;
+  };
+  [[nodiscard]] Status DemoteSlot(SlotDemotion request);
   [[nodiscard]] Status MarkDontWrite(PageNumber page_number);
   [[nodiscard]] Status RequireSolePin(std::size_t slot) const;
   [[nodiscard]] Status PermutePageNumbers(std::span<const MutationPageRekey> pages);
@@ -344,6 +349,7 @@ struct TableSeekResult {
   int comparison;
   bool exact;
   std::size_t tree_depth;
+  bool rightmost = false;
 };
 
 struct WritableTableRow {
@@ -404,7 +410,8 @@ class WritableCursor final : public CursorState {
   [[nodiscard]] Status PromoteCurrent();
   [[nodiscard]] Status Balance(MutableBtreePage page, BtreeWriteWorkspace& workspace);
   [[nodiscard]] Status InsertTable(std::int64_t rowid, ByteView payload, BtreeInsertMode mode,
-                                   BtreeWriteWorkspace& workspace);
+                                   BtreeWriteWorkspace& workspace,
+                                   PageNumber* rightmost_leaf_out = nullptr);
   [[nodiscard]] Status ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace& workspace);
   [[nodiscard]] Status InsertIndex(ByteView record, std::span<const SqlValue> key,
                                    BtreeInsertMode mode, std::vector<std::byte>& seek_scratch,
@@ -413,6 +420,7 @@ class WritableCursor final : public CursorState {
                                                std::vector<std::byte>& seek_scratch,
                                                BtreeWriteWorkspace& workspace);
   [[nodiscard]] Status BeginIndexAppend();
+  [[nodiscard]] Result<bool> TryFastAppendIndexLeaf(ByteView record);
   [[nodiscard]] Status AppendIndexRecord(const RecordView& record, BtreeWriteWorkspace& workspace);
   [[nodiscard]] Status DeleteTable(std::int64_t rowid, BtreeWriteWorkspace& workspace);
   [[nodiscard]] Result<bool> DeleteCurrentTableAndNext(BtreeWriteWorkspace& workspace);

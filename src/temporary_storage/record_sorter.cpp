@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <new>
@@ -29,6 +32,137 @@ using temporary_storage_detail::Internal;
 using temporary_storage_detail::Misuse;
 using temporary_storage_detail::TooLarge;
 using temporary_storage_detail::ValidateRecordSorterDescriptor;
+
+constexpr std::uint64_t kPayloadMask62 = (std::uint64_t{1} << 62U) - 1U;
+
+[[nodiscard]] std::uint64_t PackBytesPrefix7(const std::byte* data, std::size_t size) noexcept {
+  std::uint64_t acc = 0U;
+  const std::size_t n = size < 7U ? size : 7U;
+  for (std::size_t i = 0U; i < n; ++i) {
+    acc |= static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(data[i])) << (48U - (i * 8U));
+  }
+  return acc;
+}
+
+enum class SortClass : std::uint8_t {
+  kNumeric = 0,
+  kText = 1,
+  kBlob = 2,
+};
+
+[[nodiscard]] std::uint64_t FinalizeSortablePrefix(SortClass sort_class, std::uint64_t payload_62,
+                                                   const IndexColumnOrder& order) noexcept {
+  auto cls = static_cast<std::uint64_t>(sort_class);
+  const bool desc = order.direction() == IndexSortDirection::kDescending;
+  const bool nulls_last = order.null_placement() == IndexNullPlacement::kLast;
+  if (desc) {
+    cls = 2U - cls;
+    payload_62 = (~payload_62) & kPayloadMask62;
+  }
+  const std::uint64_t tag = nulls_last ? cls : (cls + 1U);
+  return (tag << 62U) | payload_62;
+}
+
+[[nodiscard]] std::uint64_t SortablePrefixNumeric(double d,
+                                                  const IndexColumnOrder& order) noexcept {
+  if (std::isnan(d)) {
+    return order.null_placement() == IndexNullPlacement::kLast ? ~std::uint64_t{0}
+                                                               : std::uint64_t{0};
+  }
+  if (d == 0.0) {
+    d = 0.0;
+  }
+  const auto bits = std::bit_cast<std::uint64_t>(d);
+  const std::uint64_t ord =
+      (bits & (std::uint64_t{1} << 63U)) != 0U ? ~bits : (bits ^ (std::uint64_t{1} << 63U));
+  return FinalizeSortablePrefix(SortClass::kNumeric, ord >> 2U, order);
+}
+
+[[nodiscard]] std::uint64_t ComputeSortablePrefix64(const SqlValue& value,
+                                                    const IndexColumnOrder& order,
+                                                    bool is_binary_collation) noexcept {
+  switch (value.type()) {
+    case SqlValueType::kNull:
+      return order.null_placement() == IndexNullPlacement::kLast ? ~std::uint64_t{0}
+                                                                 : std::uint64_t{0};
+    case SqlValueType::kInteger:
+      return SortablePrefixNumeric(static_cast<double>(value.integer_value().value_or(0)), order);
+    case SqlValueType::kReal:
+      return SortablePrefixNumeric(value.real_value().value_or(0.0), order);
+    case SqlValueType::kText: {
+      std::uint64_t payload = 0U;
+      if (is_binary_collation) {
+        if (const auto tv = value.text_value(); tv.has_value()) {
+          const ByteView bytes = AsBytes(tv->bytes());
+          payload = PackBytesPrefix7(bytes.data(), bytes.size());
+        }
+      }
+      return FinalizeSortablePrefix(SortClass::kText, payload, order);
+    }
+    case SqlValueType::kBlob: {
+      std::uint64_t payload = 0U;
+      if (const auto bv = value.blob_value(); bv.has_value()) {
+        payload = PackBytesPrefix7(bv->data(), bv->size());
+      }
+      return FinalizeSortablePrefix(SortClass::kBlob, payload, order);
+    }
+  }
+  return 0U;
+}
+
+[[nodiscard]] std::uint64_t ComputeSortablePrefix64(const RecordFieldView& field,
+                                                    const IndexColumnOrder& order,
+                                                    bool is_binary_collation) noexcept {
+  switch (field.type()) {
+    case SqlValueType::kNull:
+      return order.null_placement() == IndexNullPlacement::kLast ? ~std::uint64_t{0}
+                                                                 : std::uint64_t{0};
+    case SqlValueType::kInteger:
+      return SortablePrefixNumeric(static_cast<double>(field.integer_value().value_or(0)), order);
+    case SqlValueType::kReal:
+      return SortablePrefixNumeric(field.real_value().value_or(0.0), order);
+    case SqlValueType::kText: {
+      std::uint64_t payload = 0U;
+      if (is_binary_collation) {
+        if (const auto tv = field.text_value(); tv.has_value()) {
+          const ByteView bytes = AsBytes(tv->bytes());
+          payload = PackBytesPrefix7(bytes.data(), bytes.size());
+        }
+      }
+      return FinalizeSortablePrefix(SortClass::kText, payload, order);
+    }
+    case SqlValueType::kBlob: {
+      std::uint64_t payload = 0U;
+      if (const auto bv = field.blob_value(); bv.has_value()) {
+        payload = PackBytesPrefix7(bv->data(), bv->size());
+      }
+      return FinalizeSortablePrefix(SortClass::kBlob, payload, order);
+    }
+  }
+  return 0U;
+}
+
+[[nodiscard]] bool IsExactSortableKey(const SqlValue& value) noexcept {
+  if (value.type() == SqlValueType::kNull) {
+    return true;
+  }
+  if (const auto iv = value.integer_value(); iv.has_value()) {
+    constexpr auto kExactLimit = static_cast<std::int64_t>(std::uint64_t{1} << 50U);
+    return *iv > -kExactLimit && *iv < kExactLimit;
+  }
+  return false;
+}
+
+[[nodiscard]] bool IsExactSortableKey(const RecordFieldView& field) noexcept {
+  if (field.type() == SqlValueType::kNull) {
+    return true;
+  }
+  if (const auto iv = field.integer_value(); iv.has_value()) {
+    constexpr auto kExactLimit = static_cast<std::int64_t>(std::uint64_t{1} << 50U);
+    return *iv > -kExactLimit && *iv < kExactLimit;
+  }
+  return false;
+}
 
 }  // namespace
 
@@ -124,10 +258,10 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
 
   enum class BulkHeaderField : std::uint8_t {
     Next = 0,
-    RecordSize = 1,
-    HeaderOffset = 2,
-    HeaderEnd = 3,
-    FieldCount = 4,
+    SizeAndHeaderOffset = 1,
+    HeaderEndAndFieldCount = 2,
+    Key0Prefix = 3,
+    Key1Prefix = 4,
   };
 
   [[nodiscard]] static Result<std::size_t> BulkCellSize(std::size_t record_size) {
@@ -700,7 +834,11 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       : descriptor(std::move(owned_descriptor)),
         statement_state(&owning_state),
         memory_threshold(threshold),
-        sorter_ordinal(owned_sorter_ordinal) {}
+        sorter_ordinal(owned_sorter_ordinal),
+        key0_is_binary(!descriptor.key_columns.empty() &&
+                       &descriptor.key_columns[0].collation() == &BinaryCollation()),
+        key1_is_binary(descriptor.key_columns.size() >= 2U &&
+                       &descriptor.key_columns[1].collation() == &BinaryCollation()) {}
 
   ~Impl() override { ClearAll(); }
 
@@ -711,7 +849,9 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     return *memory_account;
   }
 
-  [[nodiscard]] bool UsesBulkArena() const noexcept {
+  [[nodiscard]] bool UsesBulkArena() const noexcept { return true; }
+
+  [[nodiscard]] bool FileSpillEnabled() const noexcept {
     return temporary_storage_detail::SorterStorageAccess::FileSpill(*statement_state);
   }
 
@@ -721,34 +861,18 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
 
   [[nodiscard]] std::uint64_t LoadBulkField(std::uint64_t offset,
                                             BulkHeaderField field) const noexcept {
-    if (offset > std::numeric_limits<std::size_t>::max()) {
-      std::terminate();
-    }
-    const std::size_t start = static_cast<std::size_t>(offset) + BulkFieldOffset(field);
-    if (start > bulk_used || sizeof(std::uint64_t) > bulk_used - start) {
-      std::terminate();
-    }
-    return LoadBigEndian<std::uint64_t>(std::span<const std::byte, sizeof(std::uint64_t)>{
-        bulk_memory.view().data() + start,
-        sizeof(std::uint64_t),
-    });
+    std::uint64_t value = 0U;
+    std::memcpy(
+        &value,
+        bulk_memory.view().data() + static_cast<std::size_t>(offset) + BulkFieldOffset(field),
+        sizeof(std::uint64_t));
+    return value;
   }
 
   void StoreBulkField(MutableByteView bytes, std::uint64_t offset, BulkHeaderField field,
                       std::uint64_t value) const noexcept {
-    if (offset > std::numeric_limits<std::size_t>::max()) {
-      std::terminate();
-    }
-    const std::size_t start = static_cast<std::size_t>(offset) + BulkFieldOffset(field);
-    if (start > bytes.size() || sizeof(std::uint64_t) > bytes.size() - start) {
-      std::terminate();
-    }
-    StoreBigEndian<std::uint64_t>(
-        std::span<std::byte, sizeof(std::uint64_t)>{
-            bytes.data() + start,
-            sizeof(std::uint64_t),
-        },
-        value);
+    std::memcpy(bytes.data() + static_cast<std::size_t>(offset) + BulkFieldOffset(field), &value,
+                sizeof(std::uint64_t));
   }
 
   void StoreBulkField(std::uint64_t offset, BulkHeaderField field, std::uint64_t value) noexcept {
@@ -756,34 +880,27 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   }
 
   [[nodiscard]] ByteView BulkRecord(std::uint64_t offset) const noexcept {
-    const std::uint64_t size = LoadBulkField(offset, BulkHeaderField::RecordSize);
-    if (size > std::numeric_limits<std::size_t>::max()) {
-      std::terminate();
-    }
+    const std::uint64_t packed = LoadBulkField(offset, BulkHeaderField::SizeAndHeaderOffset);
+    const auto record_size = static_cast<std::size_t>(packed >> 8U);
     const std::size_t start = static_cast<std::size_t>(offset) + kBulkHeaderSize;
-    const auto record_size = static_cast<std::size_t>(size);
-    if (start > bulk_used || record_size > bulk_used - start) {
-      std::terminate();
-    }
     return bulk_memory.view().subspan(start, record_size);
   }
 
   [[nodiscard]] RecordView BulkView(std::uint64_t offset) const noexcept {
-    const ByteView encoded = BulkRecord(offset);
-    const std::uint64_t header_offset = LoadBulkField(offset, BulkHeaderField::HeaderOffset);
-    const std::uint64_t header_end = LoadBulkField(offset, BulkHeaderField::HeaderEnd);
-    const std::uint64_t field_count = LoadBulkField(offset, BulkHeaderField::FieldCount);
-    if (header_offset > std::numeric_limits<std::size_t>::max() ||
-        header_end > std::numeric_limits<std::size_t>::max() ||
-        field_count > std::numeric_limits<std::size_t>::max()) {
-      std::terminate();
-    }
+    const std::uint64_t packed0 = LoadBulkField(offset, BulkHeaderField::SizeAndHeaderOffset);
+    const std::uint64_t packed1 = LoadBulkField(offset, BulkHeaderField::HeaderEndAndFieldCount);
+    const auto record_size = static_cast<std::size_t>(packed0 >> 8U);
+    const auto header_offset = static_cast<std::size_t>(packed0 & 0x0fU);
+    const auto header_end = static_cast<std::size_t>(packed1 >> 16U);
+    const auto field_count = static_cast<std::size_t>(packed1 & 0xffffU);
+    const ByteView encoded =
+        bulk_memory.view().subspan(static_cast<std::size_t>(offset) + kBulkHeaderSize, record_size);
     auto rebound = record_codec_detail::ValidatedRecordAccess::Rebind(
         encoded, record_codec_detail::ValidatedRecordLayout{
-                     .encoded_size = encoded.size(),
-                     .header_offset = static_cast<std::size_t>(header_offset),
-                     .header_end = static_cast<std::size_t>(header_end),
-                     .field_count = static_cast<std::size_t>(field_count),
+                     .encoded_size = record_size,
+                     .header_offset = header_offset,
+                     .header_end = header_end,
+                     .field_count = field_count,
                  });
     if (!rebound.has_value()) {
       std::terminate();
@@ -946,7 +1063,8 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   }
 
   [[nodiscard]] Status PublishBulkRecord(ByteView encoded,
-                                         record_codec_detail::ValidatedRecordLayout layout) {
+                                         record_codec_detail::ValidatedRecordLayout layout,
+                                         const RecordView& view) {
     auto cell_size = BulkCellSize(encoded.size());
     if (!cell_size.has_value()) {
       return std::unexpected(std::move(cell_size.error()));
@@ -960,14 +1078,34 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
       return capacity;
     }
 
+    std::uint64_t key0 = 0U;
+    std::uint64_t key1 = 0U;
+    std::uint64_t exact_flag = 0U;
+    RecordCursor rc = view.cursor();
+    if (const auto f0 = rc.Next(); f0.has_value()) {
+      key0 = ComputeSortablePrefix64(*f0, descriptor.key_columns[0], key0_is_binary);
+      if (IsExactSortableKey(*f0)) {
+        exact_flag = 0x10U;
+      }
+    }
+    if (descriptor.key_field_count >= 2U) {
+      if (const auto f1 = rc.Next(); f1.has_value()) {
+        key1 = ComputeSortablePrefix64(*f1, descriptor.key_columns[1], key1_is_binary);
+      }
+    }
+
     const std::uint64_t offset = bulk_used;
     const MutableByteView arena = bulk_memory.mutable_view();
     StoreBulkField(arena, offset, BulkHeaderField::Next, kNoBulkOffset);
-    StoreBulkField(arena, offset, BulkHeaderField::RecordSize, encoded.size());
-    StoreBulkField(arena, offset, BulkHeaderField::HeaderOffset, layout.header_offset);
-    StoreBulkField(arena, offset, BulkHeaderField::HeaderEnd, layout.header_end);
-    StoreBulkField(arena, offset, BulkHeaderField::FieldCount, layout.field_count);
-    std::ranges::copy(encoded, arena.subspan(bulk_used + kBulkHeaderSize).begin());
+    StoreBulkField(arena, offset, BulkHeaderField::SizeAndHeaderOffset,
+                   (static_cast<std::uint64_t>(encoded.size()) << 8U) | exact_flag |
+                       static_cast<std::uint64_t>(layout.header_offset & 0x0fU));
+    StoreBulkField(arena, offset, BulkHeaderField::HeaderEndAndFieldCount,
+                   (static_cast<std::uint64_t>(layout.header_end) << 16U) |
+                       static_cast<std::uint64_t>(layout.field_count & 0xffffU));
+    StoreBulkField(arena, offset, BulkHeaderField::Key0Prefix, key0);
+    StoreBulkField(arena, offset, BulkHeaderField::Key1Prefix, key1);
+    std::memcpy(arena.data() + bulk_used + kBulkHeaderSize, encoded.data(), encoded.size());
     if (bulk_tail == kNoBulkOffset) {
       bulk_head = offset;
     } else {
@@ -979,8 +1117,9 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     return {};
   }
 
-  [[nodiscard]] Status InsertBulk(std::span<const SqlValue> values, std::size_t record_size) {
-    auto cell_size = BulkCellSize(record_size);
+  [[nodiscard]] Status InsertBulk(std::span<const SqlValue> values,
+                                  record_codec_detail::ValidatedRecordLayout layout) {
+    auto cell_size = BulkCellSize(layout.encoded_size);
     if (!cell_size.has_value()) {
       return std::unexpected(std::move(cell_size.error()));
     }
@@ -997,25 +1136,26 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     }
     const std::uint64_t offset = bulk_used;
     const MutableByteView arena = bulk_memory.mutable_view();
-    const MutableByteView destination = arena.subspan(bulk_used + kBulkHeaderSize, record_size);
-    auto encoded = EncodeRecordInto(values, destination, descriptor.record_options);
-    if (!encoded.has_value()) {
-      return std::unexpected(std::move(encoded.error()));
-    }
-    auto parsed = RecordView::Parse(destination, descriptor.record_options);
-    if (!parsed.has_value()) {
-      return std::unexpected(std::move(parsed.error()));
-    }
-    if (parsed->field_count() != descriptor.field_count) {
-      return std::unexpected(Misuse("sorter record field count does not match the descriptor"));
-    }
+    const MutableByteView destination =
+        arena.subspan(bulk_used + kBulkHeaderSize, layout.encoded_size);
+    record_codec_detail::EncodeMeasuredRecordInto(values, layout, destination,
+                                                  descriptor.record_options);
+    const std::uint64_t key0 =
+        ComputeSortablePrefix64(values[0], descriptor.key_columns[0], key0_is_binary);
+    const std::uint64_t exact_flag = IsExactSortableKey(values[0]) ? 0x10U : 0U;
+    const std::uint64_t key1 =
+        descriptor.key_field_count >= 2U
+            ? ComputeSortablePrefix64(values[1], descriptor.key_columns[1], key1_is_binary)
+            : 0U;
     StoreBulkField(arena, offset, BulkHeaderField::Next, kNoBulkOffset);
-    StoreBulkField(arena, offset, BulkHeaderField::RecordSize, record_size);
-    const record_codec_detail::ValidatedRecordLayout layout =
-        record_codec_detail::ValidatedRecordAccess::Capture(*parsed);
-    StoreBulkField(arena, offset, BulkHeaderField::HeaderOffset, layout.header_offset);
-    StoreBulkField(arena, offset, BulkHeaderField::HeaderEnd, layout.header_end);
-    StoreBulkField(arena, offset, BulkHeaderField::FieldCount, layout.field_count);
+    StoreBulkField(arena, offset, BulkHeaderField::SizeAndHeaderOffset,
+                   (static_cast<std::uint64_t>(layout.encoded_size) << 8U) | exact_flag |
+                       static_cast<std::uint64_t>(layout.header_offset & 0x0fU));
+    StoreBulkField(arena, offset, BulkHeaderField::HeaderEndAndFieldCount,
+                   (static_cast<std::uint64_t>(layout.header_end) << 16U) |
+                       static_cast<std::uint64_t>(layout.field_count & 0xffffU));
+    StoreBulkField(arena, offset, BulkHeaderField::Key0Prefix, key0);
+    StoreBulkField(arena, offset, BulkHeaderField::Key1Prefix, key1);
     if (bulk_tail == kNoBulkOffset) {
       bulk_head = offset;
     } else {
@@ -1185,28 +1325,67 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   }
 
   [[nodiscard]] std::uint64_t MergeBulkRuns(std::uint64_t left, std::uint64_t right) noexcept {
+    std::byte* const base = bulk_memory.mutable_view().data();
+    const bool has_key1 = descriptor.key_field_count >= 2U;
     std::uint64_t merged = kNoBulkOffset;
     std::uint64_t tail_offset = kNoBulkOffset;
     while (left != kNoBulkOffset && right != kNoBulkOffset) {
-      const RecordView left_view = BulkView(left);
-      const RecordView right_view = BulkView(right);
-      const auto comparison = CompareRecordPrefixes(left_view, right_view, descriptor.key_columns);
-      if (!comparison.has_value()) {
-        std::terminate();
+      std::uint64_t lk0 = 0U;
+      std::uint64_t rk0 = 0U;
+      std::memcpy(&lk0, base + static_cast<std::size_t>(left) + 24U, sizeof(std::uint64_t));
+      std::memcpy(&rk0, base + static_cast<std::size_t>(right) + 24U, sizeof(std::uint64_t));
+      bool take_left = false;
+      if (lk0 != rk0) {
+        take_left = lk0 < rk0;
+      } else {
+        std::uint64_t lp0 = 0U;
+        std::uint64_t rp0 = 0U;
+        std::memcpy(&lp0, base + static_cast<std::size_t>(left) + 8U, sizeof(std::uint64_t));
+        std::memcpy(&rp0, base + static_cast<std::size_t>(right) + 8U, sizeof(std::uint64_t));
+        if ((lp0 & rp0 & 0x10U) != 0U) {
+          if (!has_key1) {
+            take_left = true;
+          } else {
+            std::uint64_t lk1 = 0U;
+            std::uint64_t rk1 = 0U;
+            std::memcpy(&lk1, base + static_cast<std::size_t>(left) + 32U, sizeof(std::uint64_t));
+            std::memcpy(&rk1, base + static_cast<std::size_t>(right) + 32U, sizeof(std::uint64_t));
+            if (lk1 != rk1) {
+              take_left = lk1 < rk1;
+            } else {
+              const RecordView left_view = BulkView(left);
+              const RecordView right_view = BulkView(right);
+              const auto comparison =
+                  CompareRecordPrefixes(left_view, right_view, descriptor.key_columns);
+              if (!comparison.has_value()) {
+                std::terminate();
+              }
+              take_left = (*comparison != std::weak_ordering::greater);
+            }
+          }
+        } else {
+          const RecordView left_view = BulkView(left);
+          const RecordView right_view = BulkView(right);
+          const auto comparison =
+              CompareRecordPrefixes(left_view, right_view, descriptor.key_columns);
+          if (!comparison.has_value()) {
+            std::terminate();
+          }
+          take_left = (*comparison != std::weak_ordering::greater);
+        }
       }
       std::uint64_t selected = kNoBulkOffset;
-      if (*comparison != std::weak_ordering::greater) {
+      if (take_left) {
         selected = left;
-        left = BulkNext(left);
+        std::memcpy(&left, base + static_cast<std::size_t>(left), sizeof(std::uint64_t));
       } else {
         selected = right;
-        right = BulkNext(right);
+        std::memcpy(&right, base + static_cast<std::size_t>(right), sizeof(std::uint64_t));
       }
-      SetBulkNext(selected, kNoBulkOffset);
       if (merged == kNoBulkOffset) {
         merged = selected;
       } else {
-        SetBulkNext(tail_offset, selected);
+        std::memcpy(base + static_cast<std::size_t>(tail_offset), &selected, sizeof(std::uint64_t));
       }
       tail_offset = selected;
     }
@@ -1214,7 +1393,7 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     if (merged == kNoBulkOffset) {
       return remainder;
     }
-    SetBulkNext(tail_offset, remainder);
+    std::memcpy(base + static_cast<std::size_t>(tail_offset), &remainder, sizeof(std::uint64_t));
     return merged;
   }
 
@@ -1632,6 +1811,8 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
   std::uint64_t next_run_ordinal = 0;
   std::size_t merge_levels = 0;
   std::unique_ptr<MergeCursor> merge;
+  bool key0_is_binary = false;
+  bool key1_is_binary = false;
   bool spilled = false;
   RecordSorterState state = RecordSorterState::kWriting;
 };
@@ -1727,38 +1908,21 @@ Status RecordSorter::Insert(std::span<const SqlValue> values) {
   if (impl_->count == std::numeric_limits<std::size_t>::max()) {
     return std::unexpected(TooLarge("sorter record count is exhausted"));
   }
-  auto record_size = EncodedRecordSize(values, impl_->descriptor.record_options);
-  if (!record_size.has_value()) {
-    return std::unexpected(std::move(record_size.error()));
+  auto layout = record_codec_detail::MeasureRecordLayout(values, impl_->descriptor.record_options);
+  if (!layout.has_value()) {
+    return std::unexpected(std::move(layout.error()));
   }
 
-  if (impl_->UsesBulkArena()) {
-    auto cell_size = Impl::BulkCellSize(record_size->value());
-    if (!cell_size.has_value()) {
-      return std::unexpected(std::move(cell_size.error()));
+  auto cell_size = Impl::BulkCellSize(layout->encoded_size);
+  if (!cell_size.has_value()) {
+    return std::unexpected(std::move(cell_size.error()));
+  }
+  const bool file_spill = impl_->FileSpillEnabled();
+  if (*cell_size > impl_->memory_threshold.value()) {
+    if (!file_spill) {
+      return std::unexpected(TooLarge("sorter memory threshold exceeded in memory mode"));
     }
-    if (*cell_size > impl_->memory_threshold.value()) {
-      if (impl_->HasActiveRun()) {
-        auto current_spill = impl_->SpillCurrentRun();
-        if (!current_spill.has_value()) {
-          Error error = std::move(current_spill.error());
-          Close();
-          return std::unexpected(std::move(error));
-        }
-      }
-      auto encoded = EncodeRecord(values, impl_->descriptor.record_options);
-      if (!encoded.has_value()) {
-        return std::unexpected(std::move(encoded.error()));
-      }
-      auto spilled = impl_->SpillDirect(encoded->view());
-      if (!spilled.has_value()) {
-        Error error = std::move(spilled.error());
-        Close();
-        return std::unexpected(std::move(error));
-      }
-      return {};
-    }
-    if (impl_->bulk_used > impl_->memory_threshold.value() - *cell_size) {
+    if (impl_->HasActiveRun()) {
       auto current_spill = impl_->SpillCurrentRun();
       if (!current_spill.has_value()) {
         Error error = std::move(current_spill.error());
@@ -1766,61 +1930,60 @@ Status RecordSorter::Insert(std::span<const SqlValue> values) {
         return std::unexpected(std::move(error));
       }
     }
-    auto inserted = impl_->InsertBulk(values, record_size->value());
-    if (!inserted.has_value() && inserted.error().code() == ErrorCode::kTooLarge) {
-      auto reclaimed = impl_->ReclaimForBulkAdmission(*cell_size);
-      if (!reclaimed.has_value()) {
-        Error error = std::move(reclaimed.error());
-        Close();
-        return std::unexpected(std::move(error));
-      }
-      inserted = impl_->InsertBulk(values, record_size->value());
+    auto encoded = EncodeRecord(values, impl_->descriptor.record_options);
+    if (!encoded.has_value()) {
+      return std::unexpected(std::move(encoded.error()));
     }
-    if (!inserted.has_value() && inserted.error().code() == ErrorCode::kTooLarge) {
-      auto encoded = EncodeRecord(values, impl_->descriptor.record_options);
-      if (!encoded.has_value()) {
-        return std::unexpected(std::move(encoded.error()));
-      }
-      auto spilled = impl_->SpillDirect(encoded->view());
-      if (!spilled.has_value()) {
-        Error error = std::move(spilled.error());
-        Close();
-        return std::unexpected(std::move(error));
-      }
-      return {};
-    }
-    if (!inserted.has_value()) {
-      Error error = std::move(inserted.error());
-      if (temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
-        Close();
-      }
+    auto spilled = impl_->SpillDirect(encoded->view());
+    if (!spilled.has_value()) {
+      Error error = std::move(spilled.error());
+      Close();
       return std::unexpected(std::move(error));
     }
     return {};
   }
-
-  if (record_size->value() > std::numeric_limits<std::size_t>::max() - sizeof(Impl::Entry)) {
-    return std::unexpected(TooLarge("sorter record memory accounting overflowed"));
+  if (impl_->bulk_used > impl_->memory_threshold.value() - *cell_size) {
+    if (!file_spill) {
+      return std::unexpected(TooLarge("sorter memory threshold exceeded in memory mode"));
+    }
+    auto current_spill = impl_->SpillCurrentRun();
+    if (!current_spill.has_value()) {
+      Error error = std::move(current_spill.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
   }
-  const std::size_t entry_bytes = record_size->value() + sizeof(Impl::Entry);
-  if (entry_bytes > impl_->memory_threshold.value() ||
-      impl_->entry_memory_bytes > impl_->memory_threshold.value() - entry_bytes) {
-    return std::unexpected(TooLarge("sorter memory threshold exceeded in memory mode"));
+  auto inserted = impl_->InsertBulk(values, *layout);
+  if (!inserted.has_value() && inserted.error().code() == ErrorCode::kTooLarge && file_spill) {
+    auto reclaimed = impl_->ReclaimForBulkAdmission(*cell_size);
+    if (!reclaimed.has_value()) {
+      Error error = std::move(reclaimed.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    inserted = impl_->InsertBulk(values, *layout);
   }
-  auto reserved = impl_->Account().Reserve(ByteCount{entry_bytes});
-  if (!reserved.has_value()) {
-    return std::unexpected(std::move(reserved.error()));
+  if (!inserted.has_value() && inserted.error().code() == ErrorCode::kTooLarge && file_spill) {
+    auto encoded = EncodeRecord(values, impl_->descriptor.record_options);
+    if (!encoded.has_value()) {
+      return std::unexpected(std::move(encoded.error()));
+    }
+    auto spilled = impl_->SpillDirect(encoded->view());
+    if (!spilled.has_value()) {
+      Error error = std::move(spilled.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    return {};
   }
-  auto entry = Impl::Entry::Create(values, record_size->value(), impl_->descriptor.record_options);
-  if (!entry.has_value()) {
-    impl_->ReleaseAccountBytes(entry_bytes);
-    Error error = std::move(entry.error());
-    if (error.code() == ErrorCode::kOutOfMemory) {
+  if (!inserted.has_value()) {
+    Error error = std::move(inserted.error());
+    if ((!file_spill && error.code() == ErrorCode::kOutOfMemory) ||
+        temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
       Close();
     }
     return std::unexpected(std::move(error));
   }
-  impl_->AppendMemoryEntry(std::move(*entry));
   return {};
 }
 
@@ -1847,30 +2010,17 @@ Status RecordSorter::InsertEncoded(ByteView record) {
     return std::unexpected(TooLarge("sorter record count is exhausted"));
   }
   const std::size_t record_bytes = record.size();
+  const bool file_spill = impl_->FileSpillEnabled();
 
-  if (impl_->UsesBulkArena()) {
-    auto cell_size = Impl::BulkCellSize(record_bytes);
-    if (!cell_size.has_value()) {
-      return std::unexpected(std::move(cell_size.error()));
+  auto cell_size = Impl::BulkCellSize(record_bytes);
+  if (!cell_size.has_value()) {
+    return std::unexpected(std::move(cell_size.error()));
+  }
+  if (*cell_size > impl_->memory_threshold.value()) {
+    if (!file_spill) {
+      return std::unexpected(TooLarge("sorter memory threshold exceeded in memory mode"));
     }
-    if (*cell_size > impl_->memory_threshold.value()) {
-      if (impl_->HasActiveRun()) {
-        auto current_spill = impl_->SpillCurrentRun();
-        if (!current_spill.has_value()) {
-          Error error = std::move(current_spill.error());
-          Close();
-          return std::unexpected(std::move(error));
-        }
-      }
-      auto spilled = impl_->SpillDirect(record);
-      if (!spilled.has_value()) {
-        Error error = std::move(spilled.error());
-        Close();
-        return std::unexpected(std::move(error));
-      }
-      return {};
-    }
-    if (impl_->bulk_used > impl_->memory_threshold.value() - *cell_size) {
+    if (impl_->HasActiveRun()) {
       auto current_spill = impl_->SpillCurrentRun();
       if (!current_spill.has_value()) {
         Error error = std::move(current_spill.error());
@@ -1878,59 +2028,53 @@ Status RecordSorter::InsertEncoded(ByteView record) {
         return std::unexpected(std::move(error));
       }
     }
-    auto inserted = impl_->PublishBulkRecord(
-        record, record_codec_detail::ValidatedRecordAccess::Capture(*view));
-    if (!inserted.has_value() && inserted.error().code() == ErrorCode::kTooLarge) {
-      auto reclaimed = impl_->ReclaimForBulkAdmission(*cell_size);
-      if (!reclaimed.has_value()) {
-        Error error = std::move(reclaimed.error());
-        Close();
-        return std::unexpected(std::move(error));
-      }
-      inserted = impl_->PublishBulkRecord(
-          record, record_codec_detail::ValidatedRecordAccess::Capture(*view));
-    }
-    if (!inserted.has_value() && inserted.error().code() == ErrorCode::kTooLarge) {
-      auto spilled = impl_->SpillDirect(record);
-      if (!spilled.has_value()) {
-        Error error = std::move(spilled.error());
-        Close();
-        return std::unexpected(std::move(error));
-      }
-      return {};
-    }
-    if (!inserted.has_value()) {
-      Error error = std::move(inserted.error());
-      if (temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
-        Close();
-      }
+    auto spilled = impl_->SpillDirect(record);
+    if (!spilled.has_value()) {
+      Error error = std::move(spilled.error());
+      Close();
       return std::unexpected(std::move(error));
     }
     return {};
   }
-
-  if (record_bytes > std::numeric_limits<std::size_t>::max() - sizeof(Impl::Entry)) {
-    return std::unexpected(TooLarge("sorter record memory accounting overflowed"));
+  if (impl_->bulk_used > impl_->memory_threshold.value() - *cell_size) {
+    if (!file_spill) {
+      return std::unexpected(TooLarge("sorter memory threshold exceeded in memory mode"));
+    }
+    auto current_spill = impl_->SpillCurrentRun();
+    if (!current_spill.has_value()) {
+      Error error = std::move(current_spill.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
   }
-  const std::size_t entry_bytes = record_bytes + sizeof(Impl::Entry);
-  if (entry_bytes > impl_->memory_threshold.value() ||
-      impl_->entry_memory_bytes > impl_->memory_threshold.value() - entry_bytes) {
-    return std::unexpected(TooLarge("sorter memory threshold exceeded in memory mode"));
+  const auto captured_layout = record_codec_detail::ValidatedRecordAccess::Capture(*view);
+  auto inserted = impl_->PublishBulkRecord(record, captured_layout, *view);
+  if (!inserted.has_value() && inserted.error().code() == ErrorCode::kTooLarge && file_spill) {
+    auto reclaimed = impl_->ReclaimForBulkAdmission(*cell_size);
+    if (!reclaimed.has_value()) {
+      Error error = std::move(reclaimed.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    inserted = impl_->PublishBulkRecord(record, captured_layout, *view);
   }
-  auto reserved = impl_->Account().Reserve(ByteCount{entry_bytes});
-  if (!reserved.has_value()) {
-    return std::unexpected(std::move(reserved.error()));
+  if (!inserted.has_value() && inserted.error().code() == ErrorCode::kTooLarge && file_spill) {
+    auto spilled = impl_->SpillDirect(record);
+    if (!spilled.has_value()) {
+      Error error = std::move(spilled.error());
+      Close();
+      return std::unexpected(std::move(error));
+    }
+    return {};
   }
-  auto entry = Impl::Entry::Create(record, impl_->descriptor.record_options);
-  if (!entry.has_value()) {
-    impl_->ReleaseAccountBytes(entry_bytes);
-    Error error = std::move(entry.error());
-    if (error.code() == ErrorCode::kOutOfMemory) {
+  if (!inserted.has_value()) {
+    Error error = std::move(inserted.error());
+    if ((!file_spill && error.code() == ErrorCode::kOutOfMemory) ||
+        temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
       Close();
     }
     return std::unexpected(std::move(error));
   }
-  impl_->AppendMemoryEntry(std::move(*entry));
   return {};
 }
 

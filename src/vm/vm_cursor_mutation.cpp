@@ -1,3 +1,4 @@
+#include "../format/record_codec_internal.hpp"
 #include "vm_internal.hpp"
 
 namespace modern_sqlite {
@@ -595,36 +596,83 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StoreAutoIncrementInstruct
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstruction& operation) {
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
-  std::vector<SqlValue> values;
-  values.reserve(descriptor.columns.size());
+  record_build_scratch_.clear();
+  if (record_build_scratch_.capacity() < descriptor.columns.size()) {
+    record_build_scratch_.reserve(descriptor.columns.size());
+  }
+  const bool apply_affinity =
+      operation.affinity_mode == TableRecordAffinityMode::kApplyColumnAffinity;
   for (std::size_t index = 0; index < descriptor.columns.size(); ++index) {
     const WriteColumnDescriptor& column = descriptor.columns[index];
     if (column.is_virtual) {
       continue;
     }
-    SqlValue value;
+    record_build_scratch_.emplace_back();
+    SqlValue& dst = record_build_scratch_.back();
     if (!column.rowid_alias) {
-      value =
-          Register(RegisterId(operation.first_value.value() + static_cast<std::uint32_t>(index)))
-              .Clone();
-      if (operation.affinity_mode == TableRecordAffinityMode::kApplyColumnAffinity) {
-        auto applied = ApplyTableRecordAffinity(std::move(value), column.affinity, record_options_);
+      const SqlValue& src =
+          Register(RegisterId(operation.first_value.value() + static_cast<std::uint32_t>(index)));
+      const SqlValueType src_type = src.type();
+      const bool noop_affinity =
+          !apply_affinity || src_type == SqlValueType::kNull || src_type == SqlValueType::kBlob ||
+          column.affinity == TypeAffinity::kNone || column.affinity == TypeAffinity::kBlob ||
+          (src_type == SqlValueType::kInteger && (column.affinity == TypeAffinity::kInteger ||
+                                                  column.affinity == TypeAffinity::kNumeric)) ||
+          (src_type == SqlValueType::kText && column.affinity == TypeAffinity::kText);
+      if (noop_affinity) {
+        SqlValueAccess::BorrowStable(dst, src);
+      } else {
+        auto applied = ApplyTableRecordAffinity(src.Clone(), column.affinity, record_options_);
         if (!applied.has_value()) {
+          record_build_scratch_.clear();
           return std::unexpected(std::move(applied.error()));
         }
-        value = std::move(*applied);
+        dst = std::move(*applied);
+      }
+      if (column.not_null && dst.type() == SqlValueType::kNull) {
+        record_build_scratch_.clear();
+        return std::unexpected(VmError(ErrorCode::kConstraint, "NOT NULL constraint failed"));
       }
     }
-    if (!column.rowid_alias && column.not_null && value.type() == SqlValueType::kNull) {
-      return std::unexpected(VmError(ErrorCode::kConstraint, "NOT NULL constraint failed"));
+  }
+  auto layout = record_codec_detail::MeasureRecordLayout(record_build_scratch_, record_options_);
+  if (!layout.has_value()) {
+    record_build_scratch_.clear();
+    return std::unexpected(std::move(layout.error()));
+  }
+  if (layout->encoded_size > limits_.maximum_value_bytes) {
+    record_build_scratch_.clear();
+    return std::unexpected(VmError(ErrorCode::kTooLarge, "encoded record exceeds value limit"));
+  }
+  constexpr std::size_t kSmallBuildBuffer = 1024U;
+  if (layout->encoded_size <= kSmallBuildBuffer) {
+    if (record_build_buffer_.size().value() < kSmallBuildBuffer) {
+      try {
+        record_build_buffer_ = ByteBuffer{ByteCount{kSmallBuildBuffer}};
+      } catch (const std::bad_alloc&) {
+        record_build_scratch_.clear();
+        return std::unexpected(Error::OutOfMemory());
+      }
     }
-    values.push_back(std::move(value));
+    record_codec_detail::EncodeMeasuredRecordInto(
+        record_build_scratch_, *layout,
+        record_build_buffer_.mutable_view().first(layout->encoded_size), record_options_);
+    record_build_scratch_.clear();
+    SqlValueAccess::BorrowStableBlob(registers_[operation.output.value()],
+                                     record_build_buffer_.view().first(layout->encoded_size));
+    return std::nullopt;
   }
-  auto encoded = EncodeRecord(values, record_options_);
-  if (!encoded.has_value()) {
-    return std::unexpected(std::move(encoded.error()));
+  SqlValue& output = registers_[operation.output.value()];
+  auto destination = SqlValueAccess::PrepareBytes(output, ByteCount{layout->encoded_size});
+  if (!destination.has_value()) {
+    record_build_scratch_.clear();
+    return std::unexpected(std::move(destination.error()));
   }
-  return SetRegister(operation.output, SqlValue::Blob(std::move(*encoded)));
+  record_codec_detail::EncodeMeasuredRecordInto(record_build_scratch_, *layout, *destination,
+                                                record_options_);
+  record_build_scratch_.clear();
+  SqlValueAccess::CommitBytes(output, ByteCount{layout->encoded_size}, SqlValueType::kBlob);
+  return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckInsertRowIdInstruction& operation) {
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
@@ -743,6 +791,74 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterIndexInstructi
   }
   RuntimeIndexRefill& refill = *runtime.index_refill;
   const WriteCursorDescriptor& descriptor = program_->write_cursor(*ordering.index_refill_cursor);
+
+  // Fast path for single-integer-key index refills (e.g. CREATE INDEX ON t(int_col)).
+  if (descriptor.key_term_count == 1U) {
+    RecordCursor rc = current->cursor();
+    const auto f0 = rc.Next();
+    const auto f1 = rc.Next();
+    if (f0.has_value() && f1.has_value() && f0->type() == SqlValueType::kInteger &&
+        f1->type() == SqlValueType::kInteger) {
+      const std::int64_t key_val = f0->integer_value().value_or(0);
+      const std::int64_t rowid_val = f1->integer_value().value_or(0);
+      const ByteView encoded = current->encoded();
+      if (encoded.size() > limits_.maximum_value_bytes) {
+        return std::unexpected(
+            VmError(ErrorCode::kTooLarge, "index refill record exceeds the VM value limit"));
+      }
+      if (refill.has_previous_int_key) {
+        const bool desc = ordering.key_columns[0].order == BytecodeSortOrder::kDescending;
+        const bool key_less =
+            desc ? (key_val > refill.previous_int_key) : (key_val < refill.previous_int_key);
+        if (key_less) {
+          return std::unexpected(
+              VmError(ErrorCode::kMisuse, "index refill logical keys are not increasing"));
+        }
+        if (key_val == refill.previous_int_key) {
+          if (descriptor.unique) {
+            return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+          }
+          if (rowid_val <= refill.previous_rowid) {
+            return std::unexpected(
+                VmError(ErrorCode::kMisuse, "index refill physical keys are not increasing"));
+          }
+        }
+        refill.previous_int_key = key_val;
+        refill.previous_rowid = rowid_val;
+        auto appended = refill.cursor.AppendSorted(*current);
+        if (!appended.has_value()) {
+          return std::unexpected(std::move(appended.error()));
+        }
+        return std::nullopt;
+      }
+      if (refill.previous_size == 0U) {
+        refill.previous_int_key = key_val;
+        refill.previous_rowid = rowid_val;
+        refill.has_previous_int_key = true;
+        auto appended = refill.cursor.AppendSorted(*current);
+        if (!appended.has_value()) {
+          return std::unexpected(std::move(appended.error()));
+        }
+        return std::nullopt;
+      }
+    }
+    if (refill.has_previous_int_key) {
+      // Transition from cached integer key to general path by encoding the prior integer key.
+      const std::array<SqlValue, 2> prev_vals{SqlValue::Integer(refill.previous_int_key),
+                                              SqlValue::Integer(refill.previous_rowid)};
+      auto prev_encoded = EncodeRecord(prev_vals, record_options_);
+      if (!prev_encoded.has_value()) {
+        return std::unexpected(std::move(prev_encoded.error()));
+      }
+      auto retained = SqlValueAccess::RetainBytes(refill.previous_record, prev_encoded->view());
+      if (!retained.has_value()) {
+        return std::unexpected(std::move(retained.error()));
+      }
+      refill.previous_size = prev_encoded->size().value();
+      refill.has_previous_int_key = false;
+    }
+  }
+
   auto rowid_field = current->field(descriptor.key_term_count);
   if (!rowid_field.has_value()) {
     return std::unexpected(std::move(rowid_field.error()));
@@ -801,12 +917,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterIndexInstructi
     return std::unexpected(std::move(retained.error()));
   }
   refill.previous_size = encoded.size();
-  auto record =
-      RecordView::Parse(refill.previous_record.view().first(refill.previous_size), record_options_);
-  if (!record.has_value()) {
-    return std::unexpected(std::move(record.error()));
-  }
-  auto appended = refill.cursor.AppendSorted(*record);
+  auto appended = refill.cursor.AppendSorted(*current);
   if (!appended.has_value()) {
     return std::unexpected(std::move(appended.error()));
   }

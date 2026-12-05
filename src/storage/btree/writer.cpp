@@ -7,6 +7,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
@@ -271,12 +272,12 @@ class BtreeWriterCore final {
         root_page == page_geometry->locking_page()) {
       return std::unexpected(Corruption("B-tree root page is invalid"));
     }
-    if (const auto found = root_incarnations_.find(root_page.value());
-        found != root_incarnations_.end() && found->second.verified) {
-      if (found->second.is_table != table) {
+    if (const RootEntry* const cached = FindRootEntry(root_page);
+        cached != nullptr && cached->verified) {
+      if (cached->is_table != table) {
         return std::unexpected(Corruption("B-tree root has the wrong kind"));
       }
-      return found->second.incarnation;
+      return cached->incarnation;
     }
     auto free = RootOnFreelist(root_page, *page_geometry);
     if (!free.has_value()) {
@@ -358,19 +359,164 @@ class BtreeWriterCore final {
     if (managed_ && validation.statement_epoch != statement_epoch_) {
       return std::unexpected(SchemaChanged("B-tree writer handle belongs to an ended statement"));
     }
-    const auto found = root_incarnations_.find(root_page.value());
-    if (found == root_incarnations_.end() || found->second.incarnation != validation.incarnation) {
+    const RootEntry* found = FindRootEntry(root_page);
+    if (found == nullptr || found->incarnation != validation.incarnation) {
       return std::unexpected(SchemaChanged("B-tree root handle is stale"));
     }
     return {};
   }
 
   void InvalidateRoot(PageNumber root_page) noexcept {
-    const auto found = root_incarnations_.find(root_page.value());
-    if (found != root_incarnations_.end()) {
-      ++found->second.incarnation;
-      found->second.verified = false;
+    if (RootEntry* found = FindRootEntry(root_page); found != nullptr) {
+      ++found->incarnation;
+      found->verified = false;
+      found->rightmost_leaf_valid = false;
     }
+  }
+
+  void InvalidateRightmostHint(PageNumber root_page) noexcept {
+    if (RootEntry* found = FindRootEntry(root_page); found != nullptr) {
+      found->rightmost_leaf_valid = false;
+    }
+  }
+
+  struct RightmostHintUpdate {
+    PageNumber root_page;
+    PageNumber leaf_page;
+    std::int64_t max_rowid;
+  };
+
+  void UpdateRightmostHint(RightmostHintUpdate update) noexcept {
+    if (RootEntry* found = FindRootEntry(update.root_page); found != nullptr) {
+      found->rightmost_leaf = update.leaf_page;
+      found->rightmost_max_rowid = update.max_rowid;
+      found->rightmost_write_generation = pager_->write_transaction_generation();
+      found->rightmost_leaf_valid = true;
+    }
+  }
+
+  [[nodiscard]] Result<bool> TryFastRightmostTableInsert(PageNumber root_page, std::int64_t rowid,
+                                                         ByteView payload) {
+    const auto geom_opt = geometry_;
+    if (!geom_opt.has_value() || database_->HasCursors(root_page)) {
+      return false;
+    }
+    RootEntry* const found = FindRootEntry(root_page);
+    if (found == nullptr) {
+      return false;
+    }
+    RootEntry& entry = *found;
+    if (!entry.rightmost_leaf_valid || rowid <= entry.rightmost_max_rowid ||
+        entry.rightmost_write_generation != pager_->write_transaction_generation()) {
+      return false;
+    }
+    const BtreePageGeometry geom = *geom_opt;
+    if (payload.size() > geom.maximum_table_leaf_local_payload().value()) {
+      return false;
+    }
+    const std::size_t payload_vlen =
+        payload.size() < 0x80U ? 1U : SqliteVarintLength(payload.size()).value();
+    const auto u_rowid = std::bit_cast<std::uint64_t>(rowid);
+    const std::size_t rowid_vlen = u_rowid < 0x80U ? 1U : SqliteVarintLength(u_rowid).value();
+    const std::size_t unpadded = payload_vlen + rowid_vlen + payload.size();
+    const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
+
+    const PageNumber leaf_page = entry.rightmost_leaf;
+    auto pin = pager_->WritePage(leaf_page);
+    if (!pin.has_value()) {
+      entry.rightmost_leaf_valid = false;
+      return std::unexpected(std::move(pin.error()));
+    }
+    auto writable = pin->mutable_bytes();
+    if (!writable.has_value()) {
+      entry.rightmost_leaf_valid = false;
+      return std::unexpected(std::move(writable.error()));
+    }
+    const std::size_t hdr = leaf_page == PageNumber{1} ? 100U : 0U;
+    const std::size_t usable_size = geom.usable_size().value();
+    if (writable->size() < usable_size || hdr + 8U > usable_size ||
+        (*writable)[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::kLeafTable)}) {
+      entry.rightmost_leaf_valid = false;
+      return false;
+    }
+    const auto first_freeblock =
+        LoadBigEndian<std::uint16_t>(writable->subspan(hdr + 1U, 2U).first<2U>());
+    const std::size_t cell_count =
+        LoadBigEndian<std::uint16_t>(writable->subspan(hdr + 3U, 2U).first<2U>());
+    if (first_freeblock != 0U || cell_count == 0U) {
+      entry.rightmost_leaf_valid = false;
+      return false;
+    }
+    std::size_t content_offset =
+        LoadBigEndian<std::uint16_t>(writable->subspan(hdr + 5U, 2U).first<2U>());
+    if (content_offset == 0U && usable_size == 65536U) {
+      content_offset = 65536U;
+    }
+    const std::size_t pointer_end = hdr + 8U + (cell_count * 2U);
+    if (content_offset < pointer_end || content_offset > usable_size ||
+        cell_size + 2U > content_offset - pointer_end) {
+      entry.rightmost_leaf_valid = false;
+      return false;
+    }
+
+    // Verify last cell's rowid still equals entry.rightmost_max_rowid.
+    const std::size_t last_off =
+        LoadBigEndian<std::uint16_t>(writable->subspan(pointer_end - 2U, 2U).first<2U>());
+    if (last_off < content_offset || last_off >= usable_size) {
+      entry.rightmost_leaf_valid = false;
+      return false;
+    }
+    const ByteView last_slice = ByteView{*writable}.subspan(last_off, usable_size - last_off);
+    const auto last_ps = DecodeSqliteVarintFast(last_slice);
+    if (!last_ps.has_value() || last_ps->bytes_consumed.value() >= last_slice.size()) {
+      entry.rightmost_leaf_valid = false;
+      return false;
+    }
+    const auto last_rid =
+        DecodeSqliteVarintFast(last_slice.subspan(last_ps->bytes_consumed.value()));
+    if (!last_rid.has_value() ||
+        std::bit_cast<std::int64_t>(last_rid->value) != entry.rightmost_max_rowid) {
+      entry.rightmost_leaf_valid = false;
+      return false;
+    }
+
+    const std::size_t new_offset = content_offset - cell_size;
+    std::byte* const dst = writable->data();
+    std::size_t pos = new_offset;
+    if (payload.size() < 0x80U) {
+      dst[pos++] = static_cast<std::byte>(payload.size());
+    } else {
+      const auto enc = EncodeSqliteVarint(payload.size(), writable->subspan(pos, payload_vlen));
+      if (!enc.has_value()) {
+        entry.rightmost_leaf_valid = false;
+        return false;
+      }
+      pos += payload_vlen;
+    }
+    if (u_rowid < 0x80U) {
+      dst[pos++] = static_cast<std::byte>(u_rowid);
+    } else {
+      const auto enc = EncodeSqliteVarint(u_rowid, writable->subspan(pos, rowid_vlen));
+      if (!enc.has_value()) {
+        entry.rightmost_leaf_valid = false;
+        return false;
+      }
+      pos += rowid_vlen;
+    }
+    if (!payload.empty()) {
+      std::memcpy(dst + pos, payload.data(), payload.size());
+    }
+    if (unpadded < cell_size) {
+      std::memset(dst + new_offset + unpadded, 0, cell_size - unpadded);
+    }
+    StoreBigEndian<std::uint16_t>(writable->subspan(pointer_end, 2U).first<2U>(),
+                                  static_cast<std::uint16_t>(new_offset));
+    StoreBigEndian<std::uint16_t>(writable->subspan(hdr + 3U, 2U).first<2U>(),
+                                  static_cast<std::uint16_t>(cell_count + 1U));
+    StoreBigEndian<std::uint16_t>(writable->subspan(hdr + 5U, 2U).first<2U>(),
+                                  static_cast<std::uint16_t>(new_offset));
+    entry.rightmost_max_rowid = rowid;
+    return true;
   }
 
   [[nodiscard]] Pager& pager() const noexcept { return *pager_; }
@@ -404,9 +550,37 @@ class BtreeWriterCore final {
 
   struct RootEntry {
     std::uint64_t incarnation = 0;
+    PageNumber rightmost_leaf{};
+    std::int64_t rightmost_max_rowid = 0;
+    std::uint64_t rightmost_write_generation = 0;
     bool verified = false;
     bool is_table = false;
+    bool rightmost_leaf_valid = false;
   };
+
+  [[nodiscard]] const RootEntry* FindRootEntry(PageNumber root_page) const noexcept {
+    if (last_root_entry_ != nullptr && last_root_page_ == root_page) {
+      return last_root_entry_;
+    }
+    const auto found = root_incarnations_.find(root_page.value());
+    if (found == root_incarnations_.end()) {
+      return nullptr;
+    }
+    return &found->second;
+  }
+
+  [[nodiscard]] RootEntry* FindRootEntry(PageNumber root_page) noexcept {
+    if (last_root_entry_ != nullptr && last_root_page_ == root_page) {
+      return last_root_entry_;
+    }
+    const auto found = root_incarnations_.find(root_page.value());
+    if (found == root_incarnations_.end()) {
+      return nullptr;
+    }
+    last_root_page_ = root_page;
+    last_root_entry_ = &found->second;
+    return last_root_entry_;
+  }
 
   [[nodiscard]] Result<std::uint64_t> TrackRoot(PageNumber root_page, bool recreate, bool verified,
                                                 bool is_table) {
@@ -417,6 +591,7 @@ class BtreeWriterCore final {
       if (!inserted) {
         if (recreate) {
           ++entry->second.incarnation;
+          entry->second.rightmost_leaf_valid = false;
         }
         entry->second.verified = verified;
         entry->second.is_table = is_table;
@@ -488,6 +663,8 @@ class BtreeWriterCore final {
   std::optional<BtreePageGeometry> geometry_;
   RecordCodecOptions record_options_;
   std::unordered_map<std::uint32_t, RootEntry> root_incarnations_;
+  PageNumber last_root_page_{};
+  RootEntry* last_root_entry_ = nullptr;
   bool managed_ = false;
   bool statement_active_ = true;
   std::uint64_t statement_epoch_ = 0;
@@ -760,16 +937,33 @@ Status TableBtreeWriter::Insert(std::int64_t rowid, ByteView payload, BtreeInser
   if (!valid.has_value()) {
     return valid;
   }
+  auto fast = core_->TryFastRightmostTableInsert(root_page_, rowid, payload);
+  if (!fast.has_value()) {
+    return std::unexpected(std::move(fast.error()));
+  }
+  if (*fast) {
+    return {};
+  }
+  core_->InvalidateRightmostHint(root_page_);
   btree_internal::MutationPageOwner owner{core_->pager()};
   auto cursor = core_->OpenTableCursor(owner, root_page_);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
-  return cursor->InsertTable(rowid, payload,
-                             mode == BtreeInsertMode::kInsertOnly
-                                 ? btree_internal::BtreeInsertMode::kInsertOnly
-                                 : btree_internal::BtreeInsertMode::kReplace,
-                             core_->workspace());
+  PageNumber rightmost_leaf{};
+  auto inserted = cursor->InsertTable(rowid, payload,
+                                      mode == BtreeInsertMode::kInsertOnly
+                                          ? btree_internal::BtreeInsertMode::kInsertOnly
+                                          : btree_internal::BtreeInsertMode::kReplace,
+                                      core_->workspace(), &rightmost_leaf);
+  if (inserted.has_value() && rightmost_leaf.value() != 0U) {
+    core_->UpdateRightmostHint({
+        .root_page = root_page_,
+        .leaf_page = rightmost_leaf,
+        .max_rowid = rowid,
+    });
+  }
+  return inserted;
 }
 
 Result<bool> TableBtreeWriter::Delete(std::int64_t rowid) {
@@ -781,6 +975,7 @@ Result<bool> TableBtreeWriter::Delete(std::int64_t rowid) {
   if (!valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
+  core_->InvalidateRightmostHint(root_page_);
   btree_internal::MutationPageOwner owner{core_->pager()};
   auto cursor = core_->OpenTableCursor(owner, root_page_);
   if (!cursor.has_value()) {
@@ -822,6 +1017,7 @@ Result<TableBtreeMutationCursor> TableBtreeWriter::OpenMutationCursor() {
   if (!valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
   }
+  core_->InvalidateRightmostHint(root_page_);
   auto impl = TableBtreeMutationCursor::Impl::Create(core_, root_page_,
                                                      {
                                                          .incarnation = incarnation_,
@@ -1227,12 +1423,34 @@ Status IndexBtreeAppendCursor::AppendSorted(const RecordView& record) {
   if (!valid.has_value()) {
     return valid;
   }
+  if (impl_->core_->record_options().schema_format == RecordSchemaFormat::kFour) {
+    if (record.field_count() != impl_->cursor_->IndexColumns().size()) {
+      return std::unexpected(Misuse("index append record does not match its physical metadata"));
+    }
+    auto fast = impl_->cursor_->TryFastAppendIndexLeaf(record.encoded());
+    if (!fast.has_value()) {
+      return std::unexpected(std::move(fast.error()));
+    }
+    if (*fast) {
+      return {};
+    }
+    return impl_->ApplyMutation([this, &record] {
+      return impl_->cursor_->AppendIndexRecord(record, impl_->core_->workspace());
+    });
+  }
   auto checked = RecordView::Parse(record.encoded(), impl_->core_->record_options());
   if (!checked.has_value()) {
     return std::unexpected(std::move(checked.error()));
   }
   if (checked->field_count() != impl_->cursor_->IndexColumns().size()) {
     return std::unexpected(Misuse("index append record does not match its physical metadata"));
+  }
+  auto fast = impl_->cursor_->TryFastAppendIndexLeaf(checked->encoded());
+  if (!fast.has_value()) {
+    return std::unexpected(std::move(fast.error()));
+  }
+  if (*fast) {
+    return {};
   }
   return impl_->ApplyMutation([this, &checked] {
     return impl_->cursor_->AppendIndexRecord(*checked, impl_->core_->workspace());

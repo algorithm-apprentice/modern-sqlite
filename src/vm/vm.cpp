@@ -873,6 +873,171 @@ Result<VmStep> Vm::Impl::Step() {
         }
         break;
       }
+      case InstructionKind::kInsertSorter: {
+        const auto& op = std::get<InsertSorterInstruction>(instruction);
+        std::optional<RecordSorter>& rt = sorters_[op.sorter.value()];
+        if (rt.has_value()) {
+          const std::span<const SqlValue> vals{regs + op.first_value.value(), op.value_count};
+          auto inserted = rt->Insert(vals);
+          if (!inserted.has_value()) {
+            return Fail(std::move(inserted.error()));
+          }
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::kReadSorterField: {
+        const auto& op = std::get<ReadSorterFieldInstruction>(instruction);
+        std::optional<RecordSorter>& rt = sorters_[op.sorter.value()];
+        if (rt.has_value()) {
+          auto rec = rt->current_record();
+          if (!rec.has_value()) {
+            return Fail(std::move(rec.error()));
+          }
+          auto field = rec->field(op.field);
+          if (!field.has_value()) {
+            return Fail(std::move(field.error()));
+          }
+          const SqlValueType ft = field->type();
+          if (ft == SqlValueType::kInteger) {
+            SqlValueAccess::SetInteger(regs[op.output.value()], field->integer_value().value_or(0));
+            continue;
+          }
+          if (ft == SqlValueType::kNull) {
+            SqlValueAccess::SetNull(regs[op.output.value()]);
+            continue;
+          }
+          if (ft == SqlValueType::kReal) {
+            SqlValueAccess::SetReal(regs[op.output.value()], field->real_value().value_or(0.0));
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::kNextSorter: {
+        const auto& op = std::get<NextSorterInstruction>(instruction);
+        std::optional<RecordSorter>& rt = sorters_[op.sorter.value()];
+        if (rt.has_value()) {
+          auto advanced = rt->Next();
+          if (!advanced.has_value()) {
+            return Fail(std::move(advanced.error()));
+          }
+          if (*advanced) {
+            program_counter_ = op.next_target.value();
+          }
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::kCompareRecords: {
+        const auto& op = std::get<CompareRecordsInstruction>(instruction);
+        const auto& cols = record_comparison_columns_[op.comparison.value()];
+        if (cols.size() == 1U) {
+          const std::uint32_t fi = cols[0].field_index;
+          const SqlValue& lv = regs[op.left_first.value() + fi];
+          const SqlValue& rv = regs[op.right_first.value() + fi];
+          const auto li = lv.integer_value();
+          const auto ri = rv.integer_value();
+          if (li.has_value() && ri.has_value()) {
+            std::int64_t cmp = (*li < *ri) ? -1 : (*li > *ri ? 1 : 0);
+            if (cols[0].ordering.direction() == IndexSortDirection::kDescending) {
+              cmp = -cmp;
+            }
+            SqlValueAccess::SetInteger(regs[op.output.value()], cmp);
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::ResumeCoroutine: {
+        const auto& op = std::get<ResumeCoroutineInstruction>(instruction);
+        auto& coro = coroutines_[op.coroutine.value()];
+        if (coro.phase == CoroutinePhase::Ended) {
+          program_counter_ = op.exhausted_target.value();
+          continue;
+        }
+        if (coro.phase == CoroutinePhase::Suspended) {
+          coro.return_address = InstructionAddress{program_counter_};
+          coro.exhausted_target = op.exhausted_target;
+          coro.phase = CoroutinePhase::Running;
+          program_counter_ = coro.resume_address.value();
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::YieldCoroutine: {
+        const auto& op = std::get<YieldCoroutineInstruction>(instruction);
+        auto& coro = coroutines_[op.coroutine.value()];
+        const auto& desc = program_->coroutine(op.coroutine);
+        if (coro.phase == CoroutinePhase::Running && address >= desc.entry.value() &&
+            address < desc.end.value()) {
+          const std::uint32_t returned = coro.return_address.value();
+          if (returned != 0U && returned <= program_->instructions().size()) {
+            if (const auto* receiver =
+                    std::get_if<ResumeCoroutineInstruction>(&instructions[returned - 1U]);
+                receiver != nullptr && receiver->coroutine == op.coroutine) {
+              if (receiver->first_destination.has_value()) {
+                MoveRegisters(desc.first_output, *receiver->first_destination, desc.output_count);
+                for (std::size_t idx = 0U; idx < desc.output_count; ++idx) {
+                  regs[receiver->first_destination->value() + idx].set_subtype(0U);
+                }
+              }
+              coro.resume_address = InstructionAddress{program_counter_};
+              coro.phase = CoroutinePhase::Suspended;
+              program_counter_ = returned;
+              continue;
+            }
+          }
+        }
+        break;
+      }
+      case InstructionKind::kResolveInsertRowId: {
+        const auto& op = std::get<ResolveInsertRowIdInstruction>(instruction);
+        if (!op.autoinc_max.has_value()) {
+          if (const auto iv = regs[op.input.value()].integer_value(); iv.has_value()) {
+            SqlValueAccess::SetInteger(regs[op.output.value()], *iv);
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::kOpenWrite: {
+        auto res = Execute(address, std::get<OpenWriteCursorInstruction>(instruction));
+        if (!res.has_value()) {
+          return Fail(std::move(res.error()));
+        }
+        continue;
+      }
+      case InstructionKind::kCloseWrite: {
+        auto res = Execute(address, std::get<CloseWriteCursorInstruction>(instruction));
+        if (!res.has_value()) {
+          return Fail(std::move(res.error()));
+        }
+        continue;
+      }
+      case InstructionKind::kBuildTableRecord: {
+        auto res = Execute(address, std::get<BuildTableRecordInstruction>(instruction));
+        if (!res.has_value()) {
+          return Fail(std::move(res.error()));
+        }
+        continue;
+      }
+      case InstructionKind::kInsertTable: {
+        auto res = Execute(address, std::get<InsertTableInstruction>(instruction));
+        if (!res.has_value()) {
+          return Fail(std::move(res.error()));
+        }
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        continue;
+      }
+      case InstructionKind::InsertSorterIndex: {
+        auto res = Execute(address, std::get<InsertSorterIndexInstruction>(instruction));
+        if (!res.has_value()) {
+          return Fail(std::move(res.error()));
+        }
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        continue;
+      }
       case InstructionKind::kResultRow: {
         const auto& op = std::get<ResultRowInstruction>(instruction);
         column_cache_counter_ = (column_cache_counter_ + 2U) | 1U;
