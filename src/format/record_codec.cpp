@@ -1340,4 +1340,257 @@ Result<IndexKeyComparison> CompareIndexRecord(const RecordPrefixView& record,
                                   columns, equal_prefix_result);
 }
 
+namespace {
+
+[[nodiscard]] constexpr std::size_t FastSerialSize(std::uint64_t code) noexcept {
+  constexpr std::array<std::uint8_t, 12> kSmallSizes{0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0};
+  return code < 12U ? static_cast<std::size_t>(kSmallSizes[static_cast<std::size_t>(code)])
+                    : static_cast<std::size_t>((code - 12U) >> 1U);
+}
+
+[[nodiscard]] constexpr bool IsIntegerSerialType(std::uint64_t code) noexcept {
+  return (code >= 1U && code <= 6U) || code == 8U || code == 9U;
+}
+
+[[nodiscard]] std::int64_t DecodeFastInteger(std::uint64_t code, const std::byte* p) noexcept {
+  switch (code) {
+    case 8U:
+      return 0;
+    case 9U:
+      return 1;
+    case 1U: {
+      const auto u = std::to_integer<std::uint8_t>(p[0]);
+      return (u & 0x80U) != 0U ? static_cast<std::int64_t>(u) - 256 : static_cast<std::int64_t>(u);
+    }
+    case 2U: {
+      const auto u = static_cast<std::uint16_t>(
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0])) << 8U) |
+          static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])));
+      return static_cast<std::int64_t>(static_cast<std::int16_t>(u));
+    }
+    case 3U: {
+      const auto b0 = static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0]));
+      const std::uint32_t u =
+          (b0 << 16U) | (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])) << 8U) |
+          static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[2]));
+      const std::uint32_t ext = (b0 & 0x80U) != 0U ? (u | 0xFF000000U) : u;
+      return static_cast<std::int64_t>(static_cast<std::int32_t>(ext));
+    }
+    case 4U: {
+      const std::uint32_t u =
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0])) << 24U) |
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])) << 16U) |
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[2])) << 8U) |
+          static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[3]));
+      return static_cast<std::int64_t>(static_cast<std::int32_t>(u));
+    }
+    case 5U: {
+      const auto b0 = static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[0]));
+      const std::uint64_t u =
+          (b0 << 40U) | (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 32U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2])) << 24U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[3])) << 16U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[4])) << 8U) |
+          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[5]));
+      const std::uint64_t ext = (b0 & 0x80U) != 0U ? (u | 0xFFFF000000000000ULL) : u;
+      return std::bit_cast<std::int64_t>(ext);
+    }
+    default: {
+      const std::uint64_t u =
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[0])) << 56U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 48U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2])) << 40U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[3])) << 32U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[4])) << 24U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[5])) << 16U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[6])) << 8U) |
+          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[7]));
+      return std::bit_cast<std::int64_t>(u);
+    }
+  }
+}
+
+[[nodiscard]] std::weak_ordering CompareFastEncodedField(std::uint64_t code,
+                                                         const std::byte* payload_ptr,
+                                                         std::size_t payload_len,
+                                                         const SqlValue& rhs,
+                                                         const IndexColumnOrder& column) noexcept {
+  if (IsIntegerSerialType(code) && rhs.type() == SqlValueType::kInteger) {
+    const std::int64_t lv = DecodeFastInteger(code, payload_ptr);
+    const std::int64_t rv = Required(rhs.integer_value());
+    std::weak_ordering ord =
+        lv < rv ? std::weak_ordering::less
+                : (lv > rv ? std::weak_ordering::greater : std::weak_ordering::equivalent);
+    if (column.direction() == IndexSortDirection::kDescending) {
+      ord = Reverse(ord);
+    }
+    return ord;
+  }
+  const SqlValueType ltype = SerialTypeValueType(code);
+  double lreal = 0.0;
+  bool left_is_null = (ltype == SqlValueType::kNull);
+  if (ltype == SqlValueType::kReal) {
+    const auto bits = LoadBigEndian<std::uint64_t>(
+        ByteView{payload_ptr, payload_len}.first<sizeof(std::uint64_t)>());
+    lreal = std::bit_cast<double>(bits);
+    if (std::isnan(lreal)) {
+      left_is_null = true;
+    }
+  }
+  const bool right_is_null = rhs.type() == SqlValueType::kNull;
+  if (left_is_null || right_is_null) {
+    if (left_is_null && right_is_null) {
+      return std::weak_ordering::equivalent;
+    }
+    const bool left_first = column.null_placement() == IndexNullPlacement::kFirst;
+    return left_is_null == left_first ? std::weak_ordering::less : std::weak_ordering::greater;
+  }
+  const int lrank = StorageClassRank(ltype);
+  const int rrank = StorageClassRank(rhs.type());
+  std::weak_ordering ord = std::weak_ordering::equivalent;
+  if (lrank != rrank) {
+    ord = lrank < rrank ? std::weak_ordering::less : std::weak_ordering::greater;
+  } else if (lrank == 1) {
+    if (ltype == SqlValueType::kInteger) {
+      ord = CompareSqlIntegerAndReal(DecodeFastInteger(code, payload_ptr),
+                                     Required(rhs.real_value()));
+    } else if (rhs.type() == SqlValueType::kInteger) {
+      ord = CompareSqlRealAndInteger(lreal, Required(rhs.integer_value()));
+    } else {
+      ord = CompareSqlReals(lreal, Required(rhs.real_value()));
+    }
+  } else if (ltype == SqlValueType::kText) {
+    ord = column.collation().Compare(Utf8View{AsStringView(ByteView{payload_ptr, payload_len})},
+                                     Required(rhs.text_value()));
+  } else {
+    ord = CompareBytes(ByteView{payload_ptr, payload_len}, Required(rhs.blob_value()));
+  }
+  if (column.direction() == IndexSortDirection::kDescending) {
+    ord = Reverse(ord);
+  }
+  return ord;
+}
+
+}  // namespace
+
+Result<IndexKeyComparison> CompareEncodedIndexRecord(ByteView encoded,
+                                                     std::span<const SqlValue> search_key,
+                                                     std::span<const IndexColumnOrder> columns,
+                                                     EqualPrefixResult equal_prefix_result,
+                                                     RecordCodecOptions options) {
+  const std::size_t key_count = search_key.size();
+  const std::size_t total_size = encoded.size();
+  if (total_size >= 2U && total_size <= kMaximumRecordSize && key_count >= 1U && key_count <= 8U &&
+      columns.size() >= key_count && IsValidEqualPrefixResult(equal_prefix_result)) {
+    const auto sf = static_cast<std::uint8_t>(options.schema_format);
+    if (sf >= 1U && sf <= 4U) {
+      bool cols_ok = true;
+      for (std::size_t i = 0; i < key_count; ++i) {
+        if (!IsValidDirection(columns[i].direction()) ||
+            !IsValidNullPlacement(columns[i].null_placement())) {
+          cols_ok = false;
+          break;
+        }
+      }
+      if (cols_ok) {
+        const bool allow_const_ints = SupportsIntegerConstants(options.schema_format);
+        const std::byte* const data = encoded.data();
+        const auto hdr = std::to_integer<std::uint8_t>(data[0]);
+        // Ultra-fast path for 2-field index records (single-column index: [key, rowid]).
+        if (hdr == 3U && total_size >= 3U && key_count <= 2U) {
+          const auto st0 = std::to_integer<std::uint8_t>(data[1]);
+          const auto st1 = std::to_integer<std::uint8_t>(data[2]);
+          if (st0 < 0x80U && st1 < 0x80U && st0 != 10U && st0 != 11U && st1 != 10U && st1 != 11U &&
+              (allow_const_ints || (st0 != 8U && st0 != 9U && st1 != 8U && st1 != 9U))) {
+            const std::size_t sz0 = FastSerialSize(st0);
+            const std::size_t sz1 = FastSerialSize(st1);
+            if (3U + sz0 + sz1 == total_size) {
+              const std::weak_ordering ord0 =
+                  CompareFastEncodedField(st0, data + 3U, sz0, search_key[0], columns[0]);
+              if (ord0 != std::weak_ordering::equivalent) {
+                return IndexKeyComparison{.ordering = ord0, .equivalent_prefix = false};
+              }
+              if (key_count == 2U) {
+                const std::weak_ordering ord1 =
+                    CompareFastEncodedField(st1, data + 3U + sz0, sz1, search_key[1], columns[1]);
+                if (ord1 != std::weak_ordering::equivalent) {
+                  return IndexKeyComparison{.ordering = ord1, .equivalent_prefix = false};
+                }
+              }
+              return IndexKeyComparison{
+                  .ordering = PrefixOrdering(equal_prefix_result),
+                  .equivalent_prefix = true,
+              };
+            }
+          }
+        }
+        // General fast path for single-byte-header local index records (up to 8 search keys).
+        if (hdr >= 2U && hdr < 0x80U && hdr <= total_size) {
+          struct FieldLoc {
+            std::uint64_t code = 0;
+            std::size_t offset = 0;
+            std::size_t size = 0;
+          };
+          std::array<FieldLoc, 8> locs{};
+          std::size_t h_off = 1U;
+          std::size_t b_off = hdr;
+          std::size_t field_idx = 0U;
+          bool valid_fast = true;
+          while (h_off < hdr) {
+            std::uint64_t code = 0U;
+            const auto b = std::to_integer<std::uint8_t>(data[h_off]);
+            if (b < 0x80U) {
+              code = b;
+              ++h_off;
+            } else {
+              const auto dec = DecodeSqliteVarintFast(ByteView{data + h_off, hdr - h_off});
+              if (!dec.has_value()) {
+                valid_fast = false;
+                break;
+              }
+              code = dec->value;
+              h_off += dec->bytes_consumed.value();
+            }
+            if (code == 10U || code == 11U || (!allow_const_ints && (code == 8U || code == 9U)) ||
+                code > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+              valid_fast = false;
+              break;
+            }
+            const std::size_t sz = FastSerialSize(code);
+            if (sz > total_size - b_off) {
+              valid_fast = false;
+              break;
+            }
+            if (field_idx < key_count) {
+              locs[field_idx] = FieldLoc{.code = code, .offset = b_off, .size = sz};
+            }
+            b_off += sz;
+            ++field_idx;
+          }
+          if (valid_fast && b_off == total_size && field_idx >= key_count) {
+            for (std::size_t i = 0; i < key_count; ++i) {
+              const FieldLoc& loc = locs[i];
+              const std::weak_ordering ord = CompareFastEncodedField(
+                  loc.code, data + loc.offset, loc.size, search_key[i], columns[i]);
+              if (ord != std::weak_ordering::equivalent) {
+                return IndexKeyComparison{.ordering = ord, .equivalent_prefix = false};
+              }
+            }
+            return IndexKeyComparison{
+                .ordering = PrefixOrdering(equal_prefix_result),
+                .equivalent_prefix = true,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  auto record = RecordView::Parse(encoded, options);
+  if (!record.has_value()) {
+    return std::unexpected(std::move(record.error()));
+  }
+  return CompareIndexRecord(*record, search_key, columns, equal_prefix_result);
+}
+
 }  // namespace modern_sqlite

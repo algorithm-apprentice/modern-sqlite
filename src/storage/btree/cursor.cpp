@@ -188,6 +188,7 @@ class CursorCore final : public btree_internal::CursorState {
                                        std::move(index_info), options);
     impl->core.frames_[0].emplace(std::move(root->pin));
     impl->core.frame_count_ = 1;
+    impl->core.root_page_view_.emplace(root->view);
     impl->core.page_view_.emplace(root->view);
     return impl;
   }
@@ -251,6 +252,8 @@ class CursorCore final : public btree_internal::CursorState {
     return true;
   }
 
+  [[nodiscard]] bool has_index_info() const noexcept { return index_info_.has_value(); }
+
   void Close() noexcept {
     DiscardSavedPosition();
     ReleasePathPages();
@@ -258,6 +261,56 @@ class CursorCore final : public btree_internal::CursorState {
     Detach();
     empty_database_ = false;
     index_info_.reset();
+  }
+
+  void CloseForReuse() noexcept {
+    DiscardSavedPosition();
+    ReleasePathPages();
+    InvalidatePositionMetadata();
+    Detach();
+    empty_database_ = false;
+  }
+
+  [[nodiscard]] Status ReopenPreservingInfo(BtreeDatabase& database, PageNumber root_page,
+                                            RecordCodecOptions options) {
+    CloseForReuse();
+    Pager& pager = database.pager();
+    if (!pager.in_read_transaction()) {
+      return std::unexpected(Misuse("opening a B-tree cursor requires a read transaction"));
+    }
+    if (root_page.value() == 0) {
+      return std::unexpected(Misuse("B-tree root page zero is invalid"));
+    }
+    pager_ = &pager;
+    table_ = false;
+    data_version_ = pager.data_version();
+    record_options_ = options;
+    if (pager.page_count() == 0) {
+      return std::unexpected(Corruption("an empty database contains no index B-tree"));
+    }
+    const DatabaseHeader* header = pager.header();
+    if (header == nullptr) {
+      return std::unexpected(Corruption("nonempty database is missing its header"));
+    }
+    if (!geometry_.has_value() || geometry_->page_size() != header->page_size() ||
+        geometry_->usable_size() != header->usable_size()) {
+      auto geometry = BtreePageGeometry::Create(header->page_size(), header->usable_size());
+      if (!geometry.has_value()) {
+        return std::unexpected(std::move(geometry.error()));
+      }
+      geometry_ = *geometry;
+    }
+    auto root = LoadRoot(pager, root_page, *geometry_, false);
+    if (!root.has_value()) {
+      return std::unexpected(std::move(root.error()));
+    }
+    empty_database_ = false;
+    Reattach(database, root_page, CursorAccess::Read);
+    frames_[0].emplace(std::move(root->pin));
+    frame_count_ = 1U;
+    root_page_view_.emplace(root->view);
+    page_view_.emplace(root->view);
+    return {};
   }
 
   [[nodiscard]] Status Reopen(BtreeDatabase& database, PageNumber root_page, bool table,
@@ -306,6 +359,7 @@ class CursorCore final : public btree_internal::CursorState {
     Reattach(database, root_page, CursorAccess::Read);
     frames_[0].emplace(std::move(root->pin));
     frame_count_ = 1U;
+    root_page_view_.emplace(root->view);
     page_view_.emplace(root->view);
     return {};
   }
@@ -404,18 +458,148 @@ class CursorCore final : public btree_internal::CursorState {
     return ApplySeekMode(*nearest, mode);
   }
 
-  template <typename CompareCell>
-  [[nodiscard]] Result<bool> SeekIndex(BtreeSeekMode mode, CompareCell&& compare_cell) {
+  [[nodiscard]] Result<bool> SeekIndexValues(std::span<const SqlValue> key, BtreeSeekMode mode) {
     DiscardSavedPosition();
     if (!IsValidSeekMode(mode)) {
       InvalidatePosition();
       return std::unexpected(Misuse("invalid B-tree seek mode"));
     }
-    auto nearest = MoveToIndexKey(std::forward<CompareCell>(compare_cell));
-    if (!nearest.has_value()) {
-      return FailMovement(std::move(nearest.error()));
+    if (table_) {
+      return FailMovement(Misuse("index positioning requires an index cursor"));
     }
-    return ApplySeekMode(*nearest, mode);
+    const bool root_ready = !empty_database_ && state_ == BtreeCursorPhase::Invalid &&
+                            frame_count_ == 1U && page_view_.has_value() &&
+                            frames_[0].has_value() && pager_->in_read_transaction() &&
+                            pager_->data_version() == data_version_;
+    if (root_ready) {
+      cell_view_.reset();
+      if (page_view_->cell_count() == 0U) {
+        return ApplySeekMode(-1, mode);
+      }
+      if (auto& root_frame = frames_[0]; root_frame.has_value()) {
+        root_frame->index = 0U;
+      }
+    } else {
+      auto ready = ResetToRoot();
+      if (!ready.has_value()) {
+        return FailMovement(std::move(ready.error()));
+      }
+      if (!*ready) {
+        return ApplySeekMode(-1, mode);
+      }
+    }
+
+    const EqualPrefixResult prefix_result = PrefixResultFor(mode);
+    const std::span<const IndexColumnOrder> columns = IndexColumns();
+    const bool fast_int_key = key.size() == 1U && key[0].type() == SqlValueType::kInteger &&
+                              (columns[0].direction() == IndexSortDirection::kAscending ||
+                               columns[0].direction() == IndexSortDirection::kDescending);
+    const std::int64_t target_int = fast_int_key ? key[0].integer_value().value_or(0) : 0;
+    const bool descending =
+        fast_int_key && columns[0].direction() == IndexSortDirection::kDescending;
+    const int prefix_bias = prefix_result == EqualPrefixResult::kLess
+                                ? -1
+                                : (prefix_result == EqualPrefixResult::kGreater ? 1 : 0);
+    const bool allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::kFour;
+    ByteBuffer scratch;
+    while (true) {
+      auto current_page = CurrentPage();
+      if (!current_page.has_value()) {
+        return FailMovement(std::move(current_page.error()));
+      }
+      const BtreePageView& page = **current_page;
+      BtreePageSearchResult found_pos{};
+      if (!(fast_int_key && page.TrySearchIndexInt64(
+                                IndexInt64ProbeOptions{
+                                    .target = target_int,
+                                    .prefix_bias = prefix_bias,
+                                    .descending = descending,
+                                    .allow_const_ints = allow_const_ints,
+                                },
+                                found_pos))) {
+        auto search = btree_internal::SearchIndexCells(
+            page.cell_count(),
+            [this, &page, key, columns, prefix_result,
+             &scratch](std::size_t index) -> Result<std::weak_ordering> {
+              ByteView local_payload{};
+              if (page.TryDecodeIndexLocalCell(index, local_payload)) {
+                auto compared = CompareEncodedIndexRecord(local_payload, key, columns,
+                                                          prefix_result, record_options_);
+                if (!compared.has_value()) {
+                  return std::unexpected(std::move(compared.error()));
+                }
+                return compared->ordering;
+              }
+              SetCurrentIndex(index);
+              auto cell = page.cell(index);
+              if (!cell.has_value()) {
+                return std::unexpected(std::move(cell.error()));
+              }
+              auto compared = CompareCell(*cell, key, columns, prefix_result, scratch);
+              InvalidateOverflowPages();
+              return compared;
+            });
+        if (!search.has_value()) {
+          return FailMovement(std::move(search.error()));
+        }
+        found_pos = *search;
+      }
+      if (found_pos.comparison == 0 || page.is_leaf()) {
+        SetCurrentIndex(found_pos.cell_index);
+        state_ = BtreeCursorPhase::Valid;
+        return ApplySeekMode(found_pos.comparison, mode);
+      }
+      auto descended = DescendChild(found_pos.insertion_index, page);
+      if (!descended.has_value()) {
+        return FailMovement(std::move(descended.error()));
+      }
+    }
+  }
+
+  [[nodiscard]] Result<std::weak_ordering> CompareCurrentValues(std::span<const SqlValue> key) {
+    if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() &&
+        pager_->in_read_transaction() && pager_->data_version() == data_version_ &&
+        frame_count_ > 0U) {
+      const BtreePageView& page = *page_view_;
+      const std::size_t current_index = CurrentFrame().index;
+      const auto columns = IndexColumns();
+      if (key.size() == 1U && key[0].type() == SqlValueType::kInteger &&
+          (columns[0].direction() == IndexSortDirection::kAscending ||
+           columns[0].direction() == IndexSortDirection::kDescending)) {
+        int cmp = 0;
+        if (page.TryCompareIndexCellInt64(
+                current_index,
+                IndexInt64ProbeOptions{
+                    .target = key[0].integer_value().value_or(0),
+                    .prefix_bias = 0,
+                    .descending = columns[0].direction() == IndexSortDirection::kDescending,
+                    .allow_const_ints =
+                        record_options_.schema_format >= DatabaseSchemaFormat::kFour,
+                },
+                cmp)) {
+          MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, 1);
+          return cmp < 0 ? std::weak_ordering::less
+                         : (cmp > 0 ? std::weak_ordering::greater : std::weak_ordering::equivalent);
+        }
+      }
+      ByteView local_payload{};
+      if (page.TryDecodeIndexLocalCell(current_index, local_payload)) {
+        MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, 1);
+        auto compared = CompareEncodedIndexRecord(local_payload, key, columns,
+                                                  EqualPrefixResult::kEquivalent, record_options_);
+        if (!compared.has_value()) {
+          return std::unexpected(std::move(compared.error()));
+        }
+        return compared->ordering;
+      }
+    }
+    auto cell = CurrentCell();
+    if (!cell.has_value()) {
+      return std::unexpected(std::move(cell.error()));
+    }
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, 1);
+    ByteBuffer scratch;
+    return CompareCell(**cell, key, IndexColumns(), EqualPrefixResult::kEquivalent, scratch);
   }
 
   [[nodiscard]] Result<const BtreeCellView*> CurrentCell() {
@@ -948,6 +1132,7 @@ class CursorCore final : public btree_internal::CursorState {
     InvalidateOverflowPages();
     cell_view_.reset();
     page_view_.reset();
+    root_page_view_.reset();
   }
 
   void ReleasePathPages() noexcept override {
@@ -965,7 +1150,7 @@ class CursorCore final : public btree_internal::CursorState {
     }
     cell_view_.reset();
     if (frame_count_ != 1U) {
-      page_view_.reset();
+      page_view_ = root_page_view_;
     }
     for (std::size_t index = 1; index < frame_count_; ++index) {
       frames_[index].reset();
@@ -1003,6 +1188,7 @@ class CursorCore final : public btree_internal::CursorState {
       }
       frames_[0].emplace(std::move(root->pin));
       frame_count_ = 1;
+      root_page_view_.emplace(root->view);
       page_view_.emplace(root->view);
     }
 
@@ -1300,6 +1486,7 @@ class CursorCore final : public btree_internal::CursorState {
   RecordCodecOptions record_options_;
   std::array<std::optional<Frame>, kMaximumBtreeDepth> frames_;
   // End the current-frame borrow before releasing its owning pins.
+  mutable std::optional<BtreePageView> root_page_view_;
   mutable std::optional<BtreePageView> page_view_;
   std::optional<BtreeCellView> cell_view_;
   std::size_t frame_count_ = 0;
@@ -1547,6 +1734,48 @@ void IndexBtreeCursor::Close() noexcept {
   }
 }
 
+void IndexBtreeCursor::CloseForReuse() noexcept {
+  if (impl_ != nullptr) {
+    impl_->core.CloseForReuse();
+  }
+}
+
+Status IndexBtreeCursor::Reopen(BtreeDatabase& database, PageNumber root_page) try {
+  if (impl_ == nullptr || !impl_->core.has_index_info()) {
+    return std::unexpected(
+        Misuse("reusing an index cursor requires preserved comparison metadata"));
+  }
+  const Pager& pager = database.pager();
+  if (!pager.in_read_transaction()) {
+    return std::unexpected(Misuse("opening an index cursor requires a read transaction"));
+  }
+  if (root_page.value() == 0) {
+    return std::unexpected(Misuse("B-tree root page zero is invalid"));
+  }
+  if (pager.page_count() == 0) {
+    return std::unexpected(Corruption("an empty database contains no index B-tree"));
+  }
+  const DatabaseHeader* header = pager.header();
+  if (header == nullptr) {
+    return std::unexpected(Corruption("nonempty database is missing its header"));
+  }
+  RecordCodecOptions options{};
+  if (header->schema_format() == 4U && header->text_encoding() == 1U) {
+    options.schema_format = DatabaseSchemaFormat::kFour;
+  } else {
+    auto resolved = RecordOptionsFor(*header);
+    if (!resolved.has_value()) {
+      return std::unexpected(std::move(resolved.error()));
+    }
+    options = *resolved;
+  }
+  return impl_->core.ReopenPreservingInfo(database, root_page, options);
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+} catch (const std::length_error&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
 Status IndexBtreeCursor::Reopen(BtreeDatabase& database, PageNumber root_page,
                                 IndexComparisonInfo comparison_info) try {
   if (impl_ == nullptr) {
@@ -1663,12 +1892,7 @@ Result<bool> IndexBtreeCursor::Seek(std::span<const SqlValue> key, BtreeSeekMode
     impl_->core.ClearPosition();
     return std::unexpected(Misuse("index seek key is longer than the comparison metadata"));
   }
-  const EqualPrefixResult prefix_result = PrefixResultFor(mode);
-  ByteBuffer scratch;
-  return impl_->core.SeekIndex(mode, [this, key, prefix_result,
-                                      &scratch](const BtreeCellView& cell) {
-    return impl_->core.CompareCell(cell, key, impl_->core.IndexColumns(), prefix_result, scratch);
-  });
+  return impl_->core.SeekIndexValues(key, mode);
 }
 
 Result<std::weak_ordering> IndexBtreeCursor::CompareCurrent(std::span<const SqlValue> key) {
@@ -1681,14 +1905,7 @@ Result<std::weak_ordering> IndexBtreeCursor::CompareCurrent(std::span<const SqlV
   if (key.size() > impl_->core.IndexColumns().size()) {
     return std::unexpected(Misuse("index comparison key is longer than the comparison metadata"));
   }
-  auto cell = impl_->core.CurrentCell();
-  if (!cell.has_value()) {
-    return std::unexpected(std::move(cell.error()));
-  }
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, 1);
-  ByteBuffer scratch;
-  return impl_->core.CompareCell(**cell, key, impl_->core.IndexColumns(),
-                                 EqualPrefixResult::kEquivalent, scratch);
+  return impl_->core.CompareCurrentValues(key);
 }
 
 Result<std::weak_ordering> IndexBtreeCursor::CompareCurrentRecordPrefix(

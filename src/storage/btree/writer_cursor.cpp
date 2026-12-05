@@ -434,13 +434,98 @@ Result<IndexSeekResult> WritableCursor::SeekIndex(std::span<const SqlValue> key,
   if (key.empty() || key.size() > columns.size()) {
     return std::unexpected(Misuse("index seek key does not match its comparison metadata"));
   }
-  return SeekIndexWith(scratch, [&](const RecordView& record) {
-    auto comparison = CompareIndexRecord(record, key, columns);
-    if (!comparison.has_value()) {
-      return Result<std::weak_ordering>{std::unexpected(std::move(comparison.error()))};
+  auto reset = ResetToRoot();
+  if (!reset.has_value()) {
+    EnterFault();
+    return std::unexpected(std::move(reset.error()));
+  }
+  const bool fast_int_key = key.size() == 1U && key[0].type() == SqlValueType::kInteger &&
+                            (columns[0].direction() == IndexSortDirection::kAscending ||
+                             columns[0].direction() == IndexSortDirection::kDescending);
+  const std::int64_t target_int = fast_int_key ? key[0].integer_value().value_or(0) : 0;
+  const bool descending = fast_int_key && columns[0].direction() == IndexSortDirection::kDescending;
+  const bool allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::kFour;
+  while (true) {
+    auto page = CurrentPage();
+    if (!page.has_value()) {
+      EnterFault();
+      return std::unexpected(std::move(page.error()));
     }
-    return Result<std::weak_ordering>{comparison->ordering};
-  });
+    BtreePageSearchResult found_pos{};
+    if (!(fast_int_key && page->TrySearchIndexInt64(
+                              IndexInt64ProbeOptions{
+                                  .target = target_int,
+                                  .prefix_bias = 0,
+                                  .descending = descending,
+                                  .allow_const_ints = allow_const_ints,
+                              },
+                              found_pos))) {
+      auto search = SearchIndexCells(
+          page->cell_count(), [&](std::size_t index) -> Result<std::weak_ordering> {
+            ByteView local_payload{};
+            if (page->TryDecodeIndexLocalCell(index, local_payload)) {
+              auto comparison = CompareEncodedIndexRecord(
+                  local_payload, key, columns, EqualPrefixResult::kEquivalent, record_options_);
+              if (!comparison.has_value()) {
+                return std::unexpected(std::move(comparison.error()));
+              }
+              return comparison->ordering;
+            }
+            SetCurrentIndex(index);
+            auto cell = page->cell(index);
+            if (!cell.has_value()) {
+              return std::unexpected(std::move(cell.error()));
+            }
+            auto encoded = ReadCellPayload(*cell, scratch);
+            InvalidateOverflowPages();
+            if (!encoded.has_value()) {
+              return std::unexpected(std::move(encoded.error()));
+            }
+            auto record = RecordView::Parse(*encoded, record_options_);
+            if (!record.has_value()) {
+              return std::unexpected(std::move(record.error()));
+            }
+            auto comparison = CompareIndexRecord(*record, key, columns);
+            if (!comparison.has_value()) {
+              return std::unexpected(std::move(comparison.error()));
+            }
+            return comparison->ordering;
+          });
+      if (!search.has_value()) {
+        EnterFault();
+        return std::unexpected(std::move(search.error()));
+      }
+      found_pos = *search;
+    }
+    if (!page->is_leaf() && found_pos.comparison != 0) {
+      auto descended = Descend(found_pos.insertion_index, *page);
+      if (!descended.has_value()) {
+        EnterFault();
+        return std::unexpected(std::move(descended.error()));
+      }
+      continue;
+    }
+    const std::size_t count = page->cell_count();
+    if (count == 0U) {
+      SetCurrentIndex(0U);
+      state_ = BtreeCursorPhase::Invalid;
+      return IndexSeekResult{
+          .insertion_index = 0U,
+          .comparison = -1,
+          .exact = false,
+          .tree_depth = frame_count_,
+      };
+    }
+    SetCurrentIndex(found_pos.cell_index);
+    frames_[frame_count_ - 1U].child_index = current_index_;
+    state_ = BtreeCursorPhase::Valid;
+    return IndexSeekResult{
+        .insertion_index = found_pos.insertion_index,
+        .comparison = found_pos.comparison,
+        .exact = found_pos.comparison == 0,
+        .tree_depth = frame_count_,
+    };
+  }
 }
 
 Result<IndexSeekResult> WritableCursor::SeekIndexRecord(const RecordView& key,

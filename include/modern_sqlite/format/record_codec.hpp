@@ -497,6 +497,12 @@ struct IndexKeyComparison {
     std::span<const IndexColumnOrder> columns,
     EqualPrefixResult equal_prefix_result = EqualPrefixResult::kEquivalent);
 
+[[nodiscard]] Result<IndexKeyComparison> CompareEncodedIndexRecord(
+    ByteView encoded, std::span<const SqlValue> search_key,
+    std::span<const IndexColumnOrder> columns,
+    EqualPrefixResult equal_prefix_result = EqualPrefixResult::kEquivalent,
+    RecordCodecOptions options = {});
+
 }  // namespace modern_sqlite
 
 #endif  // MODERN_SQLITE_FORMAT_RECORD_CODEC_HPP_

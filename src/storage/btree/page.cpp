@@ -403,6 +403,309 @@ bool BtreePageView::TryDecodeLeafLocalCell(std::size_t index, ByteView& local_pa
   return true;
 }
 
+bool BtreePageView::TryDecodeIndexLocalCell(std::size_t index,
+                                            ByteView& local_payload_out) const noexcept {
+  if (is_table() || index >= cell_count_) {
+    return false;
+  }
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const std::size_t offset = Load16(page_, cell_pointer_array_offset_ + index * 2U);
+  if (offset < cell_content_offset_ || offset > usable_size - (leaf ? 4U : 5U)) {
+    return false;
+  }
+  const std::byte* const ptr = page_.data() + offset;
+  const std::size_t avail = usable_size - offset;
+  std::size_t cursor = 0U;
+  if (!leaf) {
+    const PageNumber child{Load32(ByteView{ptr, avail}, 0U)};
+    if (!IsValidPageReference(child, geometry_)) {
+      return false;
+    }
+    cursor = 4U;
+  }
+  std::size_t payload_size = 0U;
+  const auto b0 = std::to_integer<std::uint8_t>(ptr[cursor]);
+  if (b0 < 0x80U) {
+    payload_size = b0;
+    ++cursor;
+  } else {
+    const auto decoded = DecodeSqliteVarintFast(ByteView{ptr + cursor, avail - cursor});
+    if (!decoded.has_value() || decoded->value > kMaximumPayloadSize) {
+      return false;
+    }
+    payload_size = static_cast<std::size_t>(decoded->value);
+    cursor += decoded->bytes_consumed.value();
+  }
+  if (payload_size > geometry_.maximum_index_local_payload().value()) {
+    return false;
+  }
+  if (cursor > avail || payload_size > avail - cursor) {
+    return false;
+  }
+  if (leaf && cursor + payload_size < 4U && 4U > avail) {
+    return false;
+  }
+  MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
+  local_payload_out = ByteView{ptr + cursor, payload_size};
+  return true;
+}
+
+namespace {
+
+struct IndexCellDecodeContext {
+  ByteView page;
+  BtreePageGeometry geometry;
+  std::size_t ptr_array = 0;
+  std::size_t cell_content_offset = 0;
+  std::size_t max_offset = 0;
+  std::size_t usable_size = 0;
+  std::size_t max_local = 0;
+  bool leaf = false;
+  bool allow_const_ints = true;
+};
+
+[[nodiscard]] bool TryDecodeIndexCellInt64(const IndexCellDecodeContext& ctx, std::size_t index,
+                                           std::int64_t& value_out) noexcept {
+  constexpr std::array<std::uint8_t, 12> kSmallSizes{0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0};
+  const std::size_t offset = Load16(ctx.page, ctx.ptr_array + index * 2U);
+  if (offset < ctx.cell_content_offset || offset > ctx.max_offset) {
+    return false;
+  }
+  const std::byte* const cell_ptr = ctx.page.data() + offset;
+  const std::size_t avail = ctx.usable_size - offset;
+  std::size_t cursor = 0U;
+  if (!ctx.leaf) {
+    const PageNumber child{Load32(ByteView{cell_ptr, avail}, 0U)};
+    if (!IsValidPageReference(child, ctx.geometry)) {
+      return false;
+    }
+    cursor = 4U;
+  }
+  const auto b0 = std::to_integer<std::uint8_t>(cell_ptr[cursor]);
+  if (b0 >= 0x80U) {
+    return false;
+  }
+  const std::size_t payload_size = b0;
+  ++cursor;
+  if (payload_size > ctx.max_local || payload_size > avail - cursor || payload_size < 3U) {
+    return false;
+  }
+  if (ctx.leaf && cursor + payload_size < 4U && 4U > avail) {
+    return false;
+  }
+  const std::byte* const rec = cell_ptr + cursor;
+  const auto hdr = std::to_integer<std::uint8_t>(rec[0]);
+  if (hdr < 2U || hdr >= 0x80U || hdr > payload_size) {
+    return false;
+  }
+  const auto st0 = std::to_integer<std::uint8_t>(rec[1]);
+  if (!((st0 >= 1U && st0 <= 6U) || (ctx.allow_const_ints && (st0 == 8U || st0 == 9U)))) {
+    return false;
+  }
+  const std::size_t sz0 = kSmallSizes[st0];
+  if (hdr == 3U) {
+    const auto st1 = std::to_integer<std::uint8_t>(rec[2]);
+    if (st1 >= 0x80U || st1 == 10U || st1 == 11U ||
+        (!ctx.allow_const_ints && (st1 == 8U || st1 == 9U))) {
+      return false;
+    }
+    const std::size_t sz1 = st1 < 12U ? static_cast<std::size_t>(kSmallSizes[st1])
+                                      : static_cast<std::size_t>((st1 - 12U) >> 1U);
+    if (3U + sz0 + sz1 != payload_size) {
+      return false;
+    }
+  } else {
+    std::size_t body = hdr + sz0;
+    if (body > payload_size) {
+      return false;
+    }
+    for (std::size_t h = 2U; h < hdr; ++h) {
+      const auto st = std::to_integer<std::uint8_t>(rec[h]);
+      if (st >= 0x80U || st == 10U || st == 11U ||
+          (!ctx.allow_const_ints && (st == 8U || st == 9U))) {
+        return false;
+      }
+      const std::size_t sz = st < 12U ? static_cast<std::size_t>(kSmallSizes[st])
+                                      : static_cast<std::size_t>((st - 12U) >> 1U);
+      if (sz > payload_size - body) {
+        return false;
+      }
+      body += sz;
+    }
+    if (body != payload_size) {
+      return false;
+    }
+  }
+
+  const std::byte* const p = rec + hdr;
+  switch (st0) {
+    case 8U:
+      value_out = 0;
+      return true;
+    case 9U:
+      value_out = 1;
+      return true;
+    case 1U: {
+      const auto u = std::to_integer<std::uint8_t>(p[0]);
+      value_out =
+          (u & 0x80U) != 0U ? static_cast<std::int64_t>(u) - 256 : static_cast<std::int64_t>(u);
+      return true;
+    }
+    case 2U: {
+      const auto u = static_cast<std::uint16_t>(
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0])) << 8U) |
+          static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])));
+      value_out = static_cast<std::int64_t>(static_cast<std::int16_t>(u));
+      return true;
+    }
+    case 3U: {
+      const auto m0 = static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0]));
+      const std::uint32_t u =
+          (m0 << 16U) | (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])) << 8U) |
+          static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[2]));
+      const std::uint32_t ext = (m0 & 0x80U) != 0U ? (u | 0xFF000000U) : u;
+      value_out = static_cast<std::int64_t>(static_cast<std::int32_t>(ext));
+      return true;
+    }
+    case 4U: {
+      const std::uint32_t u =
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0])) << 24U) |
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])) << 16U) |
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[2])) << 8U) |
+          static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[3]));
+      value_out = static_cast<std::int64_t>(static_cast<std::int32_t>(u));
+      return true;
+    }
+    case 5U: {
+      const auto m0 = static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[0]));
+      const std::uint64_t u =
+          (m0 << 40U) | (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 32U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2])) << 24U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[3])) << 16U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[4])) << 8U) |
+          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[5]));
+      const std::uint64_t ext = (m0 & 0x80U) != 0U ? (u | 0xFFFF000000000000ULL) : u;
+      value_out = std::bit_cast<std::int64_t>(ext);
+      return true;
+    }
+    default: {
+      const std::uint64_t u =
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[0])) << 56U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 48U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2])) << 40U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[3])) << 32U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[4])) << 24U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[5])) << 16U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[6])) << 8U) |
+          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[7]));
+      value_out = std::bit_cast<std::int64_t>(u);
+      return true;
+    }
+  }
+}
+
+}  // namespace
+
+bool BtreePageView::TrySearchIndexInt64(IndexInt64ProbeOptions options,
+                                        BtreePageSearchResult& result) const noexcept {
+  if (is_table()) {
+    return false;
+  }
+  if (cell_count_ == 0U) {
+    result = BtreePageSearchResult{.cell_index = 0U, .insertion_index = 0U, .comparison = -1};
+    return true;
+  }
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const IndexCellDecodeContext ctx{
+      .page = page_,
+      .geometry = geometry_,
+      .ptr_array = cell_pointer_array_offset_,
+      .cell_content_offset = cell_content_offset_,
+      .max_offset = usable_size - (leaf ? 4U : 5U),
+      .usable_size = usable_size,
+      .max_local = geometry_.maximum_index_local_payload().value(),
+      .leaf = leaf,
+      .allow_const_ints = options.allow_const_ints,
+  };
+
+  std::size_t lower = 0U;
+  std::size_t upper = cell_count_;
+  std::size_t index = 0U;
+  int comparison = 0;
+  std::uint64_t probes = 0U;
+  while (lower < upper) {
+    index = lower + (upper - lower - 1U) / 2U;
+    std::int64_t lv = 0;
+    if (!TryDecodeIndexCellInt64(ctx, index, lv)) {
+      return false;
+    }
+    ++probes;
+    int cmp = 0;
+    if (lv < options.target) {
+      cmp = options.descending ? 1 : -1;
+    } else if (lv > options.target) {
+      cmp = options.descending ? -1 : 1;
+    } else {
+      cmp = options.prefix_bias;
+    }
+    if (cmp < 0) {
+      lower = index + 1U;
+      comparison = -1;
+    } else if (cmp > 0) {
+      upper = index;
+      comparison = 1;
+    } else {
+      MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+      for (std::uint64_t p_i = 0U; p_i < probes; ++p_i) {
+        MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
+      }
+      result =
+          BtreePageSearchResult{.cell_index = index, .insertion_index = index, .comparison = 0};
+      return true;
+    }
+  }
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+  for (std::uint64_t p_i = 0U; p_i < probes; ++p_i) {
+    MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
+  }
+  result = BtreePageSearchResult{
+      .cell_index = index, .insertion_index = lower, .comparison = comparison};
+  return true;
+}
+
+bool BtreePageView::TryCompareIndexCellInt64(std::size_t index, IndexInt64ProbeOptions options,
+                                             int& cmp_out) const noexcept {
+  if (is_table() || index >= cell_count_) {
+    return false;
+  }
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const IndexCellDecodeContext ctx{
+      .page = page_,
+      .geometry = geometry_,
+      .ptr_array = cell_pointer_array_offset_,
+      .cell_content_offset = cell_content_offset_,
+      .max_offset = usable_size - (leaf ? 4U : 5U),
+      .usable_size = usable_size,
+      .max_local = geometry_.maximum_index_local_payload().value(),
+      .leaf = leaf,
+      .allow_const_ints = options.allow_const_ints,
+  };
+  std::int64_t lv = 0;
+  if (!TryDecodeIndexCellInt64(ctx, index, lv)) {
+    return false;
+  }
+  MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
+  int cmp = lv < options.target ? -1 : (lv > options.target ? 1 : 0);
+  if (options.descending) {
+    cmp = -cmp;
+  }
+  cmp_out = cmp;
+  return true;
+}
+
 Result<ByteCount> BtreePageView::cell_offset(std::size_t index) const {
   if (index >= cell_count_) {
     return std::unexpected(OutOfRange("B-tree cell index is out of range"));

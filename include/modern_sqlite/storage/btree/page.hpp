@@ -142,6 +142,13 @@ struct BtreePageSearchResult {
   int comparison;
 };
 
+struct IndexInt64ProbeOptions {
+  std::int64_t target = 0;
+  int prefix_bias = 0;
+  bool descending = false;
+  bool allow_const_ints = true;
+};
+
 struct BtreeCellSpan {
   ByteCount offset;
   ByteCount encoded_size;
@@ -175,6 +182,12 @@ class BtreePageView final {
   [[nodiscard]] Result<BtreeCellView> cell(std::size_t index) const;
   [[nodiscard]] bool TryDecodeLeafLocalCell(std::size_t index, ByteView& local_payload_out,
                                             std::int64_t* rowid_out = nullptr) const noexcept;
+  [[nodiscard]] bool TryDecodeIndexLocalCell(std::size_t index,
+                                             ByteView& local_payload_out) const noexcept;
+  [[nodiscard]] bool TrySearchIndexInt64(IndexInt64ProbeOptions options,
+                                         BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TryCompareIndexCellInt64(std::size_t index, IndexInt64ProbeOptions options,
+                                              int& cmp_out) const noexcept;
   [[nodiscard]] Result<BtreePageSearchResult> SearchRowid(std::int64_t rowid) const;
   [[nodiscard]] Result<BtreePageFreeSpace> AnalyzeFreeSpace() const;
   [[nodiscard]] constexpr std::uint16_t first_freeblock() const noexcept {
