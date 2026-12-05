@@ -1049,20 +1049,29 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
     return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
   }
 
-  const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
-  {
-    auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
-    if (!cursor.has_value()) {
-      return std::unexpected(std::move(cursor.error()));
+  if (*new_rowid == *old_rowid) {
+    auto updated = runtime.table->UpdateExisting(*old_rowid, *record);
+    if (!updated.has_value()) {
+      return std::unexpected(std::move(updated.error()));
     }
-    auto old_exists = cursor->Seek(*old_rowid, BtreeSeekMode::kEqual);
-    if (!old_exists.has_value()) {
-      return std::unexpected(std::move(old_exists.error()));
-    }
-    if (!*old_exists) {
+    if (!*updated) {
       return std::nullopt;
     }
-    if (*new_rowid != *old_rowid) {
+    ++column_write_counter_;
+  } else {
+    const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
+    {
+      auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
+      if (!cursor.has_value()) {
+        return std::unexpected(std::move(cursor.error()));
+      }
+      auto old_exists = cursor->Seek(*old_rowid, BtreeSeekMode::kEqual);
+      if (!old_exists.has_value()) {
+        return std::unexpected(std::move(old_exists.error()));
+      }
+      if (!*old_exists) {
+        return std::nullopt;
+      }
       auto new_exists = cursor->Seek(*new_rowid, BtreeSeekMode::kEqual);
       if (!new_exists.has_value()) {
         return std::unexpected(std::move(new_exists.error()));
@@ -1071,15 +1080,6 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
         return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
       }
     }
-  }
-
-  if (*new_rowid == *old_rowid) {
-    Status replaced = runtime.table->Insert(*new_rowid, *record, BtreeInsertMode::kReplace);
-    ++column_write_counter_;
-    if (!replaced.has_value()) {
-      return std::unexpected(std::move(replaced.error()));
-    }
-  } else {
     auto deleted = runtime.table->Delete(*old_rowid);
     if (!deleted.has_value()) {
       return std::unexpected(std::move(deleted.error()));

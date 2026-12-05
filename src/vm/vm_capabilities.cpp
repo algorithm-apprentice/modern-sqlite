@@ -1056,6 +1056,11 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
       continue;
     }
     RuntimeCursor& cursor = cursors_[index];
+    if (std::holds_alternative<std::monostate>(cursor.storage) &&
+        cursor.row_state == RuntimeCursor::RowState::Ordinary && !cursor.has_fast_local_row &&
+        !cursor.has_fast_rowid && cursor.column_cache.bytes == nullptr) {
+      continue;
+    }
     cursor.ClearRecordCache();
     cursor.column_cache.bytes.reset();
     cursor.ReleaseStorageToReusePool();

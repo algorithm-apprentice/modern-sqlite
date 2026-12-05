@@ -519,6 +519,107 @@ class BtreeWriterCore final {
     return true;
   }
 
+  enum class FastReplaceResult : std::uint8_t {
+    kFallback,
+    kNotFound,
+    kReplaced,
+  };
+
+  [[nodiscard]] Result<FastReplaceResult> TryFastTableReplaceInPlace(PageNumber root_page,
+                                                                     std::int64_t rowid,
+                                                                     ByteView payload) {
+    const auto geom_opt = geometry_;
+    if (!geom_opt.has_value()) {
+      return FastReplaceResult::kFallback;
+    }
+    const BtreePageGeometry geom = *geom_opt;
+    if (payload.size() > geom.maximum_table_leaf_local_payload().value()) {
+      return FastReplaceResult::kFallback;
+    }
+    PageNumber cur_page = root_page;
+    std::optional<std::size_t> found_offset;
+    for (std::size_t depth = 0U; depth < kMaximumBtreeDepth; ++depth) {
+      auto pin = pager_->ReadPage(cur_page);
+      if (!pin.has_value()) {
+        return std::unexpected(std::move(pin.error()));
+      }
+      const ByteView page_bytes = pin->frame().bytes();
+      auto view = BtreePageView::Parse(page_bytes, cur_page, geom);
+      if (!view.has_value()) {
+        return std::unexpected(std::move(view.error()));
+      }
+      if (!view->is_table()) {
+        return std::unexpected(Corruption("B-tree page has the wrong tree kind"));
+      }
+      if (view->cell_count() == 0U) {
+        if (depth == 0U && view->is_leaf()) {
+          return FastReplaceResult::kNotFound;
+        }
+        return FastReplaceResult::kFallback;
+      }
+      auto search = view->SearchRowid(rowid);
+      if (!search.has_value()) {
+        return std::unexpected(std::move(search.error()));
+      }
+      if (!view->is_leaf()) {
+        PageNumber next_page{};
+        if (search->insertion_index == view->cell_count()) {
+          if (!view->rightmost_child().has_value()) {
+            return std::unexpected(
+                Corruption("B-tree interior page is missing its rightmost child"));
+          }
+          next_page = *view->rightmost_child();
+        } else {
+          auto cell = view->cell(search->insertion_index);
+          if (!cell.has_value()) {
+            return std::unexpected(std::move(cell.error()));
+          }
+          if (!cell->left_child().has_value()) {
+            return std::unexpected(Corruption("B-tree interior cell is missing its left child"));
+          }
+          next_page = *cell->left_child();
+        }
+        cur_page = next_page;
+        continue;
+      }
+      if (search->comparison != 0) {
+        return FastReplaceResult::kNotFound;
+      }
+      ByteView existing_local{};
+      if (!view->TryDecodeLeafLocalCell(search->cell_index, existing_local) ||
+          existing_local.size() != payload.size()) {
+        return FastReplaceResult::kFallback;
+      }
+      found_offset = static_cast<std::size_t>(existing_local.data() - page_bytes.data());
+      break;
+    }
+    if (!found_offset.has_value()) {
+      return std::unexpected(Corruption("B-tree depth exceeds SQLite's cursor limit"));
+    }
+    if (database_->HasCursors(root_page)) {
+      auto saved = database_->SaveCursors(root_page, nullptr);
+      if (!saved.has_value()) {
+        return std::unexpected(std::move(saved.error()));
+      }
+    }
+    auto wpin = pager_->WritePage(cur_page);
+    if (!wpin.has_value()) {
+      return std::unexpected(std::move(wpin.error()));
+    }
+    auto writable = wpin->mutable_bytes();
+    if (!writable.has_value()) {
+      return std::unexpected(std::move(writable.error()));
+    }
+    if (*found_offset > writable->size() || payload.size() > writable->size() - *found_offset) {
+      return std::unexpected(Corruption("B-tree local payload range is invalid"));
+    }
+    if (!payload.empty()) {
+      std::memmove(writable->data() + static_cast<std::ptrdiff_t>(*found_offset), payload.data(),
+                   payload.size());
+    }
+    return FastReplaceResult::kReplaced;
+  }
+
   [[nodiscard]] Pager& pager() const noexcept { return *pager_; }
   [[nodiscard]] BtreeDatabase& database() const noexcept { return *database_; }
   [[nodiscard]] BtreeWriteWorkspace& workspace() noexcept { return workspace_; }
@@ -964,6 +1065,46 @@ Status TableBtreeWriter::Insert(std::int64_t rowid, ByteView payload, BtreeInser
     });
   }
   return inserted;
+}
+
+Result<bool> TableBtreeWriter::UpdateExisting(std::int64_t rowid, ByteView payload) {
+  if (core_ == nullptr) {
+    return std::unexpected(Misuse("table B-tree writer is moved from"));
+  }
+  auto valid = core_->ValidateRoot(
+      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
+  if (!valid.has_value()) {
+    return std::unexpected(std::move(valid.error()));
+  }
+  auto fast = core_->TryFastTableReplaceInPlace(root_page_, rowid, payload);
+  if (!fast.has_value()) {
+    return std::unexpected(std::move(fast.error()));
+  }
+  if (*fast == btree_internal::BtreeWriterCore::FastReplaceResult::kReplaced) {
+    return true;
+  }
+  if (*fast == btree_internal::BtreeWriterCore::FastReplaceResult::kNotFound) {
+    return false;
+  }
+  core_->InvalidateRightmostHint(root_page_);
+  btree_internal::MutationPageOwner owner{core_->pager()};
+  auto cursor = core_->OpenTableCursor(owner, root_page_);
+  if (!cursor.has_value()) {
+    return std::unexpected(std::move(cursor.error()));
+  }
+  auto seek = cursor->SeekTable(rowid);
+  if (!seek.has_value()) {
+    return std::unexpected(std::move(seek.error()));
+  }
+  if (!seek->exact) {
+    return false;
+  }
+  auto inserted = cursor->InsertTable(rowid, payload, btree_internal::BtreeInsertMode::kReplace,
+                                      core_->workspace(), nullptr);
+  if (!inserted.has_value()) {
+    return std::unexpected(std::move(inserted.error()));
+  }
+  return true;
 }
 
 Result<bool> TableBtreeWriter::Delete(std::int64_t rowid) {

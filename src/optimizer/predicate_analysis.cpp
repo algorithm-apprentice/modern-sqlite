@@ -633,6 +633,27 @@ std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound
       term.right_column = LoopColumnOf(bound, core, term.comparison->right);
       term.left_is_column = LoopOperandIdentity(bound, term.comparison->left).has_value();
       term.right_is_column = LoopOperandIdentity(bound, term.comparison->right).has_value();
+    } else if (const auto* between =
+                   std::get_if<BoundBetweenExpression>(&bound.expression(transparent).payload);
+               between != nullptr && !between->negated) {
+      auto operand = ExpressionSourceMask(bound, core.table_sources, between->operand);
+      auto low = ExpressionSourceMask(bound, core.table_sources, between->low);
+      auto high = ExpressionSourceMask(bound, core.table_sources, between->high);
+      if (!operand.has_value()) {
+        return std::unexpected(std::move(operand.error()));
+      }
+      if (!low.has_value()) {
+        return std::unexpected(std::move(low.error()));
+      }
+      if (!high.has_value()) {
+        return std::unexpected(std::move(high.error()));
+      }
+      term.between = between;
+      term.left_prerequisites = *low;
+      term.right_prerequisites = *high;
+      term.prerequisites = *operand | *low | *high;
+      term.left_column = LoopColumnOf(bound, core, between->operand);
+      term.left_is_column = LoopOperandIdentity(bound, between->operand).has_value();
     } else {
       auto prerequisites = ExpressionSourceMask(bound, core.table_sources, term.predicate);
       if (!prerequisites.has_value()) {

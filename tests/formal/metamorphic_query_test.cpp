@@ -12,8 +12,11 @@
 #include <vector>
 
 #include "modern_sqlite/base/result.hpp"
+#include "modern_sqlite/catalog/catalog.hpp"
+#include "modern_sqlite/optimizer/physical_plan.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/session/write_session.hpp"
+#include "modern_sqlite/syntax/parser.hpp"
 #include "modern_sqlite/text/text.hpp"
 
 namespace modern_sqlite::formal_test {
@@ -493,7 +496,7 @@ TEST(FormalMetamorphicQueries, OrderedStreamDistinctMatchesEphemeralAndGroupByLa
   Exec(*sess, "INSERT INTO items VALUES(6, 0, -0.0, 'Beta', 'beta', 'p');");
   Exec(*sess, "INSERT INTO items VALUES(7, 0, 0.0, 'beta', 'Beta', 'p');");
   Exec(*sess, "INSERT INTO items VALUES(8, 0, X'01', 'beta', 'beta', 'p');");
-  std::mt19937_64 rng(0xD1571AC72026ULL);
+  std::mt19937_64 rng{0xD1571AC72026ULL};  // NOLINT(bugprone-random-generator-seed)
   constexpr std::array<std::string_view, 6> kTags{"Alpha", "alpha", "Beta",
                                                   "BETA",  "gamma", "NULL"};
   constexpr std::array<std::string_view, 8> kVals{"NULL", "0",   "0.0", "1",
@@ -504,9 +507,17 @@ TEST(FormalMetamorphicQueries, OrderedStreamDistinctMatchesEphemeralAndGroupByLa
     const std::string_view v_lit = kVals[rng() % kVals.size()];
     const std::string_view t = kTags[rng() % kTags.size()];
     const std::string tag_lit = t == "NULL" ? "NULL" : "'" + std::string{t} + "'";
-    const std::string sql = "INSERT INTO items VALUES(" + std::to_string(id) + "," + k_lit + "," +
-                            std::string{v_lit} + "," + tag_lit + "," + tag_lit +
-                            ",'padding_payload_bytes_0123456789');";
+    std::string sql = "INSERT INTO items VALUES(";
+    sql.append(std::to_string(id));
+    sql.append(",");
+    sql.append(k_lit);
+    sql.append(",");
+    sql.append(v_lit);
+    sql.append(",");
+    sql.append(tag_lit);
+    sql.append(",");
+    sql.append(tag_lit);
+    sql.append(",'padding_payload_bytes_0123456789');");
     Exec(*sess, sql);
   }
   Exec(*sess, "COMMIT;");
@@ -601,6 +612,268 @@ TEST(FormalMetamorphicQueries, OrderedStreamDistinctMatchesEphemeralAndGroupByLa
   EXPECT_TRUE(Query(*sess, "SELECT DISTINCT k FROM empty_t").empty());
   EXPECT_TRUE(Query(*sess, "SELECT DISTINCT k FROM empty_t ORDER BY k LIMIT 5").empty());
   EXPECT_TRUE(Query(*sess, "SELECT DISTINCT id FROM empty_t").empty());
+}
+
+// ============================================================================
+// Theorem 7: BETWEEN Index/Rowid Range Pushdown & In-Place Update Equivalence
+// Proves that pushing non-negated BoundBetweenExpression into index/rowid range
+// scans produces identical results to forced full-table scans (+col BETWEEN)
+// and expanded (col >= low AND col <= high) across types, collations, NULLs,
+// ASC/DESC indexes, composite prefixes, joins, and NOT BETWEEN, and verifies
+// EXPLAIN QUERY PLAN activates the range index / rowid range fast paths.
+// ============================================================================
+
+TEST(FormalMetamorphicQueries, BetweenRangePushdownAndInPlaceUpdateRefineReferenceSemantics) {
+  auto sess = WriteSession::Open(":memory:");
+  ASSERT_TRUE(sess.has_value());
+
+  Exec(*sess,
+       "CREATE TABLE t("
+       "  id INTEGER PRIMARY KEY,"
+       "  a INT,"
+       "  b INT,"
+       "  s TEXT COLLATE BINARY,"
+       "  nc TEXT COLLATE NOCASE,"
+       "  anycol,"
+       "  pad TEXT"
+       ");");
+  Exec(*sess, "CREATE INDEX idx_b ON t(b);");
+  Exec(*sess, "CREATE INDEX idx_b_desc ON t(b DESC);");
+  Exec(*sess, "CREATE INDEX idx_ab ON t(a, b);");
+  Exec(*sess, "CREATE INDEX idx_s ON t(s);");
+  Exec(*sess, "CREATE INDEX idx_nc ON t(nc COLLATE NOCASE);");
+  Exec(*sess, "CREATE INDEX idx_any ON t(anycol);");
+  Exec(*sess, "CREATE TABLE t2(id INTEGER PRIMARY KEY, a INT, lo INT, hi INT);");
+
+  Exec(*sess, "BEGIN;");
+  Exec(*sess, "INSERT INTO t VALUES(1, NULL, NULL, NULL, NULL, NULL, 'p1');");
+  Exec(*sess, "INSERT INTO t VALUES(2, 1, -10, 'alpha', 'Alpha', -5, 'p2');");
+  Exec(*sess, "INSERT INTO t VALUES(3, 1, 0, 'Beta', 'beta', 0.0, 'p3');");
+  Exec(*sess, "INSERT INTO t VALUES(4, 1, 10, 'gamma', 'GAMMA', '10', 'p4');");
+  Exec(*sess, "INSERT INTO t VALUES(5, 1, 20, 'Delta', 'delta', 10.5, 'p5');");
+  Exec(*sess, "INSERT INTO t VALUES(6, 2, 10, 'epsilon', 'Epsilon', X'0102', 'p6');");
+  Exec(*sess, "INSERT INTO t VALUES(7, 2, 15, 'zeta', 'ZETA', '20', 'p7');");
+  Exec(*sess, "INSERT INTO t VALUES(8, 2, 30, 'eta', 'Eta', 25, 'p8');");
+  std::mt19937_64 rng{0xBE77EE42026ULL};  // NOLINT(bugprone-random-generator-seed)
+  for (int i = 9; i <= 260; ++i) {
+    const int a = static_cast<int>(rng() % 5U);
+    const int b = static_cast<int>(rng() % 120U) - 20;
+    const std::string s = std::string(1U, static_cast<char>('a' + (i % 26))) + std::to_string(i);
+    const std::string nc =
+        std::string(1U, static_cast<char>(((i % 2 == 0) ? 'A' : 'a') + (i % 26))) +
+        std::to_string(i);
+    std::string sql = "INSERT INTO t VALUES(";
+    sql.append(std::to_string(i));
+    sql.append(", ");
+    sql.append(std::to_string(a));
+    sql.append(", ");
+    sql.append(std::to_string(b));
+    sql.append(", '");
+    sql.append(s);
+    sql.append("', '");
+    sql.append(nc);
+    sql.append("', ");
+    sql.append(std::to_string(b));
+    sql.append(", 'pad_value_0123456789');");
+    Exec(*sess, sql);
+  }
+  Exec(*sess, "INSERT INTO t2 VALUES(1, 1, 5, 25);");
+  Exec(*sess, "INSERT INTO t2 VALUES(2, 2, 10, 40);");
+  Exec(*sess, "INSERT INTO t2 VALUES(3, 3, 50, 10);");
+  Exec(*sess, "INSERT INTO t2 VALUES(4, 4, NULL, 20);");
+  Exec(*sess, "COMMIT;");
+
+  // Metamorphic Law 1: Indexed BETWEEN == affinity-preserving full scan ((pred) OR 0) == (>= AND
+  // <=).
+  const std::array<std::pair<std::string_view, std::string_view>, 28> pairs{{
+      {"SELECT id, b FROM t WHERE b BETWEEN 10 AND 50 ORDER BY id",
+       "SELECT id, b FROM t WHERE (b BETWEEN 10 AND 50) OR 0 ORDER BY id"},
+      {"SELECT id, b FROM t WHERE b BETWEEN 10 AND 50 ORDER BY b ASC, id ASC",
+       "SELECT id, b FROM t WHERE b >= 10 AND b <= 50 ORDER BY b ASC, id ASC"},
+      {"SELECT id, b FROM t WHERE b BETWEEN 10 AND 50 ORDER BY b DESC, id DESC",
+       "SELECT id, b FROM t WHERE (b BETWEEN 10 AND 50) OR 0 ORDER BY b DESC, id DESC"},
+      {"SELECT id, b FROM t WHERE b BETWEEN 50 AND 10 ORDER BY id",
+       "SELECT id, b FROM t WHERE (b BETWEEN 50 AND 10) OR 0 ORDER BY id"},
+      {"SELECT id, b FROM t WHERE b BETWEEN 10 AND 10 ORDER BY id",
+       "SELECT id, b FROM t WHERE (b BETWEEN 10 AND 10) OR 0 ORDER BY id"},
+      {"SELECT id, b FROM t WHERE b BETWEEN NULL AND 50 ORDER BY id",
+       "SELECT id, b FROM t WHERE (b BETWEEN NULL AND 50) OR 0 ORDER BY id"},
+      {"SELECT id, b FROM t WHERE b BETWEEN 10 AND NULL ORDER BY id",
+       "SELECT id, b FROM t WHERE (b BETWEEN 10 AND NULL) OR 0 ORDER BY id"},
+      {"SELECT id, b FROM t WHERE b BETWEEN NULL AND NULL ORDER BY id",
+       "SELECT id, b FROM t WHERE (b BETWEEN NULL AND NULL) OR 0 ORDER BY id"},
+      {"SELECT id, b FROM t WHERE b NOT BETWEEN 10 AND 50 ORDER BY id",
+       "SELECT id, b FROM t WHERE (b NOT BETWEEN 10 AND 50) OR 0 ORDER BY id"},
+      {"SELECT id, b FROM t WHERE b BETWEEN '10' AND '50' ORDER BY id",
+       "SELECT id, b FROM t WHERE (b BETWEEN '10' AND '50') OR 0 ORDER BY id"},
+      {"SELECT id, b FROM t WHERE b BETWEEN 9.5 AND 20.5 ORDER BY id",
+       "SELECT id, b FROM t WHERE (b BETWEEN 9.5 AND 20.5) OR 0 ORDER BY id"},
+      {"SELECT id, b FROM t WHERE b BETWEEN CAST(10 AS TEXT) AND CAST(50 AS TEXT) ORDER BY id",
+       "SELECT id, b FROM t WHERE (b BETWEEN CAST(10 AS TEXT) AND CAST(50 AS TEXT)) OR 0 ORDER "
+       "BY id"},
+      {"SELECT id, a, b FROM t WHERE a = 1 AND b BETWEEN 0 AND 40 ORDER BY id",
+       "SELECT id, a, b FROM t WHERE (a = 1 AND b BETWEEN 0 AND 40) OR 0 ORDER BY id"},
+      {"SELECT id, b FROM t WHERE likelihood(b BETWEEN 10 AND 50, 0.05) ORDER BY id",
+       "SELECT id, b FROM t WHERE (b BETWEEN 10 AND 50) OR 0 ORDER BY id"},
+      {"SELECT id FROM t WHERE id BETWEEN 10 AND 50 ORDER BY id",
+       "SELECT id FROM t WHERE (id BETWEEN 10 AND 50) OR 0 ORDER BY id"},
+      {"SELECT id FROM t WHERE id BETWEEN 10 AND 50 ORDER BY id DESC",
+       "SELECT id FROM t WHERE (id BETWEEN 10 AND 50) OR 0 ORDER BY id DESC"},
+      {"SELECT id FROM t WHERE id BETWEEN 10.5 AND 20.5 ORDER BY id",
+       "SELECT id FROM t WHERE (id BETWEEN 10.5 AND 20.5) OR 0 ORDER BY id"},
+      {"SELECT id FROM t WHERE id BETWEEN '10' AND '20' ORDER BY id",
+       "SELECT id FROM t WHERE (id BETWEEN '10' AND '20') OR 0 ORDER BY id"},
+      {"SELECT id FROM t WHERE id BETWEEN 50 AND 10 ORDER BY id",
+       "SELECT id FROM t WHERE (id BETWEEN 50 AND 10) OR 0 ORDER BY id"},
+      {"SELECT id FROM t WHERE id BETWEEN NULL AND 50 ORDER BY id",
+       "SELECT id FROM t WHERE (id BETWEEN NULL AND 50) OR 0 ORDER BY id"},
+      {"SELECT id FROM t WHERE id BETWEEN 10 AND NULL ORDER BY id",
+       "SELECT id FROM t WHERE (id BETWEEN 10 AND NULL) OR 0 ORDER BY id"},
+      {"SELECT id, s FROM t WHERE s BETWEEN 'b' AND 'f' ORDER BY id",
+       "SELECT id, s FROM t WHERE (s BETWEEN 'b' AND 'f') OR 0 ORDER BY id"},
+      {"SELECT id, s FROM t WHERE s BETWEEN 'b' COLLATE NOCASE AND 'f' COLLATE BINARY ORDER BY id",
+       "SELECT id, s FROM t WHERE (s BETWEEN 'b' COLLATE NOCASE AND 'f' COLLATE BINARY) OR 0 "
+       "ORDER BY id"},
+      {"SELECT id, nc FROM t WHERE nc BETWEEN 'b' AND 'f' ORDER BY id",
+       "SELECT id, nc FROM t WHERE (nc BETWEEN 'b' AND 'f') OR 0 ORDER BY id"},
+      {"SELECT id, anycol FROM t WHERE anycol BETWEEN 0 AND 20 ORDER BY id",
+       "SELECT id, anycol FROM t WHERE (anycol BETWEEN 0 AND 20) OR 0 ORDER BY id"},
+      {"SELECT id, anycol FROM t WHERE anycol BETWEEN '10' AND '20' ORDER BY id",
+       "SELECT id, anycol FROM t WHERE (anycol BETWEEN '10' AND '20') OR 0 ORDER BY id"},
+      {"SELECT t2.id, t.id FROM t2 JOIN t ON t.a = t2.a AND t.b BETWEEN t2.lo AND t2.hi "
+       "ORDER BY t2.id, t.id",
+       "SELECT t2.id, t.id FROM t2 JOIN t NOT INDEXED ON t.a = t2.a AND t.b BETWEEN t2.lo AND "
+       "t2.hi ORDER BY t2.id, t.id"},
+      {"SELECT t2.id, t.id FROM t2 LEFT JOIN t ON t.a = t2.a AND t.b BETWEEN t2.lo AND t2.hi "
+       "ORDER BY t2.id, t.id",
+       "SELECT t2.id, t.id FROM t2 LEFT JOIN t NOT INDEXED ON t.a = t2.a AND t.b BETWEEN t2.lo "
+       "AND t2.hi ORDER BY t2.id, t.id"},
+  }};
+  for (const auto& [fast_sql, ref_sql] : pairs) {
+    EXPECT_EQ(Query(*sess, ref_sql), Query(*sess, fast_sql)) << "SQL: " << fast_sql;
+  }
+
+  // Metamorphic Law 2: In-place UPDATE + growing/shrinking UPDATE + JSON subtype preservation.
+  Exec(*sess, "BEGIN;");
+  const RowSet before_updates = Query(*sess, "SELECT id, a, b, pad FROM t ORDER BY id");
+  Exec(*sess, "SAVEPOINT sp_upd;");
+  for (int id = 10; id <= 60; ++id) {
+    // Same-size integer update (exercises TableBtreeWriter::UpdateExisting fast path).
+    Exec(*sess, "UPDATE t SET b = b + 1 WHERE id = " + std::to_string(id) + ";");
+  }
+  // Growing and shrinking text payload updates + missing rowid no-op.
+  Exec(*sess, "UPDATE t SET pad = 'short' WHERE id = 15;");
+  Exec(*sess, "UPDATE t SET pad = '" + std::string(5000U, 'x') + "' WHERE id = 16;");
+  Exec(*sess, "UPDATE t SET pad = 'back_to_local' WHERE id = 16;");
+  Exec(*sess, "UPDATE t SET b = 999 WHERE id = 999999;");
+  EXPECT_EQ("I:10", Query(*sess, "SELECT id FROM t WHERE id = 10")[0][0]);
+  EXPECT_EQ("T:short", Query(*sess, "SELECT pad FROM t WHERE id = 15")[0][0]);
+  EXPECT_EQ("T:back_to_local", Query(*sess, "SELECT pad FROM t WHERE id = 16")[0][0]);
+  // Rollback savepoint must undo every in-place overwrite cleanly.
+  Exec(*sess, "ROLLBACK TO sp_upd;");
+  Exec(*sess, "RELEASE sp_upd;");
+  Exec(*sess, "COMMIT;");
+  EXPECT_EQ(before_updates, Query(*sess, "SELECT id, a, b, pad FROM t ORDER BY id"));
+
+  // JSON subtype preservation across kApplyAffinity fast path.
+  EXPECT_EQ("T:{\"x\":[1,2]}", Query(*sess, "SELECT json_object('x', json('[1,2]'))")[0][0]);
+
+  // Verify optimizer physical plan shapes directly for BETWEEN pushdown vs non-pushdown.
+  const auto parse_one = [](std::string_view sql) -> SyntaxTree {
+    auto parsed = ParseOne(Utf8View{sql});
+    EXPECT_TRUE(parsed.has_value() && parsed->tree.has_value()) << sql;
+    return std::move(*parsed->tree);
+  };
+  CatalogInput cat_input{
+      .schema_name = "main",
+      .version = CatalogVersion{.schema_cookie = 1, .generation = 1},
+  };
+  cat_input.definitions.push_back(
+      parse_one("CREATE TABLE Items(id INTEGER PRIMARY KEY, Category TEXT, Score INT, Pad TEXT)"));
+  cat_input.definitions.push_back(
+      parse_one("CREATE INDEX items_cat_score ON Items(Category, Score)"));
+  cat_input.tables.push_back(CatalogTableInput{
+      .definition = SchemaDefinitionId{0},
+      .name = "Items",
+      .root_page = RootPageId{2},
+      .columns =
+          {
+              CatalogColumnInput{.name = "id", .declared_type = "INTEGER", .primary_key = true},
+              CatalogColumnInput{.name = "Category", .declared_type = "TEXT"},
+              CatalogColumnInput{.name = "Score", .declared_type = "INT"},
+              CatalogColumnInput{.name = "Pad", .declared_type = "TEXT"},
+          },
+      .rowid_alias = ColumnId{0},
+      .statistics = TableStatistics{.has_stat1 = true, .estimated_rows = 10000},
+  });
+  cat_input.indexes.push_back(CatalogIndexInput{
+      .definition = SchemaDefinitionId{1},
+      .name = "items_cat_score",
+      .table = TableId{0},
+      .root_page = RootPageId{3},
+      .key_term_count = 2,
+      .terms =
+          {
+              CatalogIndexTerm{.target = ColumnId{1},
+                               .collation_name = "BINARY",
+                               .order = SortOrder::kAscending},
+              CatalogIndexTerm{.target = ColumnId{2},
+                               .collation_name = "BINARY",
+                               .order = SortOrder::kAscending},
+              CatalogIndexTerm{.target = RowIdIndexTerm{},
+                               .collation_name = "BINARY",
+                               .order = SortOrder::kAscending},
+          },
+  });
+  auto catalog = CatalogSnapshot::Create(std::move(cat_input));
+  ASSERT_TRUE(catalog.has_value());
+
+  const auto optimize = [&](std::string_view sql) -> PhysicalPlan {
+    auto bound = BindSelectStatement(parse_one(sql), *catalog);
+    EXPECT_TRUE(bound.has_value()) << sql;
+    auto logical = BuildLogicalPlan(std::move(*bound));
+    EXPECT_TRUE(logical.has_value()) << sql;
+    auto physical = OptimizeLogicalPlan(std::move(*logical));
+    EXPECT_TRUE(physical.has_value()) << sql;
+    return std::move(*physical);
+  };
+
+  const PhysicalPlan composite =
+      optimize("SELECT Category, Score FROM Items WHERE Category=?1 AND Score BETWEEN ?2 AND ?3");
+  EXPECT_EQ(PhysicalAccessKind::kIndexScan, composite.selected_candidate()->kind);
+  EXPECT_EQ(1U, composite.selected_candidate()->equality_term_count);
+  EXPECT_EQ(2U, composite.selected_candidate()->range_bound_count);
+  EXPECT_TRUE(composite.selected_candidate()->covering);
+  EXPECT_FALSE(std::ranges::any_of(composite.nodes(), [](const PhysicalNode& node) {
+    return std::holds_alternative<PhysicalFilterNode>(node.payload);
+  }));
+  EXPECT_EQ(
+      "SEARCH \"Items\" USING COVERING INDEX \"items_cat_score\" "
+      "(\"Category\"=? AND \"Score\">=? AND \"Score\"<=?)",
+      ExplainPhysicalPlan(composite));
+
+  const PhysicalPlan pk_between = optimize("SELECT Category FROM Items WHERE id BETWEEN ?1 AND ?2");
+  EXPECT_EQ(PhysicalAccessKind::kRowIdRange, pk_between.selected_candidate()->kind);
+  EXPECT_EQ(2U, pk_between.selected_candidate()->range_bound_count);
+  EXPECT_FALSE(std::ranges::any_of(pk_between.nodes(), [](const PhysicalNode& node) {
+    return std::holds_alternative<PhysicalFilterNode>(node.payload);
+  }));
+  EXPECT_EQ("SEARCH \"Items\" USING INTEGER PRIMARY KEY (rowid>=? AND rowid<=?)",
+            ExplainPhysicalPlan(pk_between));
+
+  const PhysicalPlan not_between =
+      optimize("SELECT Category FROM Items WHERE id NOT BETWEEN ?1 AND ?2");
+  EXPECT_NE(PhysicalAccessKind::kRowIdRange, not_between.selected_candidate()->kind);
+  EXPECT_TRUE(std::ranges::any_of(not_between.nodes(), [](const PhysicalNode& node) {
+    return std::holds_alternative<PhysicalFilterNode>(node.payload);
+  }));
+
+  const PhysicalPlan mismatch_coll = optimize(
+      "SELECT Category FROM Items WHERE Category BETWEEN ?1 COLLATE NOCASE AND ?2 COLLATE BINARY");
+  EXPECT_EQ(0U, mismatch_coll.selected_candidate()->range_bound_count);
+  EXPECT_TRUE(std::ranges::any_of(mismatch_coll.nodes(), [](const PhysicalNode& node) {
+    return std::holds_alternative<PhysicalFilterNode>(node.payload);
+  }));
 }
 
 }  // namespace

@@ -1021,16 +1021,18 @@ TEST(FormalStorageInvariants, RecordSorterSortablePrefixMatchesReferenceStableSo
   std::vector<SqlValue> boundary_pool;
   boundary_pool.emplace_back();  // NULL
   boundary_pool.push_back(SqlValue::Integer(std::numeric_limits<std::int64_t>::min()));
-  boundary_pool.push_back(SqlValue::Integer(-(std::int64_t{1} << 53) - 1));
-  boundary_pool.push_back(SqlValue::Integer(-(std::int64_t{1} << 53)));
-  boundary_pool.push_back(SqlValue::Integer(-(std::int64_t{1} << 50)));
+  constexpr auto kPow50 = static_cast<std::int64_t>(std::uint64_t{1} << 50U);
+  constexpr auto kPow53 = static_cast<std::int64_t>(std::uint64_t{1} << 53U);
+  boundary_pool.push_back(SqlValue::Integer(-kPow53 - 1));
+  boundary_pool.push_back(SqlValue::Integer(-kPow53));
+  boundary_pool.push_back(SqlValue::Integer(-kPow50));
   boundary_pool.push_back(SqlValue::Integer(-1));
   boundary_pool.push_back(SqlValue::Integer(0));
   boundary_pool.push_back(SqlValue::Integer(1));
-  boundary_pool.push_back(SqlValue::Integer(std::int64_t{1} << 50));
-  boundary_pool.push_back(SqlValue::Integer((std::int64_t{1} << 53) - 1));
-  boundary_pool.push_back(SqlValue::Integer(std::int64_t{1} << 53));
-  boundary_pool.push_back(SqlValue::Integer((std::int64_t{1} << 53) + 1));
+  boundary_pool.push_back(SqlValue::Integer(kPow50));
+  boundary_pool.push_back(SqlValue::Integer(kPow53 - 1));
+  boundary_pool.push_back(SqlValue::Integer(kPow53));
+  boundary_pool.push_back(SqlValue::Integer(kPow53 + 1));
   boundary_pool.push_back(SqlValue::Integer(std::numeric_limits<std::int64_t>::max()));
   boundary_pool.push_back(SqlValue::Real(-std::numeric_limits<double>::infinity()));
   boundary_pool.push_back(SqlValue::Real(-1e300));
@@ -1063,7 +1065,7 @@ TEST(FormalStorageInvariants, RecordSorterSortablePrefixMatchesReferenceStableSo
     boundary_pool.push_back(SqlValue::Blob(ByteBuffer::CopyOf(b2)));
   }
 
-  std::mt19937_64 rng(0x5047'2026ULL);
+  std::mt19937_64 rng{0x5047'2026ULL};  // NOLINT(bugprone-random-generator-seed)
   for (const TemporaryStoreMode mode : {TemporaryStoreMode::kMemory, TemporaryStoreMode::kFile}) {
     const auto factory =
         Must(TemporaryStorageFactory::Create(vfs, db->pager(),
@@ -1196,9 +1198,10 @@ TEST(FormalStorageInvariants, RightmostLeafTableInsertAndFastIndexAppendRefineSt
   model.erase(500);
   {
     const std::string payload = "re_1250";
-    const ByteBuffer rec = Must(
-        EncodeRecord(std::array<SqlValue, 2>{SqlValue::Integer(1250 * 7), SqlValue::Text(payload)}),
-        "enc re");
+    const ByteBuffer rec =
+        Must(EncodeRecord(std::array<SqlValue, 2>{SqlValue::Integer(std::int64_t{1250} * 7),
+                                                  SqlValue::Text(payload)}),
+             "enc re");
     MustOk(tbl.Insert(1250, rec.view(), BtreeInsertMode::kInsertOnly), "re insert");
     model[1250] = payload;
   }
@@ -1448,7 +1451,7 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
 
   std::vector<std::pair<std::int64_t, std::int64_t>> entries;
   entries.reserve(1000);
-  std::mt19937_64 rng(0x1D3C5EED2026ULL);
+  std::mt19937_64 rng{0x1D3C5EED2026ULL};  // NOLINT(bugprone-random-generator-seed)
   const std::array<std::int64_t, 12> specials{std::numeric_limits<std::int64_t>::min(),
                                               -32768,
                                               -128,
@@ -1564,6 +1567,162 @@ TEST(FormalStorageInvariants, IndexSeekAndEncodedComparisonRefineReferenceModel)
 
   MustOk(db->pager().Commit(), "commit");
   MustOk(db->pager().EndRead(), "end read");
+}
+
+// ============================================================================
+// Proof 8: TableBtreeWriter::UpdateExisting (Fast Same-Size In-Place Overwrite
+//          + Peer Cursor Fencing + Overflow/Resize Fallback + Rollback)
+//          Refines std::map<int64_t, vector<byte>>
+// ============================================================================
+
+TEST(FormalStorageInvariants, TableBtreeUpdateExistingRefinesReferenceModel) {
+  MemoryVfs vfs;
+  auto db = Must(BtreeDatabase::OpenWritable(
+                     vfs, "/formal_update_existing.db",
+                     WritablePagerOptions{
+                         .pager = PagerOptions{.empty_database_page_size = ByteCount{512},
+                                               .cache_capacity_pages = 32},
+                         .journal = {},
+                     }),
+                 "open db");
+  MustOk(db->pager().BeginRead(), "begin read");
+  MustOk(db->pager().BeginWrite(), "begin write");
+  auto session = Must(BtreeWriteSession::Open(*db), "open session");
+  MustOk(session.InitializeDatabase(), "init db");
+  auto table = Must(session.CreateTableBtree(), "create table");
+  const PageNumber root = table.root_page();
+
+  const auto make_payload = [](std::size_t size, std::uint8_t seed) -> ByteBuffer {
+    ByteBuffer buf{ByteCount{size}};
+    for (std::size_t i = 0U; i < size; ++i) {
+      buf.mutable_view()[i] = static_cast<std::byte>((seed + i * 31U) & 0xFFU);
+    }
+    return buf;
+  };
+
+  const auto verify_matches_model =
+      [&](const std::map<std::int64_t, std::vector<std::byte>>& model) {
+        auto cur = Must(TableBtreeCursor::Open(*db, root), "open verify cursor");
+        bool has_row = Must(cur.First(), "first");
+        for (const auto& [rid, expected] : model) {
+          ASSERT_TRUE(has_row) << "missing rowid=" << rid;
+          EXPECT_EQ(rid, Must(cur.rowid(), "rowid"));
+          const ByteBuffer got = Must(cur.CopyPayload(), "copy payload");
+          ASSERT_EQ(expected.size(), got.size().value()) << "size mismatch rowid=" << rid;
+          EXPECT_TRUE(std::ranges::equal(expected, got.view())) << "bytes mismatch rowid=" << rid;
+          has_row = Must(cur.Next(), "next");
+        }
+        EXPECT_FALSE(has_row);
+      };
+
+  // Phase 1: Empty table UpdateExisting must return false and leave table empty.
+  const ByteBuffer tiny = make_payload(12U, 1U);
+  EXPECT_FALSE(Must(table.UpdateExisting(1, tiny.view()), "update empty"));
+  std::map<std::int64_t, std::vector<std::byte>> model;
+  verify_matches_model(model);
+
+  // Phase 2: Populate multi-level B-tree (360 rows with 512-byte pages => 3 levels).
+  std::mt19937_64 rng{0xE11A5EED2026ULL};  // NOLINT(bugprone-random-generator-seed)
+  for (std::int64_t rid = 1; rid <= 360; ++rid) {
+    const std::size_t sz = (rid % 25 == 0) ? 700U : (20U + static_cast<std::size_t>(rid % 17));
+    const ByteBuffer pay =
+        make_payload(sz, static_cast<std::uint8_t>(static_cast<std::uint64_t>(rid) & 0xFFU));
+    MustOk(table.Insert(rid, pay.view()), "initial insert");
+    model[rid] = std::vector<std::byte>(pay.view().begin(), pay.view().end());
+  }
+  verify_matches_model(model);
+
+  // Phase 3: Open a peer TableBtreeCursor while executing same-size local updates,
+  // growing/shrinking local updates, overflow<->local transitions, and missing rowids.
+  {
+    auto peer = Must(TableBtreeCursor::Open(*db, root), "open peer");
+    ASSERT_TRUE(Must(peer.Seek(180, BtreeSeekMode::kEqual), "peer seek 180"));
+
+    // Update the EXACT row the peer cursor is sitting on (same-size local in-place).
+    const std::size_t peer_sz = model[180].size();
+    const ByteBuffer updated_180 = make_payload(peer_sz, 0xA5U);
+    ASSERT_TRUE(Must(table.UpdateExisting(180, updated_180.view()), "update peer row same size"));
+    model[180] = std::vector<std::byte>(updated_180.view().begin(), updated_180.view().end());
+    // Peer must transparently restore and observe the new payload!
+    EXPECT_EQ(180, Must(peer.rowid(), "peer rowid after update"));
+    const ByteBuffer peer_got = Must(peer.CopyPayload(), "peer payload after update");
+    EXPECT_TRUE(std::ranges::equal(model[180], peer_got.view()));
+
+    // Missing rowid must return false and preserve peer position.
+    EXPECT_FALSE(Must(table.UpdateExisting(9999, tiny.view()), "update missing with peer"));
+    EXPECT_FALSE(Must(table.UpdateExisting(-42, tiny.view()), "update negative missing"));
+    EXPECT_EQ(180, Must(peer.rowid(), "peer rowid after miss"));
+  }
+
+  // Phase 4: Randomized mixed operations: same-size local, different-size local,
+  // overflow-to-same-size-overflow, overflow-to-local, local-to-overflow, and rightmost inserts.
+  std::int64_t next_append_rid = 361;
+  for (std::uint32_t step = 0U; step < 300U; ++step) {
+    const std::uint64_t op = rng() % 10U;
+    if (op < 4U) {
+      // Same-size overwrite (exercises TryFastTableReplaceInPlace on local cells,
+      // and clean fallback on overflow cells).
+      const auto rid = static_cast<std::int64_t>((rng() % 360U) + 1U);
+      const std::size_t sz = model[rid].size();
+      const ByteBuffer pay = make_payload(sz, static_cast<std::uint8_t>((step + 17U) & 0xFFU));
+      ASSERT_TRUE(Must(table.UpdateExisting(rid, pay.view()), "same-size update"));
+      model[rid] = std::vector<std::byte>(pay.view().begin(), pay.view().end());
+    } else if (op < 7U) {
+      // Resize local <-> local or local <-> overflow.
+      const auto rid = static_cast<std::int64_t>((rng() % 360U) + 1U);
+      const std::array<std::size_t, 6> sizes{0U, 1U, 15U, 48U, 620U, 1100U};
+      const std::size_t sz = sizes[static_cast<std::size_t>(rng() % sizes.size())];
+      const ByteBuffer pay = make_payload(sz, static_cast<std::uint8_t>((step + 53U) & 0xFFU));
+      ASSERT_TRUE(Must(table.UpdateExisting(rid, pay.view()), "resize update"));
+      model[rid] = std::vector<std::byte>(pay.view().begin(), pay.view().end());
+    } else if (op < 9U) {
+      // Rightmost append interleaved with UpdateExisting to prove hint soundness.
+      const ByteBuffer pay = make_payload(24U, static_cast<std::uint8_t>(step & 0xFFU));
+      MustOk(table.Insert(next_append_rid, pay.view()), "interleaved append");
+      model[next_append_rid] = std::vector<std::byte>(pay.view().begin(), pay.view().end());
+      ++next_append_rid;
+    } else {
+      // Missing rowid probe.
+      const std::int64_t missing_rid = next_append_rid + 500 + static_cast<std::int64_t>(step);
+      EXPECT_FALSE(Must(table.UpdateExisting(missing_rid, tiny.view()), "missing probe"));
+    }
+  }
+  verify_matches_model(model);
+
+  // Phase 5: Savepoint rollback after fast same-size in-place overwrites must restore
+  // the exact pre-savepoint bytes via pager journaling.
+  const auto saved_model = model;
+  const JournalSavepointId sp = Must(db->pager().CreateSavepoint(), "create sp");
+  for (std::int64_t rid = 1; rid <= 360; rid += 7) {
+    const std::size_t sz = model[rid].size();
+    const ByteBuffer pay = make_payload(sz, 0xEEU);
+    ASSERT_TRUE(Must(table.UpdateExisting(rid, pay.view()), "sp update"));
+  }
+  MustOk(db->RollbackToSavepoint(sp), "rollback sp");
+  MustOk(db->pager().ReleaseSavepoint(sp), "release sp");
+  verify_matches_model(saved_model);
+
+  MustOk(db->pager().Commit(), "commit");
+  MustOk(db->pager().EndRead(), "end read");
+
+  // Reopen cleanly from persisted VFS bytes and verify exact final image.
+  auto reopened_db = Must(BtreeDatabase::Open(vfs, "/formal_update_existing.db",
+                                              PagerOptions{.cache_capacity_pages = 32}),
+                          "reopen db");
+  MustOk(reopened_db->pager().BeginRead(), "reopen begin read");
+  {
+    auto cur = Must(TableBtreeCursor::Open(*reopened_db, root), "reopen cursor");
+    bool has_row = Must(cur.First(), "reopen first");
+    for (const auto& [rid, expected] : saved_model) {
+      ASSERT_TRUE(has_row);
+      EXPECT_EQ(rid, Must(cur.rowid(), "reopen rowid"));
+      const ByteBuffer got = Must(cur.CopyPayload(), "reopen payload");
+      EXPECT_TRUE(std::ranges::equal(expected, got.view()));
+      has_row = Must(cur.Next(), "reopen next");
+    }
+    EXPECT_FALSE(has_row);
+  }
+  MustOk(reopened_db->pager().EndRead(), "reopen end read");
 }
 
 }  // namespace

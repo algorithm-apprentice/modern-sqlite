@@ -95,6 +95,7 @@ class TableBtreeWriter final {
 
   [[nodiscard]] Status Insert(std::int64_t rowid, ByteView payload,
                               BtreeInsertMode mode = BtreeInsertMode::kInsertOnly);
+  [[nodiscard]] Result<bool> UpdateExisting(std::int64_t rowid, ByteView payload);
   [[nodiscard]] Result<bool> Delete(std::int64_t rowid);
   [[nodiscard]] Result<TableBtreeMutationCursor> OpenMutationCursor();
   [[nodiscard]] Result<std::uint64_t> Clear();
