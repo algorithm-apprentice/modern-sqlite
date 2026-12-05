@@ -613,6 +613,22 @@ Result<VmStep> Vm::Impl::Step() {
               SqlValueAccess::SetInteger(regs[op.output.value()], *r);
               continue;
             }
+          } else if (op.operation == BinaryOperation::kBitwiseAnd) {
+            SqlValueAccess::SetInteger(regs[op.output.value()], BitwiseAnd(lv, rv));
+            continue;
+          } else if (op.operation == BinaryOperation::kBitwiseOr) {
+            SqlValueAccess::SetInteger(regs[op.output.value()], BitwiseOr(lv, rv));
+            continue;
+          } else if (op.operation == BinaryOperation::kShiftLeft) {
+            SqlValueAccess::SetInteger(
+                regs[op.output.value()],
+                ShiftInteger(ShiftArguments{.value = lv, .count = rv}, true));
+            continue;
+          } else if (op.operation == BinaryOperation::kShiftRight) {
+            SqlValueAccess::SetInteger(
+                regs[op.output.value()],
+                ShiftInteger(ShiftArguments{.value = lv, .count = rv}, false));
+            continue;
           }
         }
         break;
@@ -902,6 +918,27 @@ Result<VmStep> Vm::Impl::Step() {
                 SqlValueAccess::SetReal(regs[op.output.value()], col.real_value);
                 continue;
               }
+              if (col.kind == FastRecordScalarKind::kText) {
+                rt.fast_columns_ready = true;
+                if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
+                  const Utf8View text{AsStringView(col.bytes_value)};
+                  auto copied = SqlValueAccess::CopyText(regs[op.output.value()], text);
+                  if (!copied.has_value()) {
+                    return Fail(std::move(copied.error()));
+                  }
+                  continue;
+                }
+              }
+              if (col.kind == FastRecordScalarKind::kBlob) {
+                rt.fast_columns_ready = true;
+                if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
+                  auto copied = SqlValueAccess::CopyBlob(regs[op.output.value()], col.bytes_value);
+                  if (!copied.has_value()) {
+                    return Fail(std::move(copied.error()));
+                  }
+                  continue;
+                }
+              }
             }
           } else if (src.kind == CursorFieldSourceKind::kRowId) {
             if (rt.has_fast_rowid && rt.fast_row_counter == fast_row_epoch_) {
@@ -1020,6 +1057,42 @@ Result<VmStep> Vm::Impl::Step() {
         const auto& op = std::get<ReadSorterFieldInstruction>(instruction);
         std::optional<RecordSorter>& rt = sorters_[op.sorter.value()];
         if (rt.has_value()) {
+          ByteView raw_bytes{};
+          if (rt->TryBorrowCurrentBytes(raw_bytes)) {
+            const FastRecordScalar col =
+                TryReadInlineRecordField(raw_bytes, op.field, allow_format4_ints);
+            if (col.kind == FastRecordScalarKind::kInteger) {
+              SqlValueAccess::SetInteger(regs[op.output.value()], col.integer_value);
+              continue;
+            }
+            if (col.kind == FastRecordScalarKind::kNull) {
+              SqlValueAccess::SetNull(regs[op.output.value()]);
+              continue;
+            }
+            if (col.kind == FastRecordScalarKind::kReal) {
+              SqlValueAccess::SetReal(regs[op.output.value()], col.real_value);
+              continue;
+            }
+            if (col.kind == FastRecordScalarKind::kText) {
+              if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
+                const Utf8View text{AsStringView(col.bytes_value)};
+                auto copied = SqlValueAccess::CopyText(regs[op.output.value()], text);
+                if (!copied.has_value()) {
+                  return Fail(std::move(copied.error()));
+                }
+                continue;
+              }
+            }
+            if (col.kind == FastRecordScalarKind::kBlob) {
+              if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
+                auto copied = SqlValueAccess::CopyBlob(regs[op.output.value()], col.bytes_value);
+                if (!copied.has_value()) {
+                  return Fail(std::move(copied.error()));
+                }
+                continue;
+              }
+            }
+          }
           auto rec = rt->current_record();
           if (!rec.has_value()) {
             return Fail(std::move(rec.error()));
@@ -1041,6 +1114,26 @@ Result<VmStep> Vm::Impl::Step() {
             SqlValueAccess::SetReal(regs[op.output.value()], field->real_value().value_or(0.0));
             continue;
           }
+          if (ft == SqlValueType::kText) {
+            if (const auto tv = field->text_value();
+                tv.has_value() && tv->bytes().size() <= limits_.maximum_value_bytes) {
+              auto copied = SqlValueAccess::CopyText(regs[op.output.value()], *tv);
+              if (!copied.has_value()) {
+                return Fail(std::move(copied.error()));
+              }
+              continue;
+            }
+          }
+          if (ft == SqlValueType::kBlob) {
+            if (const auto bv = field->blob_value();
+                bv.has_value() && bv->size() <= limits_.maximum_value_bytes) {
+              auto copied = SqlValueAccess::CopyBlob(regs[op.output.value()], *bv);
+              if (!copied.has_value()) {
+                return Fail(std::move(copied.error()));
+              }
+              continue;
+            }
+          }
         }
         break;
       }
@@ -1048,6 +1141,13 @@ Result<VmStep> Vm::Impl::Step() {
         const auto& op = std::get<NextSorterInstruction>(instruction);
         std::optional<RecordSorter>& rt = sorters_[op.sorter.value()];
         if (rt.has_value()) {
+          bool advanced_fast = false;
+          if (rt->TryNextInMemory(advanced_fast)) {
+            if (advanced_fast) {
+              program_counter_ = op.next_target.value();
+            }
+            continue;
+          }
           auto advanced = rt->Next();
           if (!advanced.has_value()) {
             return Fail(std::move(advanced.error()));

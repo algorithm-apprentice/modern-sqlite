@@ -683,6 +683,7 @@ struct WriteStatement::Impl final {
     compiled_fk_config_generation = state->fk_config_generation;
     compiled_registration_generation = state->registrations.generation();
     refreshes_catalog = compiled->refreshes_catalog;
+    ++metadata_version;
     return {};
   }
 
@@ -1825,6 +1826,7 @@ struct WriteStatement::Impl final {
   std::optional<Error> last_error;
   std::uint64_t compiled_fk_config_generation = 0;
   std::uint64_t compiled_registration_generation = 0;
+  std::uint64_t metadata_version = 1U;
   StatementState lifecycle = StatementState::kReady;
   bool allow_virtual_tables = true;
   bool refreshes_catalog = false;
@@ -1912,6 +1914,10 @@ std::span<const ResultColumnMetadata> WriteStatement::result_columns() const noe
     return impl_->pragma_columns;
   }
   return {};
+}
+
+std::uint64_t WriteStatement::metadata_version() const noexcept {
+  return valid() ? impl_->metadata_version : 0U;
 }
 
 std::span<const SqlValue> WriteStatement::row() const noexcept {

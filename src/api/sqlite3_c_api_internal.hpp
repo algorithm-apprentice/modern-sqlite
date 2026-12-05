@@ -75,6 +75,7 @@ struct sqlite3_stmt final {
   std::vector<std::optional<std::string>> column_decltypes{};
   std::vector<std::optional<std::string>> param_names{};
   std::vector<sqlite3_value> column_values{};
+  std::uint64_t cached_metadata_version = 0U;
   int last_rc = SQLITE_OK;
   bool has_row = false;
   bool column_values_populated = false;
