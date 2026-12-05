@@ -200,7 +200,11 @@ Result<std::unique_ptr<Pager>> Pager::OpenWritable(Vfs& vfs, std::string_view pa
     if (!sector_size.has_value()) {
       return std::unexpected(std::move(sector_size.error()));
     }
-    auto rollback = RollbackJournal::Create(vfs, *full_path, *properties, options.journal);
+    RollbackJournalOptions journal_options = options.journal;
+    if (options.pager.exclusive_in_memory) {
+      journal_options.in_memory = true;
+    }
+    auto rollback = RollbackJournal::Create(vfs, *full_path, *properties, journal_options);
     if (!rollback.has_value()) {
       return std::unexpected(std::move(rollback.error()));
     }
@@ -430,7 +434,6 @@ Status Pager::BeginRead(std::uint32_t& busy_attempts) {
   }
   if (options_.exclusive_in_memory && exclusive_snapshot_valid_ && wal_ == nullptr &&
       database_lock_ == DatabaseLock::kNone) {
-    current_header_ = exclusive_cached_header_;
     current_page_count_ = exclusive_cached_page_count_;
     state_ = PagerState::kReader;
     return {};
@@ -581,8 +584,10 @@ Status Pager::CleanupReadState() {
       return std::unexpected(Busy("cannot clean up read state with pinned pages"));
     }
     state_ = PagerState::kOpen;
-    current_header_.reset();
     current_page_count_ = 0;
+    if (!exclusive_snapshot_valid_) {
+      current_header_.reset();
+    }
     return {};
   }
   if (database_lock_ == DatabaseLock::kNone) {
@@ -626,6 +631,20 @@ Status Pager::ValidatePageNumber(PageNumber page_number) const {
     return std::unexpected(Corruption("database references the reserved locking page"));
   }
   return {};
+}
+
+std::optional<ReadPagePin> Pager::TryReadCachedPage(PageNumber page_number) noexcept {
+  if (page_number.value() != 0U && page_number.value() <= current_page_count_ &&
+      page_number.value() != cached_locking_page_ && cached_locking_page_ != 0U &&
+      (state_ == PagerState::kReader ||
+       (state_ == PagerState::kWriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
+        !write_failure_code().has_value() && cache_ != nullptr &&
+        (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())))) {
+    if (auto hit = cache_->TryLookupFast(page_number); hit.has_value()) {
+      return ReadPagePin{std::move(*hit)};
+    }
+  }
+  return std::nullopt;
 }
 
 Result<ReadPagePin> Pager::ReadPage(PageNumber page_number) {
@@ -706,10 +725,16 @@ Result<bool> Pager::ReadOverflowDirect(PageNumber page_number,
 }
 
 const DatabaseHeader* Pager::header() const noexcept {
-  if (!in_read_transaction() || !current_header_.has_value()) {
+  if (!in_read_transaction()) {
     return nullptr;
   }
-  return &*current_header_;
+  if (current_header_.has_value()) {
+    return &*current_header_;
+  }
+  if (exclusive_snapshot_valid_ && exclusive_cached_header_.has_value()) {
+    return &*exclusive_cached_header_;
+  }
+  return nullptr;
 }
 
 Result<Pager::Snapshot> Pager::ReadSnapshot() {
@@ -940,7 +965,7 @@ Status Pager::SetEmptyDatabasePageSize(ByteCount page_size) {
   if (!begun.has_value()) {
     return begun;
   }
-  const bool is_empty = current_page_count_ == 0U && !current_header_.has_value();
+  const bool is_empty = current_page_count_ == 0U && header() == nullptr;
   auto ended = EndRead();
   if (!ended.has_value()) {
     return ended;

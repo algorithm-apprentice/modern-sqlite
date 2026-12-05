@@ -1139,6 +1139,52 @@ void Vm::Impl::ClearExecution() noexcept {
   has_last_table_leaf_hint_ = false;
 }
 
+Status Vm::Impl::ValidateSchema(const Pager& pager,
+                                std::optional<std::uint64_t> catalog_generation) {
+  const SchemaVersionRequirement expected = program_->schema_version();
+  if (!pager.in_read_transaction() && program_->requires_database_snapshot()) {
+    return std::unexpected(VmError(ErrorCode::kMisuse, "an active database snapshot is required"));
+  }
+  if (!catalog_generation.has_value() || *catalog_generation != expected.generation) {
+    schema_expired_ = true;
+    return std::unexpected(
+        VmError(ErrorCode::kSchemaChanged, "the bytecode catalog generation is stale"));
+  }
+  if (!pager.in_read_transaction()) {
+    schema_expired_ = false;
+    return {};
+  }
+  const DatabaseHeader* header = pager.header();
+  const std::uint32_t schema_cookie = header == nullptr ? 0U : header->schema_cookie();
+  if (schema_cookie != expected.schema_cookie) {
+    schema_expired_ = true;
+    return std::unexpected(
+        VmError(ErrorCode::kSchemaChanged, "the bytecode schema version is stale"));
+  }
+  schema_expired_ = false;
+
+  const std::uint32_t raw_schema_format = header == nullptr ? 0U : header->schema_format();
+  const std::uint32_t raw_encoding = header == nullptr ? 0U : header->text_encoding();
+  if (raw_schema_format == 4U && raw_encoding == 1U) {
+    record_options_.schema_format = DatabaseSchemaFormat::kFour;
+    return {};
+  }
+  auto schema_format = NormalizeSchemaFormat(raw_schema_format);
+  if (!schema_format.has_value()) {
+    return std::unexpected(std::move(schema_format.error()));
+  }
+  auto encoding = NormalizeTextEncoding(raw_encoding);
+  if (!encoding.has_value()) {
+    return std::unexpected(std::move(encoding.error()));
+  }
+  if (*encoding != DatabaseTextEncoding::kUtf8) {
+    return std::unexpected(
+        VmError(ErrorCode::kProtocol, "the VM currently supports only UTF-8 databases"));
+  }
+  record_options_.schema_format = *schema_format;
+  return {};
+}
+
 DispatchResult Vm::Impl::Execute(std::uint32_t, const OnceInstruction& operation) {
   std::uint32_t& epoch = once_epochs_[operation.site.value()];
   if (epoch == invocation_epoch_) {

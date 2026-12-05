@@ -1794,16 +1794,73 @@ LoweringResult<void> PlanLowerer::BuildUpdateRegisterLayout(const PhysicalUpdate
   if (auto snapshot = AllocateSourceSnapshotRegisters(); !snapshot.has_value()) {
     return snapshot;
   }
-  auto values = AllocateRegisters(bound_update_->target().columns.size());
-  if (!values.has_value()) {
-    return std::unexpected(std::move(values.error()));
+  const BoundMutationTarget& target = bound_update_->target();
+  const auto assignments = bound_update_->assignments();
+  const bool rowid_assigned =
+      EffectiveMutationExpression(assignments,
+                                  BoundMutationField{.column = target.rowid_alias, .rowid = true})
+          .has_value();
+
+  const auto is_leaf_expr = [&](BoundExpressionId id) -> bool {
+    const auto& p = Expression(id).payload;
+    return std::holds_alternative<BoundLiteralExpression>(p) ||
+           std::holds_alternative<BoundParameterExpression>(p) ||
+           std::holds_alternative<BoundColumnExpression>(p);
+  };
+  const auto is_single_write_expr = [&](BoundExpressionId id) -> bool {
+    if (is_leaf_expr(id)) {
+      return true;
+    }
+    const auto& p = Expression(id).payload;
+    if (const auto* u = std::get_if<BoundUnaryExpression>(&p); u != nullptr) {
+      return is_leaf_expr(u->operand);
+    }
+    if (const auto* b = std::get_if<BoundBinaryExpression>(&p); b != nullptr) {
+      return b->operation != BoundBinaryOperation::kLogicalAnd &&
+             b->operation != BoundBinaryOperation::kLogicalOr && is_leaf_expr(b->left) &&
+             is_leaf_expr(b->right);
+    }
+    return false;
+  };
+
+  bool can_update_in_place =
+      !rowid_assigned && bound_update_->conflict_action() != ConflictAction::kReplace &&
+      target.generated_columns.empty() && !source_snapshot_registers_.empty() &&
+      source_snapshot_registers_.size() == target.columns.size() && assignments.size() == 1U &&
+      is_single_write_expr(assignments[0].expression);
+  for (std::size_t i = 0; can_update_in_place && i < target.columns.size(); ++i) {
+    if (source_columns_[i].catalog_column != target.columns[i].column) {
+      can_update_in_place = false;
+    }
   }
-  update_values_first_ = *values;
-  auto new_rowid = AllocateRegisters(1);
-  if (!new_rowid.has_value()) {
-    return std::unexpected(std::move(new_rowid.error()));
+  if (can_update_in_place) {
+    for (const BoundIndexMaintenance& index : target.indexes) {
+      auto affected = UpdateAffectsIndex(*bound_update_, index);
+      if (!affected.has_value() || *affected) {
+        can_update_in_place = false;
+        break;
+      }
+    }
   }
-  update_new_rowid_register_ = *new_rowid;
+
+  if (can_update_in_place) {
+    update_values_first_ = source_snapshot_registers_.front();
+  } else {
+    auto values = AllocateRegisters(target.columns.size());
+    if (!values.has_value()) {
+      return std::unexpected(std::move(values.error()));
+    }
+    update_values_first_ = *values;
+  }
+  if (!rowid_assigned) {
+    update_new_rowid_register_ = source_rowid_register_;
+  } else {
+    auto new_rowid = AllocateRegisters(1);
+    if (!new_rowid.has_value()) {
+      return std::unexpected(std::move(new_rowid.error()));
+    }
+    update_new_rowid_register_ = *new_rowid;
+  }
   auto record = AllocateRegisters(1);
   if (!record.has_value()) {
     return std::unexpected(std::move(record.error()));

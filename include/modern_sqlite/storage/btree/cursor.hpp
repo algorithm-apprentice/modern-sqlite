@@ -81,6 +81,7 @@ class TableBtreeCursor final {
   // Returns true only when the original row still exists.
   [[nodiscard]] Result<bool> RestorePosition();
   [[nodiscard]] Status ClearPosition();
+  void ParkPosition() noexcept;
   // Counts physical entries by page and invalidates the current row position.
   [[nodiscard]] Result<std::uint64_t> CountEntries();
   [[nodiscard]] Result<bool> First();
@@ -138,6 +139,7 @@ class IndexBtreeCursor final {
   // Returns true only when the original encoded-key identity still exists.
   [[nodiscard]] Result<bool> RestorePosition();
   [[nodiscard]] Status ClearPosition();
+  void ParkPosition() noexcept;
   // Counts physical entries by page and invalidates the current row position.
   [[nodiscard]] Result<std::uint64_t> CountEntries();
   [[nodiscard]] Result<bool> First();

@@ -229,7 +229,71 @@ class BtreePageView final {
   [[nodiscard]] Result<BtreeCellSpan> cell_span(std::size_t index) const;
   [[nodiscard]] Result<BtreeCellView> cell(std::size_t index) const;
   [[nodiscard]] bool TryDecodeLeafLocalCell(std::size_t index, ByteView& local_payload_out,
-                                            std::int64_t* rowid_out = nullptr) const noexcept;
+                                            std::int64_t* rowid_out = nullptr) const noexcept {
+    if (!is_leaf() || index >= cell_count_) {
+      return false;
+    }
+    const std::size_t usable_size = geometry_.usable_size().value();
+    const std::byte* const p = page_.data() + cell_pointer_array_offset_ + index * 2U;
+    const std::size_t offset =
+        (static_cast<std::size_t>(std::to_integer<std::uint8_t>(p[0])) << 8U) |
+        static_cast<std::size_t>(std::to_integer<std::uint8_t>(p[1]));
+    if (offset < cell_content_offset_ || offset > usable_size - 4U) {
+      return false;
+    }
+    const std::byte* const ptr = page_.data() + offset;
+    const std::size_t avail = usable_size - offset;
+    const auto b0 = std::to_integer<std::uint8_t>(ptr[0]);
+    if (b0 < 0x80U) {
+      const std::size_t payload_size = b0;
+      std::size_t cursor = 1U;
+      if (type_ == BtreePageType::kLeafTable) {
+        if (cursor >= avail) {
+          return false;
+        }
+        const auto r0 = std::to_integer<std::uint8_t>(ptr[1]);
+        if (r0 < 0x80U) {
+          if (rowid_out != nullptr) {
+            *rowid_out = static_cast<std::int64_t>(r0);
+          }
+          cursor = 2U;
+        } else if (avail >= 3U && std::to_integer<std::uint8_t>(ptr[2]) < 0x80U) {
+          if (rowid_out != nullptr) {
+            *rowid_out = static_cast<std::int64_t>(
+                (static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) |
+                static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(ptr[2])));
+          }
+          cursor = 3U;
+        } else if (avail >= 4U && std::to_integer<std::uint8_t>(ptr[3]) < 0x80U) {
+          if (rowid_out != nullptr) {
+            *rowid_out = static_cast<std::int64_t>(
+                (static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
+                (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(ptr[2]) & 0x7FU) << 7U) |
+                static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(ptr[3])));
+          }
+          cursor = 4U;
+        } else {
+          return TryDecodeLeafLocalCellSlow(index, local_payload_out, rowid_out);
+        }
+        if (payload_size > geometry_.maximum_table_leaf_local_payload().value()) {
+          return false;
+        }
+      } else {
+        if (payload_size > geometry_.maximum_index_local_payload().value()) {
+          return false;
+        }
+        if (cursor + payload_size < 4U && 4U > avail) {
+          return false;
+        }
+      }
+      if (cursor > avail || payload_size > avail - cursor) {
+        return false;
+      }
+      local_payload_out = ByteView{ptr + cursor, payload_size};
+      return true;
+    }
+    return TryDecodeLeafLocalCellSlow(index, local_payload_out, rowid_out);
+  }
   [[nodiscard]] bool TryDecodeIndexLocalCell(std::size_t index,
                                              ByteView& local_payload_out) const noexcept;
   [[nodiscard]] bool TryReadInteriorChild(std::size_t child_slot,
@@ -271,12 +335,17 @@ class BtreePageView final {
   [[nodiscard]] bool TryCompareIndexCellInt64(std::size_t index, IndexInt64ProbeOptions options,
                                               int& cmp_out) const noexcept;
   [[nodiscard]] Result<BtreePageSearchResult> SearchRowid(std::int64_t rowid) const;
+  [[nodiscard]] bool TrySearchRowid(std::int64_t rowid,
+                                    BtreePageSearchResult& result) const noexcept;
   [[nodiscard]] Result<BtreePageFreeSpace> AnalyzeFreeSpace() const;
   [[nodiscard]] constexpr std::uint16_t first_freeblock() const noexcept {
     return first_freeblock_;
   }
 
  private:
+  [[nodiscard]] bool TryDecodeLeafLocalCellSlow(std::size_t index, ByteView& local_payload_out,
+                                                std::int64_t* rowid_out) const noexcept;
+
   constexpr BtreePageView(ByteView page, PageNumber page_number, BtreePageGeometry geometry,
                           BtreePageType type, std::size_t cell_pointer_array_offset,
                           std::size_t cell_count, std::size_t cell_content_offset,

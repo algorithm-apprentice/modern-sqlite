@@ -104,6 +104,25 @@ class BtreeWriterCore final {
     return {};
   }
 
+  [[nodiscard]] bool IsActiveFast() const noexcept {
+    return pager_lifetime_ != nullptr && pager_lifetime_->pager == pager_ &&
+           pager_->in_write_transaction() &&
+           pager_->write_transaction_generation() == generation_ &&
+           !pager_->write_failure_code().has_value() && (!managed_ || statement_active_);
+  }
+
+  [[nodiscard]] bool ValidateRootFast(PageNumber root_page,
+                                      RootValidation validation) const noexcept {
+    if (!IsActiveFast()) {
+      return false;
+    }
+    if (managed_ && validation.statement_epoch != statement_epoch_) {
+      return false;
+    }
+    const RootEntry* const found = FindRootEntry(root_page);
+    return found != nullptr && found->incarnation == validation.incarnation;
+  }
+
   [[nodiscard]] Status CheckActive() const {
     auto transaction = CheckTransaction();
     if (!transaction.has_value()) {
@@ -115,7 +134,22 @@ class BtreeWriterCore final {
     return {};
   }
 
+  [[nodiscard]] bool TryBeginManagedStatementFast() noexcept {
+    if (pager_lifetime_ != nullptr && pager_lifetime_->pager == pager_ &&
+        pager_->in_write_transaction() && pager_->write_transaction_generation() == generation_ &&
+        !pager_->write_failure_code().has_value() && managed_ && !statement_active_ &&
+        statement_epoch_ != std::numeric_limits<std::uint64_t>::max()) {
+      ++statement_epoch_;
+      statement_active_ = true;
+      return true;
+    }
+    return false;
+  }
+
   [[nodiscard]] Status BeginManagedStatement() {
+    if (TryBeginManagedStatementFast()) {
+      return {};
+    }
     auto transaction = CheckTransaction();
     if (!transaction.has_value()) {
       return transaction;
@@ -265,6 +299,15 @@ class BtreeWriterCore final {
   }
 
   [[nodiscard]] Result<std::uint64_t> OpenRoot(PageNumber root_page, bool table) {
+    if (IsActiveFast() && geometry_.has_value()) {
+      if (root_page.value() != 0U && root_page.value() <= pager_->page_count() &&
+          root_page != geometry_->locking_page()) {
+        if (const RootEntry* const cached = FindRootEntry(root_page);
+            cached != nullptr && cached->verified && cached->is_table == table) {
+          return cached->incarnation;
+        }
+      }
+    }
     auto page_geometry = geometry();
     if (!page_geometry.has_value()) {
       return std::unexpected(std::move(page_geometry.error()));
@@ -417,17 +460,27 @@ class BtreeWriterCore final {
       return false;
     }
     const std::size_t payload_vlen =
-        payload.size() < 0x80U ? 1U : SqliteVarintLength(payload.size()).value();
+        payload.size() < 0x80U
+            ? 1U
+            : (payload.size() < 0x4000U ? 2U : SqliteVarintLength(payload.size()).value());
     const auto u_rowid = std::bit_cast<std::uint64_t>(rowid);
-    const std::size_t rowid_vlen = u_rowid < 0x80U ? 1U : SqliteVarintLength(u_rowid).value();
+    const std::size_t rowid_vlen =
+        u_rowid < 0x80U ? 1U
+                        : (u_rowid < 0x4000U
+                               ? 2U
+                               : (u_rowid < 0x200000U ? 3U : SqliteVarintLength(u_rowid).value()));
     const std::size_t unpadded = payload_vlen + rowid_vlen + payload.size();
     const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
 
     const PageNumber leaf_page = entry.rightmost_leaf;
-    auto rpin = pager_->ReadPage(leaf_page);
+    std::optional<ReadPagePin> rpin = pager_->TryReadCachedPage(leaf_page);
     if (!rpin.has_value()) {
-      entry.rightmost_leaf_valid = false;
-      return std::unexpected(std::move(rpin.error()));
+      auto read = pager_->ReadPage(leaf_page);
+      if (!read.has_value()) {
+        entry.rightmost_leaf_valid = false;
+        return std::unexpected(std::move(read.error()));
+      }
+      rpin.emplace(std::move(*read));
     }
     const ByteView ro = rpin->frame().bytes();
     const std::size_t hdr = leaf_page == PageNumber{1} ? 100U : 0U;
@@ -539,6 +592,13 @@ class BtreeWriterCore final {
     }
     if (u_rowid < 0x80U) {
       dst[pos++] = static_cast<std::byte>(u_rowid);
+    } else if (u_rowid < 0x4000U) {
+      dst[pos++] = static_cast<std::byte>(0x80U | ((u_rowid >> 7U) & 0x7FU));
+      dst[pos++] = static_cast<std::byte>(u_rowid & 0x7FU);
+    } else if (u_rowid < 0x200000U) {
+      dst[pos++] = static_cast<std::byte>(0x80U | ((u_rowid >> 14U) & 0x7FU));
+      dst[pos++] = static_cast<std::byte>(0x80U | ((u_rowid >> 7U) & 0x7FU));
+      dst[pos++] = static_cast<std::byte>(u_rowid & 0x7FU);
     } else {
       const auto enc = EncodeSqliteVarint(u_rowid, writable.subspan(pos, rowid_vlen));
       if (!enc.has_value()) {
@@ -568,6 +628,25 @@ class BtreeWriterCore final {
     kNotFound,
     kReplaced,
   };
+
+  [[nodiscard]] static bool TryParseCachedPage(const PageFrame& frame, PageNumber expected_page,
+                                               BtreePageGeometry geometry,
+                                               std::optional<BtreePageView>& out) noexcept {
+    const ByteView bytes = frame.bytes();
+    if (bytes.size() == geometry.page_size().value() && expected_page.value() != 0U &&
+        frame.page_number() == expected_page) {
+      const std::uint64_t key = BtreePageView::HeaderHintKey(expected_page, geometry);
+      const PageFrame::HeaderHint& hint = frame.header_hint();
+      if (hint.key == key) {
+        MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
+            instrumentation::BtreeReadWorkMetric::PageHeaderParse);
+        out.emplace(BtreePageView::FromCachedHeader(bytes, expected_page, geometry, hint.word0,
+                                                    hint.word1));
+        return true;
+      }
+    }
+    return false;
+  }
 
   [[nodiscard]] static Result<BtreePageView> ParseCachedPage(const PageFrame& frame,
                                                              PageNumber expected_page,
@@ -727,12 +806,22 @@ class BtreeWriterCore final {
     if (leaf_hint.has_value() && leaf_hint->leaf_page.value() != 0U &&
         leaf_hint->leaf_page.value() <= pager_->page_count() &&
         leaf_hint->leaf_page != geom.locking_page()) {
-      auto pin = pager_->ReadPage(leaf_hint->leaf_page);
+      std::optional<ReadPagePin> pin = pager_->TryReadCachedPage(leaf_hint->leaf_page);
       if (!pin.has_value()) {
-        return std::unexpected(std::move(pin.error()));
+        auto read = pager_->ReadPage(leaf_hint->leaf_page);
+        if (!read.has_value()) {
+          return std::unexpected(std::move(read.error()));
+        }
+        pin.emplace(std::move(*read));
       }
       const ByteView page_bytes = pin->frame().bytes();
-      auto view = ParseCachedPage(pin->frame(), leaf_hint->leaf_page, geom);
+      std::optional<BtreePageView> view;
+      if (!TryParseCachedPage(pin->frame(), leaf_hint->leaf_page, geom, view)) {
+        auto parsed = ParseCachedPage(pin->frame(), leaf_hint->leaf_page, geom);
+        if (parsed.has_value()) {
+          view.emplace(*parsed);
+        }
+      }
       if (view.has_value() && view->is_table() && view->is_leaf() &&
           leaf_hint->cell_index < view->cell_count()) {
         ByteView existing_local{};
@@ -1180,6 +1269,10 @@ Status BtreeWriteSession::BeginManagedStatement() {
                           : Status{std::unexpected(Misuse("B-tree write session is moved from"))};
 }
 
+bool BtreeWriteSession::TryBeginManagedStatementFast() noexcept {
+  return core_ != nullptr && core_->TryBeginManagedStatementFast();
+}
+
 void BtreeWriteSession::EndManagedStatement() noexcept {
   if (core_ != nullptr) {
     core_->EndManagedStatement();
@@ -1287,10 +1380,13 @@ Status TableBtreeWriter::Insert(std::int64_t rowid, ByteView payload, BtreeInser
   if (core_ == nullptr) {
     return std::unexpected(Misuse("table B-tree writer is moved from"));
   }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
-    return valid;
+  if (!core_->ValidateRootFast(
+          root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
+    auto valid = core_->ValidateRoot(
+        root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
+    if (!valid.has_value()) {
+      return valid;
+    }
   }
   auto fast = core_->TryFastRightmostTableInsert(root_page_, rowid, payload);
   if (!fast.has_value()) {
@@ -1326,10 +1422,13 @@ Result<bool> TableBtreeWriter::UpdateExisting(std::int64_t rowid, ByteView paylo
   if (core_ == nullptr) {
     return std::unexpected(Misuse("table B-tree writer is moved from"));
   }
-  auto valid = core_->ValidateRoot(
-      root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
-  if (!valid.has_value()) {
-    return std::unexpected(std::move(valid.error()));
+  if (!core_->ValidateRootFast(
+          root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_})) {
+    auto valid = core_->ValidateRoot(
+        root_page_, {.incarnation = incarnation_, .statement_epoch = statement_epoch_});
+    if (!valid.has_value()) {
+      return std::unexpected(std::move(valid.error()));
+    }
   }
   auto fast = core_->TryFastTableReplaceInPlace(root_page_, rowid, payload, leaf_hint);
   if (!fast.has_value()) {

@@ -74,6 +74,7 @@ class BtreeWriteSession final {
 
   [[nodiscard]] static Result<BtreeWriteSession> OpenManaged(BtreeDatabase& database);
   [[nodiscard]] Status BeginManagedStatement();
+  [[nodiscard]] bool TryBeginManagedStatementFast() noexcept;
   void EndManagedStatement() noexcept;
 
   explicit BtreeWriteSession(std::shared_ptr<btree_internal::BtreeWriterCore> core) noexcept

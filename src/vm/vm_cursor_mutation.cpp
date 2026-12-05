@@ -628,10 +628,18 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
   constexpr std::size_t kMaxFastColumns = 16U;
   const std::size_t col_count = descriptor.columns.size();
   if (col_count > 0U && col_count <= kMaxFastColumns) {
+    if (record_build_buffer_.size().value() < kSmallBuildBuffer) {
+      try {
+        record_build_buffer_ = ByteBuffer{ByteCount{kSmallBuildBuffer}};
+      } catch (const std::bad_alloc&) {
+        return std::unexpected(Error::OutOfMemory());
+      }
+    }
     const bool allow_const_ints = record_options_.schema_format >= RecordSchemaFormat::kFour;
-    std::array<std::uint8_t, kMaxFastColumns> serial_types{};
-    std::array<std::uint8_t, kMaxFastColumns> field_sizes{};
-    std::size_t body_size = 0U;
+    std::byte* const dst = record_build_buffer_.mutable_view().data();
+    const std::size_t header_size = 1U + col_count;
+    dst[0] = static_cast<std::byte>(header_size);
+    std::size_t pos = header_size;
     bool fast_ok = true;
     const SqlValue* const base_regs = registers_.data() + operation.first_value.value();
     for (std::size_t index = 0; index < col_count; ++index) {
@@ -641,8 +649,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
         break;
       }
       if (column.rowid_alias) {
-        serial_types[index] = 0U;
-        field_sizes[index] = 0U;
+        dst[1U + index] = std::byte{0};
         continue;
       }
       const SqlValue& src = base_regs[index];
@@ -662,70 +669,119 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
       }
       switch (src_type) {
         case SqlValueType::kNull:
-          serial_types[index] = 0U;
-          field_sizes[index] = 0U;
+          dst[1U + index] = std::byte{0};
           break;
         case SqlValueType::kInteger: {
           const std::int64_t v = SqlValueAccess::Integer(src);
           if (v == 0 && allow_const_ints) {
-            serial_types[index] = 8U;
-            field_sizes[index] = 0U;
+            dst[1U + index] = std::byte{8};
           } else if (v == 1 && allow_const_ints) {
-            serial_types[index] = 9U;
-            field_sizes[index] = 0U;
+            dst[1U + index] = std::byte{9};
           } else if (v >= -128 && v <= 127) {
-            serial_types[index] = 1U;
-            field_sizes[index] = 1U;
-            body_size += 1U;
+            if (pos + 1U > kSmallBuildBuffer) {
+              fast_ok = false;
+              break;
+            }
+            dst[1U + index] = std::byte{1};
+            dst[pos] = static_cast<std::byte>(std::bit_cast<std::uint64_t>(v) & 0xFFU);
+            pos += 1U;
           } else if (v >= -32768 && v <= 32767) {
-            serial_types[index] = 2U;
-            field_sizes[index] = 2U;
-            body_size += 2U;
+            if (pos + 2U > kSmallBuildBuffer) {
+              fast_ok = false;
+              break;
+            }
+            const auto bits = std::bit_cast<std::uint64_t>(v);
+            dst[1U + index] = std::byte{2};
+            dst[pos] = static_cast<std::byte>((bits >> 8U) & 0xFFU);
+            dst[pos + 1U] = static_cast<std::byte>(bits & 0xFFU);
+            pos += 2U;
           } else if (v >= -8388608 && v <= 8388607) {
-            serial_types[index] = 3U;
-            field_sizes[index] = 3U;
-            body_size += 3U;
+            if (pos + 3U > kSmallBuildBuffer) {
+              fast_ok = false;
+              break;
+            }
+            const auto bits = std::bit_cast<std::uint64_t>(v);
+            dst[1U + index] = std::byte{3};
+            dst[pos] = static_cast<std::byte>((bits >> 16U) & 0xFFU);
+            dst[pos + 1U] = static_cast<std::byte>((bits >> 8U) & 0xFFU);
+            dst[pos + 2U] = static_cast<std::byte>(bits & 0xFFU);
+            pos += 3U;
           } else if (v >= std::numeric_limits<std::int32_t>::min() &&
                      v <= std::numeric_limits<std::int32_t>::max()) {
-            serial_types[index] = 4U;
-            field_sizes[index] = 4U;
-            body_size += 4U;
+            if (pos + 4U > kSmallBuildBuffer) {
+              fast_ok = false;
+              break;
+            }
+            const auto u32 = static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(v));
+            const std::uint32_t be =
+                std::endian::native == std::endian::little ? std::byteswap(u32) : u32;
+            dst[1U + index] = std::byte{4};
+            std::memcpy(dst + pos, &be, 4U);
+            pos += 4U;
           } else if (v >= std::int64_t{-140737488355328} && v <= std::int64_t{140737488355327}) {
-            serial_types[index] = 5U;
-            field_sizes[index] = 6U;
-            body_size += 6U;
+            if (pos + 6U > kSmallBuildBuffer) {
+              fast_ok = false;
+              break;
+            }
+            const auto bits = std::bit_cast<std::uint64_t>(v);
+            const std::uint64_t be =
+                std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
+            std::array<std::byte, 8U> tmp{};
+            std::memcpy(tmp.data(), &be, 8U);
+            dst[1U + index] = std::byte{5};
+            std::memcpy(dst + pos, tmp.data() + 2U, 6U);
+            pos += 6U;
           } else {
-            serial_types[index] = 6U;
-            field_sizes[index] = 8U;
-            body_size += 8U;
+            if (pos + 8U > kSmallBuildBuffer) {
+              fast_ok = false;
+              break;
+            }
+            const auto bits = std::bit_cast<std::uint64_t>(v);
+            const std::uint64_t be =
+                std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
+            dst[1U + index] = std::byte{6};
+            std::memcpy(dst + pos, &be, 8U);
+            pos += 8U;
           }
           break;
         }
-        case SqlValueType::kReal:
-          serial_types[index] = 7U;
-          field_sizes[index] = 8U;
-          body_size += 8U;
-          break;
-        case SqlValueType::kText: {
-          const std::size_t n = SqlValueAccess::Text(src).bytes().size();
-          if (n > 57U) {
+        case SqlValueType::kReal: {
+          if (pos + 8U > kSmallBuildBuffer) {
             fast_ok = false;
             break;
           }
-          serial_types[index] = static_cast<std::uint8_t>(13U + (n * 2U));
-          field_sizes[index] = static_cast<std::uint8_t>(n);
-          body_size += n;
+          const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Real(src));
+          const std::uint64_t be =
+              std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
+          dst[1U + index] = std::byte{7};
+          std::memcpy(dst + pos, &be, 8U);
+          pos += 8U;
+          break;
+        }
+        case SqlValueType::kText: {
+          const std::string_view sv = SqlValueAccess::Text(src).bytes();
+          if (sv.size() > 57U || pos + sv.size() > kSmallBuildBuffer) {
+            fast_ok = false;
+            break;
+          }
+          dst[1U + index] = static_cast<std::byte>(13U + (sv.size() * 2U));
+          if (!sv.empty()) {
+            std::memcpy(dst + pos, sv.data(), sv.size());
+            pos += sv.size();
+          }
           break;
         }
         case SqlValueType::kBlob: {
-          const std::size_t n = SqlValueAccess::Blob(src).size();
-          if (n > 57U) {
+          const ByteView bv = SqlValueAccess::Blob(src);
+          if (bv.size() > 57U || pos + bv.size() > kSmallBuildBuffer) {
             fast_ok = false;
             break;
           }
-          serial_types[index] = static_cast<std::uint8_t>(12U + (n * 2U));
-          field_sizes[index] = static_cast<std::uint8_t>(n);
-          body_size += n;
+          dst[1U + index] = static_cast<std::byte>(12U + (bv.size() * 2U));
+          if (!bv.empty()) {
+            std::memcpy(dst + pos, bv.data(), bv.size());
+            pos += bv.size();
+          }
           break;
         }
       }
@@ -733,69 +789,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
         break;
       }
     }
-    const std::size_t header_size = 1U + col_count;
-    const std::size_t total_size = header_size + body_size;
-    if (fast_ok && total_size <= kSmallBuildBuffer) {
-      if (total_size > limits_.maximum_value_bytes) {
+    if (fast_ok) {
+      if (pos > limits_.maximum_value_bytes) {
         return std::unexpected(VmError(ErrorCode::kTooLarge, "encoded record exceeds value limit"));
       }
-      if (record_build_buffer_.size().value() < kSmallBuildBuffer) {
-        try {
-          record_build_buffer_ = ByteBuffer{ByteCount{kSmallBuildBuffer}};
-        } catch (const std::bad_alloc&) {
-          return std::unexpected(Error::OutOfMemory());
-        }
-      }
-      std::byte* const dst = record_build_buffer_.mutable_view().data();
-      dst[0] = static_cast<std::byte>(header_size);
-      for (std::size_t index = 0; index < col_count; ++index) {
-        dst[1U + index] = static_cast<std::byte>(serial_types[index]);
-      }
-      std::size_t pos = header_size;
-      for (std::size_t index = 0; index < col_count; ++index) {
-        const std::uint8_t st = serial_types[index];
-        const std::uint8_t sz = field_sizes[index];
-        if (sz == 0U) {
-          continue;
-        }
-        const SqlValue& src = base_regs[index];
-        if (st <= 6U) {
-          const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Integer(src));
-          if (sz == 1U) {
-            dst[pos] = static_cast<std::byte>(bits & 0xFFU);
-          } else if (sz == 2U) {
-            dst[pos] = static_cast<std::byte>((bits >> 8U) & 0xFFU);
-            dst[pos + 1U] = static_cast<std::byte>(bits & 0xFFU);
-          } else if (sz == 3U) {
-            dst[pos] = static_cast<std::byte>((bits >> 16U) & 0xFFU);
-            dst[pos + 1U] = static_cast<std::byte>((bits >> 8U) & 0xFFU);
-            dst[pos + 2U] = static_cast<std::byte>(bits & 0xFFU);
-          } else if (sz == 4U) {
-            const std::uint32_t be = std::endian::native == std::endian::little
-                                         ? std::byteswap(static_cast<std::uint32_t>(bits))
-                                         : static_cast<std::uint32_t>(bits);
-            std::memcpy(dst + pos, &be, 4U);
-          } else {
-            const std::uint64_t be =
-                std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
-            std::array<std::byte, 8U> tmp{};
-            std::memcpy(tmp.data(), &be, 8U);
-            std::memcpy(dst + pos, tmp.data() + (8U - sz), sz);
-          }
-        } else if (st == 7U) {
-          const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Real(src));
-          const std::uint64_t be =
-              std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
-          std::memcpy(dst + pos, &be, 8U);
-        } else if ((st & 1U) != 0U) {
-          std::memcpy(dst + pos, SqlValueAccess::Text(src).bytes().data(), sz);
-        } else {
-          std::memcpy(dst + pos, SqlValueAccess::Blob(src).data(), sz);
-        }
-        pos += sz;
-      }
       SqlValueAccess::BorrowStableBlob(registers_[operation.output.value()],
-                                       record_build_buffer_.view().first(total_size));
+                                       record_build_buffer_.view().first(pos));
       return std::nullopt;
     }
   }

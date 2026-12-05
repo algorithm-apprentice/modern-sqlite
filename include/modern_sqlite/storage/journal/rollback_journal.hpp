@@ -20,6 +20,7 @@ struct RollbackJournalOptions {
   DirectorySync delete_directory_sync{DirectorySync::kNo};
   std::optional<ByteCount> statement_journal_spill_threshold{
       ByteCount{kDefaultStatementJournalSpillBytes}};
+  bool in_memory = false;
 
   constexpr bool operator==(const RollbackJournalOptions&) const noexcept = default;
 };

@@ -275,8 +275,8 @@ struct RowidSearchContext {
 };
 
 template <bool kLeaf>
-[[nodiscard]] bool TrySearchRowidFast(const RowidSearchContext& ctx, std::int64_t rowid,
-                                      BtreePageSearchResult& out) noexcept {
+[[nodiscard]] inline bool TrySearchRowidFast(const RowidSearchContext& ctx, std::int64_t rowid,
+                                             BtreePageSearchResult& out) noexcept {
   const std::size_t usable_size = ctx.geometry.usable_size().value();
   const PageNumber locking_page = ctx.geometry.locking_page();
   const std::size_t max_offset = usable_size - (kLeaf ? 4U : 5U);
@@ -284,7 +284,7 @@ template <bool kLeaf>
   const std::byte* const ptr_base = page_data + ctx.ptr_array;
   std::int32_t lower = 0;
   std::int32_t upper = static_cast<std::int32_t>(ctx.cell_count) - 1;
-  std::int32_t index = upper / 2;
+  auto index = static_cast<std::int32_t>(static_cast<std::uint32_t>(upper) >> 1U);
   std::uint64_t probes = 0U;
   while (true) {
     const auto idx = static_cast<std::size_t>(index);
@@ -366,17 +366,13 @@ template <bool kLeaf>
       };
       return true;
     }
-    index = (lower + upper) / 2;
+    index = static_cast<std::int32_t>(static_cast<std::uint32_t>(lower + upper) >> 1U);
   }
 }
 
 template <bool kLeaf>
-[[nodiscard]] Result<BtreePageSearchResult> SearchRowidImpl(const RowidSearchContext& ctx,
+[[nodiscard]] Result<BtreePageSearchResult> SearchRowidSlow(const RowidSearchContext& ctx,
                                                             std::int64_t rowid) {
-  BtreePageSearchResult fast{};
-  if (TrySearchRowidFast<kLeaf>(ctx, rowid, fast)) {
-    return fast;
-  }
   const std::size_t usable_size = ctx.geometry.usable_size().value();
   const std::size_t max_offset = usable_size - (kLeaf ? 4U : 5U);
   const std::byte* const page_data = ctx.page.data();
@@ -482,14 +478,39 @@ Result<BtreePageSearchResult> BtreePageView::SearchRowid(std::int64_t rowid) con
       .cell_count = cell_count_,
       .cell_content_offset = cell_content_offset_,
   };
+  BtreePageSearchResult fast{};
   if (type_ == BtreePageType::kLeafTable) {
-    return SearchRowidImpl<true>(ctx, rowid);
+    if (TrySearchRowidFast<true>(ctx, rowid, fast)) {
+      return fast;
+    }
+    return SearchRowidSlow<true>(ctx, rowid);
   }
-  return SearchRowidImpl<false>(ctx, rowid);
+  if (TrySearchRowidFast<false>(ctx, rowid, fast)) {
+    return fast;
+  }
+  return SearchRowidSlow<false>(ctx, rowid);
 }
 
-bool BtreePageView::TryDecodeLeafLocalCell(std::size_t index, ByteView& local_payload_out,
-                                           std::int64_t* rowid_out) const noexcept {
+bool BtreePageView::TrySearchRowid(std::int64_t rowid,
+                                   BtreePageSearchResult& result) const noexcept {
+  if (!is_table() || cell_count_ == 0U) {
+    return false;
+  }
+  const RowidSearchContext ctx{
+      .page = page_,
+      .geometry = geometry_,
+      .ptr_array = cell_pointer_array_offset_,
+      .cell_count = cell_count_,
+      .cell_content_offset = cell_content_offset_,
+  };
+  if (type_ == BtreePageType::kLeafTable) {
+    return TrySearchRowidFast<true>(ctx, rowid, result);
+  }
+  return TrySearchRowidFast<false>(ctx, rowid, result);
+}
+
+bool BtreePageView::TryDecodeLeafLocalCellSlow(std::size_t index, ByteView& local_payload_out,
+                                               std::int64_t* rowid_out) const noexcept {
   if (!is_leaf() || index >= cell_count_) {
     return false;
   }
