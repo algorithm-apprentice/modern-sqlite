@@ -629,25 +629,18 @@ Status Pager::ValidatePageNumber(PageNumber page_number) const {
 }
 
 Result<ReadPagePin> Pager::ReadPage(PageNumber page_number) {
-  if (state_ == PagerState::kReader && page_number.value() != 0U &&
-      page_number.value() <= current_page_count_ && page_number.value() != cached_locking_page_ &&
-      cached_locking_page_ != 0U && cache_ != nullptr) {
-    auto found = cache_->Lookup(page_number);
-    if (!found.has_value()) {
-      return std::unexpected(std::move(found.error()));
+  if (!(state_ == PagerState::kReader && page_number.value() != 0U &&
+        page_number.value() <= current_page_count_ && page_number.value() != cached_locking_page_ &&
+        cached_locking_page_ != 0U)) {
+    auto valid = ValidatePageNumber(page_number);
+    if (!valid.has_value()) {
+      return std::unexpected(std::move(valid.error()));
     }
-    if (found->has_value()) {
-      return ReadPagePin{std::move(found->value())};
-    }
-  }
-  auto valid = ValidatePageNumber(page_number);
-  if (!valid.has_value()) {
-    return std::unexpected(std::move(valid.error()));
-  }
-  if (in_write_transaction()) {
-    auto pressure = MaintainCachePressure();
-    if (!pressure.has_value()) {
-      return std::unexpected(std::move(pressure.error()));
+    if (in_write_transaction()) {
+      auto pressure = MaintainCachePressure();
+      if (!pressure.has_value()) {
+        return std::unexpected(std::move(pressure.error()));
+      }
     }
   }
   auto pin = AcquirePage(page_number, false);
