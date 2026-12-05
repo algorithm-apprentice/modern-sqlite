@@ -28,15 +28,6 @@ namespace {
 
 }  // namespace
 
-const PageFrame& PageCache::Pin::frame() const noexcept {
-  assert(entry_ != nullptr);
-  return entry_->frame;
-}
-
-const PageFrame* PageCache::Pin::operator->() const noexcept { return &frame(); }
-
-const PageFrame& PageCache::Pin::operator*() const noexcept { return frame(); }
-
 Result<MutableByteView> PageCache::Pin::mutable_bytes() {
   try {
     assert(entry_ != nullptr);
@@ -56,12 +47,15 @@ Result<MutableByteView> PageCache::Pin::mutable_bytes() {
   }
 }
 
-MutableByteView PageCache::Pin::MutableBytesForSoleDirtyPager() const noexcept {
+MutableByteView PageCache::Pin::MutableBytesForSoleDirtyPager(
+    bool preserve_header_hint) const noexcept {
   if (entry_ == nullptr || entry_->pin_count != 1U || entry_->exclusively_pinned ||
       !entry_->frame.dirty_ || entry_->dont_write) {
     return {};
   }
-  entry_->frame.ClearHeaderHint();
+  if (!preserve_header_hint) {
+    entry_->frame.ClearHeaderHint();
+  }
   return entry_->frame.bytes_.mutable_view();
 }
 
@@ -120,6 +114,7 @@ void PageCache::Pin::Reset() noexcept {
   cache_->Release(*entry_);
   cache_ = nullptr;
   entry_ = nullptr;
+  frame_ = nullptr;
   exclusive_ = false;
 }
 
@@ -465,7 +460,7 @@ PageCache::Pin PageCache::Acquire(Entry& entry, bool exclusive) noexcept {
   }
   ++entry.pin_count;
   ++total_pin_count_;
-  return Pin{*this, entry, exclusive};
+  return Pin{*this, entry, entry.frame, exclusive};
 }
 
 bool PageCache::OwnsPinForPager(const Pin& pin) const noexcept {

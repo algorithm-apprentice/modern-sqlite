@@ -22,58 +22,6 @@
 
 namespace modern_sqlite {
 
-std::int64_t SqlValueAccess::Integer(const SqlValue& value) noexcept {
-  const auto* result = std::get_if<std::int64_t>(&value.value_);
-  if (result == nullptr) {
-    std::terminate();
-  }
-  return *result;
-}
-
-double SqlValueAccess::Real(const SqlValue& value) noexcept {
-  const auto* result = std::get_if<double>(&value.value_);
-  if (result == nullptr) {
-    std::terminate();
-  }
-  return *result;
-}
-
-Utf8View SqlValueAccess::Text(const SqlValue& value) noexcept {
-  const auto result = value.text_value();
-  if (!result.has_value()) {
-    std::terminate();
-  }
-  return *result;
-}
-
-ByteView SqlValueAccess::Blob(const SqlValue& value) noexcept {
-  const auto result = value.blob_value();
-  if (!result.has_value()) {
-    std::terminate();
-  }
-  return *result;
-}
-
-void SqlValueAccess::SetNull(SqlValue& value) noexcept {
-  value.value_.emplace<std::monostate>();
-  if (!std::holds_alternative<std::monostate>(value.storage_) &&
-      !std::holds_alternative<SqlValue::RetainedBytes>(value.storage_)) {
-    value.storage_.emplace<std::monostate>();
-  }
-}
-
-void SqlValueAccess::SetInteger(SqlValue& value, std::int64_t integer) noexcept {
-  SetNull(value);
-  value.value_.emplace<std::int64_t>(integer);
-}
-
-void SqlValueAccess::SetReal(SqlValue& value, double real) noexcept {
-  SetNull(value);
-  if (!std::isnan(real)) {
-    value.value_.emplace<double>(real);
-  }
-}
-
 void SqlValueAccess::Subtract(SqlValue& output, const SqlValue& left, const SqlValue& right) {
   if (left.type() == SqlValueType::kNull || right.type() == SqlValueType::kNull) {
     SetNull(output);
@@ -96,22 +44,6 @@ void SqlValueAccess::Subtract(SqlValue& output, const SqlValue& left, const SqlV
   }
   const double difference = RealNumber(numeric_left) - RealNumber(numeric_right);
   SetReal(output, difference);
-}
-
-void SqlValueAccess::Release(SqlValue& value) noexcept {
-  value.value_.emplace<std::monostate>();
-  value.storage_.emplace<std::monostate>();
-}
-
-void SqlValueAccess::ClearForReuse(SqlValue& value, std::size_t max_retained_bytes) noexcept {
-  value.value_.emplace<std::monostate>();
-  if (const auto* retained = std::get_if<SqlValue::RetainedBytes>(&value.storage_);
-      retained != nullptr && retained->buffer.size().value() <= max_retained_bytes) {
-    return;
-  }
-  if (!std::holds_alternative<std::monostate>(value.storage_)) {
-    value.storage_.emplace<std::monostate>();
-  }
 }
 
 Status SqlValueAccess::CopyText(SqlValue& value, Utf8View source) noexcept {
@@ -168,51 +100,6 @@ void SqlValueAccess::ShareColumnBytes(SqlValue& value, std::shared_ptr<const Byt
   }
 }
 
-bool SqlValueAccess::IsStaticBorrow(const SqlValue& value) noexcept {
-  return std::holds_alternative<SqlValue::BorrowedText>(value.value_) ||
-         std::holds_alternative<SqlValue::BorrowedJsonText>(value.value_) ||
-         std::holds_alternative<SqlValue::BorrowedBlob>(value.value_);
-}
-
-void SqlValueAccess::BorrowStable(SqlValue& destination, const SqlValue& source) noexcept {
-  if (&destination == &source) {
-    return;
-  }
-  switch (source.type()) {
-    case SqlValueType::kNull:
-      SetNull(destination);
-      return;
-    case SqlValueType::kInteger:
-      SetInteger(destination, Integer(source));
-      return;
-    case SqlValueType::kReal:
-      SetReal(destination, Real(source));
-      return;
-    case SqlValueType::kText: {
-      const Utf8View text = Text(source);
-      const std::uint8_t st = source.subtype();
-      SetNull(destination);
-      if (st == kJsonSqlValueSubtype) {
-        destination.value_.emplace<SqlValue::BorrowedJsonText>(
-            SqlValue::BorrowedJsonText{.view = text});
-      } else {
-        destination.value_.emplace<SqlValue::BorrowedText>(SqlValue::BorrowedText{.view = text});
-      }
-      return;
-    }
-    case SqlValueType::kBlob: {
-      BorrowStableBlob(destination, Blob(source));
-      return;
-    }
-  }
-  std::terminate();
-}
-
-void SqlValueAccess::BorrowStableBlob(SqlValue& destination, ByteView source) noexcept {
-  SetNull(destination);
-  destination.value_.emplace<SqlValue::BorrowedBlob>(SqlValue::BorrowedBlob{.view = source});
-}
-
 Status SqlValueAccess::Copy(SqlValue& destination, const SqlValue& source) noexcept {
   if (&destination == &source) {
     return {};
@@ -246,8 +133,25 @@ Status SqlValueAccess::Copy(SqlValue& destination, const SqlValue& source) noexc
 }
 
 Status SqlValueAccess::CopyByteValue(SqlValue& value, ByteView source, SqlValueType type) noexcept {
-  ByteBuffer replacement;
   auto* retained = std::get_if<SqlValue::RetainedBytes>(&value.storage_);
+  if (retained != nullptr &&
+      source.size() <= std::numeric_limits<std::size_t>::max() - kTerminatorBytes.value() &&
+      retained->buffer.size().value() >= source.size() + kTerminatorBytes.value()) {
+    const MutableByteView dst = retained->buffer.mutable_view();
+    if (!source.empty()) {
+      std::memmove(dst.data(), source.data(), source.size());
+    }
+    dst[source.size()] = std::byte{0};
+    dst[source.size() + 1U] = std::byte{0};
+    const ByteView view = retained->buffer.view().first(source.size());
+    if (type == SqlValueType::kText) {
+      value.value_ = Utf8View{AsStringView(view)};
+    } else {
+      value.value_ = view;
+    }
+    return {};
+  }
+  ByteBuffer replacement;
   ByteBuffer& buffer = retained != nullptr ? retained->buffer : replacement;
   auto copied = RetainBytes(buffer, source, kTerminatorBytes);
   if (!copied.has_value()) {
@@ -649,21 +553,6 @@ void SqlValue::RebindOwnedText() noexcept {
   }
 }
 
-SqlValue SqlValue::Integer(std::int64_t value) noexcept {
-  SqlValue result;
-  result.value_.emplace<std::int64_t>(value);
-  return result;
-}
-
-SqlValue SqlValue::Real(double value) noexcept {
-  if (std::isnan(value)) {
-    return {};
-  }
-  SqlValue result;
-  result.value_.emplace<double>(value);
-  return result;
-}
-
 SqlValue SqlValue::Text(std::string value) {
   SqlValue result;
   const auto& text = result.storage_.emplace<std::string>(std::move(value));
@@ -702,14 +591,6 @@ SqlValue SqlValue::Clone() const {
   return result;
 }
 
-std::uint8_t SqlValue::subtype() const noexcept {
-  if (std::holds_alternative<JsonText>(value_) ||
-      std::holds_alternative<BorrowedJsonText>(value_)) {
-    return kJsonSqlValueSubtype;
-  }
-  return 0U;
-}
-
 void SqlValue::set_subtype(std::uint8_t subtype) noexcept {
   if (subtype == kJsonSqlValueSubtype) {
     if (const auto* text = std::get_if<Utf8View>(&value_); text != nullptr) {
@@ -728,56 +609,6 @@ void SqlValue::set_subtype(std::uint8_t subtype) noexcept {
       value_.emplace<BorrowedText>(BorrowedText{.view = view});
     }
   }
-}
-
-SqlValueType SqlValue::type() const noexcept {
-  static constexpr std::array kLogicalTypes{
-      SqlValueType::kNull, SqlValueType::kInteger, SqlValueType::kReal,
-      SqlValueType::kText, SqlValueType::kBlob,    SqlValueType::kText,
-      SqlValueType::kBlob, SqlValueType::kText,    SqlValueType::kText,
-  };
-  static_assert(kLogicalTypes.size() == std::variant_size_v<LogicalValue>);
-  return kLogicalTypes[value_.index()];
-}
-
-std::optional<std::int64_t> SqlValue::integer_value() const noexcept {
-  if (const auto* value = std::get_if<std::int64_t>(&value_); value != nullptr) {
-    return *value;
-  }
-  return std::nullopt;
-}
-
-std::optional<double> SqlValue::real_value() const noexcept {
-  if (const auto* value = std::get_if<double>(&value_); value != nullptr) {
-    return *value;
-  }
-  return std::nullopt;
-}
-
-std::optional<Utf8View> SqlValue::text_value() const noexcept {
-  if (const auto* value = std::get_if<Utf8View>(&value_); value != nullptr) {
-    return *value;
-  }
-  if (const auto* value = std::get_if<BorrowedText>(&value_); value != nullptr) {
-    return value->view;
-  }
-  if (const auto* value = std::get_if<JsonText>(&value_); value != nullptr) {
-    return value->view;
-  }
-  if (const auto* value = std::get_if<BorrowedJsonText>(&value_); value != nullptr) {
-    return value->view;
-  }
-  return std::nullopt;
-}
-
-std::optional<ByteView> SqlValue::blob_value() const noexcept {
-  if (const auto* value = std::get_if<ByteView>(&value_); value != nullptr) {
-    return *value;
-  }
-  if (const auto* value = std::get_if<BorrowedBlob>(&value_); value != nullptr) {
-    return value->view;
-  }
-  return std::nullopt;
 }
 
 std::size_t SqlValue::owned_capacity_bytes() const noexcept {

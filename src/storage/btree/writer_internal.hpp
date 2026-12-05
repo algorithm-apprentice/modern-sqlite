@@ -409,7 +409,8 @@ class WritableCursor final : public CursorState {
                                                         std::vector<std::byte>& scratch);
   [[nodiscard]] Result<BtreePageView> CurrentPage() const;
   [[nodiscard]] Status PromoteCurrent();
-  [[nodiscard]] Status Balance(MutableBtreePage page, BtreeWriteWorkspace& workspace);
+  [[nodiscard]] Status Balance(MutableBtreePage page, BtreeWriteWorkspace& workspace,
+                               PageNumber* quick_rightmost_leaf_out = nullptr);
   [[nodiscard]] Status InsertTable(std::int64_t rowid, ByteView payload, BtreeInsertMode mode,
                                    BtreeWriteWorkspace& workspace,
                                    PageNumber* rightmost_leaf_out = nullptr);
@@ -492,7 +493,8 @@ class WritableCursor final : public CursorState {
   [[nodiscard]] Status InsertFormattedCell(MutableBtreePage page, std::size_t insertion_index,
                                            bool replacing, ByteView cell,
                                            std::optional<PageNumber> left_child,
-                                           BtreeWriteWorkspace& workspace);
+                                           BtreeWriteWorkspace& workspace,
+                                           PageNumber* quick_rightmost_leaf_out = nullptr);
   [[nodiscard]] Status Descend(std::size_t child_index, const BtreePageView& parent);
   [[nodiscard]] Status DescendLeftmost();
   [[nodiscard]] Status DescendRightmost();

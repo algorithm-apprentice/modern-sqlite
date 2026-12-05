@@ -1066,38 +1066,46 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
     cursor.column_cache.bytes.reset();
     cursor.ReleaseStorageToReusePool();
   }
-  if (!scope.has_value()) {
+  if (!scope.has_value() && !write_cursors_.empty()) {
     for (RuntimeWriteCursor& cursor : write_cursors_) {
       cursor.index_refill.reset();
       cursor.table.reset();
       cursor.index.reset();
     }
   }
-  for (std::size_t index = 0; index < sorters_.size(); ++index) {
-    if (selected(SorterId{static_cast<std::uint32_t>(index)})) {
-      sorters_[index].reset();
-    }
-  }
-  for (std::size_t index = 0; index < top_ns_.size(); ++index) {
-    if (selected(TopNId{static_cast<std::uint32_t>(index)})) {
-      top_ns_[index].reset();
-    }
-  }
-  for (std::size_t index = 0; index < relations_.size(); ++index) {
-    const RelationId id{static_cast<std::uint32_t>(index)};
-    if (selected(id)) {
-      auto& runtime = relations_[index];
-      if (scope.has_value() &&
-          program_->relation(id).relation_purpose == RelationPurpose::ReusableMembership &&
-          runtime.has_value() && runtime->state() == EphemeralRelationState::kLookupReady) {
-        continue;
+  if (!sorters_.empty()) {
+    for (std::size_t index = 0; index < sorters_.size(); ++index) {
+      if (selected(SorterId{static_cast<std::uint32_t>(index)})) {
+        sorters_[index].reset();
       }
-      runtime.reset();
     }
   }
-  for (std::size_t index = 0; index < aggregates_.size(); ++index) {
-    if (selected(AggregateId{static_cast<std::uint32_t>(index)})) {
-      aggregates_[index].state.reset();
+  if (!top_ns_.empty()) {
+    for (std::size_t index = 0; index < top_ns_.size(); ++index) {
+      if (selected(TopNId{static_cast<std::uint32_t>(index)})) {
+        top_ns_[index].reset();
+      }
+    }
+  }
+  if (!relations_.empty()) {
+    for (std::size_t index = 0; index < relations_.size(); ++index) {
+      const RelationId id{static_cast<std::uint32_t>(index)};
+      if (selected(id)) {
+        auto& runtime = relations_[index];
+        if (scope.has_value() &&
+            program_->relation(id).relation_purpose == RelationPurpose::ReusableMembership &&
+            runtime.has_value() && runtime->state() == EphemeralRelationState::kLookupReady) {
+          continue;
+        }
+        runtime.reset();
+      }
+    }
+  }
+  if (!aggregates_.empty()) {
+    for (std::size_t index = 0; index < aggregates_.size(); ++index) {
+      if (selected(AggregateId{static_cast<std::uint32_t>(index)})) {
+        aggregates_[index].state.reset();
+      }
     }
   }
 }

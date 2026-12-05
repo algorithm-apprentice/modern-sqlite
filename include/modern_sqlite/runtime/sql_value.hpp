@@ -1,6 +1,8 @@
 #ifndef MODERN_SQLITE_RUNTIME_SQL_VALUE_HPP_
 #define MODERN_SQLITE_RUNTIME_SQL_VALUE_HPP_
 
+#include <array>
+#include <cmath>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -69,20 +71,76 @@ class SqlValue {
   SqlValue& operator=(SqlValue&& other) noexcept;
   ~SqlValue() = default;
 
-  [[nodiscard]] static SqlValue Integer(std::int64_t value) noexcept;
-  [[nodiscard]] static SqlValue Real(double value) noexcept;
+  [[nodiscard]] static SqlValue Integer(std::int64_t value) noexcept {
+    SqlValue result;
+    result.value_ = value;
+    return result;
+  }
+  [[nodiscard]] static SqlValue Real(double value) noexcept {
+    SqlValue result;
+    if (!std::isnan(value)) {
+      result.value_ = value;
+    }
+    return result;
+  }
   [[nodiscard]] static SqlValue Text(std::string value);
   [[nodiscard]] static SqlValue Blob(ByteBuffer value) noexcept;
 
   [[nodiscard]] SqlValue Clone() const;
 
-  [[nodiscard]] SqlValueType type() const noexcept;
-  [[nodiscard]] std::optional<std::int64_t> integer_value() const noexcept;
-  [[nodiscard]] std::optional<double> real_value() const noexcept;
-  [[nodiscard]] std::optional<Utf8View> text_value() const noexcept;
-  [[nodiscard]] std::optional<ByteView> blob_value() const noexcept;
+  [[nodiscard]] SqlValueType type() const noexcept {
+    static constexpr std::array kLogicalTypes{
+        SqlValueType::kNull, SqlValueType::kInteger, SqlValueType::kReal,
+        SqlValueType::kText, SqlValueType::kBlob,    SqlValueType::kText,
+        SqlValueType::kBlob, SqlValueType::kText,    SqlValueType::kText,
+    };
+    static_assert(kLogicalTypes.size() == std::variant_size_v<LogicalValue>);
+    return kLogicalTypes[value_.index()];
+  }
+  [[nodiscard]] std::optional<std::int64_t> integer_value() const noexcept {
+    if (const auto* value = std::get_if<std::int64_t>(&value_); value != nullptr) {
+      return *value;
+    }
+    return std::nullopt;
+  }
+  [[nodiscard]] std::optional<double> real_value() const noexcept {
+    if (const auto* value = std::get_if<double>(&value_); value != nullptr) {
+      return *value;
+    }
+    return std::nullopt;
+  }
+  [[nodiscard]] std::optional<Utf8View> text_value() const noexcept {
+    if (const auto* value = std::get_if<Utf8View>(&value_); value != nullptr) {
+      return *value;
+    }
+    if (const auto* value = std::get_if<BorrowedText>(&value_); value != nullptr) {
+      return value->view;
+    }
+    if (const auto* value = std::get_if<JsonText>(&value_); value != nullptr) {
+      return value->view;
+    }
+    if (const auto* value = std::get_if<BorrowedJsonText>(&value_); value != nullptr) {
+      return value->view;
+    }
+    return std::nullopt;
+  }
+  [[nodiscard]] std::optional<ByteView> blob_value() const noexcept {
+    if (const auto* value = std::get_if<ByteView>(&value_); value != nullptr) {
+      return *value;
+    }
+    if (const auto* value = std::get_if<BorrowedBlob>(&value_); value != nullptr) {
+      return value->view;
+    }
+    return std::nullopt;
+  }
   [[nodiscard]] std::size_t owned_capacity_bytes() const noexcept;
-  [[nodiscard]] std::uint8_t subtype() const noexcept;
+  [[nodiscard]] std::uint8_t subtype() const noexcept {
+    if (std::holds_alternative<JsonText>(value_) ||
+        std::holds_alternative<BorrowedJsonText>(value_)) {
+      return kJsonSqlValueSubtype;
+    }
+    return 0U;
+  }
   void set_subtype(std::uint8_t subtype) noexcept;
 
  private:

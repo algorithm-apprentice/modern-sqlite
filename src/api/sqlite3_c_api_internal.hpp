@@ -101,8 +101,10 @@ struct sqlite3 final {
   }
 
   void SetOk() noexcept {
-    last_error_code = SQLITE_OK;
-    last_error_message.clear();
+    if (last_error_code != SQLITE_OK || !last_error_message.empty()) {
+      last_error_code = SQLITE_OK;
+      last_error_message.clear();
+    }
   }
 
   void SetError(int code, std::string_view message) noexcept {

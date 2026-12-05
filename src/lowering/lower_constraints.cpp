@@ -808,6 +808,57 @@ LoweringResult<void> PlanLowerer::EmitLoadInsertDefaults(const BoundMutationTarg
   });
 }
 
+LoweringResult<void> PlanLowerer::EmitInsertValuesInputs(const BoundMutationTarget& target) {
+  const auto values = bound_insert_->values();
+  auto null_constant = EnsureNullConstant();
+  if (!null_constant.has_value()) {
+    return std::unexpected(std::move(null_constant.error()));
+  }
+  for (std::size_t index = 0; index < target.columns.size(); ++index) {
+    const BoundMutationColumn& column = target.columns[index];
+    const RegisterId destination{AssumeValue(insert_values_first_).value() +
+                                 static_cast<std::uint32_t>(index)};
+    if (column.rowid_alias) {
+      if (auto loaded = Append(LoadConstantInstruction{.constant = AssumeValue(null_constant),
+                                                       .output = destination});
+          !loaded.has_value()) {
+        return loaded;
+      }
+      continue;
+    }
+    const auto expression =
+        EffectiveMutationExpression(values, BoundMutationField{.column = column.column});
+    if (expression.has_value()) {
+      if (auto emitted = EmitExpression(*expression, destination); !emitted.has_value()) {
+        return emitted;
+      }
+    } else if (column.omitted_in_insert && column.default_expression.has_value()) {
+      if (auto emitted = EmitExpression(*column.default_expression, destination);
+          !emitted.has_value()) {
+        return emitted;
+      }
+    } else {
+      const ConstantId initial =
+          column.omitted_in_insert
+              ? insert_default_constants_[index].value_or(AssumeValue(null_constant))
+              : AssumeValue(null_constant);
+      if (auto loaded = Append(LoadConstantInstruction{.constant = initial, .output = destination});
+          !loaded.has_value()) {
+        return loaded;
+      }
+    }
+  }
+  const auto rowid = EffectiveMutationExpression(
+      values, BoundMutationField{.column = target.rowid_alias, .rowid = true});
+  if (rowid.has_value()) {
+    return EmitExpression(*rowid, AssumeValue(insert_rowid_register_));
+  }
+  return Append(LoadConstantInstruction{
+      .constant = AssumeValue(null_constant),
+      .output = AssumeValue(insert_rowid_register_),
+  });
+}
+
 LoweringResult<void> PlanLowerer::EmitInsertRow(std::optional<Label>& skip_row) {
   const BoundMutationTarget& target = bound_insert_->target();
   const ConflictAction conflict = bound_insert_->conflict_action();

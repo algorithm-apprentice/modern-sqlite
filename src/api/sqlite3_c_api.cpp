@@ -974,7 +974,7 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   if (pStmt == nullptr || pStmt->db == nullptr || !pStmt->statement.has_value()) {
     return SQLITE_MISUSE;
   }
-  const bool was_busy = pStmt->statement->busy();
+  const bool was_busy = pStmt->has_row;
   pStmt->has_row = false;
   pStmt->column_values_populated = false;
   if (pStmt->pending_clear_bindings && !was_busy) {
@@ -1153,11 +1153,30 @@ int sqlite3_bind_parameter_index(sqlite3_stmt* pStmt, const char* zName) {
 int sqlite3_bind_null(sqlite3_stmt* pStmt, int idx) { return BindSqlValue(pStmt, idx, SqlValue{}); }
 
 int sqlite3_bind_int(sqlite3_stmt* pStmt, int idx, int value) {
-  return BindSqlValue(pStmt, idx, SqlValue::Integer(value));
+  return sqlite3_bind_int64(pStmt, idx, static_cast<sqlite3_int64>(value));
 }
 
 int sqlite3_bind_int64(sqlite3_stmt* pStmt, int idx, sqlite3_int64 value) {
-  return BindSqlValue(pStmt, idx, SqlValue::Integer(value));
+  if (pStmt == nullptr || pStmt->db == nullptr || !pStmt->statement.has_value()) {
+    return SQLITE_MISUSE;
+  }
+  if (pStmt->pending_clear_bindings && !pStmt->has_row) {
+    if (pStmt->statement->ClearBindings().has_value()) {
+      pStmt->pending_clear_bindings = false;
+    }
+  }
+  if (idx < 1) {
+    pStmt->db->SetError(SQLITE_RANGE, "column index out of range");
+    return SQLITE_RANGE;
+  }
+  auto st = pStmt->statement->BindInt64(static_cast<std::size_t>(idx), value);
+  if (!st.has_value()) {
+    const int rc = MapErrorCode(st.error().code());
+    pStmt->db->SetError(rc, st.error().message());
+    return rc;
+  }
+  pStmt->db->SetOk();
+  return SQLITE_OK;
 }
 
 int sqlite3_bind_double(sqlite3_stmt* pStmt, int idx, double value) {

@@ -261,7 +261,8 @@ class Pager final {
   [[nodiscard]] Status WritePage(WritePagePin& pin);
   // Borrows writable bytes directly from a sole dirty read pin when no journaling or cache
   // maintenance is required; returns an empty view to request normal WritePage() promotion.
-  [[nodiscard]] MutableByteView TryBorrowAlreadyWritableBytes(const ReadPagePin& pin) noexcept;
+  [[nodiscard]] MutableByteView TryBorrowAlreadyWritableBytes(
+      const ReadPagePin& pin, bool preserve_header_hint = false) noexcept;
   [[nodiscard]] Status MarkPageDontWrite(WritePagePin& pin);
   [[nodiscard]] Status MarkPageDontWrite(PageNumber page_number);
   [[nodiscard]] Status PermutePageNumbers(std::span<const PageNumberRekey> pages);
@@ -274,9 +275,16 @@ class Pager final {
   // Mutable views from the consumed write pin must no longer be used.
   [[nodiscard]] Result<ReadPagePin> ReadPage(WritePagePin&& pin);
 
-  [[nodiscard]] bool in_read_transaction() const noexcept;
+  [[nodiscard]] bool in_read_transaction() const noexcept {
+    return state_ != PagerState::kOpen && state_ != PagerState::kError;
+  }
   [[nodiscard]] const DatabaseHeader* header() const noexcept;
-  [[nodiscard]] ByteCount page_size() const noexcept;
+  [[nodiscard]] ByteCount page_size() const noexcept {
+    if (cache_ == nullptr) {
+      return options_.empty_database_page_size;
+    }
+    return cache_->page_size();
+  }
   [[nodiscard]] std::size_t cache_capacity_pages() const noexcept {
     return options_.cache_capacity_pages;
   }
@@ -320,9 +328,12 @@ class Pager final {
   [[nodiscard]] Status MarkPageContentRequired(PageNumber page_number);
   [[nodiscard]] bool PageContentRequired(PageNumber page_number) const noexcept;
   [[nodiscard]] std::string_view path() const noexcept { return path_; }
-  [[nodiscard]] PagerState state() const noexcept;
-  [[nodiscard]] bool writable() const noexcept;
-  [[nodiscard]] bool in_write_transaction() const noexcept;
+  [[nodiscard]] PagerState state() const noexcept { return state_; }
+  [[nodiscard]] bool writable() const noexcept { return storage_mode_ != StorageMode::kReadOnly; }
+  [[nodiscard]] bool in_write_transaction() const noexcept {
+    return state_ == PagerState::kWriterLocked || state_ == PagerState::kWriterCacheModified ||
+           state_ == PagerState::kWriterDatabaseModified || state_ == PagerState::kWriterFinished;
+  }
 
  private:
   friend class BtreeWriteSession;

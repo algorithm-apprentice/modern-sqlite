@@ -130,9 +130,8 @@ class MemoryVfs::MemoryFile final : public File {
     }
     const auto needed_blocks = static_cast<std::size_t>(needed_blocks_u64);
     while (blob_->blocks.size() < needed_blocks) {
-      ByteBuffer block{ByteCount{kMemoryBlockSize}};
-      std::ranges::fill(block.mutable_view(), std::byte{0});
-      blob_->blocks.push_back(std::move(block));
+      // ByteBuffer(ByteCount) already zero-initializes all bytes.
+      blob_->blocks.emplace_back(ByteCount{kMemoryBlockSize});
     }
     std::size_t written = 0U;
     std::uint64_t cursor = offset.value();

@@ -712,13 +712,6 @@ const DatabaseHeader* Pager::header() const noexcept {
   return &*current_header_;
 }
 
-ByteCount Pager::page_size() const noexcept {
-  if (cache_ == nullptr) {
-    return options_.empty_database_page_size;
-  }
-  return cache_->page_size();
-}
-
 Result<Pager::Snapshot> Pager::ReadSnapshot() {
   auto database_size = file_->Size();
   if (!database_size.has_value()) {
@@ -1085,19 +1078,6 @@ Result<PageCache::Pin> Pager::AcquirePage(PageNumber page_number, bool exclusive
   return std::move(*published);
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
-}
-
-PagerState Pager::state() const noexcept { return state_; }
-
-bool Pager::writable() const noexcept { return storage_mode_ != StorageMode::kReadOnly; }
-
-bool Pager::in_read_transaction() const noexcept {
-  return state_ != PagerState::kOpen && state_ != PagerState::kError;
-}
-
-bool Pager::in_write_transaction() const noexcept {
-  return state_ == PagerState::kWriterLocked || state_ == PagerState::kWriterCacheModified ||
-         state_ == PagerState::kWriterDatabaseModified || state_ == PagerState::kWriterFinished;
 }
 
 Status Pager::StoredError() const {

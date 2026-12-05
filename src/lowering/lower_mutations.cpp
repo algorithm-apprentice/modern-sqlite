@@ -2432,32 +2432,8 @@ LoweringResult<void> PlanLowerer::EmitInsert() {
     return Append(HaltInstruction{});
   }
 
-  if (auto defaults = EmitLoadInsertDefaults(target); !defaults.has_value()) {
-    return defaults;
-  }
-  const auto values = bound_insert_->values();
-  for (std::size_t index = 0; index < target.columns.size(); ++index) {
-    const BoundMutationColumn& column = target.columns[index];
-    if (column.rowid_alias) {
-      continue;
-    }
-    const auto expression =
-        EffectiveMutationExpression(values, BoundMutationField{.column = column.column});
-    if (expression.has_value()) {
-      const RegisterId destination{AssumeValue(insert_values_first_).value() +
-                                   static_cast<std::uint32_t>(index)};
-      if (auto emitted = EmitExpression(*expression, destination); !emitted.has_value()) {
-        return emitted;
-      }
-    }
-  }
-  const auto rowid = EffectiveMutationExpression(
-      values, BoundMutationField{.column = target.rowid_alias, .rowid = true});
-  if (rowid.has_value()) {
-    if (auto emitted = EmitExpression(*rowid, AssumeValue(insert_rowid_register_));
-        !emitted.has_value()) {
-      return emitted;
-    }
+  if (auto inputs = EmitInsertValuesInputs(target); !inputs.has_value()) {
+    return inputs;
   }
   if (auto opened = open_all_write_cursors(); !opened.has_value()) {
     return opened;
