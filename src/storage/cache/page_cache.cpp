@@ -28,24 +28,6 @@ namespace {
 
 }  // namespace
 
-PageCache::Pin::Pin(Pin&& other) noexcept
-    : cache_(std::exchange(other.cache_, nullptr)),
-      entry_(std::exchange(other.entry_, nullptr)),
-      exclusive_(std::exchange(other.exclusive_, false)) {}
-
-PageCache::Pin& PageCache::Pin::operator=(Pin&& other) noexcept {
-  if (this == &other) {
-    return *this;
-  }
-  Reset();
-  cache_ = std::exchange(other.cache_, nullptr);
-  entry_ = std::exchange(other.entry_, nullptr);
-  exclusive_ = std::exchange(other.exclusive_, false);
-  return *this;
-}
-
-PageCache::Pin::~Pin() { Reset(); }
-
 const PageFrame& PageCache::Pin::frame() const noexcept {
   assert(entry_ != nullptr);
   return entry_->frame;
@@ -269,6 +251,24 @@ Result<std::optional<PageCache::Pin>> PageCache::LookupExclusive(PageNumber page
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheHits, 1U);
   return std::optional<Pin>{Acquire(*entry, true)};
+}
+
+std::optional<PageCache::Pin> PageCache::TryLookupFast(PageNumber page_number) noexcept {
+  Entry* const entry = Find(page_number);
+  if (entry == nullptr || entry->exclusively_pinned) {
+    return std::nullopt;
+  }
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheHits, 1U);
+  return Acquire(*entry, false);
+}
+
+std::optional<PageCache::Pin> PageCache::TryLookupExclusiveFast(PageNumber page_number) noexcept {
+  Entry* const entry = Find(page_number);
+  if (entry == nullptr || entry->pin_count != 0U) {
+    return std::nullopt;
+  }
+  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheHits, 1U);
+  return Acquire(*entry, true);
 }
 
 Status PageCache::Discard(PageNumber page_number) {

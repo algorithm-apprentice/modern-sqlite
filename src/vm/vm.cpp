@@ -338,7 +338,9 @@ Result<VmStep> Vm::Impl::Step() {
   execution_dirty_ = true;
   column_write_counter_ = 0;
   if (first_step) {
-    vm_internal::AdvanceInvocationEpoch(invocation_epoch_, once_epochs_);
+    if (!once_epochs_.empty()) {
+      vm_internal::AdvanceInvocationEpoch(invocation_epoch_, once_epochs_);
+    }
     const bool already_validated =
         program_->requires_database_snapshot() && attached_data_version_.has_value() &&
         pager_->in_read_transaction() && pager_->data_version() == *attached_data_version_;
@@ -456,6 +458,14 @@ Result<VmStep> Vm::Impl::Step() {
       std::is_same_v<
           std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::Move), Instruction>,
           MoveInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<static_cast<std::size_t>(InstructionKind::kNullRow),
+                                                Instruction>,
+                     NullRowInstruction>);
+  static_assert(
+      std::is_same_v<std::variant_alternative_t<
+                         static_cast<std::size_t>(InstructionKind::kCheckInsertRowId), Instruction>,
+                     CheckInsertRowIdInstruction>);
 
   const Instruction* const instructions = program_->instructions().data();
   SqlValue* const regs = registers_.data();
@@ -547,6 +557,13 @@ Result<VmStep> Vm::Impl::Step() {
         }
         if (type == SqlValueType::kReal) {
           SqlValueAccess::SetReal(regs[op.output.value()], *src.real_value());
+          continue;
+        }
+        if (ValueByteSize(src) <= limits_.maximum_value_bytes) {
+          auto copied = SqlValueAccess::Copy(regs[op.output.value()], src);
+          if (!copied.has_value()) {
+            return Fail(std::move(copied.error()));
+          }
           continue;
         }
         break;
@@ -648,9 +665,13 @@ Result<VmStep> Vm::Impl::Step() {
             }
             rt.storage = std::move(*rt.reusable_table_cursor);
             rt.reusable_table_cursor.reset();
-            auto prepared = rt.columns.Prepare(desc.record_field_count);
-            if (!prepared.has_value()) {
-              return Fail(std::move(prepared.error()));
+            if (rt.columns.prepared_field_count() == desc.record_field_count) {
+              rt.columns.Invalidate();
+            } else {
+              auto prepared = rt.columns.Prepare(desc.record_field_count);
+              if (!prepared.has_value()) {
+                return Fail(std::move(prepared.error()));
+              }
             }
             continue;
           }
@@ -666,9 +687,13 @@ Result<VmStep> Vm::Impl::Step() {
             }
             rt.storage = std::move(*rt.reusable_index_cursor);
             rt.reusable_index_cursor.reset();
-            auto prepared = rt.columns.Prepare(desc.record_field_count);
-            if (!prepared.has_value()) {
-              return Fail(std::move(prepared.error()));
+            if (rt.columns.prepared_field_count() == desc.record_field_count) {
+              rt.columns.Invalidate();
+            } else {
+              auto prepared = rt.columns.Prepare(desc.record_field_count);
+              if (!prepared.has_value()) {
+                return Fail(std::move(prepared.error()));
+              }
             }
             continue;
           }
@@ -683,6 +708,31 @@ Result<VmStep> Vm::Impl::Step() {
           rt.ClearRecordCache();
           rt.column_cache.bytes.reset();
           rt.ReleaseStorageToReusePool();
+          continue;
+        }
+        break;
+      }
+      case InstructionKind::kNullRow: {
+        const auto& op = std::get<NullRowInstruction>(instruction);
+        RuntimeCursor& rt = cursors_[op.cursor.value()];
+        if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
+          rt.ClearRecordCache();
+          auto cleared = tbl->ClearPosition();
+          if (!cleared.has_value()) {
+            return Fail(std::move(cleared.error()));
+          }
+          rt.row_state =
+              op.enabled ? RuntimeCursor::RowState::VirtualNull : RuntimeCursor::RowState::Ordinary;
+          continue;
+        }
+        if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+          rt.ClearRecordCache();
+          auto cleared = idx->ClearPosition();
+          if (!cleared.has_value()) {
+            return Fail(std::move(cleared.error()));
+          }
+          rt.row_state =
+              op.enabled ? RuntimeCursor::RowState::VirtualNull : RuntimeCursor::RowState::Ordinary;
           continue;
         }
         break;
@@ -712,12 +762,30 @@ Result<VmStep> Vm::Impl::Step() {
                 mode = BtreeSeekMode::kLess;
                 break;
             }
-            auto found = tbl->Seek(*key.integer_value(), mode);
+            auto found = tbl->SeekWithLocal(*key.integer_value(), mode);
             if (!found.has_value()) {
               return Fail(std::move(found.error()));
             }
-            if (!*found) {
+            if (!found->found) {
               program_counter_ = op.missing_target.value();
+            } else if (found->has_local) {
+              rt.columns.Invalidate();
+              rt.row_bytes = found->local_payload;
+              rt.fast_rowid = found->rowid;
+              rt.column_cache_status = 0;
+              rt.fast_row_counter = fast_row_epoch_;
+              rt.has_fast_local_row = true;
+              rt.has_fast_rowid = true;
+              rt.fast_columns_ready = false;
+              if (!write_cursors_.empty() && found->leaf_page.value() != 0U && pager_ != nullptr) {
+                last_table_root_ = PageNumber(program_->cursor(op.cursor).root_page.value());
+                last_table_leaf_ = found->leaf_page;
+                last_table_cell_index_ = found->cell_index;
+                last_table_rowid_ = found->rowid;
+                last_table_write_counter_ = column_write_counter_;
+                last_table_data_version_ = pager_->data_version();
+                has_last_table_leaf_hint_ = true;
+              }
             }
             continue;
           }
@@ -731,13 +799,23 @@ Result<VmStep> Vm::Impl::Step() {
         if (const auto rowid = key.integer_value(); rowid.has_value()) {
           if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
             rt.ClearRecordCache();
-            auto found = tbl->Seek(*rowid, BtreeSeekMode::kEqual);
+            auto found = tbl->SeekWithLocal(*rowid, BtreeSeekMode::kEqual);
             if (!found.has_value()) {
               return Fail(std::move(found.error()));
             }
-            if (!*found) {
+            if (!found->found) {
               return Fail(VmError(ErrorCode::kCorruption,
                                   "index rowid does not resolve to a table record"));
+            }
+            if (found->has_local) {
+              rt.columns.Invalidate();
+              rt.row_bytes = found->local_payload;
+              rt.fast_rowid = found->rowid;
+              rt.column_cache_status = 0;
+              rt.fast_row_counter = fast_row_epoch_;
+              rt.has_fast_local_row = true;
+              rt.has_fast_rowid = true;
+              rt.fast_columns_ready = false;
             }
             continue;
           }
@@ -772,12 +850,20 @@ Result<VmStep> Vm::Impl::Step() {
           }
           if (valid_mode) {
             const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
-            auto found = idx->Seek(key, mode);
+            auto found = idx->SeekWithLocal(key, mode);
             if (!found.has_value()) {
               return Fail(std::move(found.error()));
             }
-            if (!*found) {
+            if (!found->found) {
               program_counter_ = op.missing_target.value();
+            } else if (found->has_local) {
+              rt.columns.Invalidate();
+              rt.row_bytes = found->local_payload;
+              rt.column_cache_status = 0;
+              rt.fast_row_counter = fast_row_epoch_;
+              rt.has_fast_local_row = true;
+              rt.has_fast_rowid = false;
+              rt.fast_columns_ready = false;
             }
             continue;
           }
@@ -901,25 +987,37 @@ Result<VmStep> Vm::Impl::Step() {
             if (ready) {
               const bool already_reset =
                   rt.fast_columns_ready || (rt.column_cache_status == column_cache_counter_);
-              const FastRecordScalar col = rt.columns.TryReadLocalScalar(
-                  rt.row_bytes, src.record_field, already_reset, allow_format4_ints);
+              const bool use_inline = !already_reset && src.record_field <= 3U;
+              const FastRecordScalar col =
+                  use_inline
+                      ? TryReadInlineRecordField(rt.row_bytes, src.record_field, allow_format4_ints)
+                      : rt.columns.TryReadLocalScalar(rt.row_bytes, src.record_field, already_reset,
+                                                      allow_format4_ints);
               if (col.kind == FastRecordScalarKind::kInteger) {
-                rt.fast_columns_ready = true;
+                if (!use_inline) {
+                  rt.fast_columns_ready = true;
+                }
                 SqlValueAccess::SetInteger(regs[op.output.value()], col.integer_value);
                 continue;
               }
               if (col.kind == FastRecordScalarKind::kNull) {
-                rt.fast_columns_ready = true;
+                if (!use_inline) {
+                  rt.fast_columns_ready = true;
+                }
                 SqlValueAccess::SetNull(regs[op.output.value()]);
                 continue;
               }
               if (col.kind == FastRecordScalarKind::kReal) {
-                rt.fast_columns_ready = true;
+                if (!use_inline) {
+                  rt.fast_columns_ready = true;
+                }
                 SqlValueAccess::SetReal(regs[op.output.value()], col.real_value);
                 continue;
               }
               if (col.kind == FastRecordScalarKind::kText) {
-                rt.fast_columns_ready = true;
+                if (!use_inline) {
+                  rt.fast_columns_ready = true;
+                }
                 if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
                   const Utf8View text{AsStringView(col.bytes_value)};
                   auto copied = SqlValueAccess::CopyText(regs[op.output.value()], text);
@@ -930,7 +1028,9 @@ Result<VmStep> Vm::Impl::Step() {
                 }
               }
               if (col.kind == FastRecordScalarKind::kBlob) {
-                rt.fast_columns_ready = true;
+                if (!use_inline) {
+                  rt.fast_columns_ready = true;
+                }
                 if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
                   auto copied = SqlValueAccess::CopyBlob(regs[op.output.value()], col.bytes_value);
                   if (!copied.has_value()) {
@@ -1231,6 +1331,23 @@ Result<VmStep> Vm::Impl::Step() {
         }
         break;
       }
+      case InstructionKind::kCheckInsertRowId: {
+        const auto& op = std::get<CheckInsertRowIdInstruction>(instruction);
+        if (const auto rowid = regs[op.rowid.value()].integer_value(); rowid.has_value()) {
+          auto& runtime = write_cursors_[op.cursor.value()];
+          if (runtime.table.has_value()) {
+            auto found = runtime.table->ContainsRowId(*rowid);
+            if (!found.has_value()) {
+              return Fail(std::move(found.error()));
+            }
+            if (*found) {
+              return Fail(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+            }
+            continue;
+          }
+        }
+        break;
+      }
       case InstructionKind::kApplyAffinity: {
         const auto& op = std::get<ApplyAffinityInstruction>(instruction);
         const SqlValue& src = regs[op.input.value()];
@@ -1359,6 +1476,15 @@ Result<VmStep> Vm::Impl::Step() {
 Status Vm::Impl::Reset() {
   if (state_ == VmState::Running) {
     return std::unexpected(VmError(ErrorCode::kMisuse, "cannot reset a running VM"));
+  }
+  if (state_ == VmState::kDone && pager_ == nullptr && !execution_dirty_ && rowid_list_.empty()) {
+    program_counter_ = 0;
+    executed_instruction_count_ = 0;
+    change_count_ = 0;
+    last_insert_rowid_event_.reset();
+    state_ = VmState::kReady;
+    failure_action_ = VmFailureAction::kAbort;
+    return {};
   }
   ClearExecution();
   program_counter_ = 0;
@@ -2131,110 +2257,6 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseAggregateInstruction&
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const JumpInstruction& operation) {
   program_counter_ = operation.target.value();
-  return std::nullopt;
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const OnceInstruction& operation) {
-  std::uint32_t& epoch = once_epochs_[operation.site.value()];
-  if (epoch == invocation_epoch_) {
-    program_counter_ = operation.already_seen_target.value();
-  } else {
-    epoch = invocation_epoch_;
-  }
-  return std::nullopt;
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const CallSubroutineInstruction& operation) {
-  subroutine_continuations_.push_back(SubroutineContinuation{
-      .subroutine = operation.subroutine,
-      .return_address = InstructionAddress{program_counter_},
-  });
-  program_counter_ = program_->subroutine(operation.subroutine).entry.value();
-  return std::nullopt;
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const ReturnSubroutineInstruction&) {
-  program_counter_ = subroutine_continuations_.back().return_address.value();
-  subroutine_continuations_.pop_back();
-  return std::nullopt;
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const InitCoroutineInstruction& operation) {
-  auto& coroutine = coroutines_[operation.coroutine.value()];
-  if (coroutine.phase == CoroutinePhase::Running || coroutine.phase == CoroutinePhase::Suspended) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "cannot initialize a live coroutine"));
-  }
-  coroutine = CoroutineContinuation{
-      .resume_address = program_->coroutine(operation.coroutine).entry,
-      .phase = CoroutinePhase::Suspended,
-  };
-  return std::nullopt;
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const ResumeCoroutineInstruction& operation) {
-  auto& coroutine = coroutines_[operation.coroutine.value()];
-  if (coroutine.phase == CoroutinePhase::Ended) {
-    program_counter_ = operation.exhausted_target.value();
-    return std::nullopt;
-  }
-  if (coroutine.phase != CoroutinePhase::Suspended) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "coroutine is not resumable"));
-  }
-  coroutine.return_address = InstructionAddress{program_counter_};
-  coroutine.exhausted_target = operation.exhausted_target;
-  coroutine.phase = CoroutinePhase::Running;
-  program_counter_ = coroutine.resume_address.value();
-  return std::nullopt;
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t address,
-                                 const YieldCoroutineInstruction& operation) {
-  auto& coroutine = coroutines_[operation.coroutine.value()];
-  const auto& descriptor = program_->coroutine(operation.coroutine);
-  if (coroutine.phase != CoroutinePhase::Running || address < descriptor.entry.value() ||
-      address >= descriptor.end.value()) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "coroutine cannot yield here"));
-  }
-  const ResumeCoroutineInstruction* receiver = nullptr;
-  const std::uint32_t returned = coroutine.return_address.value();
-  if (returned != 0U && returned <= program_->instructions().size()) {
-    receiver = std::get_if<ResumeCoroutineInstruction>(&program_->instructions()[returned - 1U]);
-  }
-  if (receiver == nullptr || receiver->coroutine != operation.coroutine) {
-    return std::unexpected(
-        VmError(ErrorCode::kInternal, "coroutine continuation is not a matching resume"));
-  }
-  if (receiver->first_destination.has_value()) {
-    MoveRegisters(descriptor.first_output, *receiver->first_destination, descriptor.output_count);
-    for (std::size_t idx = 0U; idx < descriptor.output_count; ++idx) {
-      registers_[receiver->first_destination->value() + idx].set_subtype(0U);
-    }
-  }
-  coroutine.resume_address = InstructionAddress{program_counter_};
-  coroutine.phase = CoroutinePhase::Suspended;
-  program_counter_ = coroutine.return_address.value();
-  return std::nullopt;
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t address, const EndCoroutineInstruction& operation) {
-  auto& coroutine = coroutines_[operation.coroutine.value()];
-  const auto& descriptor = program_->coroutine(operation.coroutine);
-  if (coroutine.phase != CoroutinePhase::Running || address < descriptor.entry.value() ||
-      address >= descriptor.end.value()) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "coroutine cannot end here"));
-  }
-  coroutine.phase = CoroutinePhase::Ended;
-  program_counter_ = coroutine.exhausted_target.value();
-  return std::nullopt;
-}
-DispatchResult Vm::Impl::Execute(std::uint32_t, const CancelCoroutineInstruction& operation) {
-  for (std::size_t index = 0; index < coroutines_.size(); ++index) {
-    if (program_->coroutine_contains(operation.coroutine,
-                                     CoroutineId{static_cast<std::uint32_t>(index)}) &&
-        coroutines_[index].phase == CoroutinePhase::Running) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot cancel a running coroutine"));
-    }
-  }
-  CloseCapabilities(operation.coroutine);
-  for (std::size_t index = 0; index < coroutines_.size(); ++index) {
-    if (program_->coroutine_contains(operation.coroutine,
-                                     CoroutineId{static_cast<std::uint32_t>(index)})) {
-      coroutines_[index] = CoroutineContinuation{.phase = CoroutinePhase::Cancelled};
-    }
-  }
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const JumpIfInstruction& operation) {

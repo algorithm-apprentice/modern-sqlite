@@ -316,10 +316,14 @@ Result<WritePagePin> Pager::WritePage(PageNumber page_number) {
         page_number.value() <= current_page_count_ && page_number.value() != cached_locking_page_ &&
         cached_locking_page_ != 0U && cache_ != nullptr &&
         journal_sector_size_.value() <= page_size().value() &&
-        (memory_ephemeral() || cache_->pressure().excess_pages == 0U)) {
-      auto pin = AcquirePage(page_number, true);
+        (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())) {
+      std::optional<PageCache::Pin> pin = cache_->TryLookupExclusiveFast(page_number);
       if (!pin.has_value()) {
-        return std::unexpected(std::move(pin.error()));
+        auto acquired = AcquirePage(page_number, true);
+        if (!acquired.has_value()) {
+          return std::unexpected(std::move(acquired.error()));
+        }
+        pin.emplace(std::move(*acquired));
       }
       if (pin->frame().dirty() &&
           (storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr ||

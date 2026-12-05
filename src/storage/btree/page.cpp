@@ -344,6 +344,31 @@ Result<BtreePageSearchResult> BtreePageView::SearchRowid(std::int64_t rowid) con
   }
 }
 
+bool BtreePageView::TryReadInteriorChild(std::size_t child_slot,
+                                         PageNumber& child_out) const noexcept {
+  if (is_leaf() || child_slot > cell_count_) {
+    return false;
+  }
+  if (child_slot == cell_count_) {
+    if (!rightmost_child_.has_value()) {
+      return false;
+    }
+    child_out = *rightmost_child_;
+    return true;
+  }
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const std::size_t offset = Load16(page_, cell_pointer_array_offset_ + child_slot * 2U);
+  if (offset < cell_content_offset_ || offset > usable_size - 5U) {
+    return false;
+  }
+  const PageNumber child{Load32(page_, offset)};
+  if (!IsValidPageReference(child, geometry_)) {
+    return false;
+  }
+  child_out = child;
+  return true;
+}
+
 bool BtreePageView::TryDecodeLeafLocalCell(std::size_t index, ByteView& local_payload_out,
                                            std::int64_t* rowid_out) const noexcept {
   if (!is_leaf() || index >= cell_count_) {

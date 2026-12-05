@@ -58,6 +58,7 @@ class SqlValueAccess {
   static void SetInteger(SqlValue& value, std::int64_t integer) noexcept;
   static void SetReal(SqlValue& value, double real) noexcept;
   static void Release(SqlValue& value) noexcept;
+  static void ClearForReuse(SqlValue& value, std::size_t max_retained_bytes = 256U) noexcept;
   [[nodiscard]] static Status CopyText(SqlValue& value, Utf8View source) noexcept;
   [[nodiscard]] static Status CopyBlob(SqlValue& value, ByteView source) noexcept;
   [[nodiscard]] static Status Copy(SqlValue& destination, const SqlValue& source) noexcept;

@@ -246,6 +246,21 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
     }
     root_page = runtime.table->root_page();
   }
+  if (!descriptor.pending_root && !operation.autoinc_max.has_value()) {
+    RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
+    if (runtime.table.has_value()) {
+      auto max_rowid = runtime.table->MaxRowId();
+      if (!max_rowid.has_value()) {
+        return std::unexpected(std::move(max_rowid.error()));
+      }
+      if (!max_rowid->has_value()) {
+        return SetRegister(operation.output, std::int64_t{1});
+      }
+      if (**max_rowid < std::numeric_limits<std::int64_t>::max()) {
+        return SetRegister(operation.output, **max_rowid + 1);
+      }
+    }
+  }
   auto cursor = TableBtreeCursor::Open(*database_, root_page);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -326,6 +341,17 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckRowIdExistsInstructio
       program_counter_ = operation.not_found_target.value();
       return std::nullopt;
     }
+  }
+  RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
+  if (runtime.table.has_value()) {
+    auto found = runtime.table->ContainsRowId(*rowid);
+    if (!found.has_value()) {
+      return std::unexpected(std::move(found.error()));
+    }
+    if (!*found) {
+      program_counter_ = operation.not_found_target.value();
+    }
+    return std::nullopt;
   }
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
   auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
@@ -596,13 +622,171 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StoreAutoIncrementInstruct
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstruction& operation) {
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
-  record_build_scratch_.clear();
-  if (record_build_scratch_.capacity() < descriptor.columns.size()) {
-    record_build_scratch_.reserve(descriptor.columns.size());
-  }
   const bool apply_affinity =
       operation.affinity_mode == TableRecordAffinityMode::kApplyColumnAffinity;
-  for (std::size_t index = 0; index < descriptor.columns.size(); ++index) {
+  constexpr std::size_t kSmallBuildBuffer = 1024U;
+  constexpr std::size_t kMaxFastColumns = 16U;
+  const std::size_t col_count = descriptor.columns.size();
+  if (col_count > 0U && col_count <= kMaxFastColumns) {
+    const bool allow_const_ints = record_options_.schema_format >= RecordSchemaFormat::kFour;
+    std::array<std::uint8_t, kMaxFastColumns> serial_types{};
+    std::array<std::uint8_t, kMaxFastColumns> field_sizes{};
+    std::size_t body_size = 0U;
+    bool fast_ok = true;
+    const SqlValue* const base_regs = registers_.data() + operation.first_value.value();
+    for (std::size_t index = 0; index < col_count; ++index) {
+      const WriteColumnDescriptor& column = descriptor.columns[index];
+      if (column.is_virtual) {
+        fast_ok = false;
+        break;
+      }
+      if (column.rowid_alias) {
+        serial_types[index] = 0U;
+        field_sizes[index] = 0U;
+        continue;
+      }
+      const SqlValue& src = base_regs[index];
+      const SqlValueType src_type = src.type();
+      const bool noop_affinity =
+          !apply_affinity || src_type == SqlValueType::kNull || src_type == SqlValueType::kBlob ||
+          column.affinity == TypeAffinity::kNone || column.affinity == TypeAffinity::kBlob ||
+          (src_type == SqlValueType::kInteger && (column.affinity == TypeAffinity::kInteger ||
+                                                  column.affinity == TypeAffinity::kNumeric)) ||
+          (src_type == SqlValueType::kText && column.affinity == TypeAffinity::kText);
+      if (!noop_affinity) {
+        fast_ok = false;
+        break;
+      }
+      if (column.not_null && src_type == SqlValueType::kNull) {
+        return std::unexpected(VmError(ErrorCode::kConstraint, "NOT NULL constraint failed"));
+      }
+      switch (src_type) {
+        case SqlValueType::kNull:
+          serial_types[index] = 0U;
+          field_sizes[index] = 0U;
+          break;
+        case SqlValueType::kInteger: {
+          const std::int64_t v = SqlValueAccess::Integer(src);
+          if (v == 0 && allow_const_ints) {
+            serial_types[index] = 8U;
+            field_sizes[index] = 0U;
+          } else if (v == 1 && allow_const_ints) {
+            serial_types[index] = 9U;
+            field_sizes[index] = 0U;
+          } else if (v >= -128 && v <= 127) {
+            serial_types[index] = 1U;
+            field_sizes[index] = 1U;
+            body_size += 1U;
+          } else if (v >= -32768 && v <= 32767) {
+            serial_types[index] = 2U;
+            field_sizes[index] = 2U;
+            body_size += 2U;
+          } else if (v >= -8388608 && v <= 8388607) {
+            serial_types[index] = 3U;
+            field_sizes[index] = 3U;
+            body_size += 3U;
+          } else if (v >= std::numeric_limits<std::int32_t>::min() &&
+                     v <= std::numeric_limits<std::int32_t>::max()) {
+            serial_types[index] = 4U;
+            field_sizes[index] = 4U;
+            body_size += 4U;
+          } else if (v >= std::int64_t{-140737488355328} && v <= std::int64_t{140737488355327}) {
+            serial_types[index] = 5U;
+            field_sizes[index] = 6U;
+            body_size += 6U;
+          } else {
+            serial_types[index] = 6U;
+            field_sizes[index] = 8U;
+            body_size += 8U;
+          }
+          break;
+        }
+        case SqlValueType::kReal:
+          serial_types[index] = 7U;
+          field_sizes[index] = 8U;
+          body_size += 8U;
+          break;
+        case SqlValueType::kText: {
+          const std::size_t n = SqlValueAccess::Text(src).bytes().size();
+          if (n > 57U) {
+            fast_ok = false;
+            break;
+          }
+          serial_types[index] = static_cast<std::uint8_t>(13U + (n * 2U));
+          field_sizes[index] = static_cast<std::uint8_t>(n);
+          body_size += n;
+          break;
+        }
+        case SqlValueType::kBlob: {
+          const std::size_t n = SqlValueAccess::Blob(src).size();
+          if (n > 57U) {
+            fast_ok = false;
+            break;
+          }
+          serial_types[index] = static_cast<std::uint8_t>(12U + (n * 2U));
+          field_sizes[index] = static_cast<std::uint8_t>(n);
+          body_size += n;
+          break;
+        }
+      }
+      if (!fast_ok) {
+        break;
+      }
+    }
+    const std::size_t header_size = 1U + col_count;
+    const std::size_t total_size = header_size + body_size;
+    if (fast_ok && total_size <= kSmallBuildBuffer) {
+      if (total_size > limits_.maximum_value_bytes) {
+        return std::unexpected(VmError(ErrorCode::kTooLarge, "encoded record exceeds value limit"));
+      }
+      if (record_build_buffer_.size().value() < kSmallBuildBuffer) {
+        try {
+          record_build_buffer_ = ByteBuffer{ByteCount{kSmallBuildBuffer}};
+        } catch (const std::bad_alloc&) {
+          return std::unexpected(Error::OutOfMemory());
+        }
+      }
+      std::byte* const dst = record_build_buffer_.mutable_view().data();
+      dst[0] = static_cast<std::byte>(header_size);
+      for (std::size_t index = 0; index < col_count; ++index) {
+        dst[1U + index] = static_cast<std::byte>(serial_types[index]);
+      }
+      std::size_t pos = header_size;
+      for (std::size_t index = 0; index < col_count; ++index) {
+        const std::uint8_t st = serial_types[index];
+        const std::uint8_t sz = field_sizes[index];
+        if (sz == 0U) {
+          continue;
+        }
+        const SqlValue& src = base_regs[index];
+        if (st <= 6U) {
+          const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Integer(src));
+          for (std::size_t b = 0; b < sz; ++b) {
+            const std::size_t shift = static_cast<std::size_t>(sz - 1U - b) * 8U;
+            dst[pos + b] = static_cast<std::byte>((bits >> shift) & 0xFFU);
+          }
+        } else if (st == 7U) {
+          const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Real(src));
+          for (std::size_t b = 0; b < 8U; ++b) {
+            dst[pos + b] = static_cast<std::byte>((bits >> ((7U - b) * 8U)) & 0xFFU);
+          }
+        } else if ((st & 1U) != 0U) {
+          std::memcpy(dst + pos, SqlValueAccess::Text(src).bytes().data(), sz);
+        } else {
+          std::memcpy(dst + pos, SqlValueAccess::Blob(src).data(), sz);
+        }
+        pos += sz;
+      }
+      SqlValueAccess::BorrowStableBlob(registers_[operation.output.value()],
+                                       record_build_buffer_.view().first(total_size));
+      return std::nullopt;
+    }
+  }
+  record_build_scratch_.clear();
+  if (record_build_scratch_.capacity() < col_count) {
+    record_build_scratch_.reserve(col_count);
+  }
+  for (std::size_t index = 0; index < col_count; ++index) {
     const WriteColumnDescriptor& column = descriptor.columns[index];
     if (column.is_virtual) {
       continue;
@@ -644,7 +828,6 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
     record_build_scratch_.clear();
     return std::unexpected(VmError(ErrorCode::kTooLarge, "encoded record exceeds value limit"));
   }
-  constexpr std::size_t kSmallBuildBuffer = 1024U;
   if (layout->encoded_size <= kSmallBuildBuffer) {
     if (record_build_buffer_.size().value() < kSmallBuildBuffer) {
       try {
@@ -675,11 +858,22 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckInsertRowIdInstruction& operation) {
-  const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
   const std::optional<std::int64_t> rowid = Register(operation.rowid).integer_value();
   if (!rowid.has_value()) {
     return std::unexpected(VmError(ErrorCode::kInternal, "INSERT rowid is not an integer"));
   }
+  RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
+  if (runtime.table.has_value()) {
+    auto found = runtime.table->ContainsRowId(*rowid);
+    if (!found.has_value()) {
+      return std::unexpected(std::move(found.error()));
+    }
+    if (*found) {
+      return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+    }
+    return std::nullopt;
+  }
+  const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
   auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
@@ -700,6 +894,17 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckUpdateRowIdInstructio
     return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
   }
   if (*old_rowid == *new_rowid) {
+    return std::nullopt;
+  }
+  RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
+  if (runtime.table.has_value()) {
+    auto found = runtime.table->ContainsRowId(*new_rowid);
+    if (!found.has_value()) {
+      return std::unexpected(std::move(found.error()));
+    }
+    if (*found) {
+      return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+    }
     return std::nullopt;
   }
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
@@ -785,12 +990,55 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertSorterIndexInstructi
   if (!runtime.index_refill.has_value()) {
     return std::unexpected(VmError(ErrorCode::kMisuse, "index append cursor is not open"));
   }
+  RuntimeIndexRefill& refill = *runtime.index_refill;
+  const WriteCursorDescriptor& descriptor = program_->write_cursor(*ordering.index_refill_cursor);
+
+  // Zero-Parse fast path for 1-key integer index refills when the sorter holds an in-memory record.
+  if (descriptor.key_term_count == 1U && descriptor.index_columns.size() == 2U &&
+      (refill.has_previous_int_key || refill.previous_size == 0U)) {
+    ByteView raw{};
+    std::int64_t key_val = 0;
+    std::int64_t rowid_val = 0;
+    const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::kFour;
+    if (sorter->TryBorrowCurrentBytes(raw) &&
+        TryDecodeTwoInt64Record(raw, key_val, rowid_val, allow_format4)) {
+      if (raw.size() > limits_.maximum_value_bytes) {
+        return std::unexpected(
+            VmError(ErrorCode::kTooLarge, "index refill record exceeds the VM value limit"));
+      }
+      if (refill.has_previous_int_key) {
+        const bool desc = ordering.key_columns[0].order == BytecodeSortOrder::kDescending;
+        const bool key_less =
+            desc ? (key_val > refill.previous_int_key) : (key_val < refill.previous_int_key);
+        if (key_less) {
+          return std::unexpected(
+              VmError(ErrorCode::kMisuse, "index refill logical keys are not increasing"));
+        }
+        if (key_val == refill.previous_int_key) {
+          if (descriptor.unique) {
+            return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+          }
+          if (rowid_val <= refill.previous_rowid) {
+            return std::unexpected(
+                VmError(ErrorCode::kMisuse, "index refill physical keys are not increasing"));
+          }
+        }
+      }
+      refill.previous_int_key = key_val;
+      refill.previous_rowid = rowid_val;
+      refill.has_previous_int_key = true;
+      auto appended = refill.cursor.AppendSortedEncoded(raw, 2U);
+      if (!appended.has_value()) {
+        return std::unexpected(std::move(appended.error()));
+      }
+      return std::nullopt;
+    }
+  }
+
   auto current = sorter->current_record();
   if (!current.has_value()) {
     return std::unexpected(std::move(current.error()));
   }
-  RuntimeIndexRefill& refill = *runtime.index_refill;
-  const WriteCursorDescriptor& descriptor = program_->write_cursor(*ordering.index_refill_cursor);
 
   // Fast path for single-integer-key index refills (e.g. CREATE INDEX ON t(int_col)).
   if (descriptor.key_term_count == 1U) {
@@ -1050,7 +1298,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
   }
 
   if (*new_rowid == *old_rowid) {
-    auto updated = runtime.table->UpdateExisting(*old_rowid, *record);
+    std::optional<TableLeafHint> hint;
+    if (has_last_table_leaf_hint_ && last_table_root_ == runtime.table->root_page() &&
+        last_table_rowid_ == *old_rowid && last_table_write_counter_ == column_write_counter_ &&
+        pager_ != nullptr && last_table_data_version_ == pager_->data_version()) {
+      hint = TableLeafHint{.leaf_page = last_table_leaf_, .cell_index = last_table_cell_index_};
+    }
+    auto updated = runtime.table->UpdateExisting(*old_rowid, *record, hint);
     if (!updated.has_value()) {
       return std::unexpected(std::move(updated.error()));
     }

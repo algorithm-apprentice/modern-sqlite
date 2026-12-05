@@ -255,19 +255,25 @@ class CursorCore final : public btree_internal::CursorState {
   [[nodiscard]] bool has_index_info() const noexcept { return index_info_.has_value(); }
 
   void Close() noexcept {
-    DiscardSavedPosition();
-    ReleasePathPages();
-    InvalidatePositionMetadata();
-    Detach();
+    if (frame_count_ != 0U || is_attached() || page_view_.has_value() ||
+        root_page_view_.has_value() || cell_view_.has_value()) {
+      DiscardSavedPosition();
+      ReleasePathPages();
+      InvalidatePositionMetadata();
+      Detach();
+    }
     empty_database_ = false;
     index_info_.reset();
   }
 
   void CloseForReuse() noexcept {
-    DiscardSavedPosition();
-    ReleasePathPages();
-    InvalidatePositionMetadata();
-    Detach();
+    if (frame_count_ != 0U || is_attached() || page_view_.has_value() ||
+        root_page_view_.has_value() || cell_view_.has_value()) {
+      DiscardSavedPosition();
+      ReleasePathPages();
+      InvalidatePositionMetadata();
+      Detach();
+    }
     empty_database_ = false;
   }
 
@@ -385,11 +391,29 @@ class CursorCore final : public btree_internal::CursorState {
 
   [[nodiscard]] bool TryBorrowLocalPayload(ByteView& local_payload_out,
                                            std::int64_t* rowid_out = nullptr) const noexcept {
-    if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() && page_view_->is_leaf() &&
+    if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() &&
         pager_->in_read_transaction() && pager_->data_version() == data_version_ &&
         frame_count_ > 0U) {
       if (const auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
-        return page_view_->TryDecodeLeafLocalCell(opt->index, local_payload_out, rowid_out);
+        if (table_) {
+          return page_view_->is_leaf() &&
+                 page_view_->TryDecodeLeafLocalCell(opt->index, local_payload_out, rowid_out);
+        }
+        return page_view_->TryDecodeIndexLocalCell(opt->index, local_payload_out);
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool TryCurrentLeafPosition(PageNumber& leaf_page_out,
+                                            std::size_t& cell_index_out) const noexcept {
+    if (state_ == BtreeCursorPhase::Valid && table_ && page_view_.has_value() &&
+        page_view_->is_leaf() && pager_->in_read_transaction() &&
+        pager_->data_version() == data_version_ && frame_count_ > 0U) {
+      if (const auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
+        leaf_page_out = opt->pin.frame().page_number();
+        cell_index_out = opt->index;
+        return true;
       }
     }
     return false;
@@ -456,6 +480,41 @@ class CursorCore final : public btree_internal::CursorState {
       return FailMovement(std::move(nearest.error()));
     }
     return ApplySeekMode(*nearest, mode);
+  }
+
+  [[nodiscard]] Result<BtreeSeekLocalResult> SeekTableWithLocal(std::int64_t target,
+                                                                BtreeSeekMode mode) {
+    auto found = SeekTable(target, mode);
+    if (!found.has_value()) {
+      return std::unexpected(std::move(found.error()));
+    }
+    BtreeSeekLocalResult out{.found = *found};
+    if (*found && state_ == BtreeCursorPhase::Valid && page_view_.has_value() &&
+        page_view_->is_leaf() && frame_count_ > 0U) {
+      if (const auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
+        out.leaf_page = opt->pin.frame().page_number();
+        out.cell_index = opt->index;
+        out.has_local =
+            page_view_->TryDecodeLeafLocalCell(opt->index, out.local_payload, &out.rowid);
+      }
+    }
+    return out;
+  }
+
+  [[nodiscard]] Result<BtreeSeekLocalResult> SeekIndexWithLocal(std::span<const SqlValue> key,
+                                                                BtreeSeekMode mode) {
+    auto found = SeekIndexValues(key, mode);
+    if (!found.has_value()) {
+      return std::unexpected(std::move(found.error()));
+    }
+    BtreeSeekLocalResult out{.found = *found};
+    if (*found && state_ == BtreeCursorPhase::Valid && page_view_.has_value() &&
+        frame_count_ > 0U) {
+      if (const auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
+        out.has_local = page_view_->TryDecodeIndexLocalCell(opt->index, out.local_payload);
+      }
+    }
+    return out;
   }
 
   [[nodiscard]] Result<bool> SeekIndexValues(std::span<const SqlValue> key, BtreeSeekMode mode) {
@@ -1238,21 +1297,25 @@ class CursorCore final : public btree_internal::CursorState {
     if (frame_count_ >= kMaximumBtreeDepth) {
       return std::unexpected(Corruption("B-tree depth exceeds SQLite's cursor limit"));
     }
-    auto child_page_number = ChildAt(parent, child_slot);
-    if (!child_page_number.has_value()) {
-      return std::unexpected(std::move(child_page_number.error()));
+    PageNumber child_page_number{};
+    if (!parent.TryReadInteriorChild(child_slot, child_page_number)) {
+      auto checked_child = ChildAt(parent, child_slot);
+      if (!checked_child.has_value()) {
+        return std::unexpected(std::move(checked_child.error()));
+      }
+      child_page_number = *checked_child;
     }
     SetCurrentIndex(child_slot);
 
-    auto child_pin = pager_->ReadPage(*child_page_number);
+    auto child_pin = pager_->ReadPage(child_page_number);
     if (!child_pin.has_value()) {
       return std::unexpected(std::move(child_pin.error()));
     }
     if (!geometry_.has_value()) {
       return std::unexpected(Corruption("B-tree cursor is missing page geometry"));
     }
-    auto child = BtreePageView::Parse(child_pin->frame().bytes(), child_page_number.value(),
-                                      geometry_.value());
+    auto child =
+        BtreePageView::Parse(child_pin->frame().bytes(), child_page_number, geometry_.value());
     if (!child.has_value()) {
       return std::unexpected(std::move(child.error()));
     }
@@ -1631,6 +1694,19 @@ Result<bool> TableBtreeCursor::Seek(std::int64_t rowid, BtreeSeekMode mode) {
   return impl_->core.SeekTable(rowid, mode);
 }
 
+Result<BtreeSeekLocalResult> TableBtreeCursor::SeekWithLocal(std::int64_t rowid,
+                                                             BtreeSeekMode mode) {
+  if (impl_ == nullptr) {
+    return std::unexpected(MovedFromCursor());
+  }
+  return impl_->core.SeekTableWithLocal(rowid, mode);
+}
+
+bool TableBtreeCursor::TryCurrentLeafPosition(PageNumber& leaf_page_out,
+                                              std::size_t& cell_index_out) const noexcept {
+  return impl_ != nullptr && impl_->core.TryCurrentLeafPosition(leaf_page_out, cell_index_out);
+}
+
 Result<std::int64_t> TableBtreeCursor::rowid() const {
   if (impl_ == nullptr) {
     return std::unexpected(MovedFromCursor());
@@ -1893,6 +1969,22 @@ Result<bool> IndexBtreeCursor::Seek(std::span<const SqlValue> key, BtreeSeekMode
     return std::unexpected(Misuse("index seek key is longer than the comparison metadata"));
   }
   return impl_->core.SeekIndexValues(key, mode);
+}
+
+Result<BtreeSeekLocalResult> IndexBtreeCursor::SeekWithLocal(std::span<const SqlValue> key,
+                                                             BtreeSeekMode mode) {
+  if (impl_ == nullptr) {
+    return std::unexpected(MovedFromCursor());
+  }
+  if (key.empty()) {
+    impl_->core.ClearPosition();
+    return std::unexpected(Misuse("index seek key must not be empty"));
+  }
+  if (key.size() > impl_->core.IndexColumns().size()) {
+    impl_->core.ClearPosition();
+    return std::unexpected(Misuse("index seek key is longer than the comparison metadata"));
+  }
+  return impl_->core.SeekIndexWithLocal(key, mode);
 }
 
 Result<std::weak_ordering> IndexBtreeCursor::CompareCurrent(std::span<const SqlValue> key) {

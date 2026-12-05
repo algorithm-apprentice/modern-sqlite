@@ -906,15 +906,6 @@ Status RecordColumnLayout::Prepare(std::size_t field_count) noexcept try {
   return std::unexpected(Error::OutOfMemory());
 }
 
-void RecordColumnLayout::Invalidate() noexcept {
-  payload_size_ = 0;
-  header_size_ = 0;
-  header_offset_ = 0;
-  data_offset_ = 0;
-  parsed_fields_ = 0;
-  ready_ = false;
-}
-
 Status RecordColumnLayout::Reset(ByteView initial, ByteCount complete_size,
                                  RecordCodecOptions options) noexcept {
   Invalidate();

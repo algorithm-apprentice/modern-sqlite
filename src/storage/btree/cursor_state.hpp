@@ -76,6 +76,7 @@ class CursorState {
   CursorState(CursorState&& other) noexcept;
   virtual ~CursorState();
 
+  [[nodiscard]] bool is_attached() const noexcept { return database_ != nullptr; }
   void Detach() noexcept;
   void Reattach(BtreeDatabase& database, PageNumber root_page, CursorAccess access) noexcept;
   void DiscardSavedPosition() noexcept;

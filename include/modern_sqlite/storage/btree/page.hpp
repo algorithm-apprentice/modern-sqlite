@@ -184,6 +184,8 @@ class BtreePageView final {
                                             std::int64_t* rowid_out = nullptr) const noexcept;
   [[nodiscard]] bool TryDecodeIndexLocalCell(std::size_t index,
                                              ByteView& local_payload_out) const noexcept;
+  [[nodiscard]] bool TryReadInteriorChild(std::size_t child_slot,
+                                          PageNumber& child_out) const noexcept;
   [[nodiscard]] bool TrySearchIndexInt64(IndexInt64ProbeOptions options,
                                          BtreePageSearchResult& result) const noexcept;
   [[nodiscard]] bool TryCompareIndexCellInt64(std::size_t index, IndexInt64ProbeOptions options,

@@ -214,7 +214,15 @@ class RecordColumnLayout final {
   RecordColumnLayout& operator=(RecordColumnLayout&&) noexcept = default;
 
   [[nodiscard]] Status Prepare(std::size_t field_count) noexcept;
-  void Invalidate() noexcept;
+  [[nodiscard]] std::size_t prepared_field_count() const noexcept { return fields_.size(); }
+  void Invalidate() noexcept {
+    payload_size_ = 0;
+    header_size_ = 0;
+    header_offset_ = 0;
+    data_offset_ = 0;
+    parsed_fields_ = 0;
+    ready_ = false;
+  }
   [[nodiscard]] Status Reset(ByteView initial, ByteCount complete_size,
                              RecordCodecOptions options = {}) noexcept;
   [[nodiscard]] ByteCount header_size() const noexcept { return ByteCount{header_size_}; }
@@ -376,7 +384,7 @@ class RecordColumnLayout final {
       static constexpr std::uint8_t kSizes[10] = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
       sz = kSizes[st];
     }
-    if (offset + sz > len) {
+    if (offset + sz > len || (pos + 1U == hdr && offset + sz != len)) {
       return {};
     }
     if (field == index) {
@@ -420,6 +428,48 @@ class RecordColumnLayout final {
     ++field;
   }
   return {};
+}
+
+[[nodiscard]] inline bool TryDecodeTwoInt64Record(ByteView encoded, std::int64_t& first_out,
+                                                  std::int64_t& second_out,
+                                                  bool allow_format4_ints = true) noexcept {
+  const std::size_t len = encoded.size();
+  if (len < 3U) {
+    return false;
+  }
+  const std::byte* const base = encoded.data();
+  if (std::to_integer<std::uint8_t>(base[0]) != 3U) {
+    return false;
+  }
+  const std::uint8_t st0 = std::to_integer<std::uint8_t>(base[1]);
+  const std::uint8_t st1 = std::to_integer<std::uint8_t>(base[2]);
+  const auto is_fast_int = [allow_format4_ints](std::uint8_t st) noexcept -> bool {
+    return (st >= 1U && st <= 6U) || (allow_format4_ints && (st == 8U || st == 9U));
+  };
+  if (!is_fast_int(st0) || !is_fast_int(st1)) {
+    return false;
+  }
+  static constexpr std::uint8_t kSizes[10] = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
+  const std::size_t sz0 = kSizes[st0];
+  const std::size_t sz1 = kSizes[st1];
+  if (3U + sz0 + sz1 != len) {
+    return false;
+  }
+  const auto decode_int = [](const std::byte* p, std::uint8_t st,
+                             std::size_t sz) noexcept -> std::int64_t {
+    if (st == 8U || st == 9U) {
+      return static_cast<std::int64_t>(st - 8U);
+    }
+    std::int64_t v = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0]));
+    for (std::size_t i = 1U; i < sz; ++i) {
+      v = static_cast<std::int64_t>((static_cast<std::uint64_t>(v) << 8U) |
+                                    std::to_integer<std::uint8_t>(p[i]));
+    }
+    return v;
+  };
+  first_out = decode_int(base + 3U, st0, sz0);
+  second_out = decode_int(base + 3U + sz0, st1, sz1);
+  return true;
 }
 
 [[nodiscard]] Result<ByteCount> EncodedRecordSize(std::span<const SqlValue> values,
