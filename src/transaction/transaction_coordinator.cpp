@@ -125,8 +125,12 @@ struct RollbackAttempt {
 
 class CoordinatorState final {
  public:
-  explicit CoordinatorState(std::unique_ptr<BtreeDatabase> database) noexcept
-      : database_(std::move(database)), pager_(&database_->pager()) {}
+  explicit CoordinatorState(std::unique_ptr<BtreeDatabase> database) noexcept;
+  CoordinatorState(const CoordinatorState&) = delete;
+  CoordinatorState& operator=(const CoordinatorState&) = delete;
+  CoordinatorState(CoordinatorState&&) = delete;
+  CoordinatorState& operator=(CoordinatorState&&) = delete;
+  ~CoordinatorState();
 
   [[nodiscard]] bool autocommit() const noexcept {
     return transaction_state_ == TransactionState::kAutocommit;
@@ -282,12 +286,27 @@ class CoordinatorState final {
 
   [[nodiscard]] Result<std::unique_ptr<TransactionWriter>> CreateWriterCapability(
       std::uint64_t token) {
+    if (reusable_writer_ != nullptr) {
+      std::unique_ptr<TransactionWriter> reused = std::move(reusable_writer_);
+      reused->token_ = token;
+      return reused;
+    }
     try {
       return std::unique_ptr<TransactionWriter>{new TransactionWriter{*this, token}};
     } catch (const std::bad_alloc&) {
       return std::unexpected(Error::OutOfMemory());
     }
   }
+
+  void RecycleWriter(std::unique_ptr<TransactionWriter> writer) noexcept {
+    if (writer != nullptr && reusable_writer_ == nullptr) {
+      writer->token_ = 0U;
+      reusable_writer_ = std::move(writer);
+    }
+  }
+
+  [[nodiscard]] std::unique_ptr<TransactionStatement::Impl> TakeReusableStatement() noexcept;
+  void RecycleStatement(std::unique_ptr<TransactionStatement::Impl> impl) noexcept;
 
   [[nodiscard]] Error FailStatementSetup(TransactionStatementOptions options, Error error) {
     const ErrorCode cause = error.code();
@@ -1100,6 +1119,8 @@ class CoordinatorState final {
   bool schema_reset_pending_ = false;
   RollbackAttempt rollback_attempt_;
   TransactionWorkCounters counters_;
+  std::unique_ptr<TransactionStatement::Impl> reusable_statement_;
+  std::unique_ptr<TransactionWriter> reusable_writer_;
 };
 
 }  // namespace transaction_detail
@@ -1118,14 +1139,57 @@ struct TransactionStatement::Impl final {
   std::unique_ptr<TransactionWriter> writer;
 };
 
+namespace transaction_detail {
+CoordinatorState::CoordinatorState(std::unique_ptr<BtreeDatabase> database) noexcept
+    : database_(std::move(database)), pager_(&database_->pager()) {}
+
+CoordinatorState::~CoordinatorState() = default;
+
+std::unique_ptr<TransactionStatement::Impl> CoordinatorState::TakeReusableStatement() noexcept {
+  return std::move(reusable_statement_);
+}
+
+void CoordinatorState::RecycleStatement(std::unique_ptr<TransactionStatement::Impl> impl) noexcept {
+  if (impl != nullptr && reusable_statement_ == nullptr) {
+    reusable_statement_ = std::move(impl);
+  }
+}
+}  // namespace transaction_detail
+
 TransactionStatement::TransactionStatement(std::unique_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
 
 TransactionStatement::TransactionStatement(TransactionStatement&&) noexcept = default;
 
-TransactionStatement& TransactionStatement::operator=(TransactionStatement&&) noexcept = default;
+TransactionStatement& TransactionStatement::operator=(TransactionStatement&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+  if (impl_ != nullptr) {
+    const std::shared_ptr<transaction_detail::CoordinatorState> owner = std::move(impl_->state);
+    if (owner != nullptr) {
+      if (impl_->writer != nullptr) {
+        owner->RecycleWriter(std::move(impl_->writer));
+      }
+      owner->RecycleStatement(std::move(impl_));
+    }
+    impl_.reset();
+  }
+  impl_ = std::move(other.impl_);
+  return *this;
+}
 
-TransactionStatement::~TransactionStatement() = default;
+TransactionStatement::~TransactionStatement() {
+  if (impl_ != nullptr) {
+    const std::shared_ptr<transaction_detail::CoordinatorState> owner = std::move(impl_->state);
+    if (owner != nullptr) {
+      if (impl_->writer != nullptr) {
+        owner->RecycleWriter(std::move(impl_->writer));
+      }
+      owner->RecycleStatement(std::move(impl_));
+    }
+  }
+}
 
 bool TransactionStatement::valid() const noexcept {
   return impl_ != nullptr && impl_->state != nullptr && impl_->state->StatementValid(impl_->token);
@@ -1486,10 +1550,23 @@ Result<TransactionStatement> TransactionCoordinator::BeginStatement(
       }
       writer = std::move(*capability);
     }
-    auto impl = std::make_unique<TransactionStatement::Impl>(state_, *token, options.access,
-                                                             std::move(writer));
+    std::unique_ptr<TransactionStatement::Impl> impl = state_->TakeReusableStatement();
+    if (impl != nullptr) {
+      impl->state = state_;
+      impl->token = *token;
+      impl->access = options.access;
+      impl->writer = std::move(writer);
+    } else {
+      impl = std::make_unique<TransactionStatement::Impl>(state_, *token, options.access,
+                                                          std::move(writer));
+    }
     auto begun = state_->BeginStatement(options, *token);
     if (!begun.has_value()) {
+      impl->state.reset();
+      if (impl->writer != nullptr) {
+        state_->RecycleWriter(std::move(impl->writer));
+      }
+      state_->RecycleStatement(std::move(impl));
       return std::unexpected(state_->FailStatementSetup(options, std::move(begun.error())));
     }
     return TransactionStatement{std::move(impl)};

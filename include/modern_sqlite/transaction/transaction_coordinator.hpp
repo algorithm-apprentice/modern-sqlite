@@ -129,6 +129,7 @@ class TransactionStatement final {
 
  private:
   friend class TransactionCoordinator;
+  friend class transaction_detail::CoordinatorState;
 
   struct Impl;
 

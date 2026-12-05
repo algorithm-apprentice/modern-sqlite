@@ -1131,6 +1131,57 @@ Result<VmStep> Vm::Impl::Step() {
         }
         break;
       }
+      case InstructionKind::kApplyAffinity: {
+        const auto& op = std::get<ApplyAffinityInstruction>(instruction);
+        const SqlValue& src = regs[op.input.value()];
+        const SqlValueType t = src.type();
+        if (t == SqlValueType::kNull) {
+          SqlValueAccess::SetNull(regs[op.output.value()]);
+          continue;
+        }
+        if (t == SqlValueType::kInteger) {
+          if (op.affinity == TypeAffinity::kReal) {
+            SqlValueAccess::SetReal(regs[op.output.value()],
+                                    static_cast<double>(SqlValueAccess::Integer(src)));
+            continue;
+          }
+          if (op.affinity != TypeAffinity::kText) {
+            SqlValueAccess::SetInteger(regs[op.output.value()], SqlValueAccess::Integer(src));
+            continue;
+          }
+        } else if (t == SqlValueType::kReal) {
+          if (op.affinity == TypeAffinity::kNone || op.affinity == TypeAffinity::kBlob ||
+              op.affinity == TypeAffinity::kReal) {
+            SqlValueAccess::SetReal(regs[op.output.value()], SqlValueAccess::Real(src));
+            continue;
+          }
+        } else if ((t == SqlValueType::kText &&
+                    (op.affinity == TypeAffinity::kNone || op.affinity == TypeAffinity::kBlob ||
+                     op.affinity == TypeAffinity::kText)) ||
+                   t == SqlValueType::kBlob) {
+          if (op.input == op.output) {
+            if (ValueByteSize(src) <= limits_.maximum_value_bytes) {
+              continue;
+            }
+          } else {
+            auto copied = CopyRegister(op.output, src);
+            if (!copied.has_value()) {
+              return Fail(std::move(copied.error()));
+            }
+            continue;
+          }
+        }
+        break;
+      }
+      case InstructionKind::kMustBeInteger: {
+        const auto& op = std::get<MustBeIntegerInstruction>(instruction);
+        const SqlValue& src = regs[op.input.value()];
+        if (const auto iv = src.integer_value(); iv.has_value()) {
+          SqlValueAccess::SetInteger(regs[op.output.value()], *iv);
+          continue;
+        }
+        break;
+      }
       case InstructionKind::kOpenWrite: {
         auto res = Execute(address, std::get<OpenWriteCursorInstruction>(instruction));
         if (!res.has_value()) {
@@ -1154,6 +1205,14 @@ Result<VmStep> Vm::Impl::Step() {
       }
       case InstructionKind::kInsertTable: {
         auto res = Execute(address, std::get<InsertTableInstruction>(instruction));
+        if (!res.has_value()) {
+          return Fail(std::move(res.error()));
+        }
+        fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+        continue;
+      }
+      case InstructionKind::kUpdateTable: {
+        auto res = Execute(address, std::get<UpdateTableInstruction>(instruction));
         if (!res.has_value()) {
           return Fail(std::move(res.error()));
         }
@@ -1261,11 +1320,15 @@ Status Vm::Impl::ValidateSchema(const Pager& pager,
   schema_expired_ = false;
 
   const std::uint32_t raw_schema_format = header == nullptr ? 0U : header->schema_format();
+  const std::uint32_t raw_encoding = header == nullptr ? 0U : header->text_encoding();
+  if (raw_schema_format == 4U && raw_encoding == 1U) {
+    record_options_.schema_format = DatabaseSchemaFormat::kFour;
+    return {};
+  }
   auto schema_format = NormalizeSchemaFormat(raw_schema_format);
   if (!schema_format.has_value()) {
     return std::unexpected(std::move(schema_format.error()));
   }
-  const std::uint32_t raw_encoding = header == nullptr ? 0U : header->text_encoding();
   auto encoding = NormalizeTextEncoding(raw_encoding);
   if (!encoding.has_value()) {
     return std::unexpected(std::move(encoding.error()));

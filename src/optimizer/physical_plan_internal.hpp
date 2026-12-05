@@ -169,6 +169,7 @@ struct ReadPredicateTerm {
   SourceMask left_prerequisites = 0;
   SourceMask right_prerequisites = 0;
   const BoundComparisonExpression* comparison = nullptr;
+  const BoundBetweenExpression* between = nullptr;
   std::optional<LoopColumnReference> left_column{};
   std::optional<LoopColumnReference> right_column{};
   LogEst truth_probability = 1;
@@ -781,11 +782,13 @@ enum class IndexConstraintKind : std::uint8_t {
   kEquality,
   kLower,
   kUpper,
+  kBetween,
 };
 
 struct IndexConstraintMatch {
   IndexConstraintKind kind = IndexConstraintKind::kEquality;
   BoundExpressionId key{0};
+  BoundExpressionId upper_key{0};
   BoundExpressionId predicate{0};
   std::size_t conjunct_position = 0;
   bool inclusive = false;

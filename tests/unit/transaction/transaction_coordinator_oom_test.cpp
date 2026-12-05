@@ -313,8 +313,9 @@ template <typename Runner>
 
 enum class StatementSetupScope : std::uint8_t { Explicit, Named };
 
-void InsertRootRow(modern_sqlite::TransactionCoordinator& coordinator, std::int64_t rowid,
-                   modern_sqlite::TransactionStatementOptions options) {
+[[nodiscard]] modern_sqlite::TransactionStatement InsertRootRow(
+    modern_sqlite::TransactionCoordinator& coordinator, std::int64_t rowid,
+    modern_sqlite::TransactionStatementOptions options) {
   using namespace modern_sqlite;
   auto statement = TakeValue(coordinator.BeginStatement(options));
   TransactionWriter* const writer = statement.writer();
@@ -325,6 +326,7 @@ void InsertRootRow(modern_sqlite::TransactionCoordinator& coordinator, std::int6
   const std::array payload{static_cast<std::byte>(rowid)};
   RequireStatus(table.Insert(rowid, payload));
   RequireStatus(statement.Succeed());
+  return statement;
 }
 
 [[nodiscard]] bool HasRootRows(modern_sqlite::BtreeDatabase& database,
@@ -350,7 +352,8 @@ void InsertRootRow(modern_sqlite::TransactionCoordinator& coordinator, std::int6
 [[nodiscard]] Outcome RunPriorWorkStatementSetup(std::optional<std::size_t> failure,
                                                  StatementSetupScope scope,
                                                  modern_sqlite::TransactionStatementOptions options,
-                                                 bool continue_writing) {
+                                                 bool continue_writing,
+                                                 bool retain_prior_statement = false) {
   using namespace modern_sqlite;
   failing_allocation.reset();
   const auto fixture = MakeFixture();
@@ -366,7 +369,14 @@ void InsertRootRow(modern_sqlite::TransactionCoordinator& coordinator, std::int6
   BtreeDatabase& borrowed = *database;
   auto coordinator = TakeValue(TransactionCoordinator::Open(std::move(database)));
   RequireStatus(coordinator.Begin(TransactionMode::kImmediate));
-  InsertRootRow(coordinator, 9, TransactionStatementOptions{.access = StatementAccess::kWrite});
+  std::optional<TransactionStatement> prior_statement;
+  {
+    auto completed = InsertRootRow(coordinator, 9,
+                                   TransactionStatementOptions{.access = StatementAccess::kWrite});
+    if (retain_prior_statement) {
+      prior_statement.emplace(std::move(completed));
+    }
+  }
   if (scope == StatementSetupScope::Named) {
     RequireStatus(coordinator.Savepoint(Utf8View{"kept"}));
   }
@@ -374,6 +384,7 @@ void InsertRootRow(modern_sqlite::TransactionCoordinator& coordinator, std::int6
   Arm(failure);
   auto admitted = coordinator.BeginStatement(options);
   const std::size_t allocations = Disarm();
+  prior_statement.reset();
   const ErrorCode error = ErrorCodeOf(admitted);
   if (admitted.has_value()) {
     RequireStatus(admitted->Succeed());
@@ -393,7 +404,7 @@ void InsertRootRow(modern_sqlite::TransactionCoordinator& coordinator, std::int6
     RequireStatus(read.Succeed());
   }
   if (continue_writing) {
-    InsertRootRow(coordinator, 10, options);
+    static_cast<void>(InsertRootRow(coordinator, 10, options));
   }
   if (!coordinator.autocommit()) {
     RequireStatus(coordinator.Commit());
@@ -425,7 +436,7 @@ void InsertRootRow(modern_sqlite::TransactionCoordinator& coordinator, std::int6
 
 [[nodiscard]] bool CheckRollbackFenceErrorAcrossRetries() {
   using namespace modern_sqlite;
-  enum class FailureStage { RawPin, PagerCleanup, ReadCleanup };
+  enum class FailureStage : std::uint8_t { RawPin, PagerCleanup, ReadCleanup };
   for (const auto stage :
        {FailureStage::RawPin, FailureStage::PagerCleanup, FailureStage::ReadCleanup}) {
     test::WritePagerFixedVfs vfs{false};
@@ -478,6 +489,7 @@ void InsertRootRow(modern_sqlite::TransactionCoordinator& coordinator, std::int6
                                                                   : ErrorCode::kOutOfMemory;
       if (first.has_value() || first.error().code() != expected || coordinator.autocommit() ||
           coordinator.pending_completion() != TransactionCompletionKind::Rollback) {
+        // NOLINTNEXTLINE(modernize-use-std-print)
         std::fprintf(stderr, "rollback fence error did not survive its first retry boundary\n");
         return false;
       }
@@ -492,6 +504,7 @@ void InsertRootRow(modern_sqlite::TransactionCoordinator& coordinator, std::int6
           coordinator.work_counters().pager_rollbacks != 1U ||
           borrowed.pager().cache_pin_count() != 0U ||
           (stage != FailureStage::RawPin && vfs.total_journal_deletes() != journal_deletes)) {
+        // NOLINTNEXTLINE(modernize-use-std-print)
         std::fprintf(stderr, "rollback retry erased its fence error or repeated completed work\n");
         return false;
       }
@@ -499,6 +512,7 @@ void InsertRootRow(modern_sqlite::TransactionCoordinator& coordinator, std::int6
         if (cursor.phase != btree_internal::BtreeCursorPhase::Fault ||
             BtreeDatabaseTestPeer::TripCode(*cursor.identity) !=
                 ToSqlitePrimaryCode(ErrorCode::kOutOfMemory)) {
+          // NOLINTNEXTLINE(modernize-use-std-print)
           std::fprintf(stderr, "rollback retry replaced the retained cursor cause\n");
           return false;
         }
@@ -586,8 +600,23 @@ int main() try {
             .access = modern_sqlite::StatementAccess::kWrite,
             .uses_statement_journal = journal,
         };
+        if (!journal) {
+          const Outcome reused =
+              RunPriorWorkStatementSetup(std::nullopt, scope, options, continue_writing, false);
+          if (!reused.succeeded || !reused.invariant_holds || reused.allocations != 0U) {
+            // Keep allocation-fault diagnostics independent of C++ formatting allocations.
+            // NOLINTNEXTLINE(modernize-use-std-print)
+            std::fprintf(stderr,
+                         "steady-state statement setup did not reuse recycled state without "
+                         "allocating (named=%d continue=%d allocs=%zu)\n",
+                         static_cast<int>(scope == StatementSetupScope::Named),
+                         static_cast<int>(continue_writing), reused.allocations);
+            return 10;
+          }
+        }
         if (!ExhaustAllocations([&](auto failure) {
-              return RunPriorWorkStatementSetup(failure, scope, options, continue_writing);
+              return RunPriorWorkStatementSetup(failure, scope, options, continue_writing,
+                                                !journal);
             })) {
           // Keep allocation-fault diagnostics independent of C++ formatting allocations.
           // NOLINTNEXTLINE(modernize-use-std-print)

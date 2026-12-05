@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +19,26 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/verify.py"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def run_verify_cli(*argv: str) -> subprocess.CompletedProcess[str]:
+    from tools import verify
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        try:
+            returncode = verify.main(list(argv))
+        except SystemExit as exc:
+            returncode = exc.code if isinstance(exc.code, int) else 1
+    return subprocess.CompletedProcess(
+        [sys.executable, str(TOOL), *argv],
+        returncode,
+        stdout.getvalue(),
+        stderr.getvalue(),
+    )
 
 
 def initialize_repository(root: Path, *, commit: bool = True) -> None:
@@ -32,10 +54,10 @@ def initialize_repository(root: Path, *, commit: bool = True) -> None:
 
 class VerificationPlanTest(unittest.TestCase):
     def run_plan(self, *paths: str) -> dict:
-        command = [sys.executable, str(TOOL), "plan", "--format", "json"]
+        argv = ["plan", "--format", "json"]
         for path in paths:
-            command.extend(["--changed-file", path])
-        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
+            argv.extend(["--changed-file", path])
+        result = run_verify_cli(*argv)
         self.assertEqual(0, result.returncode, result.stderr)
         return json.loads(result.stdout)
 
@@ -213,19 +235,12 @@ class VerificationPlanTest(unittest.TestCase):
         self.assertEqual("plan", plan["status"])
 
     def test_new_cli_does_not_offer_lower_risk_override(self) -> None:
-        result = subprocess.run(
-            [sys.executable, str(TOOL), "plan", "--changed-file", "unknown.cpp",
-             "--profile", "documentation"],
-            cwd=ROOT, capture_output=True, text=True, check=False,
-        )
+        result = run_verify_cli("plan", "--changed-file", "unknown.cpp", "--profile", "documentation")
         self.assertNotEqual(0, result.returncode)
 
     def test_rejects_paths_outside_repository(self) -> None:
         for path in ("../outside.cpp", "/outside.cpp"):
-            result = subprocess.run(
-                [sys.executable, str(TOOL), "plan", "--changed-file", path],
-                cwd=ROOT, capture_output=True, text=True, check=False,
-            )
+            result = run_verify_cli("plan", "--changed-file", path)
             self.assertNotEqual(0, result.returncode)
             self.assertIn("path", result.stderr.lower())
 
@@ -244,10 +259,8 @@ class VerificationPlanTest(unittest.TestCase):
             (root / "untracked.cpp").write_text("new\n")
             subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
             (root / "unstaged.cpp").write_text("untracked after staging\n")
-            result = subprocess.run(
-                [sys.executable, str(TOOL), "plan", "--repository-root", str(root),
-                 "--base-ref", "HEAD", "--format", "json"],
-                cwd=ROOT, capture_output=True, text=True, check=False,
+            result = run_verify_cli(
+                "plan", "--repository-root", str(root), "--base-ref", "HEAD", "--format", "json",
             )
             self.assertEqual(0, result.returncode, result.stderr)
             plan = json.loads(result.stdout)
@@ -258,10 +271,7 @@ class VerificationPlanTest(unittest.TestCase):
             self.assertEqual("full", plan["profile"])
 
     def test_native_target_set_is_canonical_and_targeted(self) -> None:
-        result = subprocess.run(
-            [sys.executable, str(TOOL), "native-targets", "--format", "json"],
-            cwd=ROOT, capture_output=True, text=True, check=False,
-        )
+        result = run_verify_cli("native-targets", "--format", "json")
         self.assertEqual(0, result.returncode, result.stderr)
         targets = json.loads(result.stdout)
         self.assertEqual(20, len(targets))
@@ -310,10 +320,7 @@ class VerificationPlanTest(unittest.TestCase):
                 "MODERN_SQLITE_ENABLE_INSTRUMENTATION:BOOL=ON\n"
                 f"CMAKE_HOME_DIRECTORY:INTERNAL={ROOT}\n"
             )
-            result = subprocess.run(
-                [sys.executable, str(TOOL), "build-native", "--build-directory", str(build)],
-                cwd=ROOT, capture_output=True, text=True, check=False,
-            )
+            result = run_verify_cli("build-native", "--build-directory", str(build))
             self.assertNotEqual(0, result.returncode)
             self.assertIn("instrument", result.stderr.lower())
 
@@ -356,19 +363,30 @@ class VerificationCmakeTest(unittest.TestCase):
 
 
 class VerificationExecutionTest(unittest.TestCase):
+    _template_dir: tempfile.TemporaryDirectory[str]
+    _template_repo: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._template_dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._template_dir.cleanup)
+        repo = Path(cls._template_dir.name) / "repository"
+        repo.mkdir()
+        (repo / "project").mkdir()
+        (repo / "tools").mkdir()
+        (repo / "project/verification-policy.json").write_bytes(
+            (ROOT / "project/verification-policy.json").read_bytes()
+        )
+        (repo / "tools/project_graph.py").write_text("print('graph checked')\n")
+        (repo / ".gitignore").write_text("/build/\n")
+        initialize_repository(repo, commit=False)
+        cls._template_repo = repo
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / "repository"
-        self.root.mkdir()
-        (self.root / "project").mkdir()
-        (self.root / "tools").mkdir()
-        (self.root / "project/verification-policy.json").write_bytes(
-            (ROOT / "project/verification-policy.json").read_bytes()
-        )
-        (self.root / "tools/project_graph.py").write_text("print('graph checked')\n")
-        (self.root / ".gitignore").write_text("/build/\n")
-        initialize_repository(self.root, commit=False)
+        shutil.copytree(self._template_repo, self.root)
         self.report = Path(self.temporary.name) / "result.json"
 
     @unittest.skipIf(os.name == "nt", "plan execution uses POSIX process ownership")
@@ -573,13 +591,13 @@ class VerificationExecutionTest(unittest.TestCase):
     def test_directory_mapping_preserves_selectors_and_quality_tool_options(self) -> None:
         directory = Path(self.temporary.name) / "development space"
         quality = Path(self.temporary.name) / "quality"
-        command = [
-            sys.executable, str(TOOL), "plan", "--changed-file", "src/binder/bound_select.cpp",
+        argv = [
+            "plan", "--changed-file", "src/binder/bound_select.cpp",
             "--configuration", f"dev-debug={directory}",
             "--configuration", f"clang-tidy={quality}",
             "--clang-format-executable", sys.executable, "--format", "json",
         ]
-        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
+        result = run_verify_cli(*argv)
         self.assertEqual(0, result.returncode, result.stderr)
         plan = json.loads(result.stdout)
         steps = {step["id"]: step["command"] for step in plan["steps"]}
@@ -606,8 +624,7 @@ class VerificationExecutionTest(unittest.TestCase):
             },
             outputs,
         )
-        duplicate = [*command[:-2], "--configuration", f"asan-ubsan={directory}", "--format", "json"]
-        rejected = subprocess.run(duplicate, cwd=ROOT, capture_output=True, text=True, check=False)
+        rejected = run_verify_cli(*argv[:-2], "--configuration", f"asan-ubsan={directory}", "--format", "json")
         self.assertNotEqual(0, rejected.returncode)
         self.assertIn("configuration", rejected.stderr.lower())
 
@@ -756,16 +773,11 @@ class VerificationExecutionTest(unittest.TestCase):
         self.assertFalse(self.report.with_name(self.report.name + ".lock").exists())
 
     def test_cli_rejects_unsupported_host_before_git_discovery_or_tool_preflight(self) -> None:
-        script = (
-            "import sys;from tools import verify;"
-            "verify.os.killpg=None;"
-            f"sys.argv=['verify','run','--repository-root',{str(self.root)!r},"
-            f"'--base-ref','nonexistent-base','--report',{str(self.report)!r}];"
-            "sys.exit(verify.main())"
-        )
-        result = subprocess.run(
-            [sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True, check=False,
-        )
+        with patch("tools.verify.os.killpg", None, create=True):
+            result = run_verify_cli(
+                "run", "--repository-root", str(self.root),
+                "--base-ref", "nonexistent-base", "--report", str(self.report),
+            )
         self.assertNotEqual(0, result.returncode)
         self.assertIn("POSIX owned process groups", result.stderr)
         self.assertNotIn("nonexistent-base...", result.stderr)
@@ -773,11 +785,10 @@ class VerificationExecutionTest(unittest.TestCase):
 
     def test_directory_mapping_does_not_redirect_explicit_gnu_coverage(self) -> None:
         directory = Path(self.temporary.name) / "development"
-        result = subprocess.run(
-            [sys.executable, str(TOOL), "plan", "--changed-file", "src/binder/bound_select.cpp",
-             "--configuration", f"dev-debug={directory}", "--gnu-debug-directory", "build/dev-debug",
-             "--format", "json"],
-            cwd=ROOT, capture_output=True, text=True, check=False,
+        result = run_verify_cli(
+            "plan", "--changed-file", "src/binder/bound_select.cpp",
+            "--configuration", f"dev-debug={directory}", "--gnu-debug-directory", "build/dev-debug",
+            "--format", "json",
         )
         self.assertEqual(0, result.returncode, result.stderr)
         steps = {step["id"]: step["command"] for step in json.loads(result.stdout)["steps"]}
@@ -929,25 +940,37 @@ class EvidenceLockTest(unittest.TestCase):
 
 
 class SharedVerificationTest(unittest.TestCase):
+    _template_dir: tempfile.TemporaryDirectory[str]
+    _template_repo: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._template_dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._template_dir.cleanup)
+        repo = Path(cls._template_dir.name) / "repo"
+        repo.mkdir()
+        (repo / "check.py").write_text(
+            "from pathlib import Path\n"
+            "path=Path(__file__).with_name('executions')\n"
+            "path.write_text(str(int(path.read_text())+1 if path.exists() else 1))\n"
+        )
+        (repo / "project").mkdir()
+        (repo / "project/verification-policy.json").write_bytes(
+            (ROOT / "project/verification-policy.json").read_bytes()
+        )
+        (repo / ".gitignore").write_text(
+            "executions\nshared.json\nshared.json.lock\nshared-*/\nowner/\nother/\n"
+        )
+        initialize_repository(repo)
+        cls._template_repo = repo
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name) / "repo"
+        shutil.copytree(self._template_repo, self.root)
         self.marker = self.root / "executions"
         self.script = self.root / "check.py"
-        self.script.write_text(
-            "from pathlib import Path\n"
-            f"path=Path({str(self.marker)!r})\n"
-            "path.write_text(str(int(path.read_text())+1 if path.exists() else 1))\n"
-        )
-        (self.root / "project").mkdir()
-        (self.root / "project/verification-policy.json").write_bytes(
-            (ROOT / "project/verification-policy.json").read_bytes()
-        )
-        (self.root / ".gitignore").write_text(
-            "executions\nshared.json\nshared.json.lock\nshared-*/\nowner/\nother/\n"
-        )
-        initialize_repository(self.root)
 
     def fixture(self, name: str, extra: bool = False, timeout: int = 10) -> Path:
         directory = self.root / name
@@ -970,11 +993,10 @@ class SharedVerificationTest(unittest.TestCase):
         return directory
 
     def run_shared(self, owner: Path, other: Path) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, str(TOOL), "run-shared", "--repository-root", str(self.root),
-             "--owner-build-directory", str(owner),
-             "--build-directory", str(other), "--report", str(self.root / "shared.json")],
-            cwd=ROOT, capture_output=True, text=True, check=False,
+        return run_verify_cli(
+            "run-shared", "--repository-root", str(self.root),
+            "--owner-build-directory", str(owner),
+            "--build-directory", str(other), "--report", str(self.root / "shared.json"),
         )
 
     def test_matching_shared_instances_execute_once(self) -> None:

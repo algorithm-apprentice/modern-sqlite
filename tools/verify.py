@@ -1137,7 +1137,7 @@ def build_native(directory: Path, parallel: int, policy: dict, root: Path) -> in
     return subprocess.run(command, cwd=root, check=False).returncode
 
 
-def arguments() -> argparse.Namespace:
+def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Plan change-aware verification without hiding missing coverage.")
     commands = parser.add_subparsers(dest="operation", required=True)
     for operation in ("plan", "run"):
@@ -1168,11 +1168,11 @@ def arguments() -> argparse.Namespace:
     shared.add_argument("--owner-build-directory", type=Path, required=True)
     shared.add_argument("--build-directory", type=Path, action="append", default=[])
     shared.add_argument("--report", type=Path, required=True)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = arguments()
+def main(argv: list[str] | None = None) -> int:
+    args = arguments(argv)
     root = args.repository_root.resolve()
     try:
         if args.operation == "run":

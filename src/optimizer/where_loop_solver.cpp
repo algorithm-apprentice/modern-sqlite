@@ -432,6 +432,56 @@ class WhereLoopBuilder final {
       if (!proceed) {
         return false;
       }
+      for (std::size_t term_index = 0; term_index < terms_.size(); ++term_index) {
+        const auto& term = terms_[term_index];
+        if (term.between == nullptr || !term.left_is_column ||
+            term.left_column != equivalent[current] || (current != 0U && term.outer_on)) {
+          continue;
+        }
+        const SourceMask prerequisites =
+            term.left_prerequisites | term.right_prerequisites | term.key_floor;
+        if ((prerequisites & ~available) != 0U ||
+            (prerequisites & SourceBit(equivalent[current].source_position)) != 0U ||
+            (prerequisites & SourceBit(target.source_position)) != 0U ||
+            !ConstraintCompatibleWithSource(core_, target.source_position,
+                                            plan_.JoinKinds(core_.table_sources.size()), term)) {
+          continue;
+        }
+        const BoundBetweenExpression& between = *term.between;
+        if (index_term != nullptr) {
+          const auto& table =
+              bound_.catalog()->table(*core_.table_sources[target.source_position].table);
+          const auto* index_column = std::get_if<ColumnId>(&index_term->target);
+          const TypeAffinity affinity = index_column != nullptr
+                                            ? table.columns[index_column->value].affinity
+                                            : TypeAffinity::kInteger;
+          if (!IndexAffinityMatches(between.low_affinity, affinity) ||
+              !IndexAffinityMatches(between.high_affinity, affinity) ||
+              !CatalogNamesEqual(bound_.collations()[between.low_collation.value()].name,
+                                 index_term->collation_name) ||
+              !CatalogNamesEqual(bound_.collations()[between.high_collation.value()].name,
+                                 index_term->collation_name)) {
+            continue;
+          }
+        }
+        const Match match{
+            .constraint =
+                IndexConstraintMatch{
+                    .kind = IndexConstraintKind::kBetween,
+                    .key = between.low,
+                    .upper_key = between.high,
+                    .predicate = term.predicate,
+                    .conjunct_position = term.conjunct_position,
+                    .inclusive = true,
+                },
+            .term = term_index,
+            .prerequisites = prerequisites,
+            .transitive = current != 0U,
+        };
+        if (!visitor(match)) {
+          return false;
+        }
+      }
     }
     return true;
   }
@@ -615,17 +665,22 @@ class WhereLoopBuilder final {
     const auto probability = [&](const PhysicalRangeBound& bound) {
       return PredicateTruthProbability(bound_, bound.predicate);
     };
-    if (lower.has_value()) {
+    if (lower.has_value() && upper.has_value() && lower->predicate == upper->predicate) {
       const LogEst truth = probability(*lower);
-      estimate += truth <= 0 ? truth : -kRangeReduction;
-    }
-    if (upper.has_value()) {
-      const LogEst truth = probability(*upper);
-      estimate += truth <= 0 ? truth : -kRangeReduction;
-    }
-    if (lower.has_value() && upper.has_value() && probability(*lower) > 0 &&
-        probability(*upper) > 0) {
-      estimate -= kRangeReduction;
+      estimate += truth <= 0 ? truth : -3 * kRangeReduction;
+    } else {
+      if (lower.has_value()) {
+        const LogEst truth = probability(*lower);
+        estimate += truth <= 0 ? truth : -kRangeReduction;
+      }
+      if (upper.has_value()) {
+        const LogEst truth = probability(*upper);
+        estimate += truth <= 0 ? truth : -kRangeReduction;
+      }
+      if (lower.has_value() && upper.has_value() && probability(*lower) > 0 &&
+          probability(*upper) > 0) {
+        estimate -= kRangeReduction;
+      }
     }
     return std::min(
         input - static_cast<LogEst>(lower.has_value()) - static_cast<LogEst>(upper.has_value()),
@@ -884,6 +939,7 @@ class WhereLoopBuilder final {
         IndexColumn(loop.source_position, index.terms[column]), &index.terms[column],
         [&](const Match& match) {
           const bool equality = match.constraint.kind == IndexConstraintKind::kEquality;
+          const bool between = match.constraint.kind == IndexConstraintKind::kBetween;
           if ((candidate.node.range.has_value() &&
                (equality || match.constraint.kind != IndexConstraintKind::kUpper)) ||
               (!equality && index.statistics.unordered)) {
@@ -925,9 +981,19 @@ class WhereLoopBuilder final {
                   .order = index.terms[column].order,
               };
             }
-            (match.constraint.kind == IndexConstraintKind::kLower ? candidate.node.range->lower
-                                                                  : candidate.node.range->upper) =
-                RangeBound(match, candidate.node.range->affinity);
+            if (between) {
+              Match lower_match = match;
+              lower_match.constraint.kind = IndexConstraintKind::kLower;
+              Match upper_match = match;
+              upper_match.constraint.kind = IndexConstraintKind::kUpper;
+              upper_match.constraint.key = match.constraint.upper_key;
+              candidate.node.range->lower = RangeBound(lower_match, candidate.node.range->affinity);
+              candidate.node.range->upper = RangeBound(upper_match, candidate.node.range->affinity);
+            } else {
+              (match.constraint.kind == IndexConstraintKind::kLower ? candidate.node.range->lower
+                                                                    : candidate.node.range->upper) =
+                  RangeBound(match, candidate.node.range->affinity);
+            }
             output = RangeEstimate(input, candidate.node.range->lower, candidate.node.range->upper);
           }
           loop.published = PublishIndexCandidate(bound_, source, candidate, false, output);
@@ -939,7 +1005,7 @@ class WhereLoopBuilder final {
           }
           if (equality) {
             candidate.node.equalities.pop_back();
-          } else if (match.constraint.kind == IndexConstraintKind::kUpper &&
+          } else if (!between && match.constraint.kind == IndexConstraintKind::kUpper &&
                      candidate.node.range->lower.has_value()) {
             candidate.node.range->upper.reset();
           } else {
@@ -958,6 +1024,14 @@ class WhereLoopBuilder final {
     return ScanConstraints(
         LoopColumnReference{.source_position = position}, nullptr,
         [&](const Match& match) {
+          if (match.constraint.kind == IndexConstraintKind::kBetween) {
+            Match lower_match = match;
+            lower_match.constraint.kind = IndexConstraintKind::kLower;
+            Match upper_match = match;
+            upper_match.constraint.kind = IndexConstraintKind::kUpper;
+            upper_match.constraint.key = match.constraint.upper_key;
+            return AddRowIdRange(position, source, prerequisites, lower_match, upper_match);
+          }
           if (match.constraint.kind != IndexConstraintKind::kEquality) {
             if (!AddRowIdRange(position, source, prerequisites, match, std::nullopt)) {
               return false;
