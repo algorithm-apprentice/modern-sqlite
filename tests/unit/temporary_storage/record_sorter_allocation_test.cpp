@@ -119,7 +119,8 @@ int main() try {
     }
   }
   count_allocations = false;
-  if (allocation_count.load(std::memory_order_relaxed) != kRecordCount ||
+  const std::size_t memory_allocations = allocation_count.load(std::memory_order_relaxed);
+  if (memory_allocations == 0U || memory_allocations > 32U ||
       memory_sorter.record_count() != kRecordCount || memory_sorter.has_spilled()) {
     return 1;
   }
