@@ -442,8 +442,19 @@ Result<IndexSeekResult> WritableCursor::SeekIndex(std::span<const SqlValue> key,
   const bool fast_int_key = key.size() == 1U && key[0].type() == SqlValueType::kInteger &&
                             (columns[0].direction() == IndexSortDirection::kAscending ||
                              columns[0].direction() == IndexSortDirection::kDescending);
-  const std::int64_t target_int = fast_int_key ? key[0].integer_value().value_or(0) : 0;
-  const bool descending = fast_int_key && columns[0].direction() == IndexSortDirection::kDescending;
+  const bool fast_two_int_key = key.size() == 2U && key[0].type() == SqlValueType::kInteger &&
+                                key[1].type() == SqlValueType::kInteger &&
+                                (columns[0].direction() == IndexSortDirection::kAscending ||
+                                 columns[0].direction() == IndexSortDirection::kDescending) &&
+                                (columns[1].direction() == IndexSortDirection::kAscending ||
+                                 columns[1].direction() == IndexSortDirection::kDescending);
+  const std::int64_t target_int =
+      (fast_int_key || fast_two_int_key) ? key[0].integer_value().value_or(0) : 0;
+  const std::int64_t target_int1 = fast_two_int_key ? key[1].integer_value().value_or(0) : 0;
+  const bool descending = (fast_int_key || fast_two_int_key) &&
+                          columns[0].direction() == IndexSortDirection::kDescending;
+  const bool descending1 =
+      fast_two_int_key && columns[1].direction() == IndexSortDirection::kDescending;
   const bool allow_const_ints = record_options_.schema_format >= DatabaseSchemaFormat::kFour;
   while (true) {
     auto page = CurrentPage();
@@ -452,14 +463,24 @@ Result<IndexSeekResult> WritableCursor::SeekIndex(std::span<const SqlValue> key,
       return std::unexpected(std::move(page.error()));
     }
     BtreePageSearchResult found_pos{};
-    if (!(fast_int_key && page->TrySearchIndexInt64(
-                              IndexInt64ProbeOptions{
-                                  .target = target_int,
-                                  .prefix_bias = 0,
-                                  .descending = descending,
-                                  .allow_const_ints = allow_const_ints,
-                              },
-                              found_pos))) {
+    const bool fast_hit = (fast_int_key && page->TrySearchIndexInt64(
+                                               IndexInt64ProbeOptions{
+                                                   .target = target_int,
+                                                   .prefix_bias = 0,
+                                                   .descending = descending,
+                                                   .allow_const_ints = allow_const_ints,
+                                               },
+                                               found_pos)) ||
+                          (fast_two_int_key && page->TrySearchIndexTwoInt64(
+                                                   IndexTwoInt64ProbeOptions{
+                                                       .target0 = target_int,
+                                                       .target1 = target_int1,
+                                                       .descending0 = descending,
+                                                       .descending1 = descending1,
+                                                       .allow_const_ints = allow_const_ints,
+                                                   },
+                                                   found_pos));
+    if (!fast_hit) {
       auto search = SearchIndexCells(
           page->cell_count(), [&](std::size_t index) -> Result<std::weak_ordering> {
             ByteView local_payload{};
@@ -888,7 +909,7 @@ Status WritableCursor::ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace
 
 Status WritableCursor::InsertIndex(ByteView record, std::span<const SqlValue> key,
                                    BtreeInsertMode mode, std::vector<std::byte>& seek_scratch,
-                                   BtreeWriteWorkspace& workspace) {
+                                   BtreeWriteWorkspace& workspace, bool verified_encoding) {
   if (table_) {
     return std::unexpected(Misuse("index insertion requires an index B-tree cursor"));
   }
@@ -896,19 +917,21 @@ Status WritableCursor::InsertIndex(ByteView record, std::span<const SqlValue> ke
   if (key.empty() || key.size() != columns.size()) {
     return std::unexpected(Misuse("index insertion requires a complete comparison key"));
   }
-  auto record_view = RecordView::Parse(record, record_options_);
-  if (!record_view.has_value()) {
-    return std::unexpected(std::move(record_view.error()));
-  }
-  if (record_view->field_count() != key.size()) {
-    return std::unexpected(Misuse("index record field count does not match its complete key"));
-  }
-  auto stored_comparison = CompareIndexRecord(*record_view, key, columns);
-  if (!stored_comparison.has_value()) {
-    return std::unexpected(std::move(stored_comparison.error()));
-  }
-  if (stored_comparison->ordering != std::weak_ordering::equivalent) {
-    return std::unexpected(Misuse("index record does not match its comparison key"));
+  if (!verified_encoding) {
+    auto record_view = RecordView::Parse(record, record_options_);
+    if (!record_view.has_value()) {
+      return std::unexpected(std::move(record_view.error()));
+    }
+    if (record_view->field_count() != key.size()) {
+      return std::unexpected(Misuse("index record field count does not match its complete key"));
+    }
+    auto stored_comparison = CompareIndexRecord(*record_view, key, columns);
+    if (!stored_comparison.has_value()) {
+      return std::unexpected(std::move(stored_comparison.error()));
+    }
+    if (stored_comparison->ordering != std::weak_ordering::equivalent) {
+      return std::unexpected(Misuse("index record does not match its comparison key"));
+    }
   }
 
   auto peers = SavePeers();
@@ -1032,23 +1055,28 @@ Result<bool> WritableCursor::TryFastAppendIndexLeaf(ByteView record) {
   }
 
   const std::uint64_t checkpoint = owner_->mutation_sequence();
-  auto promoted = owner_->Promote(slot);
-  if (!promoted.has_value()) {
-    return std::unexpected(std::move(promoted.error()));
-  }
-  auto writable = owner_->MutableBytes(slot);
-  if (!writable.has_value()) {
-    owner_->MarkRollbackRequiredAfter(writable.error().code(), checkpoint);
-    EnterFault();
-    return std::unexpected(std::move(writable.error()));
+  MutableByteView writable = owner_->TryBorrowFastWritable(slot);
+  const bool fast_borrowed = !writable.empty();
+  if (!fast_borrowed) {
+    auto promoted = owner_->Promote(slot);
+    if (!promoted.has_value()) {
+      return std::unexpected(std::move(promoted.error()));
+    }
+    auto mutable_res = owner_->MutableBytes(slot);
+    if (!mutable_res.has_value()) {
+      owner_->MarkRollbackRequiredAfter(mutable_res.error().code(), checkpoint);
+      EnterFault();
+      return std::unexpected(std::move(mutable_res.error()));
+    }
+    writable = *mutable_res;
   }
   const std::size_t new_offset = content_offset - cell_size;
-  std::byte* const dst = writable->data();
+  std::byte* const dst = writable.data();
   if (record.size() < 0x80U) {
     dst[new_offset] = static_cast<std::byte>(record.size());
   } else {
     const auto encoded =
-        EncodeSqliteVarint(record.size(), writable->subspan(new_offset, varint_len));
+        EncodeSqliteVarint(record.size(), writable.subspan(new_offset, varint_len));
     if (!encoded.has_value()) {
       owner_->MarkRollbackRequiredAfter(ErrorCode::kMisuse, checkpoint);
       EnterFault();
@@ -1061,17 +1089,19 @@ Result<bool> WritableCursor::TryFastAppendIndexLeaf(ByteView record) {
   if (unpadded < cell_size) {
     std::memset(dst + new_offset + unpadded, 0, cell_size - unpadded);
   }
-  Store16(*writable, BigEndian16{.offset = pointer_end, .value = new_offset});
-  Store16(*writable, BigEndian16{.offset = hdr + 3U, .value = cell_count + 1U});
-  Store16(*writable, BigEndian16{.offset = hdr + 5U, .value = new_offset});
+  Store16(writable, BigEndian16{.offset = pointer_end, .value = new_offset});
+  Store16(writable, BigEndian16{.offset = hdr + 3U, .value = cell_count + 1U});
+  Store16(writable, BigEndian16{.offset = hdr + 5U, .value = new_offset});
   owner_->NoteMutation();
   SetCurrentIndex(cell_count);
   frames_[frame_count_ - 1U].child_index = cell_count;
 
-  auto demoted = owner_->DemoteSlot({.slot = slot, .mutation_checkpoint = checkpoint});
-  if (!demoted.has_value()) {
-    EnterFault();
-    return std::unexpected(std::move(demoted.error()));
+  if (!fast_borrowed) {
+    auto demoted = owner_->DemoteSlot({.slot = slot, .mutation_checkpoint = checkpoint});
+    if (!demoted.has_value()) {
+      EnterFault();
+      return std::unexpected(std::move(demoted.error()));
+    }
   }
   return true;
 }

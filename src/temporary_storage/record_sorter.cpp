@@ -19,6 +19,7 @@
 #include "modern_sqlite/platform/vfs.hpp"
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
+#include "record_sorter_prefix.hpp"
 #include "temporary_storage_internal.hpp"
 
 namespace modern_sqlite {
@@ -27,142 +28,13 @@ namespace {
 constexpr std::size_t kMergeRunCount = std::numeric_limits<std::size_t>::digits + 1U;
 constexpr std::size_t kMergeFanIn = 16;
 
+using temporary_storage_detail::ComputeSortablePrefix64;
 using temporary_storage_detail::Corruption;
 using temporary_storage_detail::Internal;
+using temporary_storage_detail::IsExactSortableKey;
 using temporary_storage_detail::Misuse;
 using temporary_storage_detail::TooLarge;
 using temporary_storage_detail::ValidateRecordSorterDescriptor;
-
-constexpr std::uint64_t kPayloadMask62 = (std::uint64_t{1} << 62U) - 1U;
-
-[[nodiscard]] std::uint64_t PackBytesPrefix7(const std::byte* data, std::size_t size) noexcept {
-  std::uint64_t acc = 0U;
-  const std::size_t n = size < 7U ? size : 7U;
-  for (std::size_t i = 0U; i < n; ++i) {
-    acc |= static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(data[i])) << (48U - (i * 8U));
-  }
-  return acc;
-}
-
-enum class SortClass : std::uint8_t {
-  kNumeric = 0,
-  kText = 1,
-  kBlob = 2,
-};
-
-[[nodiscard]] std::uint64_t FinalizeSortablePrefix(SortClass sort_class, std::uint64_t payload_62,
-                                                   const IndexColumnOrder& order) noexcept {
-  auto cls = static_cast<std::uint64_t>(sort_class);
-  const bool desc = order.direction() == IndexSortDirection::kDescending;
-  const bool nulls_last = order.null_placement() == IndexNullPlacement::kLast;
-  if (desc) {
-    cls = 2U - cls;
-    payload_62 = (~payload_62) & kPayloadMask62;
-  }
-  const std::uint64_t tag = nulls_last ? cls : (cls + 1U);
-  return (tag << 62U) | payload_62;
-}
-
-[[nodiscard]] std::uint64_t SortablePrefixNumeric(double d,
-                                                  const IndexColumnOrder& order) noexcept {
-  if (std::isnan(d)) {
-    return order.null_placement() == IndexNullPlacement::kLast ? ~std::uint64_t{0}
-                                                               : std::uint64_t{0};
-  }
-  if (d == 0.0) {
-    d = 0.0;
-  }
-  const auto bits = std::bit_cast<std::uint64_t>(d);
-  const std::uint64_t ord =
-      (bits & (std::uint64_t{1} << 63U)) != 0U ? ~bits : (bits ^ (std::uint64_t{1} << 63U));
-  return FinalizeSortablePrefix(SortClass::kNumeric, ord >> 2U, order);
-}
-
-[[nodiscard]] std::uint64_t ComputeSortablePrefix64(const SqlValue& value,
-                                                    const IndexColumnOrder& order,
-                                                    bool is_binary_collation) noexcept {
-  switch (value.type()) {
-    case SqlValueType::kNull:
-      return order.null_placement() == IndexNullPlacement::kLast ? ~std::uint64_t{0}
-                                                                 : std::uint64_t{0};
-    case SqlValueType::kInteger:
-      return SortablePrefixNumeric(static_cast<double>(value.integer_value().value_or(0)), order);
-    case SqlValueType::kReal:
-      return SortablePrefixNumeric(value.real_value().value_or(0.0), order);
-    case SqlValueType::kText: {
-      std::uint64_t payload = 0U;
-      if (is_binary_collation) {
-        if (const auto tv = value.text_value(); tv.has_value()) {
-          const ByteView bytes = AsBytes(tv->bytes());
-          payload = PackBytesPrefix7(bytes.data(), bytes.size());
-        }
-      }
-      return FinalizeSortablePrefix(SortClass::kText, payload, order);
-    }
-    case SqlValueType::kBlob: {
-      std::uint64_t payload = 0U;
-      if (const auto bv = value.blob_value(); bv.has_value()) {
-        payload = PackBytesPrefix7(bv->data(), bv->size());
-      }
-      return FinalizeSortablePrefix(SortClass::kBlob, payload, order);
-    }
-  }
-  return 0U;
-}
-
-[[nodiscard]] std::uint64_t ComputeSortablePrefix64(const RecordFieldView& field,
-                                                    const IndexColumnOrder& order,
-                                                    bool is_binary_collation) noexcept {
-  switch (field.type()) {
-    case SqlValueType::kNull:
-      return order.null_placement() == IndexNullPlacement::kLast ? ~std::uint64_t{0}
-                                                                 : std::uint64_t{0};
-    case SqlValueType::kInteger:
-      return SortablePrefixNumeric(static_cast<double>(field.integer_value().value_or(0)), order);
-    case SqlValueType::kReal:
-      return SortablePrefixNumeric(field.real_value().value_or(0.0), order);
-    case SqlValueType::kText: {
-      std::uint64_t payload = 0U;
-      if (is_binary_collation) {
-        if (const auto tv = field.text_value(); tv.has_value()) {
-          const ByteView bytes = AsBytes(tv->bytes());
-          payload = PackBytesPrefix7(bytes.data(), bytes.size());
-        }
-      }
-      return FinalizeSortablePrefix(SortClass::kText, payload, order);
-    }
-    case SqlValueType::kBlob: {
-      std::uint64_t payload = 0U;
-      if (const auto bv = field.blob_value(); bv.has_value()) {
-        payload = PackBytesPrefix7(bv->data(), bv->size());
-      }
-      return FinalizeSortablePrefix(SortClass::kBlob, payload, order);
-    }
-  }
-  return 0U;
-}
-
-[[nodiscard]] bool IsExactSortableKey(const SqlValue& value) noexcept {
-  if (value.type() == SqlValueType::kNull) {
-    return true;
-  }
-  if (const auto iv = value.integer_value(); iv.has_value()) {
-    constexpr auto kExactLimit = static_cast<std::int64_t>(std::uint64_t{1} << 50U);
-    return *iv > -kExactLimit && *iv < kExactLimit;
-  }
-  return false;
-}
-
-[[nodiscard]] bool IsExactSortableKey(const RecordFieldView& field) noexcept {
-  if (field.type() == SqlValueType::kNull) {
-    return true;
-  }
-  if (const auto iv = field.integer_value(); iv.has_value()) {
-    constexpr auto kExactLimit = static_cast<std::int64_t>(std::uint64_t{1} << 50U);
-    return *iv > -kExactLimit && *iv < kExactLimit;
-  }
-  return false;
-}
 
 }  // namespace
 
@@ -1121,6 +993,161 @@ struct RecordSorter::Impl final : TemporaryStorageSpillTarget {
     return {};
   }
 
+  [[nodiscard]] bool TryInsertSmallBulk(std::span<const SqlValue> values) noexcept {
+    constexpr std::size_t kMaxFastFields = 4U;
+    const std::size_t n = values.size();
+    if (n == 0U || n > kMaxFastFields || bulk_memory.size().value() <= bulk_used) {
+      return false;
+    }
+    const bool allow_const = descriptor.record_options.schema_format >= RecordSchemaFormat::kFour;
+    std::array<std::uint8_t, kMaxFastFields> serial_types{};
+    std::array<std::uint8_t, kMaxFastFields> field_sizes{};
+    std::array<const void*, kMaxFastFields> byte_ptrs{};
+    std::size_t body_size = 0U;
+    for (std::size_t i = 0U; i < n; ++i) {
+      const SqlValue& src = values[i];
+      switch (src.type()) {
+        case SqlValueType::kNull:
+          serial_types[i] = 0U;
+          field_sizes[i] = 0U;
+          break;
+        case SqlValueType::kInteger: {
+          const std::int64_t v = src.integer_value().value_or(0);
+          if (v == 0 && allow_const) {
+            serial_types[i] = 8U;
+            field_sizes[i] = 0U;
+          } else if (v == 1 && allow_const) {
+            serial_types[i] = 9U;
+            field_sizes[i] = 0U;
+          } else if (v >= -128 && v <= 127) {
+            serial_types[i] = 1U;
+            field_sizes[i] = 1U;
+            body_size += 1U;
+          } else if (v >= -32768 && v <= 32767) {
+            serial_types[i] = 2U;
+            field_sizes[i] = 2U;
+            body_size += 2U;
+          } else if (v >= -8388608 && v <= 8388607) {
+            serial_types[i] = 3U;
+            field_sizes[i] = 3U;
+            body_size += 3U;
+          } else if (v >= std::numeric_limits<std::int32_t>::min() &&
+                     v <= std::numeric_limits<std::int32_t>::max()) {
+            serial_types[i] = 4U;
+            field_sizes[i] = 4U;
+            body_size += 4U;
+          } else if (v >= std::int64_t{-140737488355328} && v <= std::int64_t{140737488355327}) {
+            serial_types[i] = 5U;
+            field_sizes[i] = 6U;
+            body_size += 6U;
+          } else {
+            serial_types[i] = 6U;
+            field_sizes[i] = 8U;
+            body_size += 8U;
+          }
+          break;
+        }
+        case SqlValueType::kReal:
+          serial_types[i] = 7U;
+          field_sizes[i] = 8U;
+          body_size += 8U;
+          break;
+        case SqlValueType::kText: {
+          const auto tv = src.text_value();
+          if (!tv.has_value() || tv->bytes().size() > 57U) {
+            return false;
+          }
+          const std::size_t len = tv->bytes().size();
+          serial_types[i] = static_cast<std::uint8_t>(13U + (len * 2U));
+          field_sizes[i] = static_cast<std::uint8_t>(len);
+          byte_ptrs[i] = tv->bytes().data();
+          body_size += len;
+          break;
+        }
+        case SqlValueType::kBlob: {
+          const auto bv = src.blob_value();
+          if (!bv.has_value() || bv->size() > 57U) {
+            return false;
+          }
+          const std::size_t len = bv->size();
+          serial_types[i] = static_cast<std::uint8_t>(12U + (len * 2U));
+          field_sizes[i] = static_cast<std::uint8_t>(len);
+          byte_ptrs[i] = bv->data();
+          body_size += len;
+          break;
+        }
+      }
+    }
+    const std::size_t header_end = 1U + n;
+    const std::size_t encoded_size = header_end + body_size;
+    const std::size_t unaligned = kBulkHeaderSize + encoded_size;
+    const std::size_t cell_size = (unaligned + kBulkAlignment - 1U) & ~(kBulkAlignment - 1U);
+    if (cell_size > memory_threshold.value() || bulk_used > memory_threshold.value() - cell_size ||
+        cell_size > bulk_memory.size().value() - bulk_used) {
+      return false;
+    }
+
+    const std::uint64_t offset = bulk_used;
+    const MutableByteView arena = bulk_memory.mutable_view();
+    std::byte* const dst = arena.data() + bulk_used + kBulkHeaderSize;
+    dst[0] = static_cast<std::byte>(header_end);
+    for (std::size_t i = 0U; i < n; ++i) {
+      dst[1U + i] = static_cast<std::byte>(serial_types[i]);
+    }
+    std::size_t pos = header_end;
+    for (std::size_t i = 0U; i < n; ++i) {
+      const std::uint8_t sz = field_sizes[i];
+      if (sz == 0U) {
+        continue;
+      }
+      const std::uint8_t st = serial_types[i];
+      const SqlValue& src = values[i];
+      if (st <= 6U) {
+        const auto bits = std::bit_cast<std::uint64_t>(src.integer_value().value_or(0));
+        for (std::size_t b = 0U; b < sz; ++b) {
+          dst[pos + b] = static_cast<std::byte>((bits >> ((sz - 1U - b) * 8U)) & 0xFFU);
+        }
+      } else if (st == 7U) {
+        const auto bits = std::bit_cast<std::uint64_t>(src.real_value().value_or(0.0));
+        for (std::size_t b = 0U; b < 8U; ++b) {
+          dst[pos + b] = static_cast<std::byte>((bits >> ((7U - b) * 8U)) & 0xFFU);
+        }
+      } else {
+        std::memcpy(dst + pos, byte_ptrs[i], sz);
+      }
+      pos += sz;
+    }
+
+    const std::uint64_t key0 =
+        ComputeSortablePrefix64(values[0], descriptor.key_columns[0], key0_is_binary);
+    const bool exact0 = IsExactSortableKey(values[0]);
+    const std::uint64_t exact_flag = exact0 ? 0x10U : 0U;
+    std::uint64_t key1 = 0U;
+    bool exact1 = false;
+    if (descriptor.key_field_count >= 2U) {
+      key1 = ComputeSortablePrefix64(values[1], descriptor.key_columns[1], key1_is_binary);
+      exact1 = IsExactSortableKey(values[1]);
+    }
+    RecordBulkSortKey(key0, exact0, key1, exact1);
+    StoreBulkField(arena, offset, BulkHeaderField::Next, kNoBulkOffset);
+    StoreBulkField(arena, offset, BulkHeaderField::SizeAndHeaderOffset,
+                   (static_cast<std::uint64_t>(encoded_size) << 8U) | exact_flag | 1U);
+    StoreBulkField(arena, offset, BulkHeaderField::HeaderEndAndFieldCount,
+                   (static_cast<std::uint64_t>(header_end) << 16U) | (n & 0xffffU));
+    StoreBulkField(arena, offset, BulkHeaderField::Key0Prefix, key0);
+    StoreBulkField(arena, offset, BulkHeaderField::Key1Prefix, key1);
+    if (bulk_tail == kNoBulkOffset) {
+      bulk_head = offset;
+    } else {
+      SetBulkNext(bulk_tail, offset);
+    }
+    bulk_tail = offset;
+    bulk_used += cell_size;
+    ++bulk_record_count;
+    ++count;
+    return true;
+  }
+
   [[nodiscard]] Status InsertBulk(std::span<const SqlValue> values,
                                   record_codec_detail::ValidatedRecordLayout layout) {
     auto cell_size = BulkCellSize(layout.encoded_size);
@@ -2025,6 +2052,9 @@ Status RecordSorter::Insert(std::span<const SqlValue> values) {
   }
   if (impl_->count == std::numeric_limits<std::size_t>::max()) {
     return std::unexpected(TooLarge("sorter record count is exhausted"));
+  }
+  if (impl_->TryInsertSmallBulk(values)) {
+    return {};
   }
   auto layout = record_codec_detail::MeasureRecordLayout(values, impl_->descriptor.record_options);
   if (!layout.has_value()) {

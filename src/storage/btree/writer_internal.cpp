@@ -283,6 +283,23 @@ Status MutationPageOwner::Promote(std::size_t slot) {
   return {};
 }
 
+MutableByteView MutationPageOwner::TryBorrowFastWritable(std::size_t slot) noexcept {
+  if (pager_ == nullptr || !pager_->in_write_transaction() ||
+      pager_->write_failure_code().has_value() ||
+      pager_->write_transaction_generation() != generation_ || slot >= pages_.size()) {
+    return {};
+  }
+  const OwnedPage& page = pages_[slot];
+  if (page.staged_count != 0U) {
+    return {};
+  }
+  const auto* read = std::get_if<ReadPagePin>(&page.pin);
+  if (read == nullptr) {
+    return {};
+  }
+  return pager_->TryBorrowAlreadyWritableBytes(*read);
+}
+
 Status MutationPageOwner::MarkDontWrite(PageNumber page_number) {
   auto active = CheckActive();
   if (!active.has_value()) {

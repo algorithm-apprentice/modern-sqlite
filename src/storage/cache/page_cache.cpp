@@ -49,10 +49,20 @@ Result<MutableByteView> PageCache::Pin::mutable_bytes() {
     if (entry_->dont_write) {
       return std::unexpected(Misuse("mutable page bytes require writable state"));
     }
+    entry_->frame.ClearHeaderHint();
     return entry_->frame.bytes_.mutable_view();
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
+}
+
+MutableByteView PageCache::Pin::MutableBytesForSoleDirtyPager() const noexcept {
+  if (entry_ == nullptr || entry_->pin_count != 1U || entry_->exclusively_pinned ||
+      !entry_->frame.dirty_ || entry_->dont_write) {
+    return {};
+  }
+  entry_->frame.ClearHeaderHint();
+  return entry_->frame.bytes_.mutable_view();
 }
 
 Status PageCache::Pin::MarkDirty() {
@@ -418,6 +428,7 @@ PageCache::Pin PageCache::PublishFill(Fill& fill, bool exclusive) noexcept {
   assert(Find(fill.page_number_) == nullptr);
 
   entry.frame.page_number_ = fill.page_number_;
+  entry.frame.ClearHeaderHint();
   entry.active = true;
   LinkHash(entry);
   ++active_page_count_;
@@ -497,6 +508,7 @@ Status PageCache::RestoreBytesForPager(Pin& pin, ByteView bytes) try {
     return std::unexpected(
         Misuse("page replay requires an owned exclusive pin and one complete page"));
   }
+  pin.entry_->frame.ClearHeaderHint();
   const auto copied = CopyBytes(pin.entry_->frame.bytes_.mutable_view(), bytes);
   if (!copied.has_value()) {
     return std::unexpected(Misuse("replayed bytes do not fit their page"));
@@ -601,6 +613,7 @@ Status PageCache::PermuteExclusiveForPager(std::span<const PageCacheRekey> pages
     assert(source != sources.end());
     const auto source_index = static_cast<std::size_t>(source - sources.begin());
     entry.frame.page_number_ = rekey.final_page;
+    entry.frame.ClearHeaderHint();
     entry.needs_sync = needs_sync[source_index];
     LinkHash(entry);
   }
@@ -868,6 +881,7 @@ void PageCache::RemoveActive(Entry& entry) noexcept {
 void PageCache::ResetEntry(Entry& entry) noexcept {
   entry.frame.page_number_ = PageNumber{0};
   entry.frame.dirty_ = false;
+  entry.frame.ClearHeaderHint();
   entry.pin_count = 0;
   entry.hash_next = nullptr;
   entry.clean_previous = nullptr;

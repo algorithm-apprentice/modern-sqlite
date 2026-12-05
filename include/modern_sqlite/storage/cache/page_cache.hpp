@@ -22,6 +22,12 @@ class Pager;
 
 class PageFrame final {
  public:
+  struct HeaderHint {
+    std::uint64_t key = 0;
+    std::uint64_t word0 = 0;
+    std::uint64_t word1 = 0;
+  };
+
   PageFrame(const PageFrame&) = delete;
   PageFrame& operator=(const PageFrame&) = delete;
   PageFrame(PageFrame&&) = delete;
@@ -31,6 +37,9 @@ class PageFrame final {
   [[nodiscard]] PageNumber page_number() const noexcept { return page_number_; }
   [[nodiscard]] ByteView bytes() const noexcept { return bytes_.view(); }
   [[nodiscard]] bool dirty() const noexcept { return dirty_; }
+  [[nodiscard]] const HeaderHint& header_hint() const noexcept { return header_hint_; }
+  void SetHeaderHint(HeaderHint hint) const noexcept { header_hint_ = hint; }
+  void ClearHeaderHint() noexcept { header_hint_.key = 0U; }
 
  private:
   friend class PageCache;
@@ -42,6 +51,7 @@ class PageFrame final {
   PageNumber page_number_;
   ByteBuffer bytes_;
   bool dirty_ = false;
+  mutable HeaderHint header_hint_{};
 };
 
 struct PageCacheOptions {
@@ -118,6 +128,7 @@ class PageCache final {
     Pin(PageCache& cache, Entry& entry, bool exclusive) noexcept
         : cache_(&cache), entry_(&entry), exclusive_(exclusive) {}
 
+    [[nodiscard]] MutableByteView MutableBytesForSoleDirtyPager() const noexcept;
     void Reset() noexcept;
 
     PageCache* cache_;

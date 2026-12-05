@@ -67,6 +67,7 @@ class MutationPageOwner final {
 
   [[nodiscard]] Result<std::reference_wrapper<const PageFrame>> Frame(std::size_t slot) const;
   [[nodiscard]] Result<MutableByteView> MutableBytes(std::size_t slot);
+  [[nodiscard]] MutableByteView TryBorrowFastWritable(std::size_t slot) noexcept;
   [[nodiscard]] std::optional<std::size_t> Find(PageNumber page_number) const noexcept;
   [[nodiscard]] bool IsWritable(std::size_t slot) const noexcept;
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
@@ -415,7 +416,7 @@ class WritableCursor final : public CursorState {
   [[nodiscard]] Status ReplaceCurrentTable(ByteView payload, BtreeWriteWorkspace& workspace);
   [[nodiscard]] Status InsertIndex(ByteView record, std::span<const SqlValue> key,
                                    BtreeInsertMode mode, std::vector<std::byte>& seek_scratch,
-                                   BtreeWriteWorkspace& workspace);
+                                   BtreeWriteWorkspace& workspace, bool verified_encoding = false);
   [[nodiscard]] Result<bool> InsertIndexRecord(ByteView record, BtreeInsertMode mode,
                                                std::vector<std::byte>& seek_scratch,
                                                BtreeWriteWorkspace& workspace);

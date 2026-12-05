@@ -5,6 +5,7 @@ namespace {
 using vm_detail::ColumnFunctionConsumer;
 using vm_detail::DispatchResult;
 using vm_detail::kSharedColumnThresholdBytes;
+using vm_detail::RuntimeAggregate;
 using vm_detail::RuntimeColumnCache;
 using vm_detail::RuntimeCursor;
 using vm_detail::RuntimeIndexRefill;
@@ -1232,6 +1233,80 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CancelCoroutineInstruction
       coroutines_[index] = CoroutineContinuation{.phase = CoroutinePhase::Cancelled};
     }
   }
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenAggregateInstruction& operation) {
+  RuntimeAggregate& runtime = aggregates_[operation.aggregate.value()];
+  if (runtime.function == nullptr || runtime.collation == nullptr || runtime.state.has_value()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "aggregate runtime cannot be opened"));
+  }
+  runtime.state.emplace(runtime.function->CreateState());
+  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Open);
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const StepAggregateInstruction& operation) {
+  RuntimeAggregate& runtime = aggregates_[operation.aggregate.value()];
+  if (runtime.function == nullptr || runtime.collation == nullptr || !runtime.state.has_value() ||
+      runtime.state->finalized()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "aggregate runtime is not open"));
+  }
+  const AggregateDescriptor& descriptor = program_->aggregate(operation.aggregate);
+  const std::span<const SqlValue> arguments =
+      descriptor.argument_count == 0U
+          ? std::span<const SqlValue>{}
+          : std::span<const SqlValue>{registers_}.subspan(operation.first_argument.value(),
+                                                          descriptor.argument_count);
+  const AggregateFunctionContext context(*runtime.collation,
+                                         ByteCount{limits_.maximum_value_bytes});
+  auto effect = runtime.function->Step(*runtime.state, context, arguments);
+  if (!effect.has_value()) {
+    return std::unexpected(std::move(effect.error()));
+  }
+  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Step);
+  if (!operation.effect_output.has_value()) {
+    return std::nullopt;
+  }
+  BytecodeAggregateStepEffect output = BytecodeAggregateStepEffect::kNoRepresentativePreference;
+  switch (*effect) {
+    case AggregateStepEffect::kNoRepresentativePreference:
+      break;
+    case AggregateStepEffect::kKeepRepresentative:
+      output = BytecodeAggregateStepEffect::kKeepRepresentative;
+      break;
+    case AggregateStepEffect::kReplaceRepresentative:
+      output = BytecodeAggregateStepEffect::kReplaceRepresentative;
+      break;
+  }
+  return SetRegister(*operation.effect_output, static_cast<std::int64_t>(output));
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const FinalizeAggregateInstruction& operation) {
+  RuntimeAggregate& runtime = aggregates_[operation.aggregate.value()];
+  if (runtime.function == nullptr || !runtime.state.has_value() || runtime.state->finalized()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "aggregate runtime is not open"));
+  }
+  auto result = runtime.function->Finalize(*runtime.state);
+  if (!result.has_value()) {
+    return std::unexpected(std::move(result.error()));
+  }
+  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Finalize);
+  return SetRegister(operation.output, std::move(*result));
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const ResetAggregateInstruction& operation) {
+  RuntimeAggregate& runtime = aggregates_[operation.aggregate.value()];
+  if (!runtime.state.has_value() || !runtime.state->finalized()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "aggregate runtime is not open"));
+  }
+  runtime.state->Reset();
+  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Reset);
+  return std::nullopt;
+}
+DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseAggregateInstruction& operation) {
+  RuntimeAggregate& runtime = aggregates_[operation.aggregate.value()];
+  if (!runtime.state.has_value() || !runtime.state->finalized()) {
+    return std::unexpected(VmError(ErrorCode::kInternal, "aggregate runtime is not open"));
+  }
+  runtime.state.reset();
+  MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Close);
   return std::nullopt;
 }
 
