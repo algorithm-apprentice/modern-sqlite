@@ -139,7 +139,7 @@ Status SqlValueAccess::CopyByteValue(SqlValue& value, ByteView source, SqlValueT
       retained->buffer.size().value() >= source.size() + kTerminatorBytes.value()) {
     const MutableByteView dst = retained->buffer.mutable_view();
     if (!source.empty()) {
-      std::memcpy(dst.data(), source.data(), source.size());
+      std::memmove(dst.data(), source.data(), source.size());
     }
     dst[source.size()] = std::byte{0};
     dst[source.size() + 1U] = std::byte{0};

@@ -278,12 +278,7 @@ class Pager final {
   [[nodiscard]] bool in_read_transaction() const noexcept {
     return state_ != PagerState::kOpen && state_ != PagerState::kError;
   }
-  [[nodiscard]] const DatabaseHeader* header() const noexcept {
-    if (!in_read_transaction() || !current_header_.has_value()) {
-      return nullptr;
-    }
-    return &*current_header_;
-  }
+  [[nodiscard]] const DatabaseHeader* header() const noexcept;
   [[nodiscard]] ByteCount page_size() const noexcept {
     if (cache_ == nullptr) {
       return options_.empty_database_page_size;

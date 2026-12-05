@@ -263,7 +263,7 @@ Status Vm::Impl::DetachExecutionContext() {
   attached_data_version_.reset();
   return {};
 }
-Status Vm::Impl::BindInt64(ParameterId parameter, std::int64_t value) noexcept {
+Status Vm::Impl::BindInt64(ParameterId parameter, std::int64_t value) {
   if (state_ != VmState::kReady) {
     return std::unexpected(
         VmError(ErrorCode::kMisuse, "parameters can only be bound while the VM is ready"));
@@ -2358,11 +2358,15 @@ Status Vm::Bind(ParameterId parameter, const SqlValue& value) {
   }
 }
 
-Status Vm::BindInt64(ParameterId parameter, std::int64_t value) noexcept {
-  if (impl_ == nullptr) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "cannot bind a moved-from VM"));
+Status Vm::BindInt64(ParameterId parameter, std::int64_t value) {
+  try {
+    if (impl_ == nullptr) {
+      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot bind a moved-from VM"));
+    }
+    return impl_->BindInt64(parameter, value);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
   }
-  return impl_->BindInt64(parameter, value);
 }
 
 Status Vm::TransferBindingsFrom(Vm& source) {

@@ -400,6 +400,11 @@ TEST(FormalStorageInvariants, BranchlessBtreeSearchPreservedHintAndFastBindRefin
     MustOk(SqlValueAccess::CopyText(slot, Utf8View{"short_reuse"}), "copy 2");
     EXPECT_EQ(cap1, slot.owned_capacity_bytes());
     EXPECT_EQ(slot.text_value()->bytes(), "short_reuse");
+    // Self-overlapping slice copy must use memmove semantics safely.
+    MustOk(SqlValueAccess::CopyText(slot, Utf8View{slot.text_value()->bytes().substr(2U, 6U)}),
+           "copy overlap");
+    EXPECT_EQ(cap1, slot.owned_capacity_bytes());
+    EXPECT_EQ(slot.text_value()->bytes(), "ort_re");
     SqlValueAccess::ClearForReuse(slot);
     EXPECT_EQ(SqlValueType::kNull, slot.type());
     EXPECT_EQ(cap1, slot.owned_capacity_bytes());

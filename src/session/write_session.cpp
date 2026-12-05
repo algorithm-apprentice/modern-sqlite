@@ -1978,20 +1978,25 @@ std::span<const SqlValue> WriteStatement::row() const noexcept {
 }
 
 Status WriteStatement::BindInt64(std::size_t parameter_index_value, std::int64_t value) {
-  if (!valid()) {
-    return std::unexpected(Misuse("cannot bind a finalized writable statement"));
+  try {
+    if (!valid()) {
+      return std::unexpected(Misuse("cannot bind a finalized writable statement"));
+    }
+    if (impl_->lifecycle != StatementState::kReady) {
+      return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
+    }
+    if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
+      return std::unexpected(
+          SessionError(ErrorCode::kOutOfRange, "parameter index is out of range"));
+    }
+    if (impl_->execution != nullptr && !impl_->ctas.has_value()) {
+      return impl_->execution->vm.BindInt64(
+          ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
+    }
+    return Bind(parameter_index_value, SqlValue::Integer(value));
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
   }
-  if (impl_->lifecycle != StatementState::kReady) {
-    return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
-  }
-  if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
-    return std::unexpected(SessionError(ErrorCode::kOutOfRange, "parameter index is out of range"));
-  }
-  if (impl_->execution != nullptr && !impl_->ctas.has_value()) {
-    return impl_->execution->vm.BindInt64(
-        ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
-  }
-  return Bind(parameter_index_value, SqlValue::Integer(value));
 }
 
 Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& value) {
