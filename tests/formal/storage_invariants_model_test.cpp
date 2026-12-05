@@ -908,5 +908,88 @@ TEST(FormalStorageInvariants, BoundedTopNCheckCandidateValuesMatchesFullReferenc
   }
 }
 
+TEST(FormalStorageInvariants, EphemeralRelationCooperativelySpillsUnderSiblingSorterPressure) {
+  MemoryVfs vfs;
+  auto db = Must(BtreeDatabase::OpenEphemeralMemory(vfs, PagerOptions{.cache_capacity_pages = 256}),
+                 "open mem db");
+  MustOk(db->pager().BeginRead(), "BeginRead");
+  MustOk(db->pager().BeginWrite(), "BeginWrite");
+  auto ws = Must(BtreeWriteSession::Open(*db), "Open ws");
+  MustOk(ws.InitializeDatabase(), "InitDb");
+
+  // Tight 8 KiB file-spill budget shared between 2 EphemeralRelations and 2 RecordSorters
+  // (mirrors wide-modifier-file with concurrent DISTINCT + ORDER BY aggregates).
+  const auto factory =
+      Must(TemporaryStorageFactory::Create(vfs, db->pager(),
+                                           TemporaryStorageOptions{
+                                               .mode = TemporaryStoreMode::kFile,
+                                               .sorter_memory_threshold = ByteCount{8192},
+                                           }),
+           "factory");
+  auto storage = Must(factory.CreateStatementStorage(), "storage");
+
+  const EphemeralRelationDescriptor rel_desc{
+      .field_count = 1,
+      .key_field_count = 1,
+      .key_columns = {IndexColumnOrder{BinaryCollation()}},
+      .purpose = EphemeralRelationPurpose::kMembership,
+      .prefer_in_memory_hash = true,
+  };
+  const RecordSorterDescriptor sort_desc{
+      .field_count = 2,
+      .key_field_count = 1,
+      .key_columns = {IndexColumnOrder{BinaryCollation()}},
+  };
+
+  auto rel1 = Must(storage.CreateEphemeralRelation(rel_desc), "rel1");
+  auto rel2 = Must(storage.CreateEphemeralRelation(rel_desc), "rel2");
+  auto srt1 = Must(storage.CreateRecordSorter(sort_desc), "srt1");
+  auto srt2 = Must(storage.CreateRecordSorter(sort_desc), "srt2");
+
+  for (std::int64_t i = 0; i < 400; ++i) {
+    const std::string payload = "category-" + std::to_string(i % 150) + "-padding-payload";
+    const std::array<SqlValue, 1> r1_vals = {SqlValue::Text(payload)};
+    const ByteBuffer r1_enc = Must(EncodeRecord(r1_vals), "enc r1");
+    (void)Must(rel1.InsertEncoded(r1_enc.view(), EphemeralInsertMode::kKeepExisting), "ins rel1");
+
+    const std::array<SqlValue, 1> r2_vals = {SqlValue::Integer(i % 80)};
+    const ByteBuffer r2_enc = Must(EncodeRecord(r2_vals), "enc r2");
+    (void)Must(rel2.InsertEncoded(r2_enc.view(), EphemeralInsertMode::kKeepExisting), "ins rel2");
+
+    const std::array<SqlValue, 2> s1_vals = {SqlValue::Integer(i), SqlValue::Text(payload)};
+    MustOk(srt1.Insert(s1_vals), "ins srt1");
+
+    const std::array<SqlValue, 2> s2_vals = {SqlValue::Integer(-i), SqlValue::Text(payload)};
+    MustOk(srt2.Insert(s2_vals), "ins srt2");
+  }
+
+  EXPECT_EQ(150U, rel1.record_count());
+  EXPECT_EQ(80U, rel2.record_count());
+  EXPECT_EQ(400U, srt1.record_count());
+  EXPECT_EQ(400U, srt2.record_count());
+  EXPECT_TRUE(rel1.file_backed() || rel2.file_backed());
+  EXPECT_GT(srt1.spilled_run_count() + srt2.spilled_run_count(), 0U);
+
+  MustOk(srt1.Rewind(), "rewind srt1");
+  std::size_t s1_count = 0U;
+  while (srt1.state() == RecordSorterState::kPositioned) {
+    ++s1_count;
+    if (!Must(srt1.Next(), "next srt1")) {
+      break;
+    }
+  }
+  EXPECT_EQ(400U, s1_count);
+
+  MustOk(rel2.Rewind(), "rewind rel2");
+  std::size_t r2_count = 0U;
+  while (rel2.state() == EphemeralRelationState::kPositioned) {
+    ++r2_count;
+    if (!Must(rel2.Next(), "next rel2")) {
+      break;
+    }
+  }
+  EXPECT_EQ(80U, r2_count);
+}
+
 }  // namespace
 }  // namespace modern_sqlite::formal_test

@@ -75,6 +75,7 @@ class TemporaryMemoryAccount final {
   [[nodiscard]] Status Release(ByteCount amount);
 
  private:
+  friend class EphemeralRelation;
   friend class RecordSorter;
   friend class StatementTemporaryStorage;
   friend struct temporary_storage_detail::StatementState;

@@ -64,10 +64,10 @@ MECHANISMS = {
     "sorted-group-file": (65535, 1, True),
     "high-card-group-memory": (65535, 1, True),
     "grouped-having-topn-memory": (65535, 2, True),
-    "distinct-state-memory": (65535, 0, False),
+    "distinct-state-memory": (65535, 0, True),
     "filtered-state-memory": (65535, 0, False),
     "local-order-memory": (65535, 0, True),
-    "unique-local-order-memory": (65535, 0, False),
+    "unique-local-order-memory": (65535, 0, True),
     "wide-modifier-file": (65535, 0, True),
     "aggregate-compound-memory": (131070, 2, True),
 }

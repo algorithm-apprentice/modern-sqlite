@@ -333,7 +333,7 @@ struct EphemeralMemoryBackend {
 
 }  // namespace
 
-struct EphemeralRelation::Impl final {
+struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
   static constexpr std::uint32_t kEmptyBucket = std::numeric_limits<std::uint32_t>::max();
   static constexpr std::uint32_t kTombstoneBucket = kEmptyBucket - 1U;
 
@@ -358,9 +358,28 @@ struct EphemeralRelation::Impl final {
             &temporary_storage_detail::StatementStorageAccess::State(statement_storage)),
         physical_file_mode(statement_storage.file_spill_enabled()) {}
 
-  ~Impl() {
+  ~Impl() override {
     ClearPosition();
     ReleaseMemoryBackend();
+    memory_account.reset();
+  }
+
+  [[nodiscard]] ByteCount reclaimable_bytes() const noexcept override {
+    if (!physical_file_mode || !memory.has_value() ||
+        (state != EphemeralRelationState::kWriting &&
+         state != EphemeralRelationState::kLookupReady)) {
+      return ByteCount{0};
+    }
+    return ByteCount{memory->accounted_bytes};
+  }
+
+  [[nodiscard]] Status SpillForPressure() override {
+    if (!physical_file_mode || !memory.has_value() ||
+        (state != EphemeralRelationState::kWriting &&
+         state != EphemeralRelationState::kLookupReady)) {
+      return std::unexpected(Misuse("ephemeral relation cannot spill in its current state"));
+    }
+    return SpillMemoryToBtree();
   }
 
   [[nodiscard]] bool has_btree() const noexcept { return btree.has_value(); }
@@ -401,7 +420,7 @@ struct EphemeralRelation::Impl final {
     if (delta == 0U) {
       return {};
     }
-    auto reserved = Account().Reserve(ByteCount{delta});
+    auto reserved = Account().ReserveExcludingSelf(ByteCount{delta});
     if (!reserved.has_value()) {
       return reserved;
     }
@@ -1014,7 +1033,7 @@ Result<EphemeralRelation> EphemeralRelation::Create(const EphemeralRelationDescr
   }
   try {
     auto impl = std::make_unique<Impl>(descriptor, storage);
-    auto account = storage.RegisterMemoryOwner();
+    auto account = storage.RegisterMemoryOwner(*impl);
     if (!account.has_value()) {
       return std::unexpected(std::move(account.error()));
     }
