@@ -9644,9 +9644,6 @@ TEST(InsertLowering, EmitsVerifiedWriteProgramAndPreservesDuplicateInputOwnershi
   EXPECT_EQ((std::vector<std::uint32_t>{0, 4, 3}), loaded_parameters);
   EXPECT_EQ((std::vector{
                 InstructionKind::kLoadConstant,
-                InstructionKind::kLoadConstant,
-                InstructionKind::kLoadConstant,
-                InstructionKind::kLoadConstant,
                 InstructionKind::kLoadParameter,
                 InstructionKind::kLoadParameter,
                 InstructionKind::kLoadParameter,

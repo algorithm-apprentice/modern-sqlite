@@ -263,6 +263,17 @@ Status Vm::Impl::DetachExecutionContext() {
   attached_data_version_.reset();
   return {};
 }
+Status Vm::Impl::BindInt64(ParameterId parameter, std::int64_t value) noexcept {
+  if (state_ != VmState::kReady) {
+    return std::unexpected(
+        VmError(ErrorCode::kMisuse, "parameters can only be bound while the VM is ready"));
+  }
+  if (parameter.value() >= parameters_.size()) {
+    return std::unexpected(VmError(ErrorCode::kOutOfRange, "parameter ID is out of range"));
+  }
+  SqlValueAccess::SetInteger(parameters_[parameter.value()], value);
+  return {};
+}
 Status Vm::Impl::Bind(ParameterId parameter, const SqlValue& value) {
   if (state_ != VmState::kReady) {
     return std::unexpected(
@@ -656,8 +667,16 @@ Result<VmStep> Vm::Impl::Step() {
         if (desc.storage == CursorStorageKind::kRowIdTable) {
           RuntimeCursor& rt = cursors_[op.cursor.value()];
           if (rt.reusable_table_cursor.has_value()) {
-            rt.ClearRecordCache();
-            rt.column_cache.bytes.reset();
+            rt.row_state = RuntimeCursor::RowState::Ordinary;
+            rt.row_bytes = {};
+            rt.column_cache_status = 0;
+            rt.fast_row_counter = 0;
+            rt.has_fast_local_row = false;
+            rt.has_fast_rowid = false;
+            rt.fast_columns_ready = false;
+            if (rt.column_cache.bytes != nullptr) {
+              rt.column_cache.bytes.reset();
+            }
             auto reopened =
                 rt.reusable_table_cursor->Reopen(*database_, PageNumber(desc.root_page.value()));
             if (!reopened.has_value()) {
@@ -678,8 +697,16 @@ Result<VmStep> Vm::Impl::Step() {
         } else if (desc.storage == CursorStorageKind::kIndex) {
           RuntimeCursor& rt = cursors_[op.cursor.value()];
           if (rt.reusable_index_cursor.has_value()) {
-            rt.ClearRecordCache();
-            rt.column_cache.bytes.reset();
+            rt.row_state = RuntimeCursor::RowState::Ordinary;
+            rt.row_bytes = {};
+            rt.column_cache_status = 0;
+            rt.fast_row_counter = 0;
+            rt.has_fast_local_row = false;
+            rt.has_fast_rowid = false;
+            rt.fast_columns_ready = false;
+            if (rt.column_cache.bytes != nullptr) {
+              rt.column_cache.bytes.reset();
+            }
             auto reopened =
                 rt.reusable_index_cursor->Reopen(*database_, PageNumber(desc.root_page.value()));
             if (!reopened.has_value()) {
@@ -2329,6 +2356,13 @@ Status Vm::Bind(ParameterId parameter, const SqlValue& value) {
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
+}
+
+Status Vm::BindInt64(ParameterId parameter, std::int64_t value) noexcept {
+  if (impl_ == nullptr) {
+    return std::unexpected(VmError(ErrorCode::kMisuse, "cannot bind a moved-from VM"));
+  }
+  return impl_->BindInt64(parameter, value);
 }
 
 Status Vm::TransferBindingsFrom(Vm& source) {

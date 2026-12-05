@@ -1492,6 +1492,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> EmitLoadInsertDefaults(const BoundMutationTarget& target);
 
+  [[nodiscard]] LoweringResult<void> EmitInsertValuesInputs(const BoundMutationTarget& target);
+
   [[nodiscard]] LoweringResult<void> EmitInsertRow(std::optional<Label>& skip_row);
 
   [[nodiscard]] LoweringResult<void> OpenMutationWriteCursors();

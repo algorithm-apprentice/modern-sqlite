@@ -987,6 +987,29 @@ struct WriteStatement::Impl final {
         !ctas.has_value()) {
       return session_detail::StepDataStatement(*this, false);
     }
+    if (lifecycle == StatementState::kReady && execution != nullptr && !pragma.has_value() &&
+        !transaction.has_value() && triggered == nullptr && !alter.has_value() &&
+        !create_vtab.has_value() && vtab_mutation == nullptr && !drop_object.has_value() &&
+        !reindex.has_value() && !ctas.has_value()) {
+      auto cleaned = state->CleanupPreparation();
+      if (!cleaned.has_value()) {
+        return Fail(std::move(cleaned.error()));
+      }
+      bool prepared_fast = false;
+      if (execution->vm.schema_expired() ||
+          execution->program->schema_version().generation <= state->expired_catalog_generation ||
+          compiled_fk_config_generation != state->fk_config_generation ||
+          compiled_registration_generation != state->registrations.generation()) {
+        if (!state->coordinator.pending_completion().has_value()) {
+          auto recompiled = Recompile();
+          if (!recompiled.has_value()) {
+            return Fail(std::move(recompiled.error()));
+          }
+          prepared_fast = true;
+        }
+      }
+      return session_detail::StepDataStatement(*this, prepared_fast);
+    }
     bool retrying_transaction_cleanup = false;
     bool prepared_before_entry = false;
     if (lifecycle != StatementState::kRow &&
@@ -1952,6 +1975,23 @@ std::span<const SqlValue> WriteStatement::row() const noexcept {
     return impl_->pragma_rows[impl_->pragma_row_index];
   }
   return {};
+}
+
+Status WriteStatement::BindInt64(std::size_t parameter_index_value, std::int64_t value) {
+  if (!valid()) {
+    return std::unexpected(Misuse("cannot bind a finalized writable statement"));
+  }
+  if (impl_->lifecycle != StatementState::kReady) {
+    return std::unexpected(Misuse("parameters can only be bound while a statement is ready"));
+  }
+  if (parameter_index_value == 0U || parameter_index_value > impl_->parameter_names.size()) {
+    return std::unexpected(SessionError(ErrorCode::kOutOfRange, "parameter index is out of range"));
+  }
+  if (impl_->execution != nullptr && !impl_->ctas.has_value()) {
+    return impl_->execution->vm.BindInt64(
+        ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
+  }
+  return Bind(parameter_index_value, SqlValue::Integer(value));
 }
 
 Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& value) {

@@ -23,6 +23,7 @@
 
 #include "modern_sqlite/base/coding.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
+#include "modern_sqlite/instrumentation/counters.hpp"
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/storage/btree/page.hpp"
@@ -423,33 +424,27 @@ class BtreeWriterCore final {
     const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
 
     const PageNumber leaf_page = entry.rightmost_leaf;
-    auto pin = pager_->WritePage(leaf_page);
-    if (!pin.has_value()) {
+    auto rpin = pager_->ReadPage(leaf_page);
+    if (!rpin.has_value()) {
       entry.rightmost_leaf_valid = false;
-      return std::unexpected(std::move(pin.error()));
+      return std::unexpected(std::move(rpin.error()));
     }
-    auto writable = pin->mutable_bytes();
-    if (!writable.has_value()) {
-      entry.rightmost_leaf_valid = false;
-      return std::unexpected(std::move(writable.error()));
-    }
+    const ByteView ro = rpin->frame().bytes();
     const std::size_t hdr = leaf_page == PageNumber{1} ? 100U : 0U;
     const std::size_t usable_size = geom.usable_size().value();
-    if (writable->size() < usable_size || hdr + 8U > usable_size ||
-        (*writable)[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::kLeafTable)}) {
+    if (ro.size() < usable_size || hdr + 8U > usable_size ||
+        ro[hdr] != std::byte{static_cast<std::uint8_t>(BtreePageType::kLeafTable)}) {
       entry.rightmost_leaf_valid = false;
       return false;
     }
-    const auto first_freeblock =
-        LoadBigEndian<std::uint16_t>(writable->subspan(hdr + 1U, 2U).first<2U>());
+    const auto first_freeblock = LoadBigEndian<std::uint16_t>(ro.subspan(hdr + 1U, 2U).first<2U>());
     const std::size_t cell_count =
-        LoadBigEndian<std::uint16_t>(writable->subspan(hdr + 3U, 2U).first<2U>());
+        LoadBigEndian<std::uint16_t>(ro.subspan(hdr + 3U, 2U).first<2U>());
     if (first_freeblock != 0U || cell_count == 0U) {
       entry.rightmost_leaf_valid = false;
       return false;
     }
-    std::size_t content_offset =
-        LoadBigEndian<std::uint16_t>(writable->subspan(hdr + 5U, 2U).first<2U>());
+    std::size_t content_offset = LoadBigEndian<std::uint16_t>(ro.subspan(hdr + 5U, 2U).first<2U>());
     if (content_offset == 0U && usable_size == 65536U) {
       content_offset = 65536U;
     }
@@ -462,32 +457,80 @@ class BtreeWriterCore final {
 
     // Verify last cell's rowid still equals entry.rightmost_max_rowid.
     const std::size_t last_off =
-        LoadBigEndian<std::uint16_t>(writable->subspan(pointer_end - 2U, 2U).first<2U>());
+        LoadBigEndian<std::uint16_t>(ro.subspan(pointer_end - 2U, 2U).first<2U>());
     if (last_off < content_offset || last_off >= usable_size) {
       entry.rightmost_leaf_valid = false;
       return false;
     }
-    const ByteView last_slice = ByteView{*writable}.subspan(last_off, usable_size - last_off);
-    const auto last_ps = DecodeSqliteVarintFast(last_slice);
-    if (!last_ps.has_value() || last_ps->bytes_consumed.value() >= last_slice.size()) {
+    const std::byte* const lp = ro.data() + last_off;
+    const std::size_t lavail = usable_size - last_off;
+    std::size_t lcur = 0U;
+    if (std::to_integer<std::uint8_t>(lp[0]) < 0x80U) {
+      lcur = 1U;
+    } else {
+      const auto last_ps = DecodeSqliteVarintFast(ByteView{lp, lavail});
+      if (!last_ps.has_value()) {
+        entry.rightmost_leaf_valid = false;
+        return false;
+      }
+      lcur = last_ps->bytes_consumed.value();
+    }
+    if (lcur >= lavail) {
       entry.rightmost_leaf_valid = false;
       return false;
     }
-    const auto last_rid =
-        DecodeSqliteVarintFast(last_slice.subspan(last_ps->bytes_consumed.value()));
-    if (!last_rid.has_value() ||
-        std::bit_cast<std::int64_t>(last_rid->value) != entry.rightmost_max_rowid) {
+    std::int64_t last_rowid_val = 0;
+    const std::byte* const rp = lp + lcur;
+    const std::size_t ravail = lavail - lcur;
+    const auto r0 = std::to_integer<std::uint8_t>(rp[0]);
+    if (r0 < 0x80U) {
+      last_rowid_val = static_cast<std::int64_t>(r0);
+    } else if (ravail >= 2U && std::to_integer<std::uint8_t>(rp[1]) < 0x80U) {
+      last_rowid_val = static_cast<std::int64_t>(
+          (static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) |
+          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[1])));
+    } else if (ravail >= 3U && std::to_integer<std::uint8_t>(rp[2]) < 0x80U) {
+      last_rowid_val = static_cast<std::int64_t>(
+          (static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
+          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[1]) & 0x7FU) << 7U) |
+          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[2])));
+    } else {
+      const auto last_rid = DecodeSqliteVarintFast(ByteView{rp, ravail});
+      if (!last_rid.has_value()) {
+        entry.rightmost_leaf_valid = false;
+        return false;
+      }
+      last_rowid_val = std::bit_cast<std::int64_t>(last_rid->value);
+    }
+    if (last_rowid_val != entry.rightmost_max_rowid) {
       entry.rightmost_leaf_valid = false;
       return false;
     }
 
+    std::optional<WritePagePin> wpin_holder;
+    MutableByteView writable = pager_->TryBorrowAlreadyWritableBytes(*rpin);
+    if (writable.empty()) {
+      auto wpin = pager_->WritePage(std::move(*rpin));
+      if (!wpin.has_value()) {
+        entry.rightmost_leaf_valid = false;
+        return std::unexpected(std::move(wpin.error()));
+      }
+      auto bytes = wpin->mutable_bytes();
+      if (!bytes.has_value()) {
+        entry.rightmost_leaf_valid = false;
+        return std::unexpected(std::move(bytes.error()));
+      }
+      writable = *bytes;
+      wpin_holder.emplace(std::move(*wpin));
+    }
+
     const std::size_t new_offset = content_offset - cell_size;
-    std::byte* const dst = writable->data();
+    std::byte* const dst = writable.data();
     std::size_t pos = new_offset;
     if (payload.size() < 0x80U) {
       dst[pos++] = static_cast<std::byte>(payload.size());
     } else {
-      const auto enc = EncodeSqliteVarint(payload.size(), writable->subspan(pos, payload_vlen));
+      const auto enc = EncodeSqliteVarint(payload.size(), writable.subspan(pos, payload_vlen));
       if (!enc.has_value()) {
         entry.rightmost_leaf_valid = false;
         return false;
@@ -497,7 +540,7 @@ class BtreeWriterCore final {
     if (u_rowid < 0x80U) {
       dst[pos++] = static_cast<std::byte>(u_rowid);
     } else {
-      const auto enc = EncodeSqliteVarint(u_rowid, writable->subspan(pos, rowid_vlen));
+      const auto enc = EncodeSqliteVarint(u_rowid, writable.subspan(pos, rowid_vlen));
       if (!enc.has_value()) {
         entry.rightmost_leaf_valid = false;
         return false;
@@ -510,11 +553,11 @@ class BtreeWriterCore final {
     if (unpadded < cell_size) {
       std::memset(dst + new_offset + unpadded, 0, cell_size - unpadded);
     }
-    StoreBigEndian<std::uint16_t>(writable->subspan(pointer_end, 2U).first<2U>(),
+    StoreBigEndian<std::uint16_t>(writable.subspan(pointer_end, 2U).first<2U>(),
                                   static_cast<std::uint16_t>(new_offset));
-    StoreBigEndian<std::uint16_t>(writable->subspan(hdr + 3U, 2U).first<2U>(),
+    StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 3U, 2U).first<2U>(),
                                   static_cast<std::uint16_t>(cell_count + 1U));
-    StoreBigEndian<std::uint16_t>(writable->subspan(hdr + 5U, 2U).first<2U>(),
+    StoreBigEndian<std::uint16_t>(writable.subspan(hdr + 5U, 2U).first<2U>(),
                                   static_cast<std::uint16_t>(new_offset));
     entry.rightmost_max_rowid = rowid;
     return true;
@@ -535,6 +578,8 @@ class BtreeWriterCore final {
       const std::uint64_t key = BtreePageView::HeaderHintKey(expected_page, geometry);
       const PageFrame::HeaderHint& hint = frame.header_hint();
       if (hint.key == key) {
+        MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
+            instrumentation::BtreeReadWorkMetric::PageHeaderParse);
         return BtreePageView::FromCachedHeader(bytes, expected_page, geometry, hint.word0,
                                                hint.word1);
       }
@@ -763,7 +808,8 @@ class BtreeWriterCore final {
       return std::unexpected(Corruption("B-tree depth exceeds SQLite's cursor limit"));
     }
     if (!database_->HasCursors(root_page)) {
-      if (const MutableByteView fast_writable = pager_->TryBorrowAlreadyWritableBytes(*leaf_pin);
+      if (const MutableByteView fast_writable =
+              pager_->TryBorrowAlreadyWritableBytes(*leaf_pin, /*preserve_header_hint=*/true);
           !fast_writable.empty()) {
         if (*found_offset > fast_writable.size() ||
             payload.size() > fast_writable.size() - *found_offset) {

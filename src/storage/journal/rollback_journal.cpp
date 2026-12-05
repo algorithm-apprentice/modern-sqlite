@@ -982,7 +982,7 @@ class RollbackJournal::Impl final {
 
     const MutableByteView record = record_buffer_.mutable_view();
     StoreU32(record, 0, image.page_number.value());
-    std::ranges::copy(image.bytes, record.begin() + static_cast<std::ptrdiff_t>(4));
+    std::memcpy(record.data() + 4U, image.bytes.data(), image.bytes.size());
     StoreU32(record, info_.page_size.value() + 4U,
              ComputeRollbackJournalChecksum(image.bytes, target.checksum_seed));
 

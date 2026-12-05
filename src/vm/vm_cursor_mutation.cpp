@@ -761,15 +761,32 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
         const SqlValue& src = base_regs[index];
         if (st <= 6U) {
           const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Integer(src));
-          for (std::size_t b = 0; b < sz; ++b) {
-            const std::size_t shift = static_cast<std::size_t>(sz - 1U - b) * 8U;
-            dst[pos + b] = static_cast<std::byte>((bits >> shift) & 0xFFU);
+          if (sz == 1U) {
+            dst[pos] = static_cast<std::byte>(bits & 0xFFU);
+          } else if (sz == 2U) {
+            dst[pos] = static_cast<std::byte>((bits >> 8U) & 0xFFU);
+            dst[pos + 1U] = static_cast<std::byte>(bits & 0xFFU);
+          } else if (sz == 3U) {
+            dst[pos] = static_cast<std::byte>((bits >> 16U) & 0xFFU);
+            dst[pos + 1U] = static_cast<std::byte>((bits >> 8U) & 0xFFU);
+            dst[pos + 2U] = static_cast<std::byte>(bits & 0xFFU);
+          } else if (sz == 4U) {
+            const std::uint32_t be = std::endian::native == std::endian::little
+                                         ? std::byteswap(static_cast<std::uint32_t>(bits))
+                                         : static_cast<std::uint32_t>(bits);
+            std::memcpy(dst + pos, &be, 4U);
+          } else {
+            const std::uint64_t be =
+                std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
+            std::array<std::byte, 8U> tmp{};
+            std::memcpy(tmp.data(), &be, 8U);
+            std::memcpy(dst + pos, tmp.data() + (8U - sz), sz);
           }
         } else if (st == 7U) {
           const auto bits = std::bit_cast<std::uint64_t>(SqlValueAccess::Real(src));
-          for (std::size_t b = 0; b < 8U; ++b) {
-            dst[pos + b] = static_cast<std::byte>((bits >> ((7U - b) * 8U)) & 0xFFU);
-          }
+          const std::uint64_t be =
+              std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
+          std::memcpy(dst + pos, &be, 8U);
         } else if ((st & 1U) != 0U) {
           std::memcpy(dst + pos, SqlValueAccess::Text(src).bytes().data(), sz);
         } else {

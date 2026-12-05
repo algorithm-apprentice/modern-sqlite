@@ -52,6 +52,7 @@ class WriteStatement final {
   [[nodiscard]] std::span<const SqlValue> row() const noexcept;
 
   [[nodiscard]] Status Bind(std::size_t parameter_index, const SqlValue& value);
+  [[nodiscard]] Status BindInt64(std::size_t parameter_index, std::int64_t value);
   [[nodiscard]] Status ClearBindings();
   [[nodiscard]] Result<WriteStep> Step();
   [[nodiscard]] Status Reset();

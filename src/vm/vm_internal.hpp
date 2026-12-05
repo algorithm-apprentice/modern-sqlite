@@ -587,6 +587,8 @@ struct Vm::Impl {
 
   [[nodiscard]] Status Bind(ParameterId parameter, const SqlValue& value);
 
+  [[nodiscard]] Status BindInt64(ParameterId parameter, std::int64_t value) noexcept;
+
   [[nodiscard]] Status TransferBindingsFrom(Impl& source);
 
   [[nodiscard]] Status ClearBindings();

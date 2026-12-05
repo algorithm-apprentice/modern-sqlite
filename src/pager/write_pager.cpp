@@ -489,7 +489,8 @@ Result<ReadPagePin> Pager::ReadPage(WritePagePin&& write_pin) {
   }
 }
 
-MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin) noexcept {
+MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin,
+                                                     bool preserve_header_hint) noexcept {
   if (state_ != PagerState::kWriterCacheModified || write_attempt_sealed_ || final_image_ ||
       write_failure_code().has_value() || cache_ == nullptr ||
       journal_sector_size_.value() > page_size().value() ||
@@ -506,7 +507,8 @@ MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin
   if (!capture_clear) {
     return {};
   }
-  const MutableByteView writable = read_pin.pin_.MutableBytesForSoleDirtyPager();
+  const MutableByteView writable =
+      read_pin.pin_.MutableBytesForSoleDirtyPager(preserve_header_hint);
   if (!writable.empty()) {
     transaction_modified_ = true;
   }

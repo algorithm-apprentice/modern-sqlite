@@ -172,10 +172,27 @@ class BtreePageView final {
            (static_cast<std::uint64_t>(geometry.usable_size().value() - 1U) << 16U) |
            static_cast<std::uint64_t>(geometry.page_size().value() - 1U);
   }
-  [[nodiscard]] static BtreePageView FromCachedHeader(ByteView page, PageNumber page_number,
-                                                      BtreePageGeometry geometry,
-                                                      std::uint64_t word0,
-                                                      std::uint64_t word1) noexcept;
+  [[nodiscard]] static constexpr BtreePageView FromCachedHeader(ByteView page,
+                                                                PageNumber page_number,
+                                                                BtreePageGeometry geometry,
+                                                                std::uint64_t word0,
+                                                                std::uint64_t word1) noexcept {
+    const auto type = static_cast<BtreePageType>(static_cast<std::uint8_t>(word0 & 0xFFU));
+    const auto fragmented = static_cast<std::uint8_t>((word0 >> 8U) & 0xFFU);
+    const auto first_freeblock = static_cast<std::uint16_t>((word0 >> 16U) & 0xFFFFU);
+    const auto cell_count = static_cast<std::size_t>((word0 >> 32U) & 0xFFFFU);
+    const auto raw_content = static_cast<std::size_t>((word0 >> 48U) & 0xFFFFU);
+    const std::size_t cell_content_offset = raw_content == 0U ? 65536U : raw_content;
+    const auto cell_pointer_array_offset = static_cast<std::size_t>((word1 >> 33U) & 0xFFFFU);
+    const std::optional<PageNumber> rightmost_child =
+        ((word1 >> 32U) & 1U) != 0U
+            ? std::optional<PageNumber>{PageNumber{static_cast<std::uint32_t>(word1 & 0xFFFFFFFFU)}}
+            : std::nullopt;
+    return BtreePageView{
+        page,       page_number,         geometry,        type,       cell_pointer_array_offset,
+        cell_count, cell_content_offset, first_freeblock, fragmented, rightmost_child,
+    };
+  }
   void EncodeHeaderHint(std::uint64_t& word0_out, std::uint64_t& word1_out) const noexcept {
     const std::uint64_t raw_content =
         cell_content_offset_ == 65536U ? 0U : static_cast<std::uint64_t>(cell_content_offset_);
@@ -216,7 +233,37 @@ class BtreePageView final {
   [[nodiscard]] bool TryDecodeIndexLocalCell(std::size_t index,
                                              ByteView& local_payload_out) const noexcept;
   [[nodiscard]] bool TryReadInteriorChild(std::size_t child_slot,
-                                          PageNumber& child_out) const noexcept;
+                                          PageNumber& child_out) const noexcept {
+    if (is_leaf() || child_slot > cell_count_) {
+      return false;
+    }
+    if (child_slot == cell_count_) {
+      if (!rightmost_child_.has_value()) {
+        return false;
+      }
+      child_out = *rightmost_child_;
+      return true;
+    }
+    const std::size_t usable_size = geometry_.usable_size().value();
+    const std::byte* const ptr = page_.data() + cell_pointer_array_offset_ + child_slot * 2U;
+    const std::size_t offset =
+        (static_cast<std::size_t>(std::to_integer<std::uint8_t>(ptr[0])) << 8U) |
+        static_cast<std::size_t>(std::to_integer<std::uint8_t>(ptr[1]));
+    if (offset < cell_content_offset_ || offset > usable_size - 5U) {
+      return false;
+    }
+    const std::byte* const cp = page_.data() + offset;
+    const std::uint32_t raw =
+        (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cp[0])) << 24U) |
+        (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cp[1])) << 16U) |
+        (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cp[2])) << 8U) |
+        static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cp[3]));
+    if (raw == 0U || raw > 0xfffffffeU || raw == geometry_.locking_page().value()) {
+      return false;
+    }
+    child_out = PageNumber{raw};
+    return true;
+  }
   [[nodiscard]] bool TrySearchIndexInt64(IndexInt64ProbeOptions options,
                                          BtreePageSearchResult& result) const noexcept;
   [[nodiscard]] bool TrySearchIndexTwoInt64(IndexTwoInt64ProbeOptions options,

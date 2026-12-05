@@ -131,6 +131,8 @@ class CursorCore final : public btree_internal::CursorState {
       const std::uint64_t key = BtreePageView::HeaderHintKey(expected_page, geometry);
       const PageFrame::HeaderHint& hint = frame.header_hint();
       if (hint.key == key) {
+        MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
+            instrumentation::BtreeReadWorkMetric::PageHeaderParse);
         return BtreePageView::FromCachedHeader(bytes, expected_page, geometry, hint.word0,
                                                hint.word1);
       }
@@ -284,7 +286,6 @@ class CursorCore final : public btree_internal::CursorState {
         root_page_view_.has_value() || cell_view_.has_value()) {
       DiscardSavedPosition();
       ReleasePathPages();
-      InvalidatePositionMetadata();
       Detach();
     }
     empty_database_ = false;
@@ -296,7 +297,6 @@ class CursorCore final : public btree_internal::CursorState {
         root_page_view_.has_value() || cell_view_.has_value()) {
       DiscardSavedPosition();
       ReleasePathPages();
-      InvalidatePositionMetadata();
       Detach();
     }
     empty_database_ = false;
@@ -331,16 +331,26 @@ class CursorCore final : public btree_internal::CursorState {
       }
       geometry_ = *geometry;
     }
-    auto root = LoadRoot(pager, root_page, *geometry_, false);
-    if (!root.has_value()) {
-      return std::unexpected(std::move(root.error()));
+    auto pin = pager.ReadPage(root_page);
+    if (!pin.has_value()) {
+      return std::unexpected(std::move(pin.error()));
+    }
+    auto page = ParseCachedPage(pin->frame(), root_page, *geometry_);
+    if (!page.has_value()) {
+      return std::unexpected(std::move(page.error()));
+    }
+    if (page->is_table()) {
+      return std::unexpected(Corruption("B-tree root has the wrong tree kind"));
+    }
+    if (page->cell_count() == 0 && !page->is_leaf() && root_page != PageNumber{1}) {
+      return std::unexpected(Corruption("only page one may contain an empty interior B-tree root"));
     }
     empty_database_ = false;
     Reattach(database, root_page, CursorAccess::Read);
-    frames_[0].emplace(std::move(root->pin));
+    frames_[0].emplace(std::move(*pin));
     frame_count_ = 1U;
-    root_page_view_.emplace(root->view);
-    page_view_.emplace(root->view);
+    root_page_view_.emplace(*page);
+    page_view_.emplace(*page);
     return {};
   }
 
@@ -381,17 +391,27 @@ class CursorCore final : public btree_internal::CursorState {
       }
       geometry_ = *geometry;
     }
-    auto root = LoadRoot(pager, root_page, *geometry_, table);
-    if (!root.has_value()) {
-      return std::unexpected(std::move(root.error()));
+    auto pin = pager.ReadPage(root_page);
+    if (!pin.has_value()) {
+      return std::unexpected(std::move(pin.error()));
+    }
+    auto page = ParseCachedPage(pin->frame(), root_page, *geometry_);
+    if (!page.has_value()) {
+      return std::unexpected(std::move(page.error()));
+    }
+    if (page->is_table() != table) {
+      return std::unexpected(Corruption("B-tree root has the wrong tree kind"));
+    }
+    if (page->cell_count() == 0 && !page->is_leaf() && root_page != PageNumber{1}) {
+      return std::unexpected(Corruption("only page one may contain an empty interior B-tree root"));
     }
     empty_database_ = false;
     index_info_ = std::move(index_info);
     Reattach(database, root_page, CursorAccess::Read);
-    frames_[0].emplace(std::move(root->pin));
+    frames_[0].emplace(std::move(*pin));
     frame_count_ = 1U;
-    root_page_view_.emplace(root->view);
-    page_view_.emplace(root->view);
+    root_page_view_.emplace(*page);
+    page_view_.emplace(*page);
     return {};
   }
 

@@ -87,6 +87,7 @@ class PageCache final {
     Pin(Pin&& other) noexcept
         : cache_(std::exchange(other.cache_, nullptr)),
           entry_(std::exchange(other.entry_, nullptr)),
+          frame_(std::exchange(other.frame_, nullptr)),
           exclusive_(std::exchange(other.exclusive_, false)) {}
     Pin& operator=(Pin&& other) noexcept {
       if (this == &other) {
@@ -97,6 +98,7 @@ class PageCache final {
       }
       cache_ = std::exchange(other.cache_, nullptr);
       entry_ = std::exchange(other.entry_, nullptr);
+      frame_ = std::exchange(other.frame_, nullptr);
       exclusive_ = std::exchange(other.exclusive_, false);
       return *this;
     }
@@ -106,9 +108,9 @@ class PageCache final {
       }
     }
 
-    [[nodiscard]] const PageFrame& frame() const noexcept;
-    [[nodiscard]] const PageFrame* operator->() const noexcept;
-    [[nodiscard]] const PageFrame& operator*() const noexcept;
+    [[nodiscard]] const PageFrame& frame() const noexcept { return *frame_; }
+    [[nodiscard]] const PageFrame* operator->() const noexcept { return frame_; }
+    [[nodiscard]] const PageFrame& operator*() const noexcept { return *frame_; }
     // The returned view must not outlive this pin or a subsequent MarkClean().
     [[nodiscard]] Result<MutableByteView> mutable_bytes();
 
@@ -125,14 +127,16 @@ class PageCache final {
     friend class PageCache;
     friend class Pager;
 
-    Pin(PageCache& cache, Entry& entry, bool exclusive) noexcept
-        : cache_(&cache), entry_(&entry), exclusive_(exclusive) {}
+    Pin(PageCache& cache, Entry& entry, const PageFrame& frame, bool exclusive) noexcept
+        : cache_(&cache), entry_(&entry), frame_(&frame), exclusive_(exclusive) {}
 
-    [[nodiscard]] MutableByteView MutableBytesForSoleDirtyPager() const noexcept;
+    [[nodiscard]] MutableByteView MutableBytesForSoleDirtyPager(
+        bool preserve_header_hint = false) const noexcept;
     void Reset() noexcept;
 
     PageCache* cache_;
     Entry* entry_;
+    const PageFrame* frame_;
     bool exclusive_ = false;
   };
 

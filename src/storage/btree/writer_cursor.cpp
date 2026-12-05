@@ -623,7 +623,8 @@ Status WritableCursor::PromoteCurrent() {
   return {};
 }
 
-Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& workspace) {
+Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& workspace,
+                               PageNumber* quick_rightmost_leaf_out) {
   auto active = CheckActive();
   if (!active.has_value()) {
     return active;
@@ -719,6 +720,16 @@ Status WritableCursor::Balance(MutableBtreePage page, BtreeWriteWorkspace& works
       }
       quick_called = true;
       balanced = MutableBtreePage::BalanceQuick(parent, *current, workspace);
+      if (balanced.has_value() && quick_rightmost_leaf_out != nullptr) {
+        if (const auto pframe = owner_->Frame(parent.owner_slot_); pframe.has_value()) {
+          const ByteView pb = pframe->get().bytes();
+          const std::size_t phdr = parent.page_number_ == PageNumber{1} ? 100U : 0U;
+          if (pb.size() >= phdr + 12U) {
+            *quick_rightmost_leaf_out =
+                PageNumber{LoadBigEndian<std::uint32_t>(pb.subspan(phdr + 8U, 4U).first<4U>())};
+          }
+        }
+      }
     } else {
       try {
         next_parent_overflow.emplace(geometry_.page_size());
@@ -820,10 +831,17 @@ Status WritableCursor::InsertTable(std::int64_t rowid, ByteView payload, BtreeIn
   const bool can_cache_rightmost =
       rightmost_leaf_out != nullptr && seek->rightmost && !seek->exact &&
       formatted->bytes.size() + 2U <= page.free_bytes_ && page.staged_count_ == 0U;
-  auto inserted = InsertFormattedCell(std::move(page), seek->insertion_index, seek->exact,
-                                      formatted->bytes, std::nullopt, workspace);
-  if (inserted.has_value() && can_cache_rightmost) {
-    *rightmost_leaf_out = leaf_page;
+  PageNumber quick_leaf{};
+  auto inserted = InsertFormattedCell(
+      std::move(page), seek->insertion_index, seek->exact, formatted->bytes, std::nullopt,
+      workspace,
+      (rightmost_leaf_out != nullptr && seek->rightmost && !seek->exact) ? &quick_leaf : nullptr);
+  if (inserted.has_value() && rightmost_leaf_out != nullptr && seek->rightmost && !seek->exact) {
+    if (can_cache_rightmost) {
+      *rightmost_leaf_out = leaf_page;
+    } else if (quick_leaf.value() != 0U) {
+      *rightmost_leaf_out = quick_leaf;
+    }
   }
   return inserted;
 }
@@ -1624,7 +1642,8 @@ Status WritableCursor::DeleteIndexAt(const IndexSeekResult& seek, BtreeWriteWork
 Status WritableCursor::InsertFormattedCell(MutableBtreePage page, std::size_t insertion_index,
                                            bool replacing, ByteView cell,
                                            std::optional<PageNumber> left_child,
-                                           BtreeWriteWorkspace& workspace) {
+                                           BtreeWriteWorkspace& workspace,
+                                           PageNumber* quick_rightmost_leaf_out) {
   const std::uint64_t checkpoint = owner_->operation_checkpoint();
   const auto fail = [this, &page, checkpoint](Error error) -> Status {
     page.ClearStagedCells();
@@ -1688,7 +1707,7 @@ Status WritableCursor::InsertFormattedCell(MutableBtreePage page, std::size_t in
     return fail(std::move(inserted.error()));
   }
   if (page.staged_count_ != 0U) {
-    return Balance(std::move(page), workspace);
+    return Balance(std::move(page), workspace, quick_rightmost_leaf_out);
   }
 
   SetCurrentIndex(bulk_load_ && !replacing ? insertion_index : 0U);

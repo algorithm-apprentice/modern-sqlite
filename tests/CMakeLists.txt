@@ -1600,6 +1600,7 @@ set_tests_properties(
 add_executable(
   modern_sqlite_formal_verification_tests
   formal/storage_invariants_model_test.cpp
+  formal/btree_search_and_lifecycle_model_test.cpp
   formal/metamorphic_query_test.cpp
   formal/stateful_engine_model_test.cpp
 )
