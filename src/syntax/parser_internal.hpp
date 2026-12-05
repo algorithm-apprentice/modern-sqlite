@@ -318,8 +318,14 @@ class Parser final {
                                                      std::size_t recursion_depth);
   [[nodiscard]] ExpressionResult ParseGeneralExpression(bool allow_wildcard = false);
   [[nodiscard]] std::expected<std::optional<SourceSpan>, ParseError> ParseOptionalAlias();
+  [[nodiscard]] std::expected<IndexHint, ParseError> ParseOptionalIndexHint();
+  [[nodiscard]] std::expected<void, ParseError> ParseOptionalJoinConstraint(
+      std::optional<ExpressionId>& on, std::optional<JoinUsingClause>& using_clause,
+      ByteOffset& end);
   [[nodiscard]] std::expected<ResultColumn, ParseError> ParseResultColumn();
   [[nodiscard]] std::expected<TableSource, ParseError> ParseTableSource();
+  [[nodiscard]] std::expected<void, ParseError> ParseFromJoinList(std::vector<TableSource>& out,
+                                                                  std::size_t depth = 0U);
   [[nodiscard]] std::expected<LimitClause, ParseError> ParseLimitClause();
   [[nodiscard]] std::expected<NullOrder, ParseError> ParseNullOrder();
   [[nodiscard]] std::expected<OrderingTerm, ParseError> ParseOrderingTerm(
@@ -384,6 +390,7 @@ class Parser final {
   [[nodiscard]] StatementResult ParseCreateVirtualTable(Token create_keyword);
   [[nodiscard]] std::expected<bool, ParseError> ParseIfExists();
   [[nodiscard]] StatementResult ParseDrop();
+  [[nodiscard]] StatementResult ParseReindex();
   [[nodiscard]] StatementResult ParsePragma();
   [[nodiscard]] StatementResult ParseAlter();
   [[nodiscard]] StatementResult ParseAnalyze();

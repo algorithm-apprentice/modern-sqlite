@@ -26,6 +26,8 @@ safety defects must be fixed directly rather than parked here.
   - Phase 5.3 (`harden-engine`) closed the major high-cardinality `DISTINCT` gap (~14x faster via canonical-hash spillable in-memory `EphemeralRelation`), halved batched `INSERT` and bounded top-N latency (2x faster), and accelerated B-tree scans/lookups and materialized `INSERT ... SELECT` (3.8x faster).
   - Remaining interpreter/planner opportunities for post-V1.0 tuning include ordered-index `DISTINCT` elimination (avoiding ephemeral relations when an index already provides the `DISTINCT` order), direct bytecode dispatch (replacing `std::variant` visitation in `Vm::Impl::Dispatch`), and retained write-statement B-tree cursor reuse across explicit batch `INSERT`s.
 - **Deferred SQLite quirks & long-tail features**:
+  - `TEMP` / `TEMPORARY` schema objects (`CREATE TEMP TABLE`, `CREATE TEMP VIEW`, `CREATE TEMP TRIGGER`) and `ATTACH DATABASE`.
+  - Multi-arm `WITH RECURSIVE` CTEs (SQLite 3.44+ extension with more than one recursive `UNION`/`UNION ALL` step).
   - `WITHOUT ROWID` write support and `reverse_unordered_selects`.
   - Connection-local UTF-16 collation/function adapters and value subtypes.
   - Read-only filesystem WAL-index fallback (`WAL_SHM_RDONLY` / heap-only read-only WAL on non-writable directories).

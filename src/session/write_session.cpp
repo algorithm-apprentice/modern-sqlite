@@ -138,6 +138,7 @@ struct CompiledStatement {
   std::optional<BoundAlterTable> alter;
   std::optional<BoundCreateVirtualTable> create_vtab;
   std::optional<BoundDropObject> drop_object;
+  std::optional<BoundReindex> reindex;
   std::optional<session_detail::CtasExecutionSpec> ctas;
   std::optional<TransactionCommand> transaction;
   std::vector<std::optional<std::string>> parameter_names;
@@ -326,6 +327,7 @@ struct WriteSession::State final {
           .alter = std::nullopt,
           .create_vtab = std::nullopt,
           .drop_object = std::nullopt,
+          .reindex = std::nullopt,
           .ctas = std::nullopt,
           .transaction = std::nullopt,
           .parameter_names = std::move(vparams),
@@ -358,6 +360,7 @@ struct WriteSession::State final {
           .alter = std::nullopt,
           .create_vtab = std::nullopt,
           .drop_object = std::nullopt,
+          .reindex = std::nullopt,
           .ctas = std::nullopt,
           .transaction = std::nullopt,
           .parameter_names = std::move(trig_params),
@@ -400,6 +403,7 @@ struct WriteSession::State final {
         .alter = std::nullopt,
         .create_vtab = std::nullopt,
         .drop_object = std::nullopt,
+        .reindex = std::nullopt,
         .ctas = std::nullopt,
         .transaction = std::nullopt,
         .parameter_names = std::move(parameter_names),
@@ -468,6 +472,10 @@ struct WriteSession::State final {
       output.refreshes_catalog = !drop_stmt->no_op;
       return output;
     }
+    if (const auto* reindex_stmt = std::get_if<BoundReindex>(&*physical); reindex_stmt != nullptr) {
+      output.reindex = *reindex_stmt;
+      return output;
+    }
     if (auto* ctas_plan = std::get_if<PhysicalCreateTableAsSelectPlan>(&*physical);
         ctas_plan != nullptr) {
       if (ctas_plan->query_plan.has_value()) {
@@ -501,8 +509,8 @@ struct WriteSession::State final {
                         !std::is_same_v<T, PhysicalMutationPlan> &&
                         !std::is_same_v<T, PhysicalCreateTableAsSelectPlan> &&
                         !std::is_same_v<T, BoundCreateVirtualTable> &&
-                        !std::is_same_v<T, BoundDropObject> && !std::is_same_v<T, BoundPragma> &&
-                        !std::is_same_v<T, BoundAlterTable>) {
+                        !std::is_same_v<T, BoundDropObject> && !std::is_same_v<T, BoundReindex> &&
+                        !std::is_same_v<T, BoundPragma> && !std::is_same_v<T, BoundAlterTable>) {
             output.transaction.emplace(std::forward<decltype(command)>(command));
           }
         },
@@ -576,6 +584,7 @@ struct WriteStatement::Impl final {
         alter(std::move(compiled.alter)),
         create_vtab(std::move(compiled.create_vtab)),
         drop_object(std::move(compiled.drop_object)),
+        reindex(std::move(compiled.reindex)),
         ctas(std::move(compiled.ctas)),
         transaction(std::move(compiled.transaction)),
         compiled_fk_config_generation(state != nullptr ? state->fk_config_generation : 0U),
@@ -589,7 +598,8 @@ struct WriteStatement::Impl final {
     return lifecycle != StatementState::kFinalized &&
            (execution != nullptr || triggered != nullptr || vtab_mutation != nullptr ||
             pragma.has_value() || alter.has_value() || create_vtab.has_value() ||
-            drop_object.has_value() || ctas.has_value() || transaction.has_value());
+            drop_object.has_value() || reindex.has_value() || ctas.has_value() ||
+            transaction.has_value());
   }
 
   [[nodiscard]] Result<void> Recompile() {
@@ -619,6 +629,7 @@ struct WriteStatement::Impl final {
         alter.has_value() != compiled->alter.has_value() ||
         create_vtab.has_value() != compiled->create_vtab.has_value() ||
         drop_object.has_value() != compiled->drop_object.has_value() ||
+        reindex.has_value() != compiled->reindex.has_value() ||
         ctas.has_value() != compiled->ctas.has_value() ||
         (vtab_mutation != nullptr) != (compiled->vtab_mutation != nullptr) ||
         transaction.has_value() != compiled->transaction.has_value()) {
@@ -666,6 +677,7 @@ struct WriteStatement::Impl final {
     alter = std::move(compiled->alter);
     create_vtab = std::move(compiled->create_vtab);
     drop_object = std::move(compiled->drop_object);
+    reindex = std::move(compiled->reindex);
     ctas = std::move(compiled->ctas);
     transaction = std::move(compiled->transaction);
     compiled_fk_config_generation = state->fk_config_generation;
@@ -735,7 +747,7 @@ struct WriteStatement::Impl final {
          mode_override == StatementRollbackMode::kTransaction ||
          (execution != nullptr && !execution->program->read_only()) || triggered != nullptr ||
          vtab_mutation != nullptr || alter.has_value() || create_vtab.has_value() ||
-         drop_object.has_value() || ctas.has_value() ||
+         drop_object.has_value() || reindex.has_value() || ctas.has_value() ||
          (pragma.has_value() && pragma->has_argument))) {
       state->ResetTransactionForeignKeyState();
     }
@@ -1059,6 +1071,16 @@ struct WriteStatement::Impl final {
           }
           prepared_before_entry = true;
         }
+        if (reindex.has_value() && !state->coordinator.pending_completion().has_value() &&
+            (!state->catalog_initialized || state->catalog == nullptr ||
+             reindex->required_catalog_version != state->catalog->version() ||
+             compiled_registration_generation != state->registrations.generation())) {
+          auto recompiled = Recompile();
+          if (!recompiled.has_value()) {
+            return Fail(std::move(recompiled.error()));
+          }
+          prepared_before_entry = true;
+        }
         if (ctas.has_value() && !state->coordinator.pending_completion().has_value() &&
             (!state->catalog_initialized || state->catalog == nullptr ||
              ctas->required_catalog_version != state->catalog->version() ||
@@ -1181,6 +1203,9 @@ struct WriteStatement::Impl final {
     if (drop_object.has_value()) {
       return StepDropObject(prepared_before_entry);
     }
+    if (reindex.has_value()) {
+      return StepReindex(prepared_before_entry);
+    }
     if (ctas.has_value()) {
       return StepCreateTableAsSelect(prepared_before_entry);
     }
@@ -1256,6 +1281,10 @@ struct WriteStatement::Impl final {
   }
   [[nodiscard]] Result<WriteStep> StepDropObject(bool already_recompiled = false) {
     return session_detail::StepDropObjectImpl(*this, already_recompiled);
+  }
+
+  [[nodiscard]] Result<WriteStep> StepReindex(bool already_recompiled = false) {
+    return session_detail::StepReindexImpl(*this, already_recompiled);
   }
   [[nodiscard]] Result<WriteStep> StepCreateVirtualTable(bool already_recompiled = false) {
     return session_detail::StepCreateVirtualTableImpl(*this, already_recompiled);
@@ -1652,6 +1681,7 @@ struct WriteStatement::Impl final {
     alter.reset();
     create_vtab.reset();
     drop_object.reset();
+    reindex.reset();
     ctas.reset();
     pragma_columns.clear();
     pragma_rows.clear();
@@ -1738,6 +1768,7 @@ struct WriteStatement::Impl final {
     alter.reset();
     create_vtab.reset();
     drop_object.reset();
+    reindex.reset();
     ctas.reset();
     pragma_columns.clear();
     pragma_rows.clear();
@@ -1769,6 +1800,7 @@ struct WriteStatement::Impl final {
   std::optional<BoundAlterTable> alter;
   std::optional<BoundCreateVirtualTable> create_vtab;
   std::optional<BoundDropObject> drop_object;
+  std::optional<BoundReindex> reindex;
   std::optional<session_detail::CtasExecutionSpec> ctas;
   std::vector<std::vector<SqlValue>> pragma_rows{};
   std::size_t pragma_row_index = 0U;
@@ -1805,7 +1837,8 @@ bool WriteStatement::read_only() const noexcept {
     return true;
   }
   if (impl_->triggered != nullptr || impl_->vtab_mutation != nullptr || impl_->alter.has_value() ||
-      impl_->create_vtab.has_value() || impl_->drop_object.has_value() || impl_->ctas.has_value()) {
+      impl_->create_vtab.has_value() || impl_->drop_object.has_value() ||
+      impl_->reindex.has_value() || impl_->ctas.has_value()) {
     return false;
   }
   if (impl_->execution != nullptr) {

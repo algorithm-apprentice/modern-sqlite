@@ -313,6 +313,7 @@ class Validator final {
               return ValidateCreateVirtualTable(vtab);
             },
             [this](const DropStatement& drop) { return ValidateDrop(drop); },
+            [this](const ReindexStatement& reindex) { return ValidateReindex(reindex); },
             [this](const PragmaStatement& pragma) { return ValidatePragma(pragma); },
             [this](const AlterTableStatement& alter) { return ValidateAlterTable(alter); },
             [this](const AnalyzeStatement& analyze) { return ValidateAnalyze(analyze); },
@@ -886,8 +887,14 @@ class Validator final {
                   return status;
                 }
                 const auto span = expressions_[value.value].span;
-                if (span.begin() < previous_end || span.begin() <= membership.list_span.begin() ||
-                    span.end() >= membership.list_span.end()) {
+                const bool bare_table_subquery =
+                    membership.values.size() == 1U &&
+                    std::holds_alternative<SubqueryExpression>(expressions_[value.value].payload) &&
+                    span.begin() == membership.list_span.begin() &&
+                    span.end() == membership.list_span.end();
+                if (!bare_table_subquery &&
+                    (span.begin() < previous_end || span.begin() <= membership.list_span.begin() ||
+                     span.end() >= membership.list_span.end())) {
                   return Misuse("IN list expressions must be ordered inside the list");
                 }
                 previous_end = span.end();
@@ -968,6 +975,40 @@ class Validator final {
     return {};
   }
 
+  [[nodiscard]] Status ValidateIndexHint(const IndexHint& hint, SourceSpan owner,
+                                         ByteOffset& previous_end) const {
+    if (hint.kind == IndexHintKind::kNone) {
+      if (!hint.span.empty() || hint.index_name.has_value()) {
+        return Misuse("empty index hint must not specify a span or index name");
+      }
+      return {};
+    }
+    const Status span_status = ValidateContainedSpan(hint.span, owner);
+    if (!span_status.has_value()) {
+      return span_status;
+    }
+    if (hint.span.begin() < previous_end) {
+      return Misuse("index hint must follow its table");
+    }
+    if (hint.kind == IndexHintKind::kNotIndexed) {
+      if (hint.index_name.has_value()) {
+        return Misuse("NOT INDEXED must not specify an index name");
+      }
+    } else if (hint.kind == IndexHintKind::kIndexedBy) {
+      if (!hint.index_name.has_value()) {
+        return Misuse("INDEXED BY requires an index name");
+      }
+      const Status name_status = ValidateContainedSpan(*hint.index_name, hint.span);
+      if (!name_status.has_value()) {
+        return name_status;
+      }
+    } else {
+      return Misuse("index hint kind is invalid");
+    }
+    previous_end = hint.span.end();
+    return {};
+  }
+
   [[nodiscard]] Status ValidateTableSource(const TableSource& source, SourceSpan statement_span) {
     const Status span_status = ValidateContainedSpan(source.span, statement_span);
     if (!span_status.has_value()) {
@@ -1045,6 +1086,11 @@ class Validator final {
     if (source.alias.has_value() && target_end > source.alias->begin()) {
       return Misuse("table alias must follow its source");
     }
+    ByteOffset after_alias = source.alias.has_value() ? source.alias->end() : target_end;
+    const Status hint_status = ValidateIndexHint(source.index_hint, source.span, after_alias);
+    if (!hint_status.has_value()) {
+      return hint_status;
+    }
     return {};
   }
 
@@ -1119,6 +1165,17 @@ class Validator final {
       previous_end = column.span.end();
     }
     ByteOffset clause_end = previous_end;
+    const bool synthetic_select_all =
+        core.result_columns.size() == 1U && !core.result_columns.front().alias.has_value() &&
+        core.result_columns.front().span == core.span &&
+        std::holds_alternative<WildcardExpression>(
+            expressions_[core.result_columns.front().expression.value].payload) &&
+        !std::get<WildcardExpression>(
+             expressions_[core.result_columns.front().expression.value].payload)
+             .qualifier.has_value();
+    if (synthetic_select_all) {
+      clause_end = core.span.begin();
+    }
     if (core.from.size() > kMaximumSelectSources) {
       return Misuse("select source count exceeds the join limit");
     }
@@ -1941,6 +1998,23 @@ class Validator final {
     return {};
   }
 
+  [[nodiscard]] Status ValidateReindex(const ReindexStatement& reindex) const {
+    const Status root_status = ValidateRootSpan(reindex.span);
+    if (!root_status.has_value()) {
+      return root_status;
+    }
+    if (reindex.target.has_value()) {
+      const Status name_status = ValidateName(*reindex.target, reindex.span, 2U);
+      if (!name_status.has_value()) {
+        return name_status;
+      }
+      if (reindex.target->span.end() != reindex.span.end()) {
+        return Misuse("REINDEX target name must end the statement");
+      }
+    }
+    return {};
+  }
+
   [[nodiscard]] Status ValidatePragma(const PragmaStatement& pragma) const {
     const Status root_status = ValidateRootSpan(pragma.span);
     if (!root_status.has_value()) {
@@ -2291,6 +2365,10 @@ class Validator final {
       return Misuse("update statement requires at least one assignment");
     }
     ByteOffset previous_end = update.table.span.end();
+    const Status hint_status = ValidateIndexHint(update.index_hint, update.span, previous_end);
+    if (!hint_status.has_value()) {
+      return hint_status;
+    }
     for (const UpdateAssignment& assignment : update.assignments) {
       const Status span_status = ValidateContainedSpan(assignment.span, update.span);
       if (!span_status.has_value()) {
@@ -2365,6 +2443,11 @@ class Validator final {
       return table_status;
     }
     ByteOffset previous_end = delete_statement.table.span.end();
+    const Status hint_status =
+        ValidateIndexHint(delete_statement.index_hint, delete_statement.span, previous_end);
+    if (!hint_status.has_value()) {
+      return hint_status;
+    }
     if (delete_statement.where.has_value()) {
       const Status where_status =
           ReferenceExpression(*delete_statement.where, delete_statement.span, std::nullopt);

@@ -928,6 +928,12 @@ class PhysicalStatementPlanBuilder final {
           std::get<BoundDropObject>(std::move(logical_plan)),
       };
     }
+    if (std::holds_alternative<BoundReindex>(logical_plan)) {
+      return PhysicalStatementPlan{
+          std::in_place_type<BoundReindex>,
+          std::get<BoundReindex>(std::move(logical_plan)),
+      };
+    }
     if (std::holds_alternative<BoundPragma>(logical_plan)) {
       return PhysicalStatementPlan{
           std::in_place_type<BoundPragma>,
@@ -1028,6 +1034,13 @@ class PhysicalStatementPlanBuilder final {
           .atomicity = MutationAtomicity::kStatement,
       };
     } else if (const auto* update = std::get_if<BoundUpdate>(&statement); update != nullptr) {
+      if (update->target().indexed_by.has_value()) {
+        const auto& idx = update->catalog()->index(*update->target().indexed_by);
+        if (idx.partial_predicate.has_value()) {
+          return std::unexpected(
+              OptimizerFailure(OptimizerErrorCode::kInvalidInput, "cannot use index: " + idx.name));
+        }
+      }
       PhysicalMutationAccess access =
           ChooseAccess(*update, update->target(), update->where_expression());
       const bool scan = access.kind == MutationAccessKind::kTableScan;
@@ -1042,6 +1055,14 @@ class PhysicalStatementPlanBuilder final {
       };
     } else if (const auto* delete_statement = std::get_if<BoundDelete>(&statement);
                delete_statement != nullptr) {
+      if (delete_statement->target().indexed_by.has_value()) {
+        const auto& idx =
+            delete_statement->catalog()->index(*delete_statement->target().indexed_by);
+        if (idx.partial_predicate.has_value()) {
+          return std::unexpected(
+              OptimizerFailure(OptimizerErrorCode::kInvalidInput, "cannot use index: " + idx.name));
+        }
+      }
       PhysicalMutationAccess access = ChooseAccess(*delete_statement, delete_statement->target(),
                                                    delete_statement->where_expression());
       const bool scan = access.kind == MutationAccessKind::kTableScan;

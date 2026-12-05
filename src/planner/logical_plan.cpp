@@ -1206,6 +1206,12 @@ class LogicalStatementPlanBuilder final {
           std::get<BoundDropObject>(std::move(bound_statement)),
       };
     }
+    if (std::holds_alternative<BoundReindex>(bound_statement)) {
+      return LogicalStatementPlan{
+          std::in_place_type<BoundReindex>,
+          std::get<BoundReindex>(std::move(bound_statement)),
+      };
+    }
     if (const auto* create = std::get_if<BoundCreateIndex>(&bound_statement); create != nullptr) {
       const LogicalCreateIndexMutation mutation{
           .no_op = create->no_op(),

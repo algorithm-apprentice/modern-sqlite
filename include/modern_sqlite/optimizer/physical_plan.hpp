@@ -707,9 +707,10 @@ struct PhysicalCreateTableAsSelectPlan {
 
 using PhysicalStatementPlan =
     std::variant<PhysicalPlan, PhysicalMutationPlan, PhysicalCreateTableAsSelectPlan,
-                 BoundCreateVirtualTable, BoundDropObject, BoundPragma, BoundAlterTable,
-                 BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
-                 BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
+                 BoundCreateVirtualTable, BoundDropObject, BoundReindex, BoundPragma,
+                 BoundAlterTable, BoundBeginTransaction, BoundCommitTransaction,
+                 BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint,
+                 BoundRollbackToSavepoint>;
 
 using OptimizeLogicalStatementPlanResult = std::expected<PhysicalStatementPlan, OptimizerError>;
 

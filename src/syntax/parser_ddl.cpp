@@ -252,6 +252,24 @@ StatementResult Parser::ParseDrop() {
   };
 }
 
+StatementResult Parser::ParseReindex() {
+  const Token keyword = Consume();
+  std::optional<QualifiedName> target;
+  ByteOffset end = keyword.span.end();
+  if (Peek().kind != TokenKind::kSemicolon && Peek().kind != TokenKind::kEndOfInput) {
+    auto parsed = ParseQualifiedName(2U, NameClass::kNm);
+    if (!parsed.has_value()) {
+      return std::unexpected(parsed.error());
+    }
+    end = parsed->span.end();
+    target = std::move(*parsed);
+  }
+  return Statement{ReindexStatement{
+      .span = MakeSpan(keyword.span.begin(), end),
+      .target = std::move(target),
+  }};
+}
+
 StatementResult Parser::ParsePragma() {
   const Token pragma_keyword = Consume();
   auto name = ParseQualifiedName(2U, NameClass::kNm);

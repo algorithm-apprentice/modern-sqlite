@@ -389,15 +389,29 @@ struct JoinUsingClause {
   std::vector<SourceSpan> columns;
 };
 
+enum class IndexHintKind : std::uint8_t {
+  kNone,
+  kNotIndexed,
+  kIndexedBy,
+};
+
+struct IndexHint {
+  IndexHintKind kind = IndexHintKind::kNone;
+  SourceSpan span{};
+  std::optional<SourceSpan> index_name{};
+};
+
 struct TableSource {
   SourceSpan span;
   QualifiedName name{};
   std::optional<SelectQueryId> subquery{};
   std::optional<SourceSpan> subquery_span{};
+  bool is_parenthesized_join = false;
   bool is_table_function = false;
   std::optional<SourceSpan> function_span{};
   std::vector<ExpressionId> function_arguments{};
   std::optional<SourceSpan> alias{};
+  IndexHint index_hint{};
   SourceJoinKind join = SourceJoinKind::kFirst;
   std::optional<SourceSpan> join_span{};
   std::optional<ExpressionId> on{};
@@ -752,6 +766,7 @@ struct UpdateStatement {
   SourceSpan span;
   ConflictAction conflict = ConflictAction::kDefault;
   QualifiedName table;
+  IndexHint index_hint{};
   std::vector<UpdateAssignment> assignments;
   std::optional<ExpressionId> where{};
   std::optional<WithClause> with_clause{};
@@ -761,6 +776,7 @@ struct UpdateStatement {
 struct DeleteStatement {
   SourceSpan span;
   QualifiedName table;
+  IndexHint index_hint{};
   std::optional<ExpressionId> where{};
   std::optional<WithClause> with_clause{};
   std::vector<ResultColumn> returning{};
@@ -906,11 +922,16 @@ struct CreateVirtualTableStatement {
   std::vector<SourceSpan> module_arguments{};
 };
 
+struct ReindexStatement {
+  SourceSpan span;
+  std::optional<QualifiedName> target{};
+};
+
 using Statement =
     std::variant<SelectStatement, CreateTableStatement, CreateIndexStatement, CreateViewStatement,
                  CreateTriggerStatement, CreateVirtualTableStatement, DropStatement,
-                 PragmaStatement, AlterTableStatement, AnalyzeStatement, InsertStatement,
-                 UpdateStatement, DeleteStatement, BeginTransactionStatement,
+                 ReindexStatement, PragmaStatement, AlterTableStatement, AnalyzeStatement,
+                 InsertStatement, UpdateStatement, DeleteStatement, BeginTransactionStatement,
                  CommitTransactionStatement, RollbackTransactionStatement, SavepointStatement,
                  ReleaseSavepointStatement, RollbackToSavepointStatement>;
 

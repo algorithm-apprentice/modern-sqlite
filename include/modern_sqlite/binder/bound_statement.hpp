@@ -85,6 +85,8 @@ struct BoundMutationTarget {
   std::vector<BoundGeneratedColumn> generated_columns{};
   std::size_t check_source_column_begin = 0;
   std::optional<BoundSourceId> check_source_id{};
+  bool not_indexed = false;
+  std::optional<IndexId> indexed_by{};
 };
 
 struct BoundMutationField {
@@ -478,6 +480,14 @@ struct BoundDropObject {
   [[nodiscard]] bool valid() const noexcept { return catalog != nullptr && !object_name.empty(); }
 };
 
+struct BoundReindex {
+  CatalogSnapshotPtr catalog{};
+  CatalogVersion required_catalog_version{};
+  std::vector<IndexId> indexes{};
+
+  [[nodiscard]] bool valid() const noexcept { return catalog != nullptr; }
+};
+
 struct BoundCreateVirtualTable {
   CatalogSnapshotPtr catalog{};
   CatalogVersion required_catalog_version{};
@@ -555,12 +565,11 @@ struct BoundRollbackToSavepoint {
   std::string name{};
 };
 
-using BoundStatement =
-    std::variant<BoundSelect, BoundInsert, BoundUpdate, BoundDelete, BoundCreateTable,
-                 BoundCreateTableAsSelect, BoundCreateIndex, BoundCreateVirtualTable,
-                 BoundSchemaDdl, BoundDropObject, BoundPragma, BoundAlterTable, BoundAnalyze,
-                 BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
-                 BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
+using BoundStatement = std::variant<
+    BoundSelect, BoundInsert, BoundUpdate, BoundDelete, BoundCreateTable, BoundCreateTableAsSelect,
+    BoundCreateIndex, BoundCreateVirtualTable, BoundSchemaDdl, BoundDropObject, BoundReindex,
+    BoundPragma, BoundAlterTable, BoundAnalyze, BoundBeginTransaction, BoundCommitTransaction,
+    BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
 using BindStatementResult = std::expected<BoundStatement, BindError>;
 

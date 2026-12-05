@@ -274,6 +274,105 @@ template <typename Statement>
 }
 
 template <typename Statement>
+[[nodiscard]] Result<WriteStep> StepReindexImpl(Statement& stmt,
+                                                bool already_recompiled = false) try {
+  if (!stmt.reindex.has_value()) {
+    return stmt.Fail(DdlStepInternal("REINDEX execution missing bound command"));
+  }
+  if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
+    auto refreshed = stmt.state->RefreshCatalog();
+    if (!refreshed.has_value()) {
+      return stmt.Fail(std::move(refreshed.error()));
+    }
+  }
+  if (stmt.reindex->required_catalog_version != stmt.state->catalog->version()) {
+    auto recompiled = stmt.Recompile();
+    if (!recompiled.has_value()) {
+      return stmt.Fail(std::move(recompiled.error()));
+    }
+    if (!stmt.reindex.has_value()) {
+      return stmt.Fail(DdlStepInternal("REINDEX recompile lost bound command"));
+    }
+    already_recompiled = true;
+  }
+  const bool no_op = stmt.reindex->indexes.empty();
+  auto tx = stmt.state->coordinator.BeginStatement(TransactionStatementOptions{
+      .access = no_op ? StatementAccess::kRead : StatementAccess::kWrite,
+      .rollback = StatementRollbackMode::kStatement,
+      .uses_statement_journal = !no_op,
+      .read_only = no_op,
+  });
+  if (!tx.has_value()) {
+    if (tx.error().code() == ErrorCode::kInterrupted) {
+      stmt.state->interrupted.store(false, std::memory_order_release);
+      return stmt.Fail(std::move(tx.error()));
+    }
+    return tx.error().code() == ErrorCode::kBusy ? stmt.Fail(std::move(tx.error()))
+                                                 : stmt.FailAndRollback(std::move(tx.error()));
+  }
+  stmt.active_statement.emplace(std::move(*tx));
+  TransactionWriter* const writer = stmt.active_statement->writer();
+  if (!no_op && writer == nullptr) {
+    return stmt.FailAndRollback(DdlStepInternal("REINDEX execution requires a transaction writer"));
+  }
+  const std::uint32_t live_cookie =
+      stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_cookie() : 0U;
+  if (live_cookie != stmt.reindex->required_catalog_version.schema_cookie) {
+    auto rolled = stmt.RollbackActiveStatement();
+    if (!rolled.has_value()) {
+      return stmt.Fail(std::move(rolled.error()));
+    }
+    stmt.state->catalog_initialized = false;
+    if (already_recompiled) {
+      return stmt.Fail(DdlStepError(ErrorCode::kSchemaChanged, "database schema has changed"));
+    }
+    auto recompiled = stmt.Recompile();
+    if (!recompiled.has_value()) {
+      return stmt.Fail(std::move(recompiled.error()));
+    }
+    return StepReindexImpl(stmt, true);
+  }
+  const std::uint32_t current_schema_format =
+      stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
+  const auto reg_snap = stmt.state->registrations.snapshot();
+  const DropExecutionContext ctx{
+      .database = stmt.state->database,
+      .writer = writer,
+      .current_catalog = stmt.state->catalog,
+      .catalog_generation = stmt.state->catalog_generation,
+      .schema_format = current_schema_format,
+      .temporary_storage = &stmt.state->temporary_storage,
+      .interrupted = &stmt.state->interrupted,
+      .recursive_triggers = stmt.state->recursive_triggers,
+      .foreign_keys = stmt.state->foreign_keys,
+      .defer_foreign_keys = stmt.state->defer_foreign_keys,
+      .deferred_fk_violations = stmt.state->deferred_fk_violations,
+      .deferred_imm_fk_violations = stmt.state->deferred_imm_fk_violations,
+      .registrations = reg_snap.get(),
+  };
+  auto executed = ExecuteReindex(*stmt.reindex, ctx);
+  if (!executed.has_value()) {
+    const ErrorCode err_code = executed.error().code();
+    const Status rolled = stmt.RollbackActiveStatement(err_code);
+    if (!rolled.has_value()) {
+      return stmt.Fail(CombineErrors(executed.error(), rolled.error(), "REINDEX rollback"));
+    }
+    return stmt.Fail(std::move(executed.error()));
+  }
+  stmt.success_pending = true;
+  auto completed = stmt.CompletePendingSuccess();
+  if (!completed.has_value()) {
+    return stmt.Fail(std::move(completed.error()));
+  }
+  stmt.lifecycle = decltype(stmt.lifecycle)::kDone;
+  return WriteStep::kDone;
+} catch (const std::bad_alloc&) {
+  return std::unexpected(stmt.FailForOutOfMemory(true));
+} catch (const std::length_error&) {
+  return std::unexpected(stmt.FailForOutOfMemory(true));
+}
+
+template <typename Statement>
 [[nodiscard]] Result<WriteStep> StepCreateVirtualTableImpl(Statement& stmt,
                                                            bool already_recompiled = false) try {
   if (!stmt.create_vtab.has_value()) {

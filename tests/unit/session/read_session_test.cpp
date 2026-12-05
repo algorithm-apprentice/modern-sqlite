@@ -1983,11 +1983,18 @@ TEST(ReadSession, PreservesNativeInPrepareAndLateErrorBoundaries) {
   for (const std::string_view sql : {
            "SELECT missing_function() IN ()",
            "SELECT 1 IN (1 COLLATE missing)",
-           "SELECT 1 IN empty",
+           "SELECT 1 IN no_such_table",
            "SELECT (1,2) IN ((1,2))",
        }) {
     SCOPED_TRACE(sql);
     EXPECT_FALSE(session.Prepare(Utf8View{sql}).has_value());
+  }
+  {
+    auto stmt = PrepareStatement(session, "SELECT 1 IN empty, 1 NOT IN empty, NULL IN empty");
+    ASSERT_EQ(ReadStep::kRow, TakeValue(stmt.Step()));
+    EXPECT_EQ(0, IntegerValue(stmt.row()[0]));
+    EXPECT_EQ(1, IntegerValue(stmt.row()[1]));
+    EXPECT_EQ(0, IntegerValue(stmt.row()[2]));
   }
   for (const std::string_view sql : {
            "SELECT 1 IN (1,abs(-9223372036854775808),3)",

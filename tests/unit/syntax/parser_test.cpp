@@ -124,12 +124,18 @@ TEST(Parser, RejectsMalformedAndExplicitlyDeferredInProductionsWithoutAcceptingA
            "SELECT 1 IN (1",
            "SELECT * IN ()",
            "SELECT 1 NOT IN () 2",
-           "SELECT 1 IN t",
-           "SELECT 1 IN f(1)",
            "SELECT (1,2) IN ((1,2),(3,4))",
        }) {
     SCOPED_TRACE(sql);
     EXPECT_FALSE(ParseOne(Utf8View{sql}).has_value());
+  }
+  for (const std::string_view sql : {
+           "SELECT 1 IN t",
+           "SELECT 1 NOT IN main.t",
+           "SELECT 1 IN f(1)",
+       }) {
+    SCOPED_TRACE(sql);
+    EXPECT_TRUE(ParseOne(Utf8View{sql}).has_value());
   }
 }
 
@@ -462,12 +468,8 @@ TEST(ParserDml, RejectsDeferredWritableSqlExtensions) {
   for (const std::string_view sql : {
            "UPDATE t AS target SET a=1",
            "UPDATE t SET a=1 FROM other",
-           "UPDATE t INDEXED BY i SET a=1",
-           "UPDATE t NOT INDEXED SET a=1",
            "UPDATE t SET (a, b)=(1, 2)",
            "DELETE FROM t AS target",
-           "DELETE FROM t INDEXED BY i",
-           "DELETE FROM t NOT INDEXED",
            "DELETE FROM t LIMIT 1",
            "BEGIN TRANSACTION tx",
            "BEGIN IMMEDIATE TRANSACTION tx",
@@ -482,6 +484,14 @@ TEST(ParserDml, RejectsDeferredWritableSqlExtensions) {
     const ParseResult parsed = ParseOne(Utf8View{sql});
     ASSERT_FALSE(parsed.has_value()) << sql;
     EXPECT_EQ(ParseErrorCode::kUnsupportedSyntax, parsed.error().code) << sql;
+  }
+  for (const std::string_view sql : {
+           "UPDATE t INDEXED BY i SET a=1",
+           "UPDATE t NOT INDEXED SET a=1",
+           "DELETE FROM t INDEXED BY i",
+           "DELETE FROM t NOT INDEXED",
+       }) {
+    EXPECT_TRUE(ParseOne(Utf8View{sql}).has_value()) << sql;
   }
 }
 
@@ -1116,15 +1126,15 @@ TEST(Parser, RejectsIncompleteAndUnimplementedJoinFormsWithoutAPrefix) {
     ASSERT_FALSE(parsed.has_value());
     EXPECT_EQ(ParseErrorCode::kUnexpectedToken, parsed.error().code);
   }
-  const std::array unsupported{
+  const std::array supported{
       "SELECT * FROM a,(b JOIN c)",
       "SELECT * FROM a CROSS JOIN b INDEXED BY idx",
+      "SELECT * FROM (a CROSS JOIN b)",
+      "SELECT * FROM t NOT INDEXED",
   };
-  for (const std::string_view sql : unsupported) {
+  for (const std::string_view sql : supported) {
     SCOPED_TRACE(sql);
-    const auto parsed = ParseOne(Utf8View{sql});
-    ASSERT_FALSE(parsed.has_value());
-    EXPECT_EQ(ParseErrorCode::kUnsupportedSyntax, parsed.error().code);
+    EXPECT_TRUE(ParseOne(Utf8View{sql}).has_value());
   }
 }
 
@@ -1747,16 +1757,10 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
     TokenKind first_unsupported;
   };
   constexpr std::array cases{
-      Case{.sql = "SELECT * FROM a JOIN b INDEXED BY idx",
+      Case{.sql = "SELECT * FROM (SELECT 1) INDEXED BY idx",
            .first_unsupported = TokenKind::kIndexed},
-      Case{
-          .sql = "SELECT * FROM (t JOIN u)",
-          .first_unsupported = TokenKind::kLeftParenthesis,
-      },
-      Case{
-          .sql = "SELECT * FROM t INDEXED BY idx",
-          .first_unsupported = TokenKind::kIndexed,
-      },
+      Case{.sql = "SELECT * FROM (SELECT 1) NOT INDEXED", .first_unsupported = TokenKind::kNot},
+      Case{.sql = "VACUUM", .first_unsupported = TokenKind::kVacuum},
   };
 
   for (const Case& test_case : cases) {

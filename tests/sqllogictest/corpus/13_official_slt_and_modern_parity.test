@@ -1,0 +1,310 @@
+# Oracle-verified suite 13: official sqllogictest parity features
+# Covers:
+#   - Views with IN (...), subqueries, functions, IS/IS NOT/AND normalization
+#   - Parenthesized FROM join clauses (left-associated, right-nested outer joins, nested parens, aliases)
+#   - Table/View/CTE RHS of IN / NOT IN (expr [NOT] IN [schema.]name)
+#   - INDEXED BY index_name / NOT INDEXED in SELECT, UPDATE, DELETE
+#   - REINDEX (unqualified, collation, table, schema.table, index, schema.index, integrity_check)
+
+statement ok
+CREATE TABLE t1(id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE)
+
+statement ok
+CREATE TABLE t2(id INTEGER PRIMARY KEY, a INT, c INT)
+
+statement ok
+CREATE TABLE t3(id INTEGER PRIMARY KEY, a INT, d INT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10, 'Alpha'), (2, 20, 'beta'), (3, NULL, 'ALPHA'), (4, 30, NULL)
+
+statement ok
+INSERT INTO t2 VALUES (1, 10, 100), (2, 20, 200), (3, 99, 900)
+
+statement ok
+INSERT INTO t3 VALUES (1, 10, 1000), (2, 77, 7000)
+
+statement ok
+CREATE INDEX idx_t1_a ON t1(a)
+
+statement ok
+CREATE INDEX idx_t1_b ON t1(b)
+
+statement ok
+CREATE INDEX idx_t2_a ON t2(a)
+
+# 1. Views containing IN (...), functions, subqueries, IS / IS NOT / AND
+statement ok
+CREATE VIEW v_in AS SELECT id, a FROM t1 WHERE a IN (10, 30)
+
+statement ok
+CREATE VIEW v_in_nested AS SELECT id FROM v_in WHERE id IN (1, 4) AND a IS NOT NULL
+
+statement ok
+CREATE VIEW v_subq AS SELECT id, a FROM t1 WHERE a IN (SELECT a FROM t2 WHERE c >= 100)
+
+query II rowsort
+SELECT id, a FROM v_in
+----
+1
+10
+4
+30
+
+query I rowsort
+SELECT id FROM v_in_nested
+----
+1
+4
+
+query II rowsort
+SELECT id, a FROM v_subq
+----
+1
+10
+2
+20
+
+query II rowsort
+SELECT id, a FROM v_in UNION ALL SELECT id, a FROM v_subq
+----
+1
+10
+1
+10
+2
+20
+4
+30
+
+# 2. Parenthesized FROM join clauses (simple, nested, aliased, non-associative right-hand joins)
+query II rowsort
+SELECT cor0.id, cor1.c FROM (t1 AS cor0 CROSS JOIN t2 AS cor1) WHERE cor0.a = cor1.a
+----
+1
+100
+2
+200
+
+query II rowsort
+SELECT x.id, x.a FROM (t1) AS x WHERE x.a IS NOT NULL
+----
+1
+10
+2
+20
+4
+30
+
+query I rowsort
+SELECT b.id FROM (t1 AS a) AS b WHERE b.a = 20
+----
+2
+
+query III rowsort
+SELECT t1.id, t2.c, t3.d FROM t1 LEFT JOIN (t2 INNER JOIN t3 ON t2.a = t3.a) ON t1.a = t2.a
+----
+1
+100
+1000
+2
+NULL
+NULL
+3
+NULL
+NULL
+4
+NULL
+NULL
+
+query III rowsort
+SELECT t1.id, t2.c, t3.d FROM (t1 LEFT JOIN t2 ON t1.a = t2.a) INNER JOIN t3 ON t2.a = t3.a
+----
+1
+100
+1000
+
+query III rowsort
+SELECT t1.id, t2.c, t3.d FROM t1 RIGHT JOIN (t2 INNER JOIN t3 ON t2.a = t3.a) ON t1.a = t2.a
+----
+1
+100
+1000
+
+query III rowsort
+SELECT t1.id, t2.c, t3.d FROM t1 FULL JOIN (t2 LEFT JOIN t3 ON t2.a = t3.a) ON t1.a = t2.a
+----
+1
+100
+1000
+2
+200
+NULL
+3
+NULL
+NULL
+4
+NULL
+NULL
+NULL
+900
+NULL
+
+query III rowsort
+SELECT t2.* FROM t1 LEFT JOIN (t2 INNER JOIN t3 ON t2.a = t3.a) ON t1.a = t2.a
+----
+1
+10
+100
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+
+# 3. Table / View / CTE RHS of IN / NOT IN
+statement ok
+CREATE TABLE single_empty(x INT)
+
+statement ok
+CREATE TABLE single_vals(x INT)
+
+statement ok
+INSERT INTO single_vals VALUES (10), (30)
+
+statement ok
+CREATE TABLE single_with_null(x INT)
+
+statement ok
+INSERT INTO single_with_null VALUES (10), (NULL)
+
+statement ok
+CREATE VIEW v_single AS SELECT x FROM single_vals
+
+query IIII nosort
+SELECT 10 IN single_empty, 10 NOT IN single_empty, NULL IN single_empty, NULL NOT IN single_empty
+----
+0
+1
+0
+1
+
+query IIII nosort
+SELECT 10 IN single_vals, 20 IN single_vals, 20 NOT IN single_vals, 10 IN main.single_vals
+----
+1
+0
+1
+1
+
+query IIII nosort
+SELECT 10 IN single_with_null, 20 IN single_with_null, 20 NOT IN single_with_null, NULL IN single_with_null
+----
+1
+NULL
+NULL
+NULL
+
+query II nosort
+SELECT 10 IN v_single, 20 NOT IN v_single
+----
+1
+1
+
+query II nosort
+WITH cte(v) AS (VALUES (10), (20)) SELECT 10 IN cte, 99 IN cte
+----
+1
+0
+
+statement error
+SELECT 1 IN t1
+
+statement error
+SELECT 1 IN no_such_table
+
+# 4. INDEXED BY and NOT INDEXED
+query II nosort
+SELECT id, a FROM t1 INDEXED BY idx_t1_a ORDER BY a NULLS FIRST, id
+----
+3
+NULL
+1
+10
+2
+20
+4
+30
+
+query I nosort
+SELECT id FROM t1 NOT INDEXED WHERE a IN single_vals ORDER BY id
+----
+1
+4
+
+query T nosort
+SELECT group_concat(b, ',') FROM t1 NOT INDEXED
+----
+Alpha,beta,ALPHA
+
+statement ok
+UPDATE t1 NOT INDEXED SET a = 35 WHERE id = 4
+
+statement ok
+UPDATE t1 INDEXED BY idx_t1_a SET a = 30 WHERE id = 4
+
+statement error
+SELECT id FROM t1 INDEXED BY no_such_index
+
+statement error
+SELECT id FROM v_in INDEXED BY idx_t1_a
+
+statement error
+SELECT id FROM (SELECT id FROM t1) NOT INDEXED
+
+# 5. REINDEX (all forms + integrity check)
+statement ok
+REINDEX
+
+statement ok
+REINDEX BINARY
+
+statement ok
+REINDEX NOCASE
+
+statement ok
+REINDEX t1
+
+statement ok
+REINDEX main.t1
+
+statement ok
+REINDEX idx_t1_a
+
+statement ok
+REINDEX main.idx_t1_b
+
+statement error
+REINDEX no_such_object
+
+statement error
+REINDEX main.BINARY
+
+query II nosort
+SELECT id, a FROM t1 INDEXED BY idx_t1_a WHERE a >= 10 ORDER BY a, id
+----
+1
+10
+2
+20
+4
+30
+
+query T nosort
+PRAGMA integrity_check
+----
+ok

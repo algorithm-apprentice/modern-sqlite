@@ -394,9 +394,10 @@ struct LogicalCreateTableAsSelectPlan {
 
 using LogicalStatementPlan =
     std::variant<LogicalPlan, LogicalMutationPlan, LogicalCreateTableAsSelectPlan,
-                 BoundCreateVirtualTable, BoundDropObject, BoundPragma, BoundAlterTable,
-                 BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
-                 BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
+                 BoundCreateVirtualTable, BoundDropObject, BoundReindex, BoundPragma,
+                 BoundAlterTable, BoundBeginTransaction, BoundCommitTransaction,
+                 BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint,
+                 BoundRollbackToSavepoint>;
 
 using BuildLogicalStatementPlanResult = std::expected<LogicalStatementPlan, LogicalPlanError>;
 
