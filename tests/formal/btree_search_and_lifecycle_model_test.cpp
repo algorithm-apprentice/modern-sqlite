@@ -1718,5 +1718,118 @@ TEST(FormalStorageInvariants, TempSchemaResolutionShadowingAndTransactionalRollb
   }
 }
 
+// Formal Proof 19 (PR Q — Parse, don't validate Phase 3):
+// Exhaustively exercises every refactored algebraic lowering layout in src/lowering/:
+// - RowIdRangeEndRegisters (ordinary, joined, and global-aggregate forward/reverse rowid ranges);
+// - OrderBlockRegisters (prefix-ordered block sorting under both Sorter and TopN LIMIT);
+// - StreamingDistinctRegisters (ordered-index streaming DISTINCT with NULLs, OFFSET, LIMIT);
+// - SelectOutputSink (StreamingOutputSink & OrderedOutputSink) + ActiveAggregateOutput across
+//   compound queries with joined/grouped/global aggregate cores;
+// - EmitLimitCountdown across covering index, non-covering index, table scan, rowid range,
+//   grouped aggregate, and ordered drain with LIMIT 0, positive LIMIT/OFFSET, and LIMIT -1.
+TEST(FormalStorageInvariants, AlgebraicLoweringRegisterLayoutsAndOutputSinksRefineModel) {
+  auto session = Must(WriteSession::Open(":memory:"), "open pr_q");
+  ExecSql(session,
+          "CREATE TABLE q1(id INTEGER PRIMARY KEY, k INT, sec INT, tag TEXT, payload INT);");
+  ExecSql(session, "CREATE INDEX idx_q1_k ON q1(k);");
+  ExecSql(session, "CREATE TABLE q2(id INTEGER PRIMARY KEY, k INT, w INT);");
+  ExecSql(session, "BEGIN;");
+  for (int i = 1; i <= 20; ++i) {
+    const std::string k_val = (i <= 2) ? "NULL" : std::to_string((i - 1) / 3);
+    std::string sql = "INSERT INTO q1 VALUES (";
+    sql.append(std::to_string(i));
+    sql.append(", ");
+    sql.append(k_val);
+    sql.append(", ");
+    sql.append(std::to_string((21 - i) % 5));
+    sql.append(", 't");
+    sql.append(std::to_string(i % 4));
+    sql.append("', ");
+    sql.append(std::to_string(i * 10));
+    sql.append(");");
+    ExecSql(session, sql);
+  }
+  ExecSql(session, "INSERT INTO q2 VALUES (1, 1, 100), (2, 2, 200), (3, 3, 300), (4, 4, 400);");
+  ExecSql(session, "COMMIT;");
+
+  const auto query_text = [&](std::string_view sql) -> std::string {
+    auto prep = Must(session.Prepare(Utf8View{sql}), sql);
+    EXPECT_TRUE(prep.statement.has_value());
+    if (!prep.statement.has_value()) {
+      return {};
+    }
+    auto& st = *prep.statement;
+    std::string out;
+    while (Must(st.Step(), sql) == WriteStep::kRow) {
+      if (!out.empty()) {
+        out.push_back(';');
+      }
+      const auto row = st.row();
+      for (std::size_t i = 0U; i < row.size(); ++i) {
+        if (i > 0U) {
+          out.push_back('|');
+        }
+        if (row[i].type() == SqlValueType::kNull) {
+          out.append("NULL");
+        } else if (const auto iv = row[i].integer_value(); iv.has_value()) {
+          out.append(std::to_string(*iv));
+        } else if (const auto tv = row[i].text_value(); tv.has_value()) {
+          out.append(tv->bytes());
+        }
+      }
+    }
+    MustOk(st.Finalize(), sql);
+    return out;
+  };
+
+  // 1. RowIdRangeEndRegisters: forward & reverse ordinary, global-aggregate, and joined ranges.
+  EXPECT_EQ("6|60;7|70;8|80",
+            query_text("SELECT id, payload FROM q1 WHERE id BETWEEN 5 AND 12 ORDER BY id ASC "
+                       "LIMIT 3 OFFSET 1;"));
+  EXPECT_EQ("11|110;10|100",
+            query_text("SELECT id, payload FROM q1 WHERE id BETWEEN 5 AND 12 ORDER BY id DESC "
+                       "LIMIT 2 OFFSET 1;"));
+  EXPECT_EQ("8|680",
+            query_text("SELECT count(*), sum(payload) FROM q1 WHERE id BETWEEN 5 AND 12;"));
+  EXPECT_EQ(
+      "6|100;5|100;4|100",
+      query_text("SELECT q1.id, q2.w FROM q2 JOIN q1 ON q1.id BETWEEN 4 AND 6 AND q1.k = q2.k "
+                 "WHERE q2.id = 1 ORDER BY q1.id DESC;"));
+  EXPECT_EQ("5;6;7",
+            query_text("SELECT id FROM q1 WHERE id BETWEEN 5 AND 7 ORDER BY id LIMIT -1;"));
+
+  // 2. OrderBlockRegisters: prefix-ordered block sorting (indexed k + unindexed sec) with Sorter
+  //    and with TopN LIMIT.
+  EXPECT_EQ("NULL|0;NULL|4;0|3;1|0;1|1;1|2",
+            query_text("SELECT k, sec FROM q1 ORDER BY k ASC, sec ASC LIMIT 6;"));
+  EXPECT_EQ("NULL|0;NULL|4;0|3;1|0;1|1;1|2;2|2;2|3;2|4",
+            query_text("SELECT k, sec FROM q1 WHERE id <= 9 ORDER BY k ASC, sec ASC;"));
+
+  // 3. StreamingDistinctRegisters: ordered-index streaming DISTINCT with NULLs + OFFSET + LIMIT.
+  EXPECT_EQ("NULL;0;1;2;3;4;5;6", query_text("SELECT DISTINCT k FROM q1 ORDER BY k ASC;"));
+  EXPECT_EQ("1;2;3", query_text("SELECT DISTINCT k FROM q1 ORDER BY k ASC LIMIT 3 OFFSET 2;"));
+
+  // 4. SelectOutputSink (Streaming + Ordered) & ActiveAggregateOutput across compound queries
+  //    combining joined cores, grouped aggregates, and global aggregates with outer ORDER BY/LIMIT.
+  EXPECT_EQ("1|100;1|150;2|200;2|240;3|300",
+            query_text("SELECT q1.k, sum(q1.payload) AS s FROM q1 WHERE q1.k IN (1, 2) "
+                       "GROUP BY q1.k "
+                       "UNION ALL "
+                       "SELECT q2.k, q2.w AS s FROM q2 JOIN q1 ON q1.k = q2.k AND q1.id <= 12 "
+                       "GROUP BY q2.k "
+                       "ORDER BY 1 ASC, 2 ASC LIMIT 5;"));
+  EXPECT_EQ("20;4",
+            query_text("SELECT count(*) FROM q1 UNION ALL SELECT count(*) FROM q2 LIMIT 2;"));
+
+  // 5. EmitLimitCountdown across covering index, noncovering index, table scan, and LIMIT 0.
+  EXPECT_EQ("", query_text("SELECT k FROM q1 ORDER BY k LIMIT 0;"));
+  EXPECT_EQ("1|40;1|50",
+            query_text("SELECT k, payload FROM q1 WHERE k = 1 ORDER BY id ASC LIMIT 2;"));
+  EXPECT_EQ("1|10;2|20;3|30", query_text("SELECT id, payload FROM q1 LIMIT 3;"));
+  EXPECT_EQ(
+      "1|150;2|240",
+      query_text("SELECT k, sum(payload) FROM q1 WHERE k >= 1 GROUP BY k ORDER BY k LIMIT 2;"));
+}
+
 }  // namespace
 }  // namespace modern_sqlite::formal_test

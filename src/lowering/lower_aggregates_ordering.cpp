@@ -484,12 +484,13 @@ LoweringResult<void> PlanLowerer::EmitAggregateCoreProjection() {
     return std::unexpected(InternalFailure("aggregate core projection width is invalid"));
   }
   for (std::size_t index = 0; index < aggregate_core_->result_columns.size(); ++index) {
-    if (auto emitted = EmitProjectionValue(aggregate_core_->result_columns[index].expression,
-                                           RegisterId{read_registers_->result_block_first.value() +
-                                                      static_cast<std::uint32_t>(index)},
-                                           read_registers_->active_aggregate_output.has_value()
-                                               ? read_registers_->active_aggregate_output->mode
-                                               : SelectOutputMode::Streaming);
+    if (auto emitted =
+            EmitProjectionValue(aggregate_core_->result_columns[index].expression,
+                                RegisterId{read_registers_->result_block_first.value() +
+                                           static_cast<std::uint32_t>(index)},
+                                read_registers_->active_aggregate_output.has_value()
+                                    ? read_registers_->active_aggregate_output->output.mode()
+                                    : SelectOutputMode::Streaming);
         !emitted.has_value()) {
       return emitted;
     }
@@ -499,41 +500,35 @@ LoweringResult<void> PlanLowerer::EmitAggregateCoreProjection() {
 
 LoweringResult<void> PlanLowerer::EmitActiveAggregateOutput(Label rejected, Label stopped) {
   if (!read_registers_->active_aggregate_output.has_value() ||
-      read_registers_->active_aggregate_output->core == nullptr) {
+      read_registers_->active_aggregate_output->output.core == nullptr) {
     return std::unexpected(InternalFailure("aggregate output context is unavailable"));
   }
-  const SelectOutputContext& output = *read_registers_->active_aggregate_output;
+  const SelectOutputContext& output = read_registers_->active_aggregate_output->output;
   const StreamingCorePlan& core = *output.core;
-  switch (output.mode) {
-    case SelectOutputMode::Streaming:
-      if (!core.relation.has_value()) {
-        if (auto offset = EmitOffset(rejected); !offset.has_value()) {
-          return offset;
-        }
-      }
+  if (const auto* ordered = std::get_if<OrderedOutputSink>(&output.sink); ordered != nullptr) {
+    if (OrderedLayoutUsesInputFields(*ordered->layout)) {
       if (auto projected = EmitAggregateCoreProjection(); !projected.has_value()) {
         return projected;
       }
       if (auto membership = EmitStreamingMembership(core, rejected); !membership.has_value()) {
         return membership;
       }
-      return EmitStreamingResult(rejected, stopped, core.relation.has_value());
-    case SelectOutputMode::Ordered:
-      if (output.ordered_layout == nullptr || !output.ordered_record_first.has_value()) {
-        return std::unexpected(InternalFailure("ordered aggregate output is incomplete"));
-      }
-      if (OrderedLayoutUsesInputFields(*output.ordered_layout)) {
-        if (auto projected = EmitAggregateCoreProjection(); !projected.has_value()) {
-          return projected;
-        }
-        if (auto membership = EmitStreamingMembership(core, rejected); !membership.has_value()) {
-          return membership;
-        }
-      }
-      return EmitOrderedCandidate(*output.ordered_layout, output.ordered_sorter,
-                                  output.ordered_top_n, *output.ordered_record_first, rejected);
+    }
+    return EmitOrderedCandidate(*ordered->layout, ordered->sorter, ordered->top_n,
+                                ordered->record_first, rejected);
   }
-  return std::unexpected(InternalFailure("aggregate output mode is invalid"));
+  if (!core.relation.has_value()) {
+    if (auto offset = EmitOffset(rejected); !offset.has_value()) {
+      return offset;
+    }
+  }
+  if (auto projected = EmitAggregateCoreProjection(); !projected.has_value()) {
+    return projected;
+  }
+  if (auto membership = EmitStreamingMembership(core, rejected); !membership.has_value()) {
+    return membership;
+  }
+  return EmitStreamingResult(rejected, stopped, core.relation.has_value());
 }
 
 LoweringResult<void> PlanLowerer::EmitGlobalAggregateProjection() {
@@ -557,12 +552,9 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregateCompletion() {
                         lowering_internal::AggregateExpressionSource::Representative),
   };
   if (read_registers_->active_aggregate_output.has_value()) {
-    if (!read_registers_->aggregate_core_completion_label.has_value() ||
-        !read_registers_->aggregate_core_stopped_label.has_value()) {
-      return std::unexpected(InternalFailure("active aggregate output labels are unavailable"));
-    }
-    const Label completed = *read_registers_->aggregate_core_completion_label;
-    const Label stopped = *read_registers_->aggregate_core_stopped_label;
+    const ActiveAggregateOutput& active = *read_registers_->active_aggregate_output;
+    const Label completed = active.completion;
+    const Label stopped = active.stopped;
     if (having_ != nullptr) {
       if (auto having = EmitPredicate(having_->predicate, completed); !having.has_value()) {
         return having;
@@ -611,10 +603,7 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregateCompletion() {
 
 LoweringResult<void> PlanLowerer::EmitGlobalAggregateEarlyStopCompletion() {
   if (read_registers_->active_aggregate_output.has_value()) {
-    if (!read_registers_->aggregate_core_stopped_label.has_value()) {
-      return std::unexpected(InternalFailure("active aggregate early-stop label is unavailable"));
-    }
-    return EmitJump(*read_registers_->aggregate_core_stopped_label);
+    return EmitJump(read_registers_->active_aggregate_output->stopped);
   }
   return Append(HaltInstruction{});
 }
@@ -691,33 +680,14 @@ LoweringResult<void> PlanLowerer::EmitCompletedGroupedAggregateBody(
     return projection;
   }
   if (HasLimit()) {
-    if (!read_registers_->negative_limit_register.has_value() ||
-        !read_registers_->limit_register.has_value() ||
-        !read_registers_->one_register.has_value()) {
-      return std::unexpected(InternalFailure("grouped aggregate LIMIT counters are unavailable"));
-    }
     auto unlimited = CreateLabel();
     if (!unlimited.has_value()) {
       return std::unexpected(std::move(unlimited.error()));
     }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                                 JumpCondition::kIfTrue, *unlimited);
-        !jumped.has_value()) {
-      return jumped;
-    }
-    if (auto decremented = Append(BinaryInstruction{
-            .operation = BinaryOperation::kSubtract,
-            .left = AssumeValue(read_registers_->limit_register),
-            .right = AssumeValue(read_registers_->one_register),
-            .output = AssumeValue(read_registers_->limit_register),
-        });
-        !decremented.has_value()) {
-      return decremented;
-    }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->limit_register),
-                                 JumpCondition::kIfFalse, targets.stopped);
-        !jumped.has_value()) {
-      return jumped;
+    if (auto countdown = EmitLimitCountdown(
+            {.continue_target = *unlimited, .exhausted_target = targets.stopped});
+        !countdown.has_value()) {
+      return countdown;
     }
     if (auto bound = BindLabel(*unlimited); !bound.has_value()) {
       return bound;
@@ -728,10 +698,7 @@ LoweringResult<void> PlanLowerer::EmitCompletedGroupedAggregateBody(
 
 LoweringResult<void> PlanLowerer::EmitGroupedOutputCompletion() {
   if (read_registers_->active_aggregate_output.has_value()) {
-    if (!read_registers_->aggregate_core_completion_label.has_value()) {
-      return std::unexpected(InternalFailure("active grouped completion label is unavailable"));
-    }
-    return EmitJump(*read_registers_->aggregate_core_completion_label);
+    return EmitJump(read_registers_->active_aggregate_output->completion);
   }
   if (HasOrdering()) {
     return EmitOrdinaryReadCompletion();
@@ -748,11 +715,7 @@ LoweringResult<void> PlanLowerer::EmitGroupedEarlyStopCompletion(bool source_row
     }
   }
   if (read_registers_->active_aggregate_output.has_value()) {
-    if (!read_registers_->aggregate_core_stopped_label.has_value()) {
-      return std::unexpected(InternalFailure("active grouped early-stop label is unavailable"));
-    }
-    const Label stopped = *read_registers_->aggregate_core_stopped_label;
-    return EmitJump(stopped);
+    return EmitJump(read_registers_->active_aggregate_output->stopped);
   }
   return Append(HaltInstruction{});
 }
@@ -809,6 +772,29 @@ LoweringResult<void> PlanLowerer::EmitOffset(Label skipped, bool ordered_drain) 
   return BindLabel(*project);
 }
 
+LoweringResult<void> PlanLowerer::EmitLimitCountdown(LimitCountdownTargets targets) {
+  if (!read_registers_->negative_limit_register.has_value() ||
+      !read_registers_->limit_register.has_value() || !read_registers_->one_register.has_value()) {
+    return std::unexpected(InternalFailure("LIMIT countdown has no loop registers"));
+  }
+  if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
+                               JumpCondition::kIfTrue, targets.continue_target);
+      !jumped.has_value()) {
+    return jumped;
+  }
+  if (auto decremented = Append(BinaryInstruction{
+          .operation = BinaryOperation::kSubtract,
+          .left = AssumeValue(read_registers_->limit_register),
+          .right = AssumeValue(read_registers_->one_register),
+          .output = AssumeValue(read_registers_->limit_register),
+      });
+      !decremented.has_value()) {
+    return decremented;
+  }
+  return EmitJumpIf(AssumeValue(read_registers_->limit_register), JumpCondition::kIfFalse,
+                    targets.exhausted_target);
+}
+
 LoweringResult<void> PlanLowerer::InitializeOrderBlock() {
   if (!HasBlockOrdering()) {
     return {};
@@ -821,11 +807,11 @@ LoweringResult<void> PlanLowerer::InitializeOrderBlock() {
   if (!zero.has_value()) {
     return std::unexpected(std::move(zero.error()));
   }
+  const OrderBlockRegisters& block_regs = AssumeValue(read_registers_->order_block_registers);
   for (std::uint32_t field = 0; field < OrderedPrefix(); ++field) {
     if (auto loaded = Append(LoadConstantInstruction{
             .constant = *null,
-            .output = RegisterId{AssumeValue(read_registers_->order_prefix_previous_first).value() +
-                                 field},
+            .output = RegisterId{block_regs.prefix_previous_first.value() + field},
         });
         !loaded.has_value()) {
       return loaded;
@@ -833,7 +819,7 @@ LoweringResult<void> PlanLowerer::InitializeOrderBlock() {
   }
   return Append(LoadConstantInstruction{
       .constant = *zero,
-      .output = AssumeValue(read_registers_->order_prefix_present),
+      .output = block_regs.prefix_present,
   });
 }
 
@@ -1007,12 +993,13 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_firs
   if (!HasBlockOrdering() || read_registers_->ordering_runtime == OrderingRuntime::kNone) {
     return std::unexpected(InternalFailure("ordered block candidate has no active capability"));
   }
+  const OrderBlockRegisters& block_regs = AssumeValue(read_registers_->order_block_registers);
   const std::uint32_t prefix = OrderedPrefix();
   const RegisterId stored_first{record_first.value() + prefix};
   if (auto encoded = Append(EncodeRecordInstruction{
           .first_value = stored_first,
           .value_count = value_count - prefix,
-          .output = AssumeValue(read_registers_->encoded_order_record),
+          .output = block_regs.encoded_record,
       });
       !encoded.has_value()) {
     return encoded;
@@ -1025,22 +1012,20 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_firs
   if (!admit.has_value()) {
     return std::unexpected(std::move(admit.error()));
   }
-  if (auto first = EmitJumpIf(AssumeValue(read_registers_->order_prefix_present),
-                              JumpCondition::kIfFalse, *install);
+  if (auto first = EmitJumpIf(block_regs.prefix_present, JumpCondition::kIfFalse, *install);
       !first.has_value()) {
     return first;
   }
   if (auto compared = Append(CompareRecordsInstruction{
           .comparison = AssumeValue(read_registers_->order_prefix_comparison),
-          .left_first = AssumeValue(read_registers_->order_prefix_previous_first),
+          .left_first = block_regs.prefix_previous_first,
           .right_first = record_first,
-          .output = AssumeValue(read_registers_->order_prefix_comparison_register),
+          .output = block_regs.prefix_comparison,
       });
       !compared.has_value()) {
     return compared;
   }
-  if (auto same = EmitJumpIf(AssumeValue(read_registers_->order_prefix_comparison_register),
-                             JumpCondition::kIfFalse, *admit);
+  if (auto same = EmitJumpIf(block_regs.prefix_comparison, JumpCondition::kIfFalse, *admit);
       !same.has_value()) {
     return same;
   }
@@ -1058,7 +1043,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_firs
   }
   if (auto moved = Append(MoveInstruction{
           .first_input = record_first,
-          .first_output = AssumeValue(read_registers_->order_prefix_previous_first),
+          .first_output = block_regs.prefix_previous_first,
           .count = prefix,
       });
       !moved.has_value()) {
@@ -1070,7 +1055,7 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_firs
   }
   if (auto loaded = Append(LoadConstantInstruction{
           .constant = *one,
-          .output = AssumeValue(read_registers_->order_prefix_present),
+          .output = block_regs.prefix_present,
       });
       !loaded.has_value()) {
     return loaded;
@@ -1088,12 +1073,12 @@ LoweringResult<void> PlanLowerer::EmitOrderBlockCandidate(RegisterId record_firs
     }
     return Append(InsertEncodedTopNInstruction{
         .top_n = BlockTopN(),
-        .record = AssumeValue(read_registers_->encoded_order_record),
+        .record = block_regs.encoded_record,
     });
   }
   return Append(InsertEncodedSorterInstruction{
       .sorter = BlockSorter(),
-      .record = AssumeValue(read_registers_->encoded_order_record),
+      .record = block_regs.encoded_record,
   });
 }
 
@@ -1334,29 +1319,10 @@ LoweringResult<void> PlanLowerer::EmitOrdinaryReadCompletion() {
     return result;
   }
   if (HasLimit()) {
-    if (!read_registers_->negative_limit_register.has_value() ||
-        !read_registers_->limit_register.has_value() ||
-        !read_registers_->one_register.has_value()) {
-      return std::unexpected(InternalFailure("ordered LIMIT drain has no counters"));
-    }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                                 JumpCondition::kIfTrue, *advance);
-        !jumped.has_value()) {
-      return jumped;
-    }
-    if (auto decremented = Append(BinaryInstruction{
-            .operation = BinaryOperation::kSubtract,
-            .left = AssumeValue(read_registers_->limit_register),
-            .right = AssumeValue(read_registers_->one_register),
-            .output = AssumeValue(read_registers_->limit_register),
-        });
-        !decremented.has_value()) {
-      return decremented;
-    }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->limit_register),
-                                 JumpCondition::kIfFalse, AssumeValue(positioned_completion));
-        !jumped.has_value()) {
-      return jumped;
+    if (auto countdown = EmitLimitCountdown(
+            {.continue_target = *advance, .exhausted_target = AssumeValue(positioned_completion)});
+        !countdown.has_value()) {
+      return countdown;
     }
   }
   if (auto bound = BindLabel(*advance); !bound.has_value()) {

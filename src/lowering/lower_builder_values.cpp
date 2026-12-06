@@ -157,22 +157,18 @@ LoweringResult<void> PlanLowerer::Append(Instruction instruction) {
       }
       if (destination.coroutine.has_value()) {
         instruction = YieldCoroutineInstruction{.coroutine = *destination.coroutine};
-      } else if (destination.mode == SelectOutputMode::Ordered &&
-                 destination.ordered_layout != nullptr &&
-                 destination.ordered_record_first.has_value()) {
+      } else if (const auto* ordered = std::get_if<OrderedOutputSink>(&destination.sink);
+                 ordered != nullptr) {
         auto rejected = CreateLabel();
         if (!rejected.has_value()) {
           return std::unexpected(std::move(rejected.error()));
         }
-        if (auto candidate = EmitOrderedCandidate(
-                *destination.ordered_layout, destination.ordered_sorter, destination.ordered_top_n,
-                *destination.ordered_record_first, *rejected);
+        if (auto candidate = EmitOrderedCandidate(*ordered->layout, ordered->sorter, ordered->top_n,
+                                                  ordered->record_first, *rejected);
             !candidate.has_value()) {
           return candidate;
         }
         return BindLabel(*rejected);
-      } else if (destination.mode != SelectOutputMode::Streaming) {
-        return std::unexpected(InternalFailure("internal row destination is incomplete"));
       }
     } else if (std::holds_alternative<HaltInstruction>(instruction)) {
       if (!destination.final_completion.has_value()) {

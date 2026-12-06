@@ -251,40 +251,34 @@ LoweringResult<void> PlanLowerer::EmitJoinedRow(const StreamingCorePlan& core,
                                                 const BoundSelectCore& select,
                                                 const SelectOutputContext& output,
                                                 const JoinedRowTargets& targets) {
-  switch (output.mode) {
-    case SelectOutputMode::Streaming:
-      if (!core.relation.has_value()) {
-        if (auto offset = EmitOffset(targets.rejected); !offset.has_value()) {
-          return offset;
-        }
-      }
-      if (auto projected = EmitStreamingProjection(select); !projected.has_value()) {
+  if (const auto* ordered = std::get_if<OrderedOutputSink>(&output.sink); ordered != nullptr) {
+    if (OrderedLayoutUsesInputFields(*ordered->layout)) {
+      if (auto projected = EmitStreamingProjection(select, SelectOutputMode::Ordered);
+          !projected.has_value()) {
         return projected;
       }
       if (auto membership = EmitStreamingMembership(core, targets.rejected);
           !membership.has_value()) {
         return membership;
       }
-      return EmitStreamingResult(targets.rejected, targets.stopped.value_or(targets.rejected),
-                                 core.relation.has_value());
-    case SelectOutputMode::Ordered:
-      if (output.ordered_layout == nullptr || !output.ordered_record_first.has_value()) {
-        return std::unexpected(InternalFailure("joined ordering destination is incomplete"));
-      }
-      if (OrderedLayoutUsesInputFields(*output.ordered_layout)) {
-        if (auto projected = EmitStreamingProjection(select, output.mode); !projected.has_value()) {
-          return projected;
-        }
-        if (auto membership = EmitStreamingMembership(core, targets.rejected);
-            !membership.has_value()) {
-          return membership;
-        }
-      }
-      return EmitOrderedCandidate(*output.ordered_layout, output.ordered_sorter,
-                                  output.ordered_top_n, *output.ordered_record_first,
-                                  targets.ordered_rejected.value_or(targets.rejected));
+    }
+    return EmitOrderedCandidate(*ordered->layout, ordered->sorter, ordered->top_n,
+                                ordered->record_first,
+                                targets.ordered_rejected.value_or(targets.rejected));
   }
-  return std::unexpected(InternalFailure("joined output destination is invalid"));
+  if (!core.relation.has_value()) {
+    if (auto offset = EmitOffset(targets.rejected); !offset.has_value()) {
+      return offset;
+    }
+  }
+  if (auto projected = EmitStreamingProjection(select); !projected.has_value()) {
+    return projected;
+  }
+  if (auto membership = EmitStreamingMembership(core, targets.rejected); !membership.has_value()) {
+    return membership;
+  }
+  return EmitStreamingResult(targets.rejected, targets.stopped.value_or(targets.rejected),
+                             core.relation.has_value());
 }
 
 LoweringResult<void> PlanLowerer::EmitRightJoinKey(const StreamingCorePlan& core,
@@ -541,8 +535,7 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
     rowid_traversal = *resolved;
     if (rowid_traversal->end != nullptr) {
       if (!source.access_key_first.has_value() || source.access_key_capacity != 1U ||
-          !read_registers_->rowid_range_rowid_register.has_value() ||
-          !read_registers_->rowid_range_comparison_register.has_value()) {
+          !read_registers_->rowid_range_end.has_value()) {
         return std::unexpected(InternalFailure("joined rowid range end resources are incomplete"));
       }
       auto label = CreateLabel();
@@ -760,11 +753,11 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
     if (!binary.has_value()) {
       return std::unexpected(std::move(binary.error()));
     }
+    const lowering_internal::RowIdRangeEndRegisters& range_end =
+        AssumeValue(read_registers_->rowid_range_end);
     if (auto checked = EmitRowIdTraversalEndCheck(
             AssumeValue(builder_), *rowid_traversal, cursor, AssumeValue(source.access_key_first),
-            AssumeValue(read_registers_->rowid_range_rowid_register),
-            AssumeValue(read_registers_->rowid_range_comparison_register), *binary,
-            *positioned_end);
+            range_end.rowid, range_end.comparison, *binary, *positioned_end);
         !checked.has_value()) {
       return checked;
     }
@@ -1162,16 +1155,17 @@ LoweringResult<void> PlanLowerer::EmitJoinedCore(const StreamingCorePlan& core,
   if (core.aggregate != nullptr) {
     return std::unexpected(InternalFailure("aggregate join bypassed its aggregate consumer"));
   }
-  const bool may_stop = output.mode == SelectOutputMode::Streaming && HasLimit();
+  const auto* ordered = std::get_if<OrderedOutputSink>(&output.sink);
+  const bool may_stop = ordered == nullptr && HasLimit();
   if (may_stop && !output.final_completion.has_value()) {
     return std::unexpected(InternalFailure("joined stop has no final completion"));
   }
   auto consume = [&](const JoinedRowTargets& targets) {
     return EmitJoinedRow(core, select, output, targets);
   };
-  return EmitJoinedSourceRows(
-      core, consume, false, may_stop ? output.final_completion : std::nullopt, core.relation,
-      output.mode == SelectOutputMode::Ordered ? output.ordered_top_n : std::nullopt);
+  return EmitJoinedSourceRows(core, consume, false,
+                              may_stop ? output.final_completion : std::nullopt, core.relation,
+                              ordered != nullptr ? ordered->top_n : std::nullopt);
 }
 
 LoweringResult<void> PlanLowerer::EmitJoinedAggregateInput(const StreamingCorePlan& core) {
@@ -1322,7 +1316,7 @@ LoweringResult<void> PlanLowerer::EmitStreamingSingleCore(const StreamingCorePla
   if (core.join != nullptr) {
     return EmitJoinedCore(core, select,
                           SelectOutputContext{
-                              .mode = SelectOutputMode::Streaming,
+                              .sink = StreamingOutputSink{},
                               .core = &core,
                               .final_completion = final_completion,
                           });
@@ -1517,7 +1511,7 @@ LoweringResult<void> PlanLowerer::EmitAggregateCore(const StreamingCorePlan& cor
   if (!completed.has_value()) {
     return std::unexpected(std::move(completed.error()));
   }
-  const bool needs_stopped = output.mode == SelectOutputMode::Streaming && HasLimit();
+  const bool needs_stopped = !output.is_ordered() && HasLimit();
   std::optional<Label> stopped;
   if (needs_stopped) {
     auto label = CreateLabel();
@@ -1529,9 +1523,11 @@ LoweringResult<void> PlanLowerer::EmitAggregateCore(const StreamingCorePlan& cor
   if (auto context = SetStreamingAggregateCoreContext(core); !context.has_value()) {
     return context;
   }
-  read_registers_->active_aggregate_output = output;
-  read_registers_->aggregate_core_stopped_label = stopped.value_or(*after);
-  read_registers_->aggregate_core_completion_label = *completed;
+  read_registers_->active_aggregate_output = ActiveAggregateOutput{
+      .output = output,
+      .stopped = stopped.value_or(*after),
+      .completion = *completed,
+  };
 
   const auto close_relation = [&]() -> LoweringResult<void> {
     if (!core.relation.has_value()) {
@@ -1582,8 +1578,6 @@ LoweringResult<void> PlanLowerer::EmitAggregateCore(const StreamingCorePlan& cor
     return bound;
   }
   read_registers_->active_aggregate_output.reset();
-  read_registers_->aggregate_core_stopped_label.reset();
-  read_registers_->aggregate_core_completion_label.reset();
   ClearStreamingAggregateContext();
   return {};
 }
@@ -1596,7 +1590,7 @@ LoweringResult<void> PlanLowerer::EmitStreamingCore(const StreamingCorePlan& cor
   const auto& select = std::get<BoundSelectCore>(*core.bound);
   if (core.aggregate != nullptr) {
     return EmitAggregateCore(core, SelectOutputContext{
-                                       .mode = SelectOutputMode::Streaming,
+                                       .sink = StreamingOutputSink{},
                                        .core = &core,
                                        .final_completion = completion,
                                    });

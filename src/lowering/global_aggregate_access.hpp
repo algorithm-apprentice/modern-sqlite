@@ -65,8 +65,7 @@ struct GlobalAggregateAccessInput {
   std::optional<RegisterId> index_key_first{};
   std::uint32_t index_key_capacity = 0;
   std::optional<RegisterId> index_rowid_register{};
-  std::optional<RegisterId> rowid_range_rowid_register{};
-  std::optional<RegisterId> rowid_range_comparison_register{};
+  std::optional<RowIdRangeEndRegisters> rowid_range_end{};
   std::optional<ConstantId> indexed_min_max_null_constant{};
 };
 

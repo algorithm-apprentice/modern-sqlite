@@ -505,30 +505,13 @@ LoweringResult<void> PlanLowerer::EmitCoveringIndexScan(const PhysicalIndexScanN
   }
 
   if (AppliesLimitToSourceRows()) {
-    if (!positioned_completion.has_value() ||
-        !read_registers_->negative_limit_register.has_value() ||
-        !read_registers_->limit_register.has_value() ||
-        !read_registers_->one_register.has_value()) {
-      return std::unexpected(InternalFailure("covering index LIMIT has no loop registers"));
+    if (!positioned_completion.has_value()) {
+      return std::unexpected(InternalFailure("covering index LIMIT has no completion label"));
     }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                                 JumpCondition::kIfTrue, *advance);
-        !jumped.has_value()) {
-      return jumped;
-    }
-    if (auto decremented = Append(BinaryInstruction{
-            .operation = BinaryOperation::kSubtract,
-            .left = AssumeValue(read_registers_->limit_register),
-            .right = AssumeValue(read_registers_->one_register),
-            .output = AssumeValue(read_registers_->limit_register),
-        });
-        !decremented.has_value()) {
-      return decremented;
-    }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->limit_register),
-                                 JumpCondition::kIfFalse, *positioned_completion);
-        !jumped.has_value()) {
-      return jumped;
+    if (auto countdown = EmitLimitCountdown(
+            {.continue_target = *advance, .exhausted_target = *positioned_completion});
+        !countdown.has_value()) {
+      return countdown;
     }
   }
 
@@ -787,30 +770,13 @@ LoweringResult<void> PlanLowerer::EmitNoncoveringIndexScan(const PhysicalIndexSc
     return projection;
   }
   if (AppliesLimitToSourceRows()) {
-    if (!positioned_completion.has_value() ||
-        !read_registers_->negative_limit_register.has_value() ||
-        !read_registers_->limit_register.has_value() ||
-        !read_registers_->one_register.has_value()) {
-      return std::unexpected(InternalFailure("noncovering index LIMIT has no loop registers"));
+    if (!positioned_completion.has_value()) {
+      return std::unexpected(InternalFailure("noncovering index LIMIT has no completion label"));
     }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                                 JumpCondition::kIfTrue, *advance);
-        !jumped.has_value()) {
-      return jumped;
-    }
-    if (auto decremented = Append(BinaryInstruction{
-            .operation = BinaryOperation::kSubtract,
-            .left = AssumeValue(read_registers_->limit_register),
-            .right = AssumeValue(read_registers_->one_register),
-            .output = AssumeValue(read_registers_->limit_register),
-        });
-        !decremented.has_value()) {
-      return decremented;
-    }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->limit_register),
-                                 JumpCondition::kIfFalse, AssumeValue(positioned_completion));
-        !jumped.has_value()) {
-      return jumped;
+    if (auto countdown = EmitLimitCountdown(
+            {.continue_target = *advance, .exhausted_target = *positioned_completion});
+        !countdown.has_value()) {
+      return countdown;
     }
   }
 
@@ -999,29 +965,10 @@ LoweringResult<void> PlanLowerer::EmitTableScan() {
       return std::unexpected(std::move(label.error()));
     }
     positioned_completion = *label;
-    if (!read_registers_->negative_limit_register.has_value() ||
-        !read_registers_->limit_register.has_value() ||
-        !read_registers_->one_register.has_value()) {
-      return std::unexpected(InternalFailure("table LIMIT has no loop registers"));
-    }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                                 JumpCondition::kIfTrue, *advance);
-        !jumped.has_value()) {
-      return jumped;
-    }
-    if (auto decremented = Append(BinaryInstruction{
-            .operation = BinaryOperation::kSubtract,
-            .left = AssumeValue(read_registers_->limit_register),
-            .right = AssumeValue(read_registers_->one_register),
-            .output = AssumeValue(read_registers_->limit_register),
-        });
-        !decremented.has_value()) {
-      return decremented;
-    }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->limit_register),
-                                 JumpCondition::kIfFalse, AssumeValue(positioned_completion));
-        !jumped.has_value()) {
-      return jumped;
+    if (auto countdown = EmitLimitCountdown(
+            {.continue_target = *advance, .exhausted_target = *positioned_completion});
+        !countdown.has_value()) {
+      return countdown;
     }
   }
 
@@ -1152,8 +1099,7 @@ LoweringResult<void> PlanLowerer::EmitRowIdRange(const PhysicalRowIdRangeNode& r
     return std::unexpected(std::move(resolved.error()));
   }
   const lowering_internal::RowIdTraversal& traversal = *resolved;
-  if (traversal.end != nullptr && (!read_registers_->rowid_range_rowid_register.has_value() ||
-                                   !read_registers_->rowid_range_comparison_register.has_value())) {
+  if (traversal.end != nullptr && !read_registers_->rowid_range_end.has_value()) {
     return std::unexpected(InternalFailure("rowid range end resources are incomplete"));
   }
 
@@ -1236,11 +1182,11 @@ LoweringResult<void> PlanLowerer::EmitRowIdRange(const PhysicalRowIdRangeNode& r
     if (!binary.has_value()) {
       return std::unexpected(std::move(binary.error()));
     }
+    const lowering_internal::RowIdRangeEndRegisters& range_end =
+        AssumeValue(read_registers_->rowid_range_end);
     if (auto checked = EmitRowIdTraversalEndCheck(
             AssumeValue(builder_), traversal, AssumeValue(read_registers_->cursor),
-            AssumeValue(end_key), AssumeValue(read_registers_->rowid_range_rowid_register),
-            AssumeValue(read_registers_->rowid_range_comparison_register), *binary,
-            *positioned_end);
+            AssumeValue(end_key), range_end.rowid, range_end.comparison, *binary, *positioned_end);
         !checked.has_value()) {
       return checked;
     }
@@ -1262,29 +1208,10 @@ LoweringResult<void> PlanLowerer::EmitRowIdRange(const PhysicalRowIdRangeNode& r
       return std::unexpected(std::move(label.error()));
     }
     limit_completion = *label;
-    if (!read_registers_->negative_limit_register.has_value() ||
-        !read_registers_->limit_register.has_value() ||
-        !read_registers_->one_register.has_value()) {
-      return std::unexpected(InternalFailure("rowid range LIMIT has no loop registers"));
-    }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->negative_limit_register),
-                                 JumpCondition::kIfTrue, *advance);
-        !jumped.has_value()) {
-      return jumped;
-    }
-    if (auto decremented = Append(BinaryInstruction{
-            .operation = BinaryOperation::kSubtract,
-            .left = AssumeValue(read_registers_->limit_register),
-            .right = AssumeValue(read_registers_->one_register),
-            .output = AssumeValue(read_registers_->limit_register),
-        });
-        !decremented.has_value()) {
-      return decremented;
-    }
-    if (auto jumped = EmitJumpIf(AssumeValue(read_registers_->limit_register),
-                                 JumpCondition::kIfFalse, *limit_completion);
-        !jumped.has_value()) {
-      return jumped;
+    if (auto countdown = EmitLimitCountdown(
+            {.continue_target = *advance, .exhausted_target = *limit_completion});
+        !countdown.has_value()) {
+      return countdown;
     }
   }
 

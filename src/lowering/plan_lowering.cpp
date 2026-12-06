@@ -646,9 +646,7 @@ LoweringResult<void> PlanLowerer::EmitOriginalValuesOnceBodies() {
 }
 
 LoweringResult<void> PlanLowerer::EmitNestedQueryBody() {
-  if (read_registers_->active_aggregate_output.has_value() ||
-      read_registers_->aggregate_core_stopped_label.has_value() ||
-      read_registers_->aggregate_core_completion_label.has_value()) {
+  if (read_registers_->active_aggregate_output.has_value()) {
     return std::unexpected(InternalFailure("query emission retains an active output context"));
   }
   read_registers_->limit_initialized = false;

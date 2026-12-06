@@ -36,8 +36,7 @@ class GlobalAggregateAccessEmitter final {
         index_key_first_(input.index_key_first),
         index_key_capacity_(input.index_key_capacity),
         index_rowid_register_(input.index_rowid_register),
-        rowid_range_rowid_register_(input.rowid_range_rowid_register),
-        rowid_range_comparison_register_(input.rowid_range_comparison_register),
+        rowid_range_end_(input.rowid_range_end),
         indexed_min_max_null_constant_(input.indexed_min_max_null_constant) {}
 
   [[nodiscard]] LoweringResult<void> Run() { return EmitGlobalAggregatePlan(); }
@@ -359,8 +358,7 @@ class GlobalAggregateAccessEmitter final {
       return std::unexpected(std::move(resolved.error()));
     }
     const RowIdTraversal& traversal = *resolved;
-    if (traversal.end != nullptr && (!rowid_range_rowid_register_.has_value() ||
-                                     !rowid_range_comparison_register_.has_value())) {
+    if (traversal.end != nullptr && !rowid_range_end_.has_value()) {
       return std::unexpected(
           InternalFailure("global aggregate rowid range end resources are incomplete"));
     }
@@ -462,10 +460,10 @@ class GlobalAggregateAccessEmitter final {
       if (!binary.has_value()) {
         return std::unexpected(std::move(binary.error()));
       }
-      if (auto checked = EmitRowIdTraversalEndCheck(
-              builder_, traversal, AssumeValue(cursor_), AssumeValue(end_key),
-              AssumeValue(rowid_range_rowid_register_),
-              AssumeValue(rowid_range_comparison_register_), *binary, *positioned_end);
+      const RowIdRangeEndRegisters& range_end = AssumeValue(rowid_range_end_);
+      if (auto checked = EmitRowIdTraversalEndCheck(builder_, traversal, AssumeValue(cursor_),
+                                                    AssumeValue(end_key), range_end.rowid,
+                                                    range_end.comparison, *binary, *positioned_end);
           !checked.has_value()) {
         return checked;
       }
@@ -2013,8 +2011,7 @@ class GlobalAggregateAccessEmitter final {
   std::optional<RegisterId> index_key_first_;
   std::uint32_t index_key_capacity_;
   std::optional<RegisterId> index_rowid_register_;
-  std::optional<RegisterId> rowid_range_rowid_register_;
-  std::optional<RegisterId> rowid_range_comparison_register_;
+  std::optional<RowIdRangeEndRegisters> rowid_range_end_;
   std::optional<ConstantId> indexed_min_max_null_constant_;
 };
 
