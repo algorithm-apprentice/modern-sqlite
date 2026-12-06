@@ -965,6 +965,29 @@ class CoordinatorState final {
            !active_->epoch_ended && writer_->TryOpenTableBtreeFast(root_page, out);
   }
 
+  [[nodiscard]] bool TryInsertTableRightmostFast(std::uint64_t token, PageNumber root_page,
+                                                 std::int64_t rowid, ByteView payload) noexcept {
+    return active_.has_value() && active_->token == token &&
+           active_->options.access == StatementAccess::kWrite && writer_.has_value() &&
+           !active_->epoch_ended && writer_->TryInsertTableRightmostFast(root_page, rowid, payload);
+  }
+
+  [[nodiscard]] bool TryValidateTableWriteRootFast(std::uint64_t token,
+                                                   PageNumber root_page) noexcept {
+    return active_.has_value() && active_->token == token &&
+           active_->options.access == StatementAccess::kWrite && writer_.has_value() &&
+           !active_->epoch_ended && writer_->TryValidateTableWriteRootFast(root_page);
+  }
+
+  [[nodiscard]] Result<bool> TryBulkBuildInt64Index(
+      std::uint64_t token, PageNumber root_page, std::span<const BulkIndexInt64Pair> sorted_pairs) {
+    auto writer = WriterFor(token);
+    if (!writer.has_value()) {
+      return std::unexpected(std::move(writer.error()));
+    }
+    return (*writer)->TryBulkBuildInt64Index(root_page, sorted_pairs);
+  }
+
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(std::uint64_t token, PageNumber root_page) {
     if (active_.has_value() && active_->token == token &&
         active_->options.access == StatementAccess::kWrite && writer_.has_value() &&
@@ -1404,6 +1427,20 @@ Result<TableBtreeWriter> TransactionWriter::OpenTableBtree(PageNumber root_page)
 bool TransactionWriter::TryOpenTableBtreeFast(PageNumber root_page,
                                               std::optional<TableBtreeWriter>& out) noexcept {
   return state_->TryOpenTableBtreeFast(token_, root_page, out);
+}
+
+bool TransactionWriter::TryInsertTableRightmostFast(PageNumber root_page, std::int64_t rowid,
+                                                    ByteView payload) noexcept {
+  return state_->TryInsertTableRightmostFast(token_, root_page, rowid, payload);
+}
+
+bool TransactionWriter::TryValidateTableWriteRootFast(PageNumber root_page) noexcept {
+  return state_->TryValidateTableWriteRootFast(token_, root_page);
+}
+
+Result<bool> TransactionWriter::TryBulkBuildInt64Index(
+    PageNumber root_page, std::span<const BulkIndexInt64Pair> sorted_pairs) {
+  return state_->TryBulkBuildInt64Index(token_, root_page, sorted_pairs);
 }
 
 Result<IndexBtreeWriter> TransactionWriter::OpenIndexBtree(PageNumber root_page,

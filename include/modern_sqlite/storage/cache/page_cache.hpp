@@ -198,6 +198,12 @@ class PageCache final {
     }
     return &entry->frame;
   }
+  struct UnpinnedDirtyBorrowOptions {
+    bool preserve_header_hint = false;
+    bool require_needs_sync = false;
+  };
+  [[nodiscard]] MutableByteView TryBorrowUnpinnedDirtyBytes(
+      PageNumber page_number, UnpinnedDirtyBorrowOptions options) noexcept;
   [[nodiscard]] Status Discard(PageNumber page_number);
   [[nodiscard]] Status DiscardAfter(std::uint32_t page_count);
   [[nodiscard]] Status Clear();

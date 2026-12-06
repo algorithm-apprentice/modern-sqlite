@@ -357,15 +357,12 @@ template <bool kLeaf>
   if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
     const std::size_t n = ctx.cell_count;
     if (n >= 4U) [[likely]] {
-      std::array<std::int64_t, 2> bounds{};
-      const std::array<std::size_t, 2> bound_indices{0U, n - 1U};
-      for (std::size_t b = 0U; b < 2U; ++b) {
-        if (!DecodeRowidCellKey<kLeaf>(dp, bound_indices[b], bounds[b])) {
-          return false;
-        }
+      std::int64_t k_first = 0;
+      std::int64_t k_last = 0;
+      if (!DecodeRowidCellKey<kLeaf>(dp, 0U, k_first) ||
+          !DecodeRowidCellKey<kLeaf>(dp, n - 1U, k_last)) {
+        return false;
       }
-      const std::int64_t k_first = bounds[0];
-      const std::int64_t k_last = bounds[1];
       if (rowid <= k_first) {
         out = BtreePageSearchResult{
             .cell_index = 0U,
@@ -387,29 +384,35 @@ template <bool kLeaf>
             static_cast<std::uint64_t>(k_last) - static_cast<std::uint64_t>(k_first);
         const std::uint64_t delta =
             static_cast<std::uint64_t>(rowid) - static_cast<std::uint64_t>(k_first);
-        const std::size_t lo = 1U;
-        std::size_t hi = n - 1U;
-        std::size_t guess = 0U;
         if constexpr (kLeaf) {
           if (span == static_cast<std::uint64_t>(n - 1U)) [[likely]] {
-            guess = static_cast<std::size_t>(delta);
+            const auto exact = static_cast<std::size_t>(delta);
+            std::int64_t ekey = 0;
+            if (!DecodeRowidCellKey<true>(dp, exact, ekey)) {
+              return false;
+            }
+            if (ekey == rowid) [[likely]] {
+              out = BtreePageSearchResult{
+                  .cell_index = exact, .insertion_index = exact, .comparison = 0};
+              return true;
+            }
           }
         }
-        if (guess == 0U) {
-          std::size_t approx = 1U;
-          if (span <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-              [[likely]] {
-            const auto f_delta = static_cast<double>(static_cast<std::int64_t>(delta));
-            const auto f_span = static_cast<double>(static_cast<std::int64_t>(span));
-            const auto f_n = static_cast<double>(static_cast<std::int32_t>(n - 1U));
-            approx = static_cast<std::size_t>(static_cast<std::int32_t>((f_delta * f_n) / f_span));
-          } else {
-            approx = static_cast<std::size_t>(
-                (static_cast<double>(delta) * static_cast<double>(n - 1U)) /
-                static_cast<double>(span));
-          }
-          guess = std::clamp<std::size_t>(approx, 1U, n - 2U);
+        const std::size_t lo = 1U;
+        std::size_t hi = n - 1U;
+        std::size_t approx = 1U;
+        if (span <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            [[likely]] {
+          const auto f_delta = static_cast<double>(static_cast<std::int64_t>(delta));
+          const auto f_span = static_cast<double>(static_cast<std::int64_t>(span));
+          const auto f_n = static_cast<double>(static_cast<std::int32_t>(n - 1U));
+          approx = static_cast<std::size_t>(static_cast<std::int32_t>((f_delta * f_n) / f_span));
+        } else {
+          approx =
+              static_cast<std::size_t>((static_cast<double>(delta) * static_cast<double>(n - 1U)) /
+                                       static_cast<double>(span));
         }
+        const std::size_t guess = std::clamp<std::size_t>(approx, 1U, n - 2U);
 
         // Single-site interpolation + 1-step neighbor probe + branchless binary search.
         std::size_t probe = guess;
@@ -1108,6 +1111,25 @@ template <bool kLeaf, bool kDesc, bool kPositiveBias>
   }
 }
 
+[[nodiscard]] bool TrySearchIndexInt64RangeRare(const IndexCellDecodeContext& ctx,
+                                                IndexInt64ProbeOptions options,
+                                                IndexSearchRange range,
+                                                BtreePageSearchResult& result) noexcept {
+  const bool pos = options.prefix_bias > 0;
+  if (ctx.leaf) {
+    if (!options.descending) {
+      return TrySearchIndexInt64Biased<true, false, false>(ctx, options.target, range, result);
+    }
+    return pos ? TrySearchIndexInt64Biased<true, true, true>(ctx, options.target, range, result)
+               : TrySearchIndexInt64Biased<true, true, false>(ctx, options.target, range, result);
+  }
+  if (!options.descending) {
+    return TrySearchIndexInt64Biased<false, false, false>(ctx, options.target, range, result);
+  }
+  return pos ? TrySearchIndexInt64Biased<false, true, true>(ctx, options.target, range, result)
+             : TrySearchIndexInt64Biased<false, true, false>(ctx, options.target, range, result);
+}
+
 }  // namespace
 
 bool BtreePageView::TrySearchIndexTwoInt64(IndexTwoInt64ProbeOptions options,
@@ -1277,23 +1299,12 @@ bool BtreePageView::TrySearchIndexInt64Range(IndexInt64ProbeOptions options, std
       .leaf = leaf,
       .allow_const_ints = options.allow_const_ints,
   };
-  const bool pos = options.prefix_bias > 0;
   const IndexSearchRange range{.lo = lo, .hi = hi};
-  if (leaf) {
-    if (!options.descending) {
-      return pos ? TrySearchIndexInt64Biased<true, false, true>(ctx, options.target, range, result)
-                 : TrySearchIndexInt64Biased<true, false, false>(ctx, options.target, range,
-                                                                 result);
-    }
-    return pos ? TrySearchIndexInt64Biased<true, true, true>(ctx, options.target, range, result)
-               : TrySearchIndexInt64Biased<true, true, false>(ctx, options.target, range, result);
+  if (!options.descending && options.prefix_bias > 0) [[likely]] {
+    return leaf ? TrySearchIndexInt64Biased<true, false, true>(ctx, options.target, range, result)
+                : TrySearchIndexInt64Biased<false, false, true>(ctx, options.target, range, result);
   }
-  if (!options.descending) {
-    return pos ? TrySearchIndexInt64Biased<false, false, true>(ctx, options.target, range, result)
-               : TrySearchIndexInt64Biased<false, false, false>(ctx, options.target, range, result);
-  }
-  return pos ? TrySearchIndexInt64Biased<false, true, true>(ctx, options.target, range, result)
-             : TrySearchIndexInt64Biased<false, true, false>(ctx, options.target, range, result);
+  return TrySearchIndexInt64RangeRare(ctx, options, range, result);
 }
 
 bool BtreePageView::TryBuildIndexInt64Pivots(

@@ -1058,6 +1058,9 @@ void Vm::Impl::AnalyzeFastKernels() noexcept {
   if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION != 0) {
     return;
   }
+  if (TryAnalyzeWriteKernels()) {
+    return;
+  }
   if (TryAnalyzePointAndJoinKernels()) {
     return;
   }
@@ -1436,6 +1439,69 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
             }
             commit_aggs();
             return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+          }
+          if constexpr (!kIsTable) {
+            if (!plan.has_range_check && plan.agg_count == 1U && plan.read_col_count == 1U &&
+                plan.read_cols[0].kind == FastReadSourceKind::kRecordField &&
+                plan.read_cols[0].record_field == 0U &&
+                (plan.aggs[0].kind == BuiltinAggregateKind::kSum ||
+                 plan.aggs[0].kind == BuiltinAggregateKind::kTotal)) {
+              std::int64_t sum_acc = vals[0];
+              std::int64_t cnt_acc = counts[0];
+              bool fast_batch_ok = true;
+              std::size_t fail_idx = batch.current_index;
+              for (std::size_t idx = batch.current_index; idx < batch.cell_count; ++idx) {
+                ByteView payload{};
+                if (!batch.page->TryDecodeLeafLocalCell(idx, payload)) {
+                  fast_batch_ok = false;
+                  fail_idx = idx;
+                  break;
+                }
+                const FastRecordScalar d = TryReadInlineRecordField(payload, 0U, allow_format4);
+                if (d.kind == FastRecordScalarKind::kInteger) [[likely]] {
+                  const auto next_sum = CheckedAdd(sum_acc, d.integer_value);
+                  if (!next_sum.has_value() || cnt_acc == std::numeric_limits<std::int64_t>::max())
+                      [[unlikely]] {
+                    fast_batch_ok = false;
+                    fail_idx = idx;
+                    break;
+                  }
+                  sum_acc = *next_sum;
+                  ++cnt_acc;
+                } else if (d.kind != FastRecordScalarKind::kNull) [[unlikely]] {
+                  fast_batch_ok = false;
+                  fail_idx = idx;
+                  break;
+                }
+              }
+              vals[0] = sum_acc;
+              counts[0] = cnt_acc;
+              active[0] = true;
+              if (!fast_batch_ok) {
+                cursor.CommitLeafIndex(fail_idx);
+                rt.ClearRecordCache();
+                commit_aggs();
+                return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
+              }
+              step_instruction_count +=
+                  static_cast<std::uint64_t>(batch.cell_count - batch.current_index) *
+                  insns_per_row;
+              cursor.CommitLeafIndex(batch.cell_count - 1U);
+              auto next = cursor.Next();
+              if (!next.has_value()) {
+                commit_aggs();
+                return std::unexpected(std::move(next.error()));
+              }
+              if (!*next) {
+                rt.ClearRecordCache();
+                commit_aggs();
+                return FastKernelOutcome{
+                    .kind = FastKernelOutcome::Kind::kJumpToPc,
+                    .next_pc = plan.next_pc + 1U,
+                };
+              }
+              continue;
+            }
           }
           for (std::size_t idx = batch.current_index; idx < batch.cell_count; ++idx) {
             ByteView payload{};
@@ -2174,6 +2240,11 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
     case FastKernelKind::kPeekIndexRangeTableAgg:
     case FastKernelKind::kPeekIndexNestedLoopJoinAgg:
       return TryRunPointAndJoinKernel(step_instruction_count);
+    case FastKernelKind::kFastBulkIntIndexBuild:
+      return TryRunBulkIntIndexBuild(step_instruction_count);
+    case FastKernelKind::kFastTablePointInsert:
+    case FastKernelKind::kFastTablePointUpdate:
+      return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
   }
   return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
 }

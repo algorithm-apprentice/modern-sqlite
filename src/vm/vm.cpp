@@ -272,11 +272,17 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
     }
   }
   if (first_step &&
-      (fast_kernels_.kind == vm_detail::FastKernelKind::kPeekTablePointLookup ||
-       fast_kernels_.kind == vm_detail::FastKernelKind::kPeekIndexPointLookup) &&
-      limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max() &&
-      TryRunZeroPinPointLookupFast(step_out)) {
-    return true;
+      limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
+    if ((fast_kernels_.kind == vm_detail::FastKernelKind::kPeekTablePointLookup ||
+         fast_kernels_.kind == vm_detail::FastKernelKind::kPeekIndexPointLookup) &&
+        TryRunZeroPinPointLookupFast(step_out)) {
+      return true;
+    }
+    if ((fast_kernels_.kind == vm_detail::FastKernelKind::kFastTablePointInsert ||
+         fast_kernels_.kind == vm_detail::FastKernelKind::kFastTablePointUpdate) &&
+        TryRunZeroPinPointMutationFast(step_out)) {
+      return true;
+    }
   }
 
   static_assert(
@@ -381,7 +387,9 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       (max_instructions == std::numeric_limits<std::uint64_t>::max() &&
        fast_kernels_.entry_pc != vm_detail::kNoFastPc &&
        fast_kernels_.kind != vm_detail::FastKernelKind::kPeekTablePointLookup &&
-       fast_kernels_.kind != vm_detail::FastKernelKind::kPeekIndexPointLookup)
+       fast_kernels_.kind != vm_detail::FastKernelKind::kPeekIndexPointLookup &&
+       fast_kernels_.kind != vm_detail::FastKernelKind::kFastTablePointInsert &&
+       fast_kernels_.kind != vm_detail::FastKernelKind::kFastTablePointUpdate)
           ? (instructions + fast_kernels_.entry_pc)
           : nullptr;
   constexpr std::uint64_t kInterruptCheckStride = 256U;

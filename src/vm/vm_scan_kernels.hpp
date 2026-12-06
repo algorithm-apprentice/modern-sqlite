@@ -30,6 +30,9 @@ enum class FastKernelKind : std::uint8_t {
   kPeekIndexPointLookup = 7,
   kPeekIndexRangeTableAgg = 8,
   kPeekIndexNestedLoopJoinAgg = 9,
+  kFastTablePointInsert = 10,
+  kFastTablePointUpdate = 11,
+  kFastBulkIntIndexBuild = 12,
 };
 
 enum class FastReadSourceKind : std::uint8_t {
@@ -199,6 +202,46 @@ struct PeekIndexNestedLoopJoinAggPlan {
   std::array<JoinAggTerm, kMaxFastAggregates> aggs{};
 };
 
+inline constexpr std::size_t kMaxFastInsertCols = 16U;
+
+struct FastInsertSource {
+  enum class Kind : std::uint8_t {
+    kNone = 0,
+    kParameter = 1,
+    kConstant = 2,
+  };
+  Kind kind = Kind::kNone;
+  std::uint32_t index = 0;
+};
+
+struct FastTablePointInsertPlan {
+  WriteCursorId write_cursor{0};
+  ParameterId rowid_param{0};
+  TableRecordAffinityMode affinity_mode = TableRecordAffinityMode::kApplyColumnAffinity;
+  std::uint8_t col_count = 0;
+  std::array<FastInsertSource, kMaxFastInsertCols> sources{};
+};
+
+struct FastTablePointUpdatePlan {
+  WriteCursorId write_cursor{0};
+  CursorId read_cursor{0};
+  ParameterId param{0};
+  std::uint32_t updated_record_field = 0;
+  BinaryOperation binary_op = BinaryOperation::kAdd;
+  std::int64_t rhs_const = 0;
+};
+
+struct FastBulkIntIndexBuildPlan {
+  CursorId table_cursor{0};
+  WriteCursorId index_write_cursor{0};
+  SorterId sorter{0};
+  std::uint32_t loop_pc = 0;
+  std::uint32_t exit_pc = 0;
+  FastReadColumn key_col{};
+  bool descending = false;
+  bool unique = false;
+};
+
 struct VmFastKernelPlan {
   FastKernelKind kind = FastKernelKind::kNone;
   std::uint32_t entry_pc = kNoFastPc;
@@ -211,6 +254,9 @@ struct VmFastKernelPlan {
   PeekIndexPointLookupPlan peek_index_point{};
   PeekIndexRangeTableAggPlan peek_range_table_agg{};
   PeekIndexNestedLoopJoinAggPlan peek_join_agg{};
+  FastTablePointInsertPlan fast_table_insert{};
+  FastTablePointUpdatePlan fast_table_update{};
+  FastBulkIntIndexBuildPlan bulk_int_index{};
 };
 
 enum class FastStreamKind : std::uint8_t {

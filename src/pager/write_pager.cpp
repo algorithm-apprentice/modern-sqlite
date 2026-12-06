@@ -520,6 +520,35 @@ MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin
   return writable;
 }
 
+MutableByteView Pager::TryBorrowUnpinnedWritableBytes(PageNumber page_number,
+                                                      bool preserve_header_hint) noexcept {
+  const std::uint32_t pg = page_number.value();
+  if (state_ != PagerState::kWriterCacheModified || write_attempt_sealed_ || final_image_ ||
+      write_failure_code().has_value() || cache_ == nullptr || pg == 0U ||
+      pg > current_page_count_ || pg == cached_locking_page_ || cached_locking_page_ == 0U ||
+      journal_sector_size_.value() > page_size().value()) {
+    return {};
+  }
+  bool require_needs_sync = false;
+  if (storage_mode_ != StorageMode::kEphemeral && wal_ == nullptr) {
+    if (journal_transaction_ == nullptr || (journal_transaction_->savepoint_count() != 0U &&
+                                            journal_transaction_->NeedsCapture(page_number))) {
+      return {};
+    }
+    require_needs_sync =
+        pg > transaction_start_page_count_ && !journal_transaction_->journal_ever_synced();
+  }
+  const MutableByteView writable = cache_->TryBorrowUnpinnedDirtyBytes(
+      page_number, PageCache::UnpinnedDirtyBorrowOptions{
+                       .preserve_header_hint = preserve_header_hint,
+                       .require_needs_sync = require_needs_sync,
+                   });
+  if (!writable.empty()) {
+    transaction_modified_ = true;
+  }
+  return writable;
+}
+
 Status Pager::WritePage(WritePagePin& write_pin) {
   if (state_ == PagerState::kError) {
     return StoredError();

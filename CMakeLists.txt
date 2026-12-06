@@ -202,6 +202,7 @@ set(
     src/storage/btree/page.cpp
     src/storage/btree/writer.cpp
     src/storage/btree/writer_balance.cpp
+    src/storage/btree/writer_bulk_index.cpp
     src/storage/btree/writer_cursor.cpp
     src/storage/btree/writer_internal.cpp
     src/storage/cache/page_cache.cpp
@@ -229,6 +230,7 @@ set(
     src/vm/vm_point_kernels.cpp
     src/vm/vm_scan_kernels.cpp
     src/vm/vm_window.cpp
+    src/vm/vm_write_kernels.cpp
 )
 
 add_library(

@@ -366,6 +366,8 @@ struct LastTableLeafCache {
   std::int64_t max_rowid = 0;
   std::int64_t last_rowid = 0;
   std::size_t last_index = 0;
+  std::int64_t prev_target = 0;
+  bool has_prev_target = false;
 };
 
 [[nodiscard]] PeekTableSeekStatus PeekTableSeekRowidFromRoot(
@@ -444,6 +446,18 @@ struct LastTableLeafCache {
       }
       return PeekTableSeekStatus::kFallback;
     }
+  }
+  // Only pay leaf-range capture when consecutive probes show rowid locality (e.g. clustered joins).
+  const bool localized =
+      cache.has_prev_target &&
+      ((target >= cache.prev_target
+            ? (static_cast<std::uint64_t>(target) - static_cast<std::uint64_t>(cache.prev_target))
+            : (static_cast<std::uint64_t>(cache.prev_target) -
+               static_cast<std::uint64_t>(target))) <= 512U);
+  cache.prev_target = target;
+  cache.has_prev_target = true;
+  if (!localized) {
+    return PeekTableSeekRowidFromRoot(pager, geometry, root_page, target, local_payload_out);
   }
   std::optional<BtreePageView> found_leaf;
   std::size_t found_idx = 0U;
