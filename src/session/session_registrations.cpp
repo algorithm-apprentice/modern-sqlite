@@ -385,6 +385,9 @@ std::shared_ptr<VirtualTable> SessionRegistrationTable::FindConnectedVirtualTabl
 }
 
 Status SessionRegistrationTable::SyncConnectedVirtualTables(const CatalogSnapshot& catalog) try {
+  if (connected_tables_.empty() && catalog.virtual_tables().empty()) {
+    return {};
+  }
   auto next_connected = connected_tables_;
   bool changed = false;
 

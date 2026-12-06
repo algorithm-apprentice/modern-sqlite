@@ -80,11 +80,33 @@ struct sqlite3_stmt final {
   bool has_row = false;
   bool column_values_populated = false;
   bool pending_clear_bindings = false;
+  bool sql_text_populated = false;
+  bool column_metadata_populated = false;
+  bool param_names_populated = false;
+
+  void ResetForPool() noexcept {
+    db = nullptr;
+    statement.reset();
+    sql_text.clear();
+    column_names.clear();
+    column_decltypes.clear();
+    param_names.clear();
+    column_values.clear();
+    cached_metadata_version = 0U;
+    last_rc = SQLITE_OK;
+    has_row = false;
+    column_values_populated = false;
+    pending_clear_bindings = false;
+    sql_text_populated = false;
+    column_metadata_populated = false;
+    param_names_populated = false;
+  }
 };
 
 struct sqlite3 final {
   std::optional<modern_sqlite::WriteSession> session{};
   std::vector<sqlite3_stmt*> statements{};
+  std::vector<std::unique_ptr<sqlite3_stmt>> stmt_pool{};
   int last_error_code = SQLITE_OK;
   std::string last_error_message{};
   bool extended_result_codes = false;
@@ -96,6 +118,7 @@ struct sqlite3 final {
   int vtab_on_conflict = SQLITE_ABORT;
 
   ~sqlite3() {
+    stmt_pool.clear();
     // Destroy session first so module xDisconnect/xDestroy callbacks see intact db members.
     session.reset();
   }

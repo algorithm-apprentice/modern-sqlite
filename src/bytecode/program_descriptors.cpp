@@ -173,6 +173,18 @@ ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input, const Pr
   return total;
 }
 
+void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept {
+  input.requires_database_snapshot =
+      input.requires_database_snapshot ||
+      input.transaction_access == ProgramTransactionAccess::kWrite ||
+      std::ranges::any_of(input.cursors,
+                          [](const ReadCursorDescriptor& cursor) {
+                            return !IsEphemeralCursor(cursor.storage) &&
+                                   cursor.storage != CursorStorageKind::kVirtualTable;
+                          }) ||
+      !input.write_cursors.empty();
+}
+
 ProgramInput CloneProgramInput(const ProgramInput& input) {
   ProgramInput clone;
   clone.schema_version = input.schema_version;
@@ -184,15 +196,7 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
   clone.register_count = input.register_count;
   clone.parameter_count = input.parameter_count;
   clone.once_site_count = input.once_site_count;
-  clone.requires_database_snapshot =
-      input.requires_database_snapshot ||
-      input.transaction_access == ProgramTransactionAccess::kWrite ||
-      std::ranges::any_of(input.cursors,
-                          [](const ReadCursorDescriptor& cursor) {
-                            return !IsEphemeralCursor(cursor.storage) &&
-                                   cursor.storage != CursorStorageKind::kVirtualTable;
-                          }) ||
-      !input.write_cursors.empty();
+  clone.requires_database_snapshot = input.requires_database_snapshot;
 
   clone.constants.reserve(input.constants.size());
   for (const auto& value : input.constants) {
@@ -299,6 +303,7 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
   clone.conflict_deletes.assign(input.conflict_deletes.begin(), input.conflict_deletes.end());
   clone.subroutines.assign(input.subroutines.begin(), input.subroutines.end());
   clone.coroutines.assign(input.coroutines.begin(), input.coroutines.end());
+  NormalizeRequiresDatabaseSnapshot(clone);
   return clone;
 }
 

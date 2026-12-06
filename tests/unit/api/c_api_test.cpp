@@ -1232,4 +1232,50 @@ TEST(Sqlite3CApiTest, TxnStateExpandedSqlExplainKeywordsCompileOptionsAndDbConfi
   ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
 }
 
+TEST(Sqlite3CApiTest, LazyStatementMetadataAndPooledStatementReuse) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, val INT);", nullptr, nullptr,
+                         nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "INSERT INTO t VALUES(1, 10), (2, 20);", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  // Repeated prepare/step/finalize without touching metadata exercises lazy population + pool.
+  for (int i = 1; i <= 10; ++i) {
+    sqlite3_stmt* st = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT val FROM t WHERE id = :id;", -1, &st, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_int(st, 1, (i % 2) + 1), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_column_int(st, 0), ((i % 2) + 1) * 10);
+    ASSERT_EQ(sqlite3_step(st), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+  }
+
+  // Pooled statement must return fresh lazy sql/column/param metadata and refresh after ALTER.
+  sqlite3_stmt* st = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT * FROM t WHERE id = :id;", -1, &st, nullptr), SQLITE_OK);
+  EXPECT_STREQ(sqlite3_sql(st), "SELECT * FROM t WHERE id = :id;");
+  EXPECT_EQ(sqlite3_column_count(st), 2);
+  EXPECT_STREQ(sqlite3_column_name(st, 0), "id");
+  EXPECT_STREQ(sqlite3_column_name(st, 1), "val");
+  EXPECT_STREQ(sqlite3_column_decltype(st, 1), "INT");
+  EXPECT_EQ(sqlite3_bind_parameter_count(st), 1);
+  EXPECT_STREQ(sqlite3_bind_parameter_name(st, 1), ":id");
+  EXPECT_EQ(sqlite3_bind_parameter_index(st, ":id"), 1);
+
+  ASSERT_EQ(sqlite3_exec(db, "ALTER TABLE t ADD COLUMN tag TEXT DEFAULT 'ok';", nullptr, nullptr,
+                         nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_int(st, 1, 1), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_count(st), 3);
+  EXPECT_STREQ(sqlite3_column_name(st, 2), "tag");
+  EXPECT_STREQ(sqlite3_column_decltype(st, 2), "TEXT");
+  ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
 }  // namespace

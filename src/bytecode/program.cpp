@@ -23,6 +23,7 @@ using bytecode_detail::IsValid;
 using bytecode_detail::IsValidText;
 using bytecode_detail::kUnboundLabel;
 using bytecode_detail::MakeProgramError;
+using bytecode_detail::NormalizeRequiresDatabaseSnapshot;
 using bytecode_detail::OwnedByteMeasure;
 using bytecode_detail::ProgramAnalysis;
 using bytecode_detail::ReserveBuilderAppend;
@@ -471,6 +472,38 @@ ProgramResult<BytecodeProgram> BytecodeProgram::Create(const ProgramInput& input
   }
 
   ProgramInput canonical = CloneProgramInput(input);
+  auto verified = VerifyProgramAnalysis(canonical, limits);
+  if (!verified) {
+    return std::unexpected(verified.error());
+  }
+  return BytecodeProgram(std::move(canonical), verified->metrics,
+                         std::move(verified->relation_borrowers),
+                         std::move(verified->coroutine_ownership));
+}
+
+ProgramResult<BytecodeProgram> BytecodeProgram::Create(ProgramInput&& input, ProgramLimits limits) {
+  if (auto checked = CheckCounts(input, limits); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (auto checked = CheckExecutionMetadata(input); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (auto owned_bytes = ComputeOwnedBytes(input, limits, OwnedByteMeasure::kLogicalSize);
+      !owned_bytes) {
+    return std::unexpected(owned_bytes.error());
+  }
+  if (auto checked = CheckTextAndMetadata(input); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (auto checked = CheckDescriptors(input); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (auto checked = CheckInstructions(input); !checked) {
+    return std::unexpected(checked.error());
+  }
+
+  ProgramInput canonical = std::move(input);
+  NormalizeRequiresDatabaseSnapshot(canonical);
   auto verified = VerifyProgramAnalysis(canonical, limits);
   if (!verified) {
     return std::unexpected(verified.error());
@@ -1808,7 +1841,7 @@ ProgramResult<BytecodeProgram> ProgramBuilder::Build(
         pending));
   }
   input_.result_columns = std::move(result_columns);
-  return BytecodeProgram::Create(input_, limits_);
+  return BytecodeProgram::Create(std::move(input_), limits_);
 }
 
 }  // namespace modern_sqlite
