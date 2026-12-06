@@ -39,7 +39,7 @@ class WriteStatement final {
 
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] Utf8View sql() const noexcept;
-  [[nodiscard]] Result<std::string> ExpandedSql(std::span<const SqlValue> bound_values) const;
+  [[nodiscard]] Result<std::string> ExpandedSql(bool treat_bindings_as_null = false) const;
   [[nodiscard]] bool read_only() const noexcept;
   [[nodiscard]] int explain_mode() const noexcept;
   [[nodiscard]] bool busy() const noexcept;

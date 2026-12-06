@@ -1674,11 +1674,23 @@ Utf8View WriteStatement::sql() const noexcept {
   return valid() ? Utf8View{impl_->sql} : Utf8View{};
 }
 
-Result<std::string> WriteStatement::ExpandedSql(std::span<const SqlValue> bound_values) const {
+Result<std::string> WriteStatement::ExpandedSql(bool treat_bindings_as_null) const {
   if (!valid()) {
     return std::unexpected(Misuse("cannot expand SQL for a finalized writable statement"));
   }
-  return session_detail::ExpandStatementSql(impl_->sql, impl_->parameter_names, bound_values);
+  std::span<const SqlValue> bindings{};
+  if (!treat_bindings_as_null) {
+    if (impl_->execution != nullptr) {
+      bindings = impl_->execution->vm.bindings();
+    } else if (impl_->triggered != nullptr) {
+      bindings = impl_->triggered_parameters;
+    } else if (impl_->vtab_mutation != nullptr) {
+      bindings = impl_->vtab_parameters;
+    } else if (impl_->ctas.has_value()) {
+      bindings = impl_->ctas_parameters;
+    }
+  }
+  return session_detail::ExpandStatementSql(impl_->sql, impl_->parameter_names, bindings);
 }
 
 int WriteStatement::explain_mode() const noexcept {

@@ -43,8 +43,17 @@
     "establish-write-performance-baseline",
     "optimize-one-pass-mutations",
     "implement-index-planning",
-    "implement-sql-joins-aggregates-subqueries"
+    "implement-sql-joins-aggregates-subqueries",
+    "implement-core-expressions",
+    "implement-subqueries-cte-views",
+    "implement-dml-ddl-pragma-constraints",
+    "implement-concurrency-locking",
+    "implement-wal",
+    "implement-c-api-compatibility",
+    "implement-triggers-fk-windows",
+    "implement-extensions",
+    "harden-engine"
   ],
-  "activeNode": "implement-core-expressions",
-  "activeNodeState": "in_progress"
+  "activeNode": null,
+  "activeNodeState": null
 }

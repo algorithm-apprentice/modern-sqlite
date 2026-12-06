@@ -23,10 +23,10 @@ safety defects must be fixed directly rather than parked here.
 ## P1 — Deferred Improvements (Post-Feature / Hardening Pass)
 
 - **Remaining performance optimization headroom (post-V1.0):**
-  - The V1.0 performance sprint (PRs A–O) implemented direct hot-opcode dispatch in `Vm::Impl::Step`, ordered-index streaming `DISTINCT`, zero-`std::expected` B-tree seeks and frame reuse, branchless index integer search, inline record decoding, `FastStatementToken` statement lifecycle, in-memory rollback journaling for `:memory:` databases, rightmost `INSERT` / in-place `UPDATE` fast paths, and `EphemeralRelation::InsertValues` direct register probing — bringing all 14 core read, index, join, sort/group, and write benchmarks to `1.3x–2.0x` native SQLite 3.54.1.
+  - The V1.0 performance sprint (PRs A–R) implemented direct hot-opcode dispatch in `Vm::Impl::Step`, ordered-index streaming `DISTINCT`, zero-`std::expected` B-tree seeks and frame reuse, branchless index integer search, inline record decoding, `FastStatementToken` statement lifecycle, in-memory rollback journaling for `:memory:` databases, rightmost `INSERT` / in-place `UPDATE` fast paths, `EphemeralRelation::InsertValues` direct register probing, and zero-overhead single-source-of-truth `WriteStatement::ExpandedSql` — bringing all 14 core read, index, join, sort/group, and write benchmarks to `1.30x–1.92x` native SQLite 3.54.1.
   - Remaining post-V1.0 tuning opportunities include SIMD/vectorized record comparison, JIT/threaded-code VM dispatch, and cross-statement retained B-tree write cursors.
 - **Deferred SQLite quirks & long-tail features**:
-  - `TEMP` / `TEMPORARY` schema objects (`CREATE TEMP TABLE`, `CREATE TEMP VIEW`, `CREATE TEMP TRIGGER`) and `ATTACH DATABASE`.
+  - `CREATE TEMP TABLE` / `CREATE TEMPORARY TABLE` and `ATTACH DATABASE` (`CREATE TEMP/TEMPORARY VIEW`, `CREATE TEMP/TEMPORARY TRIGGER`, `temp.*` resolution, `sqlite_temp_schema`, and transactional/savepoint temp schema rollback are implemented).
   - Multi-arm `WITH RECURSIVE` CTEs (SQLite 3.44+ extension with more than one recursive `UNION`/`UNION ALL` step).
   - `WITHOUT ROWID` write support and `reverse_unordered_selects`.
   - Connection-local UTF-16 collation/function adapters and value subtypes.

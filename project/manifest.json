@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "project": {
     "name": "modern-sqlite",
-    "status": "pragmatic-v1-delivery",
+    "status": "v1.0",
     "implementationLanguage": "C++23",
     "artifactLanguage": "English"
   },
@@ -46,6 +46,6 @@
     "testFastLocal": "python3 tools/run_fast_tests.py --build-directory build/dev-debug",
     "planVerification": "python3 tools/verify.py plan --base-ref origin/main"
   },
-  "currentNode": "implement-core-expressions",
-  "currentNodeState": "in_progress"
+  "currentNode": null,
+  "currentNodeState": null
 }
