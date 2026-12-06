@@ -724,18 +724,7 @@ Result<bool> Pager::ReadOverflowDirect(PageNumber page_number,
   return std::unexpected(Error::OutOfMemory());
 }
 
-const DatabaseHeader* Pager::header() const noexcept {
-  if (!in_read_transaction()) {
-    return nullptr;
-  }
-  if (current_header_.has_value()) {
-    return &*current_header_;
-  }
-  if (exclusive_snapshot_valid_ && exclusive_cached_header_.has_value()) {
-    return &*exclusive_cached_header_;
-  }
-  return nullptr;
-}
+const DatabaseHeader* Pager::header() const noexcept { return TryHeaderFast(); }
 
 Result<Pager::Snapshot> Pager::ReadSnapshot() {
   auto database_size = file_->Size();

@@ -28,6 +28,19 @@ class PageFrame final {
     std::uint64_t word1 = 0;
   };
 
+  struct IndexPivotHint {
+    std::uint64_t key = 0;
+    std::array<std::int64_t, 15> pivots{};
+    std::uint16_t cell_count = 0;
+    std::uint8_t state = 0;  // 0 = empty, 1 = warmed, 2 = built, 3 = ineligible
+
+    void Clear() noexcept {
+      key = 0U;
+      cell_count = 0U;
+      state = 0U;
+    }
+  };
+
   PageFrame(const PageFrame&) = delete;
   PageFrame& operator=(const PageFrame&) = delete;
   PageFrame(PageFrame&&) = delete;
@@ -39,7 +52,12 @@ class PageFrame final {
   [[nodiscard]] bool dirty() const noexcept { return dirty_; }
   [[nodiscard]] const HeaderHint& header_hint() const noexcept { return header_hint_; }
   void SetHeaderHint(HeaderHint hint) const noexcept { header_hint_ = hint; }
-  void ClearHeaderHint() noexcept { header_hint_.key = 0U; }
+  [[nodiscard]] IndexPivotHint& index_pivot_hint() const noexcept { return index_pivot_hint_; }
+  void ClearPivotHint() noexcept { index_pivot_hint_.Clear(); }
+  void ClearHeaderHint() noexcept {
+    header_hint_.key = 0U;
+    index_pivot_hint_.Clear();
+  }
 
  private:
   friend class PageCache;
@@ -52,6 +70,7 @@ class PageFrame final {
   ByteBuffer bytes_;
   bool dirty_ = false;
   mutable HeaderHint header_hint_{};
+  mutable IndexPivotHint index_pivot_hint_{};
 };
 
 struct PageCacheOptions {
@@ -156,6 +175,29 @@ class PageCache final {
   [[nodiscard]] Result<std::optional<Pin>> LookupExclusive(PageNumber page_number);
   [[nodiscard]] std::optional<Pin> TryLookupFast(PageNumber page_number) noexcept;
   [[nodiscard]] std::optional<Pin> TryLookupExclusiveFast(PageNumber page_number) noexcept;
+  [[nodiscard]] const PageFrame* TryPeekCachedFrameFast(PageNumber page_number) const noexcept {
+    const std::uint32_t pg = page_number.value();
+    if (pg == 0U) {
+      return nullptr;
+    }
+    Entry* entry = nullptr;
+    if (pg < direct_pages_.size()) {
+      entry = direct_pages_[pg];
+    } else {
+      const std::size_t bucket_count = buckets_.size();
+      if (bucket_count == 0U) {
+        return nullptr;
+      }
+      entry = buckets_[static_cast<std::size_t>(pg) & (bucket_count - 1U)];
+      while (entry != nullptr && entry->frame.page_number_ != page_number) {
+        entry = entry->hash_next;
+      }
+    }
+    if (entry == nullptr || entry->exclusively_pinned) {
+      return nullptr;
+    }
+    return &entry->frame;
+  }
   [[nodiscard]] Status Discard(PageNumber page_number);
   [[nodiscard]] Status DiscardAfter(std::uint32_t page_count);
   [[nodiscard]] Status Clear();
@@ -279,12 +321,14 @@ class PageCache final {
   void EnforceCapacity() noexcept;
 
   static constexpr std::size_t kInitialHashBuckets = 256;
+  static constexpr std::size_t kMaximumDirectPages = 8192;
   static constexpr std::size_t kMaximumPermutationPages = 5;
 
   ByteCount page_size_;
   std::size_t capacity_pages_;
   std::vector<std::unique_ptr<Entry>> entries_;
   std::vector<Entry*> buckets_;
+  std::vector<Entry*> direct_pages_;
   Entry* free_slots_ = nullptr;
   Entry* clean_oldest_ = nullptr;
   Entry* clean_newest_ = nullptr;

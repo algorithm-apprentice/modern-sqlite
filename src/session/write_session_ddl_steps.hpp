@@ -1290,6 +1290,140 @@ template <typename Statement>
   return {};
 }
 
+template <typename Statement>
+[[nodiscard]] bool TryStepFastImpl(Statement& stmt, WriteStep& out) noexcept {
+  using State = decltype(stmt.lifecycle);
+  if (!stmt.fast_step_eligible || stmt.deferred_done_after_fast_step ||
+      stmt.pending_deferred_fk.has_value() || stmt.pending_deferred_imm_fk.has_value() ||
+      stmt.execution->vm.has_pending_fast_error()) {
+    return false;
+  }
+  auto& state = *stmt.state;
+  const BytecodeProgram& program = *stmt.execution->program;
+  if (stmt.lifecycle == State::kRow) {
+    VmStep vm_step = VmStep::kDone;
+    if (!stmt.execution->vm.TryStepFast(vm_step)) {
+      return false;
+    }
+    if (vm_step == VmStep::kRow) {
+      out = WriteStep::kRow;
+      return true;
+    }
+    if (const auto event = stmt.execution->vm.last_insert_rowid_event(); event.has_value()) {
+      state.last_insert_rowid = *event;
+    }
+    if (!stmt.execution->vm.TryDetachExecutionContextFast()) {
+      stmt.deferred_done_after_fast_step = true;
+      return false;
+    }
+    if (!stmt.active_fast_statement.has_value() ||
+        (!state.coordinator.pending_completion().has_value() &&
+         state.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token))) {
+      if (program.mutation_result().publishes_changes) {
+        const std::uint64_t ch = stmt.execution->vm.change_count();
+        state.changes = ch;
+        state.total_changes += ch;
+      }
+      stmt.active_fast_statement.reset();
+      stmt.lifecycle = State::kDone;
+      out = WriteStep::kDone;
+      return true;
+    }
+    stmt.deferred_done_after_fast_step = true;
+    return false;
+  }
+  if (stmt.lifecycle != State::kReady) {
+    return false;
+  }
+  if (state.prepare_read.active()) {
+    return false;
+  }
+  if (state.coordinator.TakeSchemaResetRequest()) {
+    state.expired_catalog_generation = state.catalog_generation;
+    state.catalog_initialized = false;
+  }
+  if (stmt.execution->vm.schema_expired() ||
+      program.schema_version().generation <= state.expired_catalog_generation ||
+      stmt.compiled_fk_config_generation != state.fk_config_generation ||
+      stmt.compiled_registration_generation != state.registrations.generation() ||
+      state.coordinator.pending_completion().has_value() || !state.catalog_initialized) {
+    return false;
+  }
+  const StatementAccess access = program.transaction_access() == ProgramTransactionAccess::kWrite
+                                     ? StatementAccess::kWrite
+                                     : StatementAccess::kRead;
+  const bool needs_txn = program.requires_database_snapshot() || access == StatementAccess::kWrite;
+  TransactionCoordinator::FastStatementToken fast_token{};
+  if (needs_txn) {
+    const StatementRollbackMode rollback_mode =
+        (access == StatementAccess::kRead ||
+         program.rollback_mode() == ProgramRollbackMode::kStatement)
+            ? StatementRollbackMode::kStatement
+            : StatementRollbackMode::kTransaction;
+    const TransactionStatementOptions stmt_options{
+        .access = access,
+        .rollback = rollback_mode,
+        .uses_statement_journal = program.uses_statement_journal(),
+        .read_only = program.read_only(),
+    };
+    if (!state.coordinator.TryBeginStatementFast(stmt_options, fast_token)) {
+      return false;
+    }
+    stmt.active_fast_statement = fast_token;
+  }
+  const std::optional<std::uint64_t> generation{state.catalog_generation};
+  bool attached_fast = false;
+  if (access == StatementAccess::kWrite) {
+    if (!stmt.active_fast_statement.has_value() || stmt.active_fast_statement->writer == nullptr) {
+      return false;
+    }
+    const VmExecutionContext ctx{*stmt.active_fast_statement->writer, generation,
+                                 state.temporary_storage, &state.interrupted};
+    attached_fast = stmt.execution->vm.TryAttachExecutionContextFast(ctx);
+  } else {
+    const VmExecutionContext ctx{*state.database, generation, state.temporary_storage,
+                                 &state.interrupted};
+    attached_fast = stmt.execution->vm.TryAttachExecutionContextFast(ctx);
+  }
+  if (!attached_fast) {
+    if (stmt.active_fast_statement.has_value() &&
+        state.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token)) {
+      stmt.active_fast_statement.reset();
+    }
+    return false;
+  }
+  VmStep vm_step = VmStep::kDone;
+  if (!stmt.execution->vm.TryStepFast(vm_step)) {
+    return false;
+  }
+  if (vm_step == VmStep::kRow) {
+    stmt.lifecycle = State::kRow;
+    out = WriteStep::kRow;
+    return true;
+  }
+  if (const auto event = stmt.execution->vm.last_insert_rowid_event(); event.has_value()) {
+    state.last_insert_rowid = *event;
+  }
+  if (!stmt.execution->vm.TryDetachExecutionContextFast()) {
+    stmt.deferred_done_after_fast_step = true;
+    return false;
+  }
+  if (!stmt.active_fast_statement.has_value() ||
+      state.coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token)) {
+    if (program.mutation_result().publishes_changes) {
+      const std::uint64_t ch = stmt.execution->vm.change_count();
+      state.changes = ch;
+      state.total_changes += ch;
+    }
+    stmt.active_fast_statement.reset();
+    stmt.lifecycle = State::kDone;
+    out = WriteStep::kDone;
+    return true;
+  }
+  stmt.deferred_done_after_fast_step = true;
+  return false;
+}
+
 }  // namespace modern_sqlite::session_detail
 
 #endif  // MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_DDL_STEPS_HPP_

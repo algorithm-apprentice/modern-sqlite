@@ -134,6 +134,8 @@ class PrepareReadScope final {
     return pager.BeginRead();
   }
 
+  [[nodiscard]] bool active() const noexcept { return owned_; }
+
   [[nodiscard]] Status Finish(Pager& pager) {
     if (!owned_) {
       return {};

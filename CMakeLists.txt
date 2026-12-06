@@ -226,6 +226,7 @@ set(
     src/vm/vm.cpp
     src/vm/vm_capabilities.cpp
     src/vm/vm_cursor_mutation.cpp
+    src/vm/vm_point_kernels.cpp
     src/vm/vm_scan_kernels.cpp
     src/vm/vm_window.cpp
 )

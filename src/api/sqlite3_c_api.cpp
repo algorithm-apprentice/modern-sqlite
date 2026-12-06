@@ -1040,6 +1040,18 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   const bool was_busy = pStmt->has_row;
   pStmt->has_row = false;
   pStmt->column_values_populated = false;
+  if (!pStmt->pending_clear_bindings) {
+    WriteStep fast_step = WriteStep::kDone;
+    if (pStmt->statement->TryStepFast(fast_step)) {
+      pStmt->last_rc = SQLITE_OK;
+      pStmt->db->SetOk();
+      if (fast_step == WriteStep::kRow) {
+        pStmt->has_row = true;
+        return SQLITE_ROW;
+      }
+      return SQLITE_DONE;
+    }
+  }
   if (pStmt->pending_clear_bindings && !was_busy) {
     if (pStmt->statement->ClearBindings().has_value()) {
       pStmt->pending_clear_bindings = false;

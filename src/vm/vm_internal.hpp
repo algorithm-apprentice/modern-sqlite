@@ -34,6 +34,7 @@
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/storage/btree/cursor.hpp"
+#include "modern_sqlite/storage/btree/page.hpp"
 #include "modern_sqlite/storage/database_format.hpp"
 #include "modern_sqlite/storage/page_number.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
@@ -639,6 +640,29 @@ struct Vm::Impl {
   [[nodiscard]] Status ClearBindings();
 
   [[nodiscard]] Result<VmStep> Step();
+  [[nodiscard]] bool StepFast(VmStep& out);
+  [[nodiscard]] bool has_pending_fast_error() const noexcept {
+    return pending_fast_error_.has_value();
+  }
+  [[nodiscard]] Error TakePendingFastError() {
+    if (pending_fast_error_.has_value()) {
+      Error err = std::move(*pending_fast_error_);
+      pending_fast_error_.reset();
+      return err;
+    }
+    return vm_detail::VmError(ErrorCode::kInternal, "missing pending VM error");
+  }
+  [[nodiscard]] bool FailFast(Error error) noexcept {
+    ClearExecution();
+    state_ = VmState::kError;
+    pending_fast_error_ = std::move(error);
+    return false;
+  }
+  void FailForExceptionWithOom() noexcept {
+    ClearExecution();
+    state_ = VmState::kError;
+    pending_fast_error_ = Error::OutOfMemory();
+  }
 
   [[nodiscard]] Status Reset();
 
@@ -1143,8 +1167,12 @@ struct Vm::Impl {
   };
 
   void AnalyzeFastKernels() noexcept;
+  [[nodiscard]] bool TryAnalyzePointAndJoinKernels() noexcept;
+  [[nodiscard]] bool TryRunZeroPinPointLookupFast(VmStep& step_out) noexcept;
   [[nodiscard]] Result<std::optional<VmStep>> TryStepFastStream();
   [[nodiscard]] Result<FastKernelOutcome> TryRunFastKernel(std::uint64_t& step_instruction_count);
+  [[nodiscard]] Result<FastKernelOutcome> TryRunPointAndJoinKernel(
+      std::uint64_t& step_instruction_count);
 
   const BytecodeProgram* program_;
   BtreeDatabase* database_ = nullptr;
@@ -1204,8 +1232,12 @@ struct Vm::Impl {
   bool has_last_table_leaf_hint_ = false;
   const Pager* last_validated_pager_ = nullptr;
   const TemporaryStorageFactory* last_validated_temp_ = nullptr;
+  std::size_t cached_geom_page_size_ = 0;
+  std::size_t cached_geom_usable_size_ = 0;
+  BtreePageGeometry cached_geom_ = BtreePageGeometry::Default4096();
   vm_detail::VmFastKernelPlan fast_kernels_{};
   vm_detail::VmFastStreamState fast_stream_{};
+  std::optional<Error> pending_fast_error_{};
 };
 
 }  // namespace modern_sqlite

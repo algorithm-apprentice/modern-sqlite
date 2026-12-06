@@ -294,6 +294,19 @@ class Pager final {
   [[nodiscard]] Result<ReadPagePin> ReadPage(PageNumber page_number);
   // Non-Result cache-hit read path; returns std::nullopt on cache miss or slow/error pager state.
   [[nodiscard]] std::optional<ReadPagePin> TryReadCachedPage(PageNumber page_number) noexcept;
+  // Zero-pin synchronous frame peek for read-only descent within an active read transaction.
+  [[nodiscard]] const PageFrame* TryPeekCachedFrame(PageNumber page_number) const noexcept {
+    const std::uint32_t pg = page_number.value();
+    if (pg != 0U && pg <= current_page_count_ && pg != cached_locking_page_ &&
+        cached_locking_page_ != 0U && cache_ != nullptr &&
+        (state_ == PagerState::kReader ||
+         (state_ == PagerState::kWriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
+          !write_failure_code().has_value() &&
+          (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())))) {
+      return cache_->TryPeekCachedFrameFast(page_number);
+    }
+    return nullptr;
+  }
   [[nodiscard]] Result<bool> ReadOverflowDirect(PageNumber page_number,
                                                 MutableByteView link_and_payload);
   // Mutable views from the consumed write pin must no longer be used.
@@ -303,6 +316,18 @@ class Pager final {
     return state_ != PagerState::kOpen && state_ != PagerState::kError;
   }
   [[nodiscard]] const DatabaseHeader* header() const noexcept;
+  [[nodiscard]] const DatabaseHeader* TryHeaderFast() const noexcept {
+    if (!in_read_transaction()) {
+      return nullptr;
+    }
+    if (current_header_.has_value()) {
+      return &*current_header_;
+    }
+    if (exclusive_snapshot_valid_ && exclusive_cached_header_.has_value()) {
+      return &*exclusive_cached_header_;
+    }
+    return nullptr;
+  }
   [[nodiscard]] ByteCount page_size() const noexcept {
     if (cache_ == nullptr) {
       return options_.empty_database_page_size;

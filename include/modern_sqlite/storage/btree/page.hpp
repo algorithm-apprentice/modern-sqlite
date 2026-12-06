@@ -16,6 +16,44 @@ namespace modern_sqlite {
 class BtreePageGeometry final {
  public:
   [[nodiscard]] static Result<BtreePageGeometry> Create(ByteCount page_size, ByteCount usable_size);
+  [[nodiscard]] static constexpr BtreePageGeometry Default4096() noexcept {
+    constexpr std::size_t kPs = 4096U;
+    return BtreePageGeometry{
+        ByteCount{kPs},
+        ByteCount{kPs},
+        ByteCount{((kPs - 12U) * 32U / 255U) - 23U},
+        ByteCount{((kPs - 12U) * 64U / 255U) - 23U},
+        ByteCount{kPs - 35U},
+        ByteCount{kPs - 4U},
+        PageNumber{static_cast<std::uint32_t>((0x40000000ULL >> 12U) + 1U)},
+    };
+  }
+  [[nodiscard]] static constexpr std::optional<BtreePageGeometry> TryCreateFast(
+      ByteCount page_size, ByteCount usable_size) noexcept {
+    const std::size_t ps = page_size.value();
+    const std::size_t us = usable_size.value();
+    if (ps < 512U || ps > 65536U || !std::has_single_bit(ps) || us < 480U || us > ps ||
+        ps - us > 255U) {
+      return std::nullopt;
+    }
+    const std::size_t min_local = ((us - 12U) * 32U / 255U) - 23U;
+    const std::size_t max_idx_local = ((us - 12U) * 64U / 255U) - 23U;
+    const std::size_t max_tbl_local = us - 35U;
+    const std::size_t overflow_cap = us - 4U;
+    const std::uint64_t lock_pg = (0x40000000ULL >> std::countr_zero(ps)) + 1U;
+    if (lock_pg > 0xfffffffeULL) {
+      return std::nullopt;
+    }
+    return BtreePageGeometry{
+        page_size,
+        usable_size,
+        ByteCount{min_local},
+        ByteCount{max_idx_local},
+        ByteCount{max_tbl_local},
+        ByteCount{overflow_cap},
+        PageNumber{static_cast<std::uint32_t>(lock_pg)},
+    };
+  }
 
   [[nodiscard]] constexpr ByteCount page_size() const noexcept { return page_size_; }
   [[nodiscard]] constexpr ByteCount usable_size() const noexcept { return usable_size_; }
@@ -332,6 +370,12 @@ class BtreePageView final {
   }
   [[nodiscard]] bool TrySearchIndexInt64(IndexInt64ProbeOptions options,
                                          BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TrySearchIndexInt64Range(IndexInt64ProbeOptions options, std::uint32_t lo,
+                                              std::uint32_t hi,
+                                              BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TryBuildIndexInt64Pivots(
+      bool allow_const_ints, bool descending,
+      std::span<std::int64_t, 15> pivots_out) const noexcept;
   [[nodiscard]] bool TrySearchIndexTwoInt64(IndexTwoInt64ProbeOptions options,
                                             BtreePageSearchResult& result) const noexcept;
   [[nodiscard]] bool TryCompareIndexCellInt64(std::size_t index, IndexInt64ProbeOptions options,

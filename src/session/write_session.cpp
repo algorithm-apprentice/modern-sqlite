@@ -603,9 +603,19 @@ struct WriteStatement::Impl final {
         compiled_fk_config_generation(state != nullptr ? state->fk_config_generation : 0U),
         compiled_registration_generation(state != nullptr ? state->registrations.generation() : 0U),
         allow_virtual_tables(allow_vtabs),
-        refreshes_catalog(compiled.refreshes_catalog) {}
+        refreshes_catalog(compiled.refreshes_catalog) {
+    RefreshFastStepEligible();
+  }
 
   ~Impl() { FinalizeNoThrow(); }
+
+  void RefreshFastStepEligible() noexcept {
+    fast_step_eligible = lifecycle != StatementState::kFinalized && execution != nullptr &&
+                         !refreshes_catalog && !pragma.has_value() && !transaction.has_value() &&
+                         triggered == nullptr && !alter.has_value() && !create_vtab.has_value() &&
+                         vtab_mutation == nullptr && !drop_object.has_value() &&
+                         !temp_ddl.has_value() && !reindex.has_value() && !ctas.has_value();
+  }
 
   [[nodiscard]] bool valid() const noexcept {
     return lifecycle != StatementState::kFinalized &&
@@ -698,6 +708,7 @@ struct WriteStatement::Impl final {
     compiled_fk_config_generation = state->fk_config_generation;
     compiled_registration_generation = state->registrations.generation();
     refreshes_catalog = compiled->refreshes_catalog;
+    RefreshFastStepEligible();
     ++metadata_version;
     return {};
   }
@@ -1346,7 +1357,7 @@ struct WriteStatement::Impl final {
     if (const auto event = execution->vm.last_insert_rowid_event(); event.has_value()) {
       state->last_insert_rowid = *event;
     }
-    if (!execution->vm.TryDetachExecutionContextFast()) {
+    if (execution->vm.has_execution_context() && !execution->vm.TryDetachExecutionContextFast()) {
       auto detached = execution->vm.DetachExecutionContext();
       if (!detached.has_value()) {
         return FailAndRollback(std::move(detached.error()));
@@ -1415,6 +1426,7 @@ struct WriteStatement::Impl final {
       return {};
     }
     const bool had_active = HasActiveStatement() || lifecycle == StatementState::kRow;
+    deferred_done_after_fast_step = false;
     std::optional<Error> previous;
     if (lifecycle == StatementState::kError && last_error.has_value()) {
       previous = std::move(last_error);
@@ -1472,6 +1484,7 @@ struct WriteStatement::Impl final {
       return {};
     }
     const bool had_active = HasActiveStatement() || lifecycle == StatementState::kRow;
+    deferred_done_after_fast_step = false;
     std::optional<Error> error;
     if (lifecycle == StatementState::kError && last_error.has_value()) {
       error = std::move(last_error);
@@ -1575,6 +1588,7 @@ struct WriteStatement::Impl final {
       return;
     }
     const bool had_active = HasActiveStatement() || lifecycle == StatementState::kRow;
+    deferred_done_after_fast_step = false;
     try {
       if (execution != nullptr) {
         [[maybe_unused]] const Status reset = execution->vm.Reset();
@@ -1621,6 +1635,7 @@ struct WriteStatement::Impl final {
     sql.clear();
     last_error.reset();
     lifecycle = StatementState::kFinalized;
+    fast_step_eligible = false;
     state.reset();
   }
 
@@ -1661,6 +1676,8 @@ struct WriteStatement::Impl final {
   bool allow_virtual_tables = true;
   bool refreshes_catalog = false;
   bool success_pending = false;
+  bool deferred_done_after_fast_step = false;
+  bool fast_step_eligible = false;
 };
 
 WriteStatement::WriteStatement(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -1907,10 +1924,30 @@ Status WriteStatement::ClearBindings() {
   }
 }
 
+bool WriteStatement::TryStepFast(WriteStep& out) noexcept {
+  return impl_ != nullptr && session_detail::TryStepFastImpl(*impl_, out);
+}
+
 Result<WriteStep> WriteStatement::Step() {
   try {
     if (impl_ == nullptr) {
       return std::unexpected(Misuse("cannot step a moved-from writable statement"));
+    }
+    if (impl_->execution != nullptr && impl_->execution->vm.has_pending_fast_error()) {
+      auto finished = impl_->FinishSteppedExecution(
+          std::unexpected(impl_->execution->vm.TakePendingFastError()));
+      if (!finished.has_value() && finished.error().code() == ErrorCode::kSchemaChanged) {
+        auto prepared = impl_->ReprepareAfterSchemaError(finished.error());
+        if (!prepared.has_value()) {
+          return impl_->Fail(std::move(prepared.error()));
+        }
+        return session_detail::StepDataStatement(*impl_, true);
+      }
+      return finished;
+    }
+    if (impl_->deferred_done_after_fast_step) {
+      impl_->deferred_done_after_fast_step = false;
+      return impl_->FinishSteppedExecution(VmStep::kDone);
     }
     if (impl_->valid() && impl_->lifecycle == StatementState::kRow && impl_->execution != nullptr &&
         !impl_->pragma.has_value() && impl_->triggered == nullptr && !impl_->alter.has_value() &&
@@ -1957,7 +1994,8 @@ Status WriteStatement::Reset() {
 bool WriteStatement::TryResetFast() noexcept {
   if (impl_ == nullptr || !impl_->valid() || impl_->lifecycle != StatementState::kDone ||
       impl_->HasActiveStatement() || impl_->success_pending || impl_->execution == nullptr ||
-      !impl_->pragma_rows.empty() || !impl_->returning_rows.empty()) {
+      impl_->deferred_done_after_fast_step || !impl_->pragma_rows.empty() ||
+      !impl_->returning_rows.empty()) {
     return false;
   }
   if (!impl_->execution->vm.TryResetFast()) {

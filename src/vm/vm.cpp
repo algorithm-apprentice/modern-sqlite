@@ -188,12 +188,22 @@ Status Vm::Impl::ClearBindings() {
   return {};
 }
 Result<VmStep> Vm::Impl::Step() {
+  VmStep out = VmStep::kDone;
+  if (StepFast(out)) {
+    return out;
+  }
+  return std::unexpected(TakePendingFastError());
+}
+
+bool Vm::Impl::StepFast(VmStep& step_out) {
+  pending_fast_error_.reset();
   if (state_ != VmState::kReady && state_ != VmState::kRow) {
-    return std::unexpected(
-        VmError(ErrorCode::kMisuse, "the VM cannot step from its current state"));
+    pending_fast_error_ = VmError(ErrorCode::kMisuse, "the VM cannot step from its current state");
+    return false;
   }
   if (pager_ == nullptr) {
-    return std::unexpected(VmError(ErrorCode::kMisuse, "the VM has no attached execution context"));
+    pending_fast_error_ = VmError(ErrorCode::kMisuse, "the VM has no attached execution context");
+    return false;
   }
 
   const bool first_step = state_ == VmState::kReady;
@@ -210,7 +220,7 @@ Result<VmStep> Vm::Impl::Step() {
     if (!already_validated) {
       Status schema = ValidateSchema(*pager_, catalog_generation_);
       if (!schema.has_value()) {
-        return Fail(std::move(schema.error()));
+        return FailFast(std::move(schema.error()));
       }
     }
     if (program_->requires_database_snapshot()) {
@@ -221,29 +231,52 @@ Result<VmStep> Vm::Impl::Step() {
   } else {
     ClearRow();
     if (program_->requires_database_snapshot() && !pager_->in_read_transaction()) {
-      return Fail(
+      return FailFast(
           VmError(ErrorCode::kMisuse, "the database snapshot ended while the VM was suspended"));
     }
     if (program_->requires_database_snapshot() &&
         (!execution_data_version_.has_value() ||
          pager_->data_version() != *execution_data_version_)) {
-      return Fail(VmError(ErrorCode::kSchemaChanged,
-                          "the database snapshot changed while the VM was suspended"));
+      return FailFast(VmError(ErrorCode::kSchemaChanged,
+                              "the database snapshot changed while the VM was suspended"));
     }
   }
 
   std::uint64_t step_instruction_count = 0;
   if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_acquire)) {
-    return Fail(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+    return FailFast(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
   }
   if (!first_step && fast_stream_.kind != vm_detail::FastStreamKind::kNone) {
+    if (fast_stream_.kind == vm_detail::FastStreamKind::kSingleRowDone) {
+      const std::uint32_t first = fast_stream_.single_row_first;
+      const std::uint8_t count = fast_stream_.single_row_count;
+      for (std::uint8_t i = 0U; i < count; ++i) {
+        SqlValueAccess::ClearForReuse(registers_[first + i]);
+      }
+      fast_stream_.kind = vm_detail::FastStreamKind::kNone;
+      fast_stream_.single_row_first = 0U;
+      fast_stream_.single_row_count = 0U;
+      execution_data_version_.reset();
+      execution_dirty_ = false;
+      state_ = VmState::kDone;
+      step_out = VmStep::kDone;
+      return true;
+    }
     auto streamed = TryStepFastStream();
     if (!streamed.has_value()) {
-      return Fail(std::move(streamed.error()));
+      return FailFast(std::move(streamed.error()));
     }
     if (streamed->has_value()) {
-      return **streamed;
+      step_out = **streamed;
+      return true;
     }
+  }
+  if (first_step &&
+      (fast_kernels_.kind == vm_detail::FastKernelKind::kPeekTablePointLookup ||
+       fast_kernels_.kind == vm_detail::FastKernelKind::kPeekIndexPointLookup) &&
+      limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max() &&
+      TryRunZeroPinPointLookupFast(step_out)) {
+    return true;
   }
 
   static_assert(
@@ -346,7 +379,9 @@ Result<VmStep> Vm::Impl::Step() {
   const std::uint64_t max_instructions = limits_.maximum_instructions_per_step;
   const Instruction* fast_entry_ptr =
       (max_instructions == std::numeric_limits<std::uint64_t>::max() &&
-       fast_kernels_.entry_pc != vm_detail::kNoFastPc)
+       fast_kernels_.entry_pc != vm_detail::kNoFastPc &&
+       fast_kernels_.kind != vm_detail::FastKernelKind::kPeekTablePointLookup &&
+       fast_kernels_.kind != vm_detail::FastKernelKind::kPeekIndexPointLookup)
           ? (instructions + fast_kernels_.entry_pc)
           : nullptr;
   constexpr std::uint64_t kInterruptCheckStride = 256U;
@@ -366,10 +401,10 @@ Result<VmStep> Vm::Impl::Step() {
                                    step_instruction_count);
     }
   };
-  const auto fail_step = [&](Error error) noexcept -> Result<VmStep> {
+  const auto fail_step = [&](Error error) noexcept -> bool {
     program_counter_ = static_cast<std::uint32_t>(pc - instructions);
     flush_counters();
-    return Fail(std::move(error));
+    return FailFast(std::move(error));
   };
 
   while (true) {
@@ -380,7 +415,8 @@ Result<VmStep> Vm::Impl::Step() {
       }
       if (kernel_res->kind == FastKernelOutcome::Kind::kReturnStep) {
         flush_counters();
-        return kernel_res->step;
+        step_out = kernel_res->step;
+        return true;
       }
       if (kernel_res->kind == FastKernelOutcome::Kind::kJumpToPc) {
         pc = instructions + kernel_res->next_pc;
@@ -1533,14 +1569,16 @@ Result<VmStep> Vm::Impl::Step() {
         row_first_ = op.first.value();
         row_count_ = op.count;
         state_ = VmState::kRow;
-        return VmStep::kRow;
+        step_out = VmStep::kRow;
+        return true;
       }
       case InstructionKind::kHalt:
         program_counter_ = static_cast<std::uint32_t>(pc - instructions);
         flush_counters();
         ClearExecution();
         state_ = VmState::kDone;
-        return VmStep::kDone;
+        step_out = VmStep::kDone;
+        return true;
       default:
         break;
     }
@@ -1557,7 +1595,8 @@ Result<VmStep> Vm::Impl::Step() {
     }
     if (result->has_value()) {
       flush_counters();
-      return **result;
+      step_out = **result;
+      return true;
     }
   }
 }
@@ -1565,6 +1604,7 @@ Status Vm::Impl::Reset() {
   if (state_ == VmState::Running) {
     return std::unexpected(VmError(ErrorCode::kMisuse, "cannot reset a running VM"));
   }
+  pending_fast_error_.reset();
   if (state_ == VmState::kDone && pager_ == nullptr && !execution_dirty_ && rowid_list_.empty()) {
     program_counter_ = 0;
     executed_instruction_count_ = 0;
@@ -2345,6 +2385,34 @@ Result<VmStep> Vm::Step() {
     }
     throw;
   }
+}
+
+bool Vm::TryStepFast(VmStep& out) noexcept {
+  if (impl_ == nullptr) {
+    return false;
+  }
+  try {
+    return impl_->StepFast(out);
+  } catch (const std::bad_alloc&) {
+    impl_->FailForExceptionWithOom();
+    return false;
+  } catch (const std::length_error&) {
+    impl_->FailForExceptionWithOom();
+    return false;
+  } catch (...) {
+    std::terminate();
+  }
+}
+
+bool Vm::has_pending_fast_error() const noexcept {
+  return impl_ != nullptr && impl_->has_pending_fast_error();
+}
+
+Error Vm::TakePendingFastError() {
+  if (impl_ == nullptr) {
+    return VmError(ErrorCode::kMisuse, "cannot read pending error from a moved-from VM");
+  }
+  return impl_->TakePendingFastError();
 }
 
 Status Vm::Reset() {

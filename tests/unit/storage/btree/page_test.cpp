@@ -978,5 +978,126 @@ TEST(BtreePage, DeterministicMutationSmokeCoversEveryDecoder) {
   }
 }
 
+TEST(BtreePage, TrySearchRowidMatchesSearchRowidAcrossDenseSparseAndSkewedLeaves) {
+  const BtreePageGeometry geometry = Geometry(4096, 4096);
+  const auto verify_keys = [&](const std::vector<std::int64_t>& keys,
+                               const std::vector<std::int64_t>& probes) {
+    std::vector<std::vector<std::byte>> cells;
+    cells.reserve(keys.size());
+    for (const std::int64_t key : keys) {
+      cells.push_back(
+          PayloadCell(geometry, BtreePageType::kLeafTable, {.payload_size = 8, .rowid = key}));
+    }
+    const std::vector<std::byte> page_bytes =
+        MakeBtreePage(geometry, PageNumber{2}, BtreePageType::kLeafTable, cells);
+    const auto page = BtreePageView::Parse(page_bytes, PageNumber{2}, geometry);
+    ASSERT_TRUE(page.has_value());
+    for (const std::int64_t target : probes) {
+      const auto slow = page->SearchRowid(target);
+      ASSERT_TRUE(slow.has_value());
+      BtreePageSearchResult fast{};
+      ASSERT_TRUE(page->TrySearchRowid(target, fast));
+      EXPECT_EQ(slow->insertion_index, fast.insertion_index) << "target=" << target;
+      EXPECT_EQ(slow->comparison == 0, fast.comparison == 0) << "target=" << target;
+      if (slow->comparison == 0) {
+        EXPECT_EQ(slow->cell_index, fast.cell_index) << "target=" << target;
+      }
+    }
+  };
+
+  // Dense contiguous leaf (rowid 100..227).
+  std::vector<std::int64_t> dense;
+  for (std::int64_t k = 100; k <= 227; ++k) {
+    dense.push_back(k);
+  }
+  verify_keys(dense, {1, 99, 100, 101, 142, 199, 226, 227, 228, 999});
+
+  // Sparse leaf with gaps.
+  std::vector<std::int64_t> sparse;
+  for (std::int64_t i = 0; i < 64; ++i) {
+    sparse.push_back(10 + i * 7 + (i % 3));
+  }
+  verify_keys(sparse, {0, 9, 10, 11, 17, 18, 250, 251, sparse.back() - 1, sparse.back(),
+                       sparse.back() + 1});
+
+  // Skewed leaf (many tightly packed keys + a huge jump at the tail).
+  std::vector<std::int64_t> skewed;
+  for (std::int64_t i = 1; i <= 50; ++i) {
+    skewed.push_back(i);
+  }
+  skewed.push_back(10000);
+  skewed.push_back(100000);
+  skewed.push_back(1000000);
+  verify_keys(skewed,
+              {0, 1, 2, 25, 49, 50, 51, 5000, 10000, 10001, 100000, 999999, 1000000, 1000001});
+}
+
+TEST(BtreePage, TryBuildIndexInt64PivotsAndRangeSearchMatchFullSearch) {
+  const BtreePageGeometry geometry = Geometry(4096, 4096);
+  const auto make_int_index_cell = [](std::int64_t key, std::int64_t rowid) {
+    // 2-column SQLite record: header=3, st0=4 (int32), st1=4 (int32), payload=11 bytes.
+    std::vector<std::byte> cell;
+    cell.push_back(std::byte{11});  // payload_size varint
+    cell.push_back(std::byte{3});   // header size
+    cell.push_back(std::byte{4});   // st0 = 4-byte signed int
+    cell.push_back(std::byte{4});   // st1 = 4-byte signed int
+    const auto push_be32 = [&](std::int64_t v) {
+      const auto u = static_cast<std::uint32_t>(static_cast<std::int32_t>(v));
+      cell.push_back(static_cast<std::byte>((u >> 24U) & 0xFFU));
+      cell.push_back(static_cast<std::byte>((u >> 16U) & 0xFFU));
+      cell.push_back(static_cast<std::byte>((u >> 8U) & 0xFFU));
+      cell.push_back(static_cast<std::byte>(u & 0xFFU));
+    };
+    push_be32(key);
+    push_be32(rowid);
+    return cell;
+  };
+
+  for (const bool descending : {false, true}) {
+    std::vector<std::vector<std::byte>> cells;
+    constexpr std::int64_t kCount = 96;
+    for (std::int64_t i = 0; i < kCount; ++i) {
+      // Include duplicates (every 5th key repeats) and non-uniform spacing.
+      const std::int64_t idx = descending ? (kCount - 1 - i) : i;
+      const std::int64_t key = (idx / 2) * 3 + (idx > 70 ? (idx - 70) * 40 : 0);
+      cells.push_back(make_int_index_cell(key, i + 1));
+    }
+    const std::vector<std::byte> page_bytes =
+        MakeBtreePage(geometry, PageNumber{3}, BtreePageType::kLeafIndex, cells);
+    const auto page = BtreePageView::Parse(page_bytes, PageNumber{3}, geometry);
+    ASSERT_TRUE(page.has_value());
+
+    std::array<std::int64_t, 15> pivots{};
+    ASSERT_TRUE(page->TryBuildIndexInt64Pivots(true, descending, pivots));
+    EXPECT_FALSE(page->TryBuildIndexInt64Pivots(true, !descending, pivots));
+
+    const auto n = static_cast<std::uint32_t>(page->cell_count());
+    for (const std::int64_t target :
+         {-5LL, 0LL, 1LL, 3LL, 6LL, 42LL, 105LL, 106LL, 200LL, 1000LL, 2000LL}) {
+      const IndexInt64ProbeOptions probe{
+          .target = target,
+          .prefix_bias = 1,
+          .descending = descending,
+          .allow_const_ints = true,
+      };
+      BtreePageSearchResult full{};
+      ASSERT_TRUE(page->TrySearchIndexInt64(probe, full));
+
+      std::uint32_t j = 0U;
+      for (int step = 0; step < 4; ++step) {
+        const bool gr = !descending ? (pivots[j] < target) : (pivots[j] > target);
+        j = (j * 2U + 1U) + static_cast<std::uint32_t>(gr);
+      }
+      const std::uint32_t b = j - 15U;
+      const std::uint32_t lo = (b == 0U) ? 0U : (((b * n) >> 4U) + 1U);
+      const std::uint32_t hi = (b == 15U) ? n : (((b + 1U) * n) >> 4U);
+      BtreePageSearchResult ranged{};
+      ASSERT_TRUE(page->TrySearchIndexInt64Range(probe, lo, hi, ranged));
+      EXPECT_EQ(full.insertion_index, ranged.insertion_index)
+          << "desc=" << descending << " target=" << target;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite
