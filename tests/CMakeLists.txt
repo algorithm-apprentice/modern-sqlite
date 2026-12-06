@@ -945,7 +945,7 @@ set_tests_properties(
   lowering.plan_lowering_oom_thread_domains
   PROPERTIES
     LABELS unit
-    TIMEOUT 10
+    TIMEOUT ${_modern_sqlite_unit_timeout}
     PROCESSORS 2
 )
 
