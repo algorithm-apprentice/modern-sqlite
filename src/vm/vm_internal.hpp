@@ -418,14 +418,20 @@ struct RuntimeCursor {
   template <typename T>
   [[nodiscard]] T& VerifiedStorage() noexcept {
     auto* value = std::get_if<T>(&storage);
-    assert(value != nullptr);
+    if (value == nullptr) {
+      assert(false && "BytecodeProgram::Build proves RuntimeCursor storage kind");
+      std::unreachable();
+    }
     return *value;
   }
 
   template <typename T>
   [[nodiscard]] const T& VerifiedStorage() const noexcept {
     const auto* value = std::get_if<T>(&storage);
-    assert(value != nullptr);
+    if (value == nullptr) {
+      assert(false && "BytecodeProgram::Build proves RuntimeCursor storage kind");
+      std::unreachable();
+    }
     return *value;
   }
 

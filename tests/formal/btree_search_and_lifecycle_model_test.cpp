@@ -1281,9 +1281,11 @@ TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefine
   {
     MemoryVfs vfs;
     const auto pager =
-        Must(Pager::OpenWritable(
-                 vfs, "pr_m_ephem.db",
-                 WritablePagerOptions{.pager = PagerOptions{.exclusive_in_memory = true}}),
+        Must(Pager::OpenWritable(vfs, "pr_m_ephem.db",
+                                 WritablePagerOptions{
+                                     .pager = PagerOptions{.exclusive_in_memory = true},
+                                     .journal = {},
+                                 }),
              "open pager");
     // Exercise both in-memory hash backend and tight-budget B-tree spill backend.
     for (const auto& cfg : std::array<std::pair<TemporaryStoreMode, std::size_t>, 2>{

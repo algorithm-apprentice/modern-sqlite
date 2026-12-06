@@ -1199,7 +1199,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t address,
   assert(returned != 0U && returned <= program_->instructions().size());
   const auto* receiver =
       std::get_if<ResumeCoroutineInstruction>(&program_->instructions()[returned - 1U]);
-  assert(receiver != nullptr && receiver->coroutine == operation.coroutine);
+  if (receiver == nullptr) {
+    assert(false && "BytecodeProgram::Build proves coroutine continuation is a matching resume");
+    std::unreachable();
+  }
+  assert(receiver->coroutine == operation.coroutine);
   if (receiver->first_destination.has_value()) {
     MoveRegisters(descriptor.first_output, *receiver->first_destination, descriptor.output_count);
     for (std::size_t idx = 0U; idx < descriptor.output_count; ++idx) {
