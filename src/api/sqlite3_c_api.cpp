@@ -1332,6 +1332,20 @@ int sqlite3_bind_text(sqlite3_stmt* pStmt, int idx, const char* value, int nByte
     }
     return SQLITE_TOOBIG;
   }
+  if (pStmt != nullptr && pStmt->db != nullptr && pStmt->statement.has_value() && idx >= 1) {
+    if (pStmt->pending_clear_bindings && !pStmt->has_row) {
+      if (pStmt->statement->ClearBindings().has_value()) {
+        pStmt->pending_clear_bindings = false;
+      }
+    }
+    if (!pStmt->pending_clear_bindings &&
+        pStmt->statement->TryBindTextFast(static_cast<std::size_t>(idx),
+                                          std::string_view{value, len})) {
+      pStmt->db->SetOk();
+      InvokeCustomDestructor(destructor, value);
+      return SQLITE_OK;
+    }
+  }
   int rc = SQLITE_OK;
   try {
     const SqlValue val = SqlValue::Text(std::string{value, len});
@@ -1524,6 +1538,22 @@ int sqlite3_column_bytes(sqlite3_stmt* pStmt, int iCol) {
   if (pStmt == nullptr || !pStmt->has_row || iCol < 0) {
     return 0;
   }
+  if (pStmt->statement.has_value()) {
+    const auto row = pStmt->statement->row();
+    const auto col = static_cast<std::size_t>(iCol);
+    if (col >= row.size()) {
+      return 0;
+    }
+    if (row[col].type() == SqlValueType::kNull) {
+      return 0;
+    }
+    if (const auto tv = row[col].text_value(); tv.has_value()) {
+      return static_cast<int>(tv->size_bytes());
+    }
+    if (const auto bv = row[col].blob_value(); bv.has_value()) {
+      return static_cast<int>(bv->size());
+    }
+  }
   try {
     EnsureRowValues(*pStmt);
   } catch (const std::bad_alloc&) {
@@ -1591,6 +1621,19 @@ double sqlite3_column_double(sqlite3_stmt* pStmt, int iCol) {
 const unsigned char* sqlite3_column_text(sqlite3_stmt* pStmt, int iCol) {
   if (pStmt == nullptr || !pStmt->has_row || iCol < 0) {
     return nullptr;
+  }
+  if (pStmt->statement.has_value()) {
+    const auto row = pStmt->statement->row();
+    const auto col = static_cast<std::size_t>(iCol);
+    if (col >= row.size()) {
+      return nullptr;
+    }
+    if (row[col].type() == SqlValueType::kNull) {
+      return nullptr;
+    }
+    if (const char* const fast = row[col].nul_terminated_text_c_str(); fast != nullptr) {
+      return reinterpret_cast<const unsigned char*>(fast);
+    }
   }
   try {
     EnsureRowValues(*pStmt);

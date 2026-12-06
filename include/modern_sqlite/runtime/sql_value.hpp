@@ -147,6 +147,20 @@ class SqlValue {
     }
     return std::nullopt;
   }
+  [[nodiscard]] const char* nul_terminated_text_c_str() const noexcept {
+    if (type_ != SqlValueType::kText) {
+      return nullptr;
+    }
+    if (size_ == 0U) {
+      return "";
+    }
+    if ((flags_ & kFlagStaticBorrow) == 0U &&
+        (storage_kind_ == StorageKind::kString || storage_kind_ == StorageKind::kRetained ||
+         storage_kind_ == StorageKind::kShared)) {
+      return data_.text;
+    }
+    return nullptr;
+  }
   [[nodiscard]] std::optional<ByteView> blob_value() const noexcept {
     if (type_ == SqlValueType::kBlob) {
       if (size_ == 0U && data_.blob == nullptr) {

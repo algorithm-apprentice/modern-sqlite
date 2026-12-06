@@ -1826,6 +1826,17 @@ bool WriteStatement::TryBindInt64Fast(std::size_t parameter_index_value,
       ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), value);
 }
 
+bool WriteStatement::TryBindTextFast(std::size_t parameter_index_value,
+                                     std::string_view text) noexcept {
+  if (impl_ == nullptr || !impl_->valid() || impl_->lifecycle != StatementState::kReady ||
+      impl_->execution == nullptr || impl_->ctas.has_value() || parameter_index_value == 0U ||
+      parameter_index_value > impl_->parameter_names.size()) {
+    return false;
+  }
+  return impl_->execution->vm.TryBindTextFast(
+      ParameterId(static_cast<std::uint32_t>(parameter_index_value - 1U)), text);
+}
+
 Status WriteStatement::Bind(std::size_t parameter_index_value, const SqlValue& value) {
   try {
     if (!valid()) {

@@ -30,14 +30,18 @@ class PageFrame final {
 
   struct IndexPivotHint {
     std::uint64_t key = 0;
+    std::uint64_t prefix_word = 0;
     std::array<std::int64_t, 15> pivots{};
     std::uint16_t cell_count = 0;
-    std::uint8_t state = 0;  // 0 = empty, 1 = warmed, 2 = built, 3 = ineligible
+    std::uint8_t state = 0;  // 0 = empty, 1 = warmed, 2 = int64, 3 = ineligible, 4 = text
+    std::uint8_t prefix_len = 0;
 
     void Clear() noexcept {
       key = 0U;
+      prefix_word = 0U;
       cell_count = 0U;
       state = 0U;
+      prefix_len = 0U;
     }
   };
 
