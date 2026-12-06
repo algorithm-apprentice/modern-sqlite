@@ -361,8 +361,6 @@ void PopulateStatementMetadata(sqlite3_stmt& stmt) {
       stmt.param_names.emplace_back(std::nullopt);
     }
   }
-  stmt.bound_values.clear();
-  stmt.bound_values.resize(pcount);
 }
 
 void EnsureRowValues(sqlite3_stmt& stmt) {
@@ -390,9 +388,6 @@ void EnsureRowValues(sqlite3_stmt& stmt) {
   }
   if (pStmt->pending_clear_bindings && !pStmt->statement->busy()) {
     if (pStmt->statement->ClearBindings().has_value()) {
-      for (SqlValue& slot : pStmt->bound_values) {
-        slot = SqlValue{};
-      }
       pStmt->pending_clear_bindings = false;
     }
   }
@@ -405,14 +400,6 @@ void EnsureRowValues(sqlite3_stmt& stmt) {
     const int rc = MapErrorCode(st.error().code());
     pStmt->db->SetError(rc, st.error().message());
     return rc;
-  }
-  if (static_cast<std::size_t>(idx) <= pStmt->bound_values.size()) {
-    try {
-      pStmt->bound_values[static_cast<std::size_t>(idx) - 1U] = value.Clone();
-    } catch (const std::bad_alloc&) {
-      pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
-      return SQLITE_NOMEM;
-    }
   }
   pStmt->db->SetOk();
   return SQLITE_OK;
@@ -1055,16 +1042,10 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   pStmt->column_values_populated = false;
   if (pStmt->pending_clear_bindings && !was_busy) {
     if (pStmt->statement->ClearBindings().has_value()) {
-      for (SqlValue& slot : pStmt->bound_values) {
-        slot = SqlValue{};
-      }
       pStmt->pending_clear_bindings = false;
     } else {
       [[maybe_unused]] const auto reset_res = pStmt->statement->Reset();
       [[maybe_unused]] const auto clear_res = pStmt->statement->ClearBindings();
-      for (SqlValue& slot : pStmt->bound_values) {
-        slot = SqlValue{};
-      }
       pStmt->pending_clear_bindings = false;
     }
   }
@@ -1176,9 +1157,6 @@ int sqlite3_clear_bindings(sqlite3_stmt* pStmt) {
     }
     return rc;
   }
-  for (SqlValue& slot : pStmt->bound_values) {
-    slot = SqlValue{};
-  }
   pStmt->pending_clear_bindings = false;
   return SQLITE_OK;
 }
@@ -1191,7 +1169,7 @@ char* sqlite3_expanded_sql(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctn
   if (pStmt == nullptr || !pStmt->statement.has_value()) {
     return nullptr;
   }
-  auto expanded = pStmt->statement->ExpandedSql(pStmt->bound_values);
+  auto expanded = pStmt->statement->ExpandedSql(pStmt->pending_clear_bindings);
   if (!expanded.has_value()) {
     return nullptr;
   }
@@ -1271,9 +1249,6 @@ int sqlite3_bind_int64(sqlite3_stmt* pStmt, int idx, sqlite3_int64 value) {
   }
   if (pStmt->pending_clear_bindings && !pStmt->has_row) {
     if (pStmt->statement->ClearBindings().has_value()) {
-      for (SqlValue& slot : pStmt->bound_values) {
-        slot = SqlValue{};
-      }
       pStmt->pending_clear_bindings = false;
     }
   }
@@ -1282,9 +1257,6 @@ int sqlite3_bind_int64(sqlite3_stmt* pStmt, int idx, sqlite3_int64 value) {
     return SQLITE_RANGE;
   }
   if (pStmt->statement->TryBindInt64Fast(static_cast<std::size_t>(idx), value)) {
-    if (static_cast<std::size_t>(idx) <= pStmt->bound_values.size()) {
-      pStmt->bound_values[static_cast<std::size_t>(idx) - 1U] = SqlValue::Integer(value);
-    }
     pStmt->db->SetOk();
     return SQLITE_OK;
   }
@@ -1293,9 +1265,6 @@ int sqlite3_bind_int64(sqlite3_stmt* pStmt, int idx, sqlite3_int64 value) {
     const int rc = MapErrorCode(st.error().code());
     pStmt->db->SetError(rc, st.error().message());
     return rc;
-  }
-  if (static_cast<std::size_t>(idx) <= pStmt->bound_values.size()) {
-    pStmt->bound_values[static_cast<std::size_t>(idx) - 1U] = SqlValue::Integer(value);
   }
   pStmt->db->SetOk();
   return SQLITE_OK;
