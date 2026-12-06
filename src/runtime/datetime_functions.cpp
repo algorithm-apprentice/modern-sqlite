@@ -528,7 +528,8 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
     return false;
   }
   const int sign = (mod[0] == '-') ? -1 : 1;
-  const std::string_view rest = mod.substr(1U);
+  std::string_view rest = mod;
+  rest.remove_prefix(1U);
 
   // ±HH:MM[:SS[.SSS]]
   if (rest.size() >= 5U && IsAsciiDigit(rest[0]) && rest[2] == ':') {
@@ -662,7 +663,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
   return false;
 }
 
-[[nodiscard]] bool ApplyModifier(const SqlValue& mod_val, bool is_first, DateTime& dt) noexcept {
+[[nodiscard]] bool ApplyModifier(const SqlValue& mod_val, bool is_first, DateTime& dt) {
   if (mod_val.type() == SqlValueType::kNull) {
     return false;
   }
@@ -935,7 +936,7 @@ void SetCurrentUtcTime(DateTime& dt) noexcept {
   return false;
 }
 
-[[nodiscard]] bool ParseAndApplyModifiers(std::span<const SqlValue> args, DateTime& dt) noexcept {
+[[nodiscard]] bool ParseAndApplyModifiers(std::span<const SqlValue> args, DateTime& dt) {
   if (args.empty()) {
     SetCurrentUtcTime(dt);
     return true;

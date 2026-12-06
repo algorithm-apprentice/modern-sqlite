@@ -135,7 +135,10 @@ inline constexpr std::size_t kMaxFormatWidth = 10000000U;
       pos = exp_start;
     }
   }
-  const double parsed = internal::ParseSqliteReal(text.substr(start, pos - start));
+  std::string_view token = text;
+  token.remove_prefix(start);
+  token.remove_suffix(text.size() - pos);
+  const double parsed = internal::ParseSqliteReal(token);
   return std::isnan(parsed) ? 0.0 : parsed;
 }
 
@@ -224,7 +227,8 @@ inline constexpr std::size_t kMaxFormatWidth = 10000000U;
     pos += Utf8CharLength(s, pos);
     ++count;
   }
-  return s.substr(0U, pos);
+  s.remove_suffix(s.size() - pos);
+  return s;
 }
 
 [[nodiscard]] std::string InsertCommas(std::string_view digits) {
@@ -337,21 +341,35 @@ struct FloatFormatArgs {
   const double abs_val = std::fabs(value);
   const std::size_t prec = spec.has_precision ? std::min<std::size_t>(spec.precision, 350U) : 6U;
 
-  // Build C printf specifier for exact IEEE-754 decimal conversion.
-  std::string cfmt = "%";
-  if (spec.alt_form) {
-    cfmt.push_back('#');
-  }
-  cfmt.append(".");
-  cfmt.append(std::to_string(prec));
-  cfmt.push_back(type);
+  const auto format_with_literal = [&](char* dst, std::size_t cap) noexcept -> int {
+    const auto iprec = static_cast<int>(prec);
+    switch (type) {
+      case 'f':
+        return spec.alt_form ? std::snprintf(dst, cap, "%#.*f", iprec, abs_val)
+                             : std::snprintf(dst, cap, "%.*f", iprec, abs_val);
+      case 'e':
+        return spec.alt_form ? std::snprintf(dst, cap, "%#.*e", iprec, abs_val)
+                             : std::snprintf(dst, cap, "%.*e", iprec, abs_val);
+      case 'E':
+        return spec.alt_form ? std::snprintf(dst, cap, "%#.*E", iprec, abs_val)
+                             : std::snprintf(dst, cap, "%.*E", iprec, abs_val);
+      case 'g':
+        return spec.alt_form ? std::snprintf(dst, cap, "%#.*g", iprec, abs_val)
+                             : std::snprintf(dst, cap, "%.*g", iprec, abs_val);
+      case 'G':
+        return spec.alt_form ? std::snprintf(dst, cap, "%#.*G", iprec, abs_val)
+                             : std::snprintf(dst, cap, "%.*G", iprec, abs_val);
+      default:
+        return -1;
+    }
+  };
 
-  const int needed = std::snprintf(nullptr, 0U, cfmt.c_str(), abs_val);
+  const int needed = format_with_literal(nullptr, 0U);
   if (needed < 0) {
     return std::unexpected(Error::Create(ErrorCode::kInternal, "printf float formatting failed"));
   }
   std::string body(static_cast<std::size_t>(needed) + 1U, '\0');
-  (void)std::snprintf(body.data(), body.size(), cfmt.c_str(), abs_val);
+  (void)format_with_literal(body.data(), body.size());
   body.resize(static_cast<std::size_t>(needed));
 
   // Normalize Windows 3-digit exponents like e+004 -> e+04 to match POSIX & SQLite.
