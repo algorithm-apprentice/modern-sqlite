@@ -156,6 +156,78 @@ template <typename CompareCell>
   };
 }
 
+struct LoadedBtreeRoot {
+  ReadPagePin pin;
+  BtreePageView view;
+};
+
+[[nodiscard]] inline Result<LoadedBtreeRoot> LoadBtreeRoot(Pager& pager, PageNumber root_page,
+                                                           BtreePageGeometry geometry, bool table) {
+  auto pin = pager.ReadPage(root_page);
+  if (!pin.has_value()) {
+    return std::unexpected(std::move(pin.error()));
+  }
+  auto page = ParseCachedPage(pin->frame(), root_page, geometry);
+  if (!page.has_value()) {
+    return std::unexpected(std::move(page.error()));
+  }
+  if (page->is_table() != table) {
+    return std::unexpected(
+        MakeCursorError(ErrorCode::kCorruption, "B-tree root has the wrong tree kind"));
+  }
+  if (page->cell_count() == 0 && !page->is_leaf() && root_page != PageNumber{1}) {
+    return std::unexpected(MakeCursorError(
+        ErrorCode::kCorruption, "only page one may contain an empty interior B-tree root"));
+  }
+  return LoadedBtreeRoot{.pin = std::move(*pin), .view = *page};
+}
+
+template <typename CursorCoreT>
+[[nodiscard]] Result<std::uint64_t> CountBtreeEntries(CursorCoreT& core) {
+  auto ready = core.ResetToRoot();
+  if (!ready.has_value()) {
+    return std::unexpected(std::move(ready.error()));
+  }
+  if (!*ready) {
+    return 0;
+  }
+  std::uint64_t entries = 0;
+  while (true) {
+    auto page = core.CurrentPage();
+    if (!page.has_value()) {
+      return std::unexpected(std::move(page.error()));
+    }
+    if ((*page)->is_leaf() || !core.is_table_cursor()) {
+      const auto cells = static_cast<std::uint64_t>((*page)->cell_count());
+      if (cells > std::numeric_limits<std::uint64_t>::max() - entries) {
+        return std::unexpected(
+            MakeCursorError(ErrorCode::kCorruption, "B-tree entry count is out of range"));
+      }
+      entries += cells;
+    }
+    if ((*page)->is_leaf()) {
+      while (true) {
+        if (core.frame_depth() == 1U) {
+          return entries;
+        }
+        core.PopFrame();
+        page = core.CurrentPage();
+        if (!page.has_value()) {
+          return std::unexpected(std::move(page.error()));
+        }
+        if (core.current_frame_index() < (*page)->cell_count()) {
+          core.SetCurrentIndex(core.current_frame_index() + 1U);
+          break;
+        }
+      }
+    }
+    auto descended = core.DescendChild(core.current_frame_index(), **page);
+    if (!descended.has_value()) {
+      return std::unexpected(std::move(descended.error()));
+    }
+  }
+}
+
 }  // namespace modern_sqlite::btree_internal
 
 #endif  // MODERN_SQLITE_STORAGE_BTREE_CURSOR_SEARCH_HPP_

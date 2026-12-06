@@ -236,6 +236,15 @@ Result<VmStep> Vm::Impl::Step() {
   if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_acquire)) {
     return Fail(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
   }
+  if (!first_step && fast_stream_.kind != vm_detail::FastStreamKind::kNone) {
+    auto streamed = TryStepFastStream();
+    if (!streamed.has_value()) {
+      return Fail(std::move(streamed.error()));
+    }
+    if (streamed->has_value()) {
+      return **streamed;
+    }
+  }
 
   static_assert(
       std::is_same_v<
@@ -335,6 +344,11 @@ Result<VmStep> Vm::Impl::Step() {
   SqlValue* const regs = registers_.data();
   const bool allow_format4_ints = record_options_.schema_format >= RecordSchemaFormat::kFour;
   const std::uint64_t max_instructions = limits_.maximum_instructions_per_step;
+  const Instruction* fast_entry_ptr =
+      (max_instructions == std::numeric_limits<std::uint64_t>::max() &&
+       fast_kernels_.entry_pc != vm_detail::kNoFastPc)
+          ? (instructions + fast_kernels_.entry_pc)
+          : nullptr;
   constexpr std::uint64_t kInterruptCheckStride = 256U;
   std::uint64_t check_limit = (interrupt_flag_ != nullptr)
                                   ? std::min(max_instructions, kInterruptCheckStride)
@@ -359,6 +373,23 @@ Result<VmStep> Vm::Impl::Step() {
   };
 
   while (true) {
+    if (pc == fast_entry_ptr) [[unlikely]] {
+      auto kernel_res = TryRunFastKernel(step_instruction_count);
+      if (!kernel_res.has_value()) {
+        return fail_step(std::move(kernel_res.error()));
+      }
+      if (kernel_res->kind == FastKernelOutcome::Kind::kReturnStep) {
+        flush_counters();
+        return kernel_res->step;
+      }
+      if (kernel_res->kind == FastKernelOutcome::Kind::kJumpToPc) {
+        pc = instructions + kernel_res->next_pc;
+        continue;
+      }
+      if (kernel_res->disable_fast_entry) {
+        fast_entry_ptr = nullptr;
+      }
+    }
     if (step_instruction_count >= check_limit) [[unlikely]] {
       if (step_instruction_count >= max_instructions) {
         return fail_step(VmError(ErrorCode::kInterrupted, "VM instruction budget exhausted"));
@@ -1264,9 +1295,21 @@ Result<VmStep> Vm::Impl::Step() {
                     std::get_if<ResumeCoroutineInstruction>(&instructions[returned - 1U]);
                 receiver != nullptr && receiver->coroutine == op.coroutine) {
               if (receiver->first_destination.has_value()) {
-                MoveRegisters(desc.first_output, *receiver->first_destination, desc.output_count);
-                for (std::size_t idx = 0U; idx < desc.output_count; ++idx) {
-                  regs[receiver->first_destination->value() + idx].set_subtype(0U);
+                if (desc.output_count == 1U) {
+                  const SqlValue& src_val = regs[desc.first_output.value()];
+                  if (src_val.type() == SqlValueType::kInteger) {
+                    SqlValueAccess::SetInteger(regs[receiver->first_destination->value()],
+                                               SqlValueAccess::Integer(src_val));
+                    SqlValueAccess::SetNull(regs[desc.first_output.value()]);
+                  } else {
+                    MoveRegisters(desc.first_output, *receiver->first_destination, 1U);
+                    regs[receiver->first_destination->value()].set_subtype(0U);
+                  }
+                } else {
+                  MoveRegisters(desc.first_output, *receiver->first_destination, desc.output_count);
+                  for (std::size_t idx = 0U; idx < desc.output_count; ++idx) {
+                    regs[receiver->first_destination->value() + idx].set_subtype(0U);
+                  }
                 }
               }
               coro.resume_address = InstructionAddress{next_pc};

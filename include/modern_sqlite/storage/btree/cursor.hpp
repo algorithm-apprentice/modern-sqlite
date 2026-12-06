@@ -17,6 +17,8 @@
 
 namespace modern_sqlite {
 
+class BtreePageView;
+
 inline constexpr std::size_t kMaximumBtreeDepth = 20;
 
 enum class BtreeSeekMode : std::uint8_t {
@@ -56,6 +58,12 @@ struct BtreeSeekLocalResult {
   std::size_t cell_index = 0;
 };
 
+struct BtreeLeafBatch {
+  const BtreePageView* page = nullptr;
+  std::size_t current_index = 0;
+  std::size_t cell_count = 0;
+};
+
 class TableBtreeCursor final {
  private:
   struct Impl;
@@ -92,6 +100,8 @@ class TableBtreeCursor final {
                                       std::int64_t* rowid_out = nullptr) noexcept;
   [[nodiscard]] bool TryBorrowLocalPayload(ByteView& local_payload_out,
                                            std::int64_t* rowid_out = nullptr) const noexcept;
+  [[nodiscard]] bool TryBorrowLeafBatch(BtreeLeafBatch& out) const noexcept;
+  void CommitLeafIndex(std::size_t cell_index) noexcept;
   [[nodiscard]] Result<bool> Previous();
   [[nodiscard]] Result<bool> Seek(std::int64_t rowid, BtreeSeekMode mode);
   [[nodiscard]] Result<BtreeSeekLocalResult> SeekWithLocal(std::int64_t rowid, BtreeSeekMode mode);
@@ -150,6 +160,8 @@ class IndexBtreeCursor final {
   [[nodiscard]] Result<bool> Next();
   [[nodiscard]] bool TryNextLeafLocal(ByteView& local_payload_out) noexcept;
   [[nodiscard]] bool TryBorrowLocalPayload(ByteView& local_payload_out) const noexcept;
+  [[nodiscard]] bool TryBorrowLeafBatch(BtreeLeafBatch& out) const noexcept;
+  void CommitLeafIndex(std::size_t cell_index) noexcept;
   [[nodiscard]] Result<bool> Previous();
   [[nodiscard]] Result<bool> Seek(std::span<const SqlValue> key, BtreeSeekMode mode);
   [[nodiscard]] Result<BtreeSeekLocalResult> SeekWithLocal(std::span<const SqlValue> key,

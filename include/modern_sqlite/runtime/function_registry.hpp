@@ -144,6 +144,16 @@ enum class AggregateStepEffect : std::uint8_t {
   kReplaceRepresentative,
 };
 
+enum class BuiltinAggregateKind : std::uint8_t {
+  kOther = 0,
+  kCount,
+  kSum,
+  kTotal,
+  kAverage,
+  kMinimum,
+  kMaximum,
+};
+
 class AggregateFunctionContext final {
  public:
   AggregateFunctionContext(const Collation& collation, ByteCount maximum_value_bytes) noexcept
@@ -200,6 +210,13 @@ struct CustomAggregateHooks {
   void* user_data = nullptr;
 };
 
+struct FastAggregateAccum {
+  std::int64_t count = 0;
+  std::int64_t value = 0;
+  bool has_value = false;
+  bool active = false;
+};
+
 class AggregateFunction final {
  public:
   [[nodiscard]] static std::unique_ptr<AggregateFunction> CreateCustom(
@@ -224,6 +241,48 @@ class AggregateFunction final {
   }
   [[nodiscard]] constexpr bool supports_window() const noexcept {
     return kind_ != Kind::kCustom || custom_hooks_.value != nullptr;
+  }
+  [[nodiscard]] constexpr BuiltinAggregateKind builtin_kind() const noexcept {
+    switch (kind_) {
+      case Kind::kCount:
+        return BuiltinAggregateKind::kCount;
+      case Kind::kSum:
+        return BuiltinAggregateKind::kSum;
+      case Kind::kTotal:
+        return BuiltinAggregateKind::kTotal;
+      case Kind::kAverage:
+        return BuiltinAggregateKind::kAverage;
+      case Kind::kMinimum:
+        return BuiltinAggregateKind::kMinimum;
+      case Kind::kMaximum:
+        return BuiltinAggregateKind::kMaximum;
+      default:
+        return BuiltinAggregateKind::kOther;
+    }
+  }
+  [[nodiscard]] bool TryReadFastAccum(const AggregateState& state,
+                                      FastAggregateAccum& out) const noexcept {
+    if (state.function_ != this || state.finalized_ || state.impl_ != nullptr) {
+      return false;
+    }
+    out = FastAggregateAccum{
+        .count = state.fast_.count,
+        .value = state.fast_.value,
+        .has_value = state.fast_.has_value,
+        .active = state.fast_.active,
+    };
+    return true;
+  }
+  [[nodiscard]] bool TryCommitFastAccum(AggregateState& state,
+                                        FastAggregateAccum accum) const noexcept {
+    if (state.function_ != this || state.finalized_ || state.impl_ != nullptr) {
+      return false;
+    }
+    state.fast_.count = accum.count;
+    state.fast_.value = accum.value;
+    state.fast_.has_value = accum.has_value;
+    state.fast_.active = accum.active;
+    return true;
   }
 
   [[nodiscard]] AggregateState CreateState() const noexcept;

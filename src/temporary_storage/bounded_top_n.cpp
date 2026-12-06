@@ -577,6 +577,23 @@ bool BoundedTopN::has_pending_candidate() const noexcept {
   return impl_ != nullptr && impl_->state == BoundedTopNState::kCandidatePending;
 }
 
+std::optional<TopNInt64Threshold> BoundedTopN::TryGetInt64RejectThreshold() const noexcept {
+  if (impl_ == nullptr || impl_->state != BoundedTopNState::kWriting || !impl_->heap.has_value() ||
+      impl_->maximum_records == 0U ||
+      temporary_storage_detail::StatementStorageAccess::Failed(*impl_->statement_state)) {
+    return std::nullopt;
+  }
+  const Impl::HeapBackend& hb = *impl_->heap;
+  if (!hb.single_key || hb.entries.size() != impl_->maximum_records ||
+      !hb.entries[0].has_fast_int_key) {
+    return std::nullopt;
+  }
+  return TopNInt64Threshold{
+      .descending = hb.single_int_desc,
+      .worst_key = hb.entries[0].fast_int_key,
+  };
+}
+
 Result<TopNCheckResult> BoundedTopN::CheckCandidate(ByteBuffer key) {
   if (impl_ == nullptr || impl_->state != BoundedTopNState::kWriting) {
     return std::unexpected(Misuse("top-N admission requires the writing state"));
