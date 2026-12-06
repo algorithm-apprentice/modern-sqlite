@@ -205,7 +205,7 @@ struct TableSourceDefinition {
   std::optional<SelectQueryId> subquery{};
   std::optional<CteRef> cte{};
   std::optional<ViewId> view{};
-  bool temp_schema_table = false;
+  std::optional<std::uint16_t> schema_table_db_index{};
   std::optional<VirtualTableId> virtual_table{};
   std::string virtual_module_name{};
   bool virtual_eponymous = false;
@@ -824,6 +824,8 @@ struct BoundDelete::Impl final {
 struct BoundCreateTable::Impl final {
   std::string source;
   CatalogSnapshotPtr catalog;
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name = "main";
   std::string table_name;
   bool if_not_exists = false;
   bool no_op = false;
@@ -838,6 +840,8 @@ struct BoundCreateTable::Impl final {
 struct BoundCreateIndex::Impl final {
   std::string source;
   CatalogSnapshotPtr catalog;
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name = "main";
   TableId table{};
   RootPageId table_root_page{};
   std::string index_name;
@@ -935,7 +939,8 @@ class StatementBinder final {
                                                                           SourceSpan span);
 
   [[nodiscard]] BindExpected<BoundQueryId> BindViewSubquery(ViewId view_id, SourceSpan span);
-  [[nodiscard]] BindExpected<BoundQueryId> BindTempSchemaSubquery(SourceSpan span);
+  [[nodiscard]] BindExpected<BoundQueryId> BindTempSchemaSubquery(
+      SourceSpan span, std::uint16_t database_index = kTempDatabaseIndex);
 
   [[nodiscard]] BindExpected<BoundQueryId> BindViewRootAsNestedQuery(SelectQueryId view_query,
                                                                      BoundQueryId parent_query,
@@ -1856,6 +1861,7 @@ class StatementBinder final {
   [[nodiscard]] bool WildcardQualifierMatches(std::string_view name,
                                               const std::optional<std::string>& alias,
                                               bool schema_table, bool subquery,
+                                              std::string_view schema_name,
                                               const DecodedNameParts& parts) const noexcept;
 
   [[nodiscard]] bool WildcardQualifierMatches(const SourceState& source,

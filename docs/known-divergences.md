@@ -26,7 +26,6 @@ safety defects must be fixed directly rather than parked here.
   - The V1.0 performance campaigns (Perf-PRs 1–8) surpassed native SQLite 3.54.1 across both the 14 core `:memory:` benchmarks (**`0.65x` geomean, 14/14 wins** on MSVC `/O2`; **`0.64x`** on GCC 16 `-O3`) and the 17 real-world workloads (**`0.64x` geomean, 17/17 wins** on GCC 16 `-O3`; **`0.65x`, 16/17 wins** on MSVC `/O2`).
   - Optional future tuning opportunities include SIMD/vectorized multi-column record comparison, JIT/threaded-code VM dispatch for arbitrary expressions, and cross-statement retained B-tree write cursors.
 - **Deferred SQLite quirks & long-tail features**:
-  - `CREATE TEMP TABLE` / `CREATE TEMPORARY TABLE` and `ATTACH DATABASE` (`CREATE TEMP/TEMPORARY VIEW`, `CREATE TEMP/TEMPORARY TRIGGER`, `temp.*` resolution, `sqlite_temp_schema`, and transactional/savepoint temp schema rollback are implemented).
   - Multi-arm `WITH RECURSIVE` CTEs (SQLite 3.44+ extension with more than one recursive `UNION`/`UNION ALL` step).
   - `WITHOUT ROWID` write support and `reverse_unordered_selects`.
   - Connection-local UTF-16 collation/function adapters and value subtypes.

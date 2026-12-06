@@ -153,7 +153,9 @@ class PrepareReadScope final {
 
 [[nodiscard]] inline Status RefreshCatalogSnapshot(
     BtreeDatabase& database, CatalogSnapshotPtr& catalog, bool& initialized,
-    std::uint64_t& generation, std::span<const TempSchemaEntry> temp_entries = {}) {
+    std::uint64_t& generation, std::span<const TempSchemaEntry> temp_entries = {},
+    BtreeDatabase* temp_database = nullptr,
+    std::span<const AttachedCatalogDatabase> attached_databases = {}) {
   Pager& pager = database.pager();
   if (!pager.in_read_transaction()) {
     return std::unexpected(
@@ -178,6 +180,8 @@ class PrepareReadScope final {
   auto loaded = LoadCatalog(database, CatalogLoadOptions{
                                           .generation = *next,
                                           .temp_entries = temp_entries,
+                                          .temp_database = temp_database,
+                                          .attached_databases = attached_databases,
                                       });
   if (!loaded.has_value()) {
     return std::unexpected(std::move(loaded.error()));

@@ -753,13 +753,14 @@ void NormalizeDefaultVariables(std::vector<Expression>& expressions, ExpressionI
 class CatalogLoader final {
  public:
   CatalogLoader(BtreeDatabase& database, CatalogLoadOptions options)
-      : database_(database), pager_(database.pager()), options_(std::move(options)) {
+      : database_(&database), pager_(&database.pager()), options_(std::move(options)) {
     input_.schema_name = options_.schema_name;
     input_.version.generation = options_.generation;
+    current_schema_name_ = options_.schema_name;
   }
 
   [[nodiscard]] Result<CatalogSnapshotPtr> Run() {
-    if (!pager_.in_read_transaction()) {
+    if (!pager_->in_read_transaction()) {
       return std::unexpected(Misuse("catalog loading requires an active read transaction"));
     }
     if (options_.maximum_schema_objects < 1U) {
@@ -767,14 +768,29 @@ class CatalogLoader final {
     }
     object_count_ = 1U;
 
-    if (pager_.page_count() == 0U) {
-      return Publish();
+    if (pager_->page_count() > 0U) {
+      if (auto main_st = LoadCurrentDatabase(true); !main_st.has_value()) {
+        return std::unexpected(std::move(main_st.error()));
+      }
     }
-    const DatabaseHeader* header = pager_.header();
+    return Publish();
+  }
+
+ private:
+  [[nodiscard]] Status LoadCurrentDatabase(bool is_main) {
+    if (!pager_->in_read_transaction()) {
+      return std::unexpected(Misuse("catalog loading requires an active read transaction"));
+    }
+    if (pager_->page_count() == 0U) {
+      return {};
+    }
+    const DatabaseHeader* header = pager_->header();
     if (header == nullptr) {
       return std::unexpected(Corruption("nonempty database has no database header"));
     }
-    input_.version.schema_cookie = header->schema_cookie();
+    if (is_main) {
+      input_.version.schema_cookie = header->schema_cookie();
+    }
     auto schema_format = NormalizeSchemaFormat(header->schema_format());
     if (!schema_format.has_value()) {
       return std::unexpected(std::move(schema_format.error()));
@@ -788,26 +804,70 @@ class CatalogLoader final {
       return std::unexpected(Protocol("UTF-16 catalog loading is not implemented"));
     }
     record_options_.schema_format = schema_format_;
-
+    const std::size_t index_start = input_.indexes.size();
     auto schema = ScanSchemaRows();
     if (!schema.has_value()) {
-      return std::unexpected(std::move(schema.error()));
+      return schema;
     }
-    for (const CatalogIndexInput& index : input_.indexes) {
-      if (index.root_page.value == 0U) {
+    for (std::size_t i = index_start; i < input_.indexes.size(); ++i) {
+      if (input_.indexes[i].root_page.value == 0U) {
         return std::unexpected(
-            Corruption("automatic index has no sqlite_schema root row: " + index.name));
+            Corruption("automatic index has no sqlite_schema root row: " + input_.indexes[i].name));
       }
     }
-    auto statistics = LoadStatistics();
-    if (!statistics.has_value()) {
-      return std::unexpected(std::move(statistics.error()));
-    }
-    return Publish();
+    return LoadStatistics();
   }
 
- private:
+  [[nodiscard]] Status LoadExtraDatabases() {
+    const auto load_one = [&](BtreeDatabase* db, std::uint16_t db_idx, std::string_view sname,
+                              std::string_view path) -> Status {
+      input_.attached_schemas.push_back(CatalogAttachedSchema{
+          .database_index = db_idx,
+          .schema_name = std::string{sname},
+          .file_path = std::string{path},
+      });
+      if (db == nullptr) {
+        return {};
+      }
+      Pager& extra_pager = db->pager();
+      const bool started_read = !extra_pager.in_read_transaction();
+      if (started_read) {
+        if (auto br = extra_pager.BeginRead(); !br.has_value()) {
+          return br;
+        }
+      }
+      database_ = db;
+      pager_ = &extra_pager;
+      current_db_index_ = db_idx;
+      current_schema_name_ = std::string{sname};
+      table_lookup_.clear();
+      index_lookup_.clear();
+      Status st = LoadCurrentDatabase(false);
+      if (started_read) {
+        [[maybe_unused]] const Status end_status = extra_pager.EndRead();
+      }
+      return st;
+    };
+    if (options_.temp_database != nullptr) {
+      if (auto st = load_one(options_.temp_database, kTempDatabaseIndex, "temp", "");
+          !st.has_value()) {
+        return st;
+      }
+    }
+    for (const AttachedCatalogDatabase& extra : options_.attached_databases) {
+      if (auto st =
+              load_one(extra.database, extra.database_index, extra.schema_name, extra.file_path);
+          !st.has_value()) {
+        return st;
+      }
+    }
+    return {};
+  }
+
   [[nodiscard]] Result<CatalogSnapshotPtr> Publish() {
+    if (auto extra = LoadExtraDatabases(); !extra.has_value()) {
+      return std::unexpected(std::move(extra.error()));
+    }
     if (auto temp = LoadTempEntries(); !temp.has_value()) {
       return std::unexpected(std::move(temp.error()));
     }
@@ -961,7 +1021,7 @@ class CatalogLoader final {
     if (root < 2U || root == std::numeric_limits<std::uint32_t>::max()) {
       return std::unexpected(Corruption("schema object has an invalid root page"));
     }
-    auto valid = pager_.ValidatePageNumber(PageNumber{root});
+    auto valid = pager_->ValidatePageNumber(PageNumber{root});
     if (!valid.has_value()) {
       return std::unexpected(std::move(valid.error()));
     }
@@ -969,7 +1029,7 @@ class CatalogLoader final {
   }
 
   [[nodiscard]] Status ScanSchemaRows() {
-    auto opened = TableBtreeCursor::Open(database_, PageNumber{1});
+    auto opened = TableBtreeCursor::Open(*database_, PageNumber{1});
     if (!opened.has_value()) {
       return std::unexpected(std::move(opened.error()));
     }
@@ -1608,6 +1668,8 @@ class CatalogLoader final {
         .definition = definition,
         .name = "sqlite_autoindex_" + std::string{table_name} + "_" + std::to_string(ordinal),
         .table = table,
+        .database_index = current_db_index_,
+        .schema_name = current_schema_name_,
         .origin = origin,
         .unique = true,
         .conflict_action = conflict,
@@ -1695,7 +1757,7 @@ class CatalogLoader final {
 
   [[nodiscard]] Status BuildTable(const SchemaRow& row, SchemaDefinitionId definition,
                                   const SyntaxTree& tree, const CreateTableStatement& statement) {
-    if (statement.temporary) {
+    if (statement.temporary && current_db_index_ != kTempDatabaseIndex) {
       return std::unexpected(Protocol("temporary tables are not persistent schema objects"));
     }
     if (statement.as_query.has_value()) {
@@ -1730,6 +1792,8 @@ class CatalogLoader final {
         .definition = definition,
         .name = *table_name,
         .root_page = RootPageId{row.root_page},
+        .database_index = current_db_index_,
+        .schema_name = current_schema_name_,
         .without_rowid = statement.without_rowid,
         .strict = statement.strict,
     };
@@ -2178,6 +2242,8 @@ class CatalogLoader final {
         .name = *index_name,
         .table = table_id,
         .root_page = RootPageId{row.root_page},
+        .database_index = current_db_index_,
+        .schema_name = current_schema_name_,
         .origin = IndexOrigin::kCreateIndex,
         .unique = statement.unique,
         .conflict_action =
@@ -2320,7 +2386,7 @@ class CatalogLoader final {
     if (std::ranges::any_of(column_selected, [](bool selected) { return !selected; })) {
       return std::unexpected(Corruption("sqlite_stat1 is missing a required column"));
     }
-    auto opened = TableBtreeCursor::Open(database_, PageNumber{stat_table.root_page.value});
+    auto opened = TableBtreeCursor::Open(*database_, PageNumber{stat_table.root_page.value});
     if (!opened.has_value()) {
       return std::unexpected(std::move(opened.error()));
     }
@@ -2351,8 +2417,10 @@ class CatalogLoader final {
     return {};
   }
 
-  BtreeDatabase& database_;
-  Pager& pager_;
+  BtreeDatabase* database_;
+  Pager* pager_;
+  std::uint16_t current_db_index_ = kMainDatabaseIndex;
+  std::string current_schema_name_{"main"};
   CatalogLoadOptions options_;
   CatalogInput input_;
   DatabaseSchemaFormat schema_format_ = DatabaseSchemaFormat::kFour;

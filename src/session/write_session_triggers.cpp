@@ -1603,6 +1603,9 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
     if (const auto table_id = catalog->FindTable(*target_name); table_id.has_value()) {
       matched_table = *table_id;
       const CatalogTable& table = catalog->table(*table_id);
+      if (table.database_index != kMainDatabaseIndex) {
+        return false;
+      }
       if (has_upsert_or_returning) {
         return true;
       }

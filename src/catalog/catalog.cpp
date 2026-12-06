@@ -31,6 +31,7 @@ struct CatalogBuildData {
   std::vector<CatalogView> views;
   std::vector<CatalogTrigger> triggers;
   std::vector<CatalogVirtualTable> virtual_tables;
+  std::vector<CatalogAttachedSchema> attached_schemas;
   std::vector<TableId> table_lookup;
   std::vector<IndexId> index_lookup;
   std::vector<ViewId> view_lookup;
@@ -43,6 +44,8 @@ struct CatalogBuildData {
   std::vector<std::optional<IndexId>> primary_key_indexes;
   bool has_temp_views = false;
   bool has_temp_triggers = false;
+  bool has_temp_tables = false;
+  bool has_extra_db_objects = false;
 };
 
 constexpr std::size_t kEmptyLookupValue = std::numeric_limits<std::size_t>::max();
@@ -329,6 +332,7 @@ class CatalogBuilder final {
         .views = std::move(views_),
         .triggers = std::move(triggers_),
         .virtual_tables = std::move(virtual_tables_),
+        .attached_schemas = std::move(input_.attached_schemas),
         .table_lookup = std::move(table_lookup_),
         .index_lookup = std::move(index_lookup_),
         .view_lookup = std::move(view_lookup_),
@@ -341,6 +345,8 @@ class CatalogBuilder final {
         .primary_key_indexes = std::move(primary_key_indexes_),
         .has_temp_views = has_temp_views_,
         .has_temp_triggers = has_temp_triggers_,
+        .has_temp_tables = has_temp_tables_,
+        .has_extra_db_objects = has_extra_db_objects_,
     };
   }
 
@@ -678,10 +684,18 @@ class CatalogBuilder final {
         }
       }
 
+      if (input.database_index == kTempDatabaseIndex) {
+        has_temp_tables_ = true;
+      }
+      if (input.database_index != kMainDatabaseIndex) {
+        has_extra_db_objects_ = true;
+      }
       tables_.push_back(CatalogTable{
           .definition = input.definition,
           .name = std::move(input.name),
           .root_page = input.root_page,
+          .database_index = input.database_index,
+          .schema_name = std::move(input.schema_name),
           .columns = std::move(columns),
           .check_constraints = std::move(input.check_constraints),
           .foreign_keys = std::move(input.foreign_keys),
@@ -823,11 +837,16 @@ class CatalogBuilder final {
         return status;
       }
 
+      if (input.database_index != kMainDatabaseIndex) {
+        has_extra_db_objects_ = true;
+      }
       indexes_.push_back(CatalogIndex{
           .definition = input.definition,
           .name = std::move(input.name),
           .table = input.table,
           .root_page = input.root_page,
+          .database_index = input.database_index,
+          .schema_name = std::move(input.schema_name),
           .origin = input.origin,
           .unique = input.unique,
           .conflict_action = input.conflict_action,
@@ -1025,25 +1044,59 @@ class CatalogBuilder final {
   }
 
   [[nodiscard]] ValidationStatus ValidateObjectNames() {
-    table_lookup_ = CreateLookup<TableId>(tables_.size());
+    std::size_t main_table_count = 0U;
+    for (const CatalogTable& tbl : tables_) {
+      if (tbl.database_index == kMainDatabaseIndex) {
+        ++main_table_count;
+      }
+    }
+    table_lookup_ = CreateLookup<TableId>(main_table_count);
     for (std::size_t index = 0; index < tables_.size(); ++index) {
-      if (InsertLookup(table_lookup_, TableId{index}, tables_[index].name,
-                       [this](TableId id) -> std::string_view { return tables_[id.value].name; })
-              .has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                       CatalogObjectKind::kTable, index,
-                                       "schema contains duplicate table names"));
+      if (tables_[index].database_index == kMainDatabaseIndex) {
+        if (InsertLookup(table_lookup_, TableId{index}, tables_[index].name,
+                         [this](TableId id) -> std::string_view { return tables_[id.value].name; })
+                .has_value()) {
+          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                         CatalogObjectKind::kTable, index,
+                                         "schema contains duplicate table names"));
+        }
+      } else {
+        for (std::size_t prev = 0; prev < index; ++prev) {
+          if (tables_[prev].database_index == tables_[index].database_index &&
+              CatalogNamesEqual(tables_[prev].name, tables_[index].name)) {
+            return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                           CatalogObjectKind::kTable, index,
+                                           "schema contains duplicate table names"));
+          }
+        }
       }
     }
 
-    index_lookup_ = CreateLookup<IndexId>(indexes_.size());
+    std::size_t main_index_count = 0U;
+    for (const CatalogIndex& idx : indexes_) {
+      if (idx.database_index == kMainDatabaseIndex) {
+        ++main_index_count;
+      }
+    }
+    index_lookup_ = CreateLookup<IndexId>(main_index_count);
     for (std::size_t index = 0; index < indexes_.size(); ++index) {
-      if (InsertLookup(index_lookup_, IndexId{index}, indexes_[index].name,
-                       [this](IndexId id) -> std::string_view { return indexes_[id.value].name; })
-              .has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                       CatalogObjectKind::kIndex, index,
-                                       "schema contains duplicate index names"));
+      if (indexes_[index].database_index == kMainDatabaseIndex) {
+        if (InsertLookup(index_lookup_, IndexId{index}, indexes_[index].name,
+                         [this](IndexId id) -> std::string_view { return indexes_[id.value].name; })
+                .has_value()) {
+          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                         CatalogObjectKind::kIndex, index,
+                                         "schema contains duplicate index names"));
+        }
+      } else {
+        for (std::size_t prev = 0; prev < index; ++prev) {
+          if (indexes_[prev].database_index == indexes_[index].database_index &&
+              CatalogNamesEqual(indexes_[prev].name, indexes_[index].name)) {
+            return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                           CatalogObjectKind::kIndex, index,
+                                           "schema contains duplicate index names"));
+          }
+        }
       }
     }
 
@@ -1134,28 +1187,47 @@ class CatalogBuilder final {
     }
 
     for (std::size_t index = 0; index < indexes_.size(); ++index) {
-      if (FindLookup(std::span<const TableId>{table_lookup_}, indexes_[index].name,
-                     [this](TableId id) -> std::string_view { return tables_[id.value].name; })
-              .has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                       CatalogObjectKind::kIndex, index,
-                                       "table and index names share the schema namespace"));
-      }
-      if (FindLookup(std::span<const ViewId>{view_lookup_}, indexes_[index].name,
-                     [this](ViewId id) -> std::string_view { return views_[id.value].name; })
-              .has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                       CatalogObjectKind::kIndex, index,
-                                       "view and index names share the schema namespace"));
-      }
-      if (FindLookup(std::span<const VirtualTableId>{virtual_table_lookup_}, indexes_[index].name,
-                     [this](VirtualTableId id) -> std::string_view {
-                       return virtual_tables_[id.value].name;
-                     })
-              .has_value()) {
-        return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
-                                       CatalogObjectKind::kIndex, index,
-                                       "virtual table and index names share the schema namespace"));
+      const std::uint16_t idx_db = indexes_[index].database_index;
+      if (idx_db == kMainDatabaseIndex) {
+        if (FindLookup(std::span<const TableId>{table_lookup_}, indexes_[index].name,
+                       [this](TableId id) -> std::string_view { return tables_[id.value].name; })
+                .has_value()) {
+          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                         CatalogObjectKind::kIndex, index,
+                                         "table and index names share the schema namespace"));
+        }
+        if (FindLookup(std::span<const ViewId>{view_lookup_}, indexes_[index].name,
+                       [this](ViewId id) -> std::string_view { return views_[id.value].name; })
+                .has_value()) {
+          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                         CatalogObjectKind::kIndex, index,
+                                         "view and index names share the schema namespace"));
+        }
+        if (FindLookup(std::span<const VirtualTableId>{virtual_table_lookup_}, indexes_[index].name,
+                       [this](VirtualTableId id) -> std::string_view {
+                         return virtual_tables_[id.value].name;
+                       })
+                .has_value()) {
+          return Failure(
+              ValidationError(CatalogValidationCode::kDuplicateName, CatalogObjectKind::kIndex,
+                              index, "virtual table and index names share the schema namespace"));
+        }
+      } else {
+        for (const CatalogTable& tbl : tables_) {
+          if (tbl.database_index == idx_db && CatalogNamesEqual(tbl.name, indexes_[index].name)) {
+            return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                           CatalogObjectKind::kIndex, index,
+                                           "table and index names share the schema namespace"));
+          }
+        }
+        if (idx_db == kTempDatabaseIndex &&
+            FindLookup(std::span<const ViewId>{temp_view_lookup_}, indexes_[index].name,
+                       [this](ViewId id) -> std::string_view { return views_[id.value].name; })
+                .has_value()) {
+          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                         CatalogObjectKind::kIndex, index,
+                                         "view and index names share the schema namespace"));
+        }
       }
     }
     return Success();
@@ -1164,7 +1236,8 @@ class CatalogBuilder final {
   [[nodiscard]] ValidationStatus ValidateRoots() const {
     for (std::size_t table = 0; table < tables_.size(); ++table) {
       for (std::size_t previous = 0; previous < table; ++previous) {
-        if (tables_[table].root_page == tables_[previous].root_page) {
+        if (tables_[table].database_index == tables_[previous].database_index &&
+            tables_[table].root_page == tables_[previous].root_page) {
           return Failure(ValidationError(CatalogValidationCode::kInvalidRootPage,
                                          CatalogObjectKind::kTable, table,
                                          "two tables share the same root page"));
@@ -1175,10 +1248,16 @@ class CatalogBuilder final {
     for (std::size_t index = 0; index < indexes_.size(); ++index) {
       const CatalogIndex& catalog_index = indexes_[index];
       const CatalogTable& table = tables_[catalog_index.table.value];
+      if (catalog_index.database_index != table.database_index) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidReference,
+                                       CatalogObjectKind::kIndex, index,
+                                       "index and target table belong to different databases"));
+      }
       const bool is_without_rowid_primary =
           table.without_rowid && catalog_index.origin == IndexOrigin::kPrimaryKey;
       for (std::size_t table_index = 0; table_index < tables_.size(); ++table_index) {
-        if (catalog_index.root_page != tables_[table_index].root_page) {
+        if (catalog_index.database_index != tables_[table_index].database_index ||
+            catalog_index.root_page != tables_[table_index].root_page) {
           continue;
         }
         if (!is_without_rowid_primary || table_index != catalog_index.table.value) {
@@ -1193,7 +1272,8 @@ class CatalogBuilder final {
                                        "WITHOUT ROWID primary index must share the table root"));
       }
       for (std::size_t previous = 0; previous < index; ++previous) {
-        if (catalog_index.root_page == indexes_[previous].root_page) {
+        if (catalog_index.database_index == indexes_[previous].database_index &&
+            catalog_index.root_page == indexes_[previous].root_page) {
           return Failure(ValidationError(CatalogValidationCode::kInvalidRootPage,
                                          CatalogObjectKind::kIndex, index,
                                          "two indexes share the same root page"));
@@ -1487,6 +1567,8 @@ class CatalogBuilder final {
   std::vector<std::optional<IndexId>> primary_key_indexes_;
   bool has_temp_views_ = false;
   bool has_temp_triggers_ = false;
+  bool has_temp_tables_ = false;
+  bool has_extra_db_objects_ = false;
 };
 
 [[nodiscard]] std::expected<CatalogBuildData, CatalogValidationError> BuildCatalog(
@@ -1539,12 +1621,16 @@ CatalogSnapshotResult CatalogSnapshot::Create(CatalogInput input) {
   std::shared_ptr<CatalogSnapshot> snapshot{new CatalogSnapshot(
       std::move(data.schema_name), data.version, std::move(data.definitions),
       std::move(data.tables), std::move(data.indexes), std::move(data.views),
-      std::move(data.triggers), std::move(data.virtual_tables), std::move(data.table_lookup),
-      std::move(data.index_lookup), std::move(data.view_lookup), std::move(data.temp_view_lookup),
-      std::move(data.trigger_lookup), std::move(data.temp_trigger_lookup),
-      std::move(data.virtual_table_lookup), std::move(data.column_lookups),
-      std::move(data.table_indexes), std::move(data.primary_key_indexes), data.has_temp_views,
-      data.has_temp_triggers)};
+      std::move(data.triggers), std::move(data.virtual_tables), std::move(data.attached_schemas),
+      std::move(data.table_lookup), std::move(data.index_lookup), std::move(data.view_lookup),
+      std::move(data.temp_view_lookup), std::move(data.trigger_lookup),
+      std::move(data.temp_trigger_lookup), std::move(data.virtual_table_lookup),
+      std::move(data.column_lookups), std::move(data.table_indexes),
+      std::move(data.primary_key_indexes),
+      TempFlags{.has_temp_views = data.has_temp_views,
+                .has_temp_triggers = data.has_temp_triggers,
+                .has_temp_tables = data.has_temp_tables,
+                .has_extra_db_objects = data.has_extra_db_objects})};
   return CatalogSnapshotPtr{std::move(snapshot)};
 }
 
@@ -1552,14 +1638,14 @@ CatalogSnapshot::CatalogSnapshot(
     std::string schema_name, CatalogVersion version, std::vector<SyntaxTree> definitions,
     std::vector<CatalogTable> tables, std::vector<CatalogIndex> indexes,
     std::vector<CatalogView> views, std::vector<CatalogTrigger> triggers,
-    std::vector<CatalogVirtualTable> virtual_tables, std::vector<TableId> table_lookup,
+    std::vector<CatalogVirtualTable> virtual_tables,
+    std::vector<CatalogAttachedSchema> attached_schemas, std::vector<TableId> table_lookup,
     std::vector<IndexId> index_lookup, std::vector<ViewId> view_lookup,
     std::vector<ViewId> temp_view_lookup, std::vector<TriggerId> trigger_lookup,
     std::vector<TriggerId> temp_trigger_lookup, std::vector<VirtualTableId> virtual_table_lookup,
     std::vector<std::vector<ColumnId>> column_lookups,
     std::vector<std::vector<IndexId>> table_indexes,
-    std::vector<std::optional<IndexId>> primary_key_indexes, bool has_temp_views,
-    bool has_temp_triggers) noexcept
+    std::vector<std::optional<IndexId>> primary_key_indexes, TempFlags flags) noexcept
     : schema_name_(std::move(schema_name)),
       version_(version),
       definitions_(std::move(definitions)),
@@ -1568,6 +1654,7 @@ CatalogSnapshot::CatalogSnapshot(
       views_(std::move(views)),
       triggers_(std::move(triggers)),
       virtual_tables_(std::move(virtual_tables)),
+      attached_schemas_(std::move(attached_schemas)),
       table_lookup_(std::move(table_lookup)),
       index_lookup_(std::move(index_lookup)),
       view_lookup_(std::move(view_lookup)),
@@ -1578,8 +1665,10 @@ CatalogSnapshot::CatalogSnapshot(
       column_lookups_(std::move(column_lookups)),
       table_indexes_(std::move(table_indexes)),
       primary_key_indexes_(std::move(primary_key_indexes)),
-      has_temp_views_(has_temp_views),
-      has_temp_triggers_(has_temp_triggers) {}
+      has_temp_views_(flags.has_temp_views),
+      has_temp_triggers_(flags.has_temp_triggers),
+      has_temp_tables_(flags.has_temp_tables),
+      has_extra_db_objects_(flags.has_extra_db_objects) {}
 
 const SyntaxTree& CatalogSnapshot::definition(SchemaDefinitionId id) const noexcept {
   assert(id.value < definitions_.size());
@@ -1631,14 +1720,112 @@ std::optional<IndexId> CatalogSnapshot::primary_key_index(TableId table_id) cons
   return primary_key_indexes_[table_id.value];
 }
 
+std::optional<std::uint16_t> CatalogSnapshot::FindSchemaDatabaseIndex(
+    std::string_view schema_name) const noexcept {
+  if (CatalogNamesEqual(schema_name, schema_name_)) {
+    return kMainDatabaseIndex;
+  }
+  if (CatalogNamesEqual(schema_name, "temp")) {
+    return kTempDatabaseIndex;
+  }
+  for (const CatalogAttachedSchema& attached : attached_schemas_) {
+    if (CatalogNamesEqual(schema_name, attached.schema_name)) {
+      return attached.database_index;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string_view> CatalogSnapshot::SchemaNameForDatabase(
+    std::uint16_t database_index) const noexcept {
+  if (database_index == kMainDatabaseIndex) {
+    return schema_name_;
+  }
+  if (database_index == kTempDatabaseIndex) {
+    return std::string_view{"temp"};
+  }
+  for (const CatalogAttachedSchema& attached : attached_schemas_) {
+    if (attached.database_index == database_index) {
+      return attached.schema_name;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<TableId> CatalogSnapshot::FindTable(std::string_view name,
+                                                  std::uint16_t database_index) const noexcept {
+  if (database_index == kMainDatabaseIndex) {
+    return FindLookup(std::span<const TableId>{table_lookup_}, name,
+                      [this](TableId id) -> std::string_view { return tables_[id.value].name; });
+  }
+  if (!has_extra_db_objects_) {
+    return std::nullopt;
+  }
+  for (std::size_t i = 0; i < tables_.size(); ++i) {
+    if (tables_[i].database_index == database_index && CatalogNamesEqual(tables_[i].name, name)) {
+      return TableId{i};
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<TableId> CatalogSnapshot::FindTable(std::string_view name) const noexcept {
-  return FindLookup(std::span<const TableId>{table_lookup_}, name,
-                    [this](TableId id) -> std::string_view { return tables_[id.value].name; });
+  if (!has_extra_db_objects_) [[likely]] {
+    return FindTable(name, kMainDatabaseIndex);
+  }
+  if (const auto temp = FindTable(name, kTempDatabaseIndex); temp.has_value()) {
+    return temp;
+  }
+  if (const auto main_tbl = FindTable(name, kMainDatabaseIndex); main_tbl.has_value()) {
+    return main_tbl;
+  }
+  for (const CatalogAttachedSchema& attached : attached_schemas_) {
+    if (attached.database_index <= kTempDatabaseIndex) {
+      continue;
+    }
+    if (const auto found = FindTable(name, attached.database_index); found.has_value()) {
+      return found;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<IndexId> CatalogSnapshot::FindIndex(std::string_view name,
+                                                  std::uint16_t database_index) const noexcept {
+  if (database_index == kMainDatabaseIndex) {
+    return FindLookup(std::span<const IndexId>{index_lookup_}, name,
+                      [this](IndexId id) -> std::string_view { return indexes_[id.value].name; });
+  }
+  if (!has_extra_db_objects_) {
+    return std::nullopt;
+  }
+  for (std::size_t i = 0; i < indexes_.size(); ++i) {
+    if (indexes_[i].database_index == database_index && CatalogNamesEqual(indexes_[i].name, name)) {
+      return IndexId{i};
+    }
+  }
+  return std::nullopt;
 }
 
 std::optional<IndexId> CatalogSnapshot::FindIndex(std::string_view name) const noexcept {
-  return FindLookup(std::span<const IndexId>{index_lookup_}, name,
-                    [this](IndexId id) -> std::string_view { return indexes_[id.value].name; });
+  if (!has_extra_db_objects_) [[likely]] {
+    return FindIndex(name, kMainDatabaseIndex);
+  }
+  if (const auto temp = FindIndex(name, kTempDatabaseIndex); temp.has_value()) {
+    return temp;
+  }
+  if (const auto main_idx = FindIndex(name, kMainDatabaseIndex); main_idx.has_value()) {
+    return main_idx;
+  }
+  for (const CatalogAttachedSchema& attached : attached_schemas_) {
+    if (attached.database_index <= kTempDatabaseIndex) {
+      continue;
+    }
+    if (const auto found = FindIndex(name, attached.database_index); found.has_value()) {
+      return found;
+    }
+  }
+  return std::nullopt;
 }
 
 std::optional<ViewId> CatalogSnapshot::FindView(std::string_view name) const noexcept {

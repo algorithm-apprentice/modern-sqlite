@@ -50,6 +50,7 @@ add_executable(
   unit/session/generated_columns_test.cpp
   unit/session/alter_table_test.cpp
   unit/session/drop_table_ctas_test.cpp
+  unit/session/temp_table_and_attach_test.cpp
   unit/session/core_pragmas_test.cpp
   unit/session/in_memory_and_extensions_test.cpp
   unit/session/json1_test.cpp

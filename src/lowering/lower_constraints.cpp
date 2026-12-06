@@ -190,6 +190,7 @@ LoweringResult<void> PlanLowerer::AddAutoIncrementDescriptor(const BoundMutation
       .unique_not_null = false,
       .pending_root = false,
       .storage = WriteCursorStorageKind::kRowIdTable,
+      .database_index = target.database_index,
   };
   auto cursor = ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(descriptor)),
                                      "unable to add sqlite_sequence write cursor");

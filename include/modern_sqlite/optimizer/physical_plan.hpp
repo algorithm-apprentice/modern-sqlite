@@ -693,6 +693,8 @@ class PhysicalMutationPlan final {
 struct PhysicalCreateTableAsSelectPlan {
   CatalogSnapshotPtr catalog{};
   CatalogVersion required_catalog_version{};
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name = "main";
   std::string table_name{};
   std::string canonical_sql{};
   std::vector<BoundCreateTableAsSelectColumn> columns{};
@@ -711,7 +713,7 @@ using PhysicalStatementPlan =
                  BoundCreateVirtualTable, BoundDropObject, BoundReindex, BoundPragma,
                  BoundAlterTable, BoundBeginTransaction, BoundCommitTransaction,
                  BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint,
-                 BoundRollbackToSavepoint>;
+                 BoundRollbackToSavepoint, BoundAttachDatabase, BoundDetachDatabase>;
 
 using OptimizeLogicalStatementPlanResult = std::expected<PhysicalStatementPlan, OptimizerError>;
 

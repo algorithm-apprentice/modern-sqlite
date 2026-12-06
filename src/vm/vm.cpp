@@ -62,8 +62,17 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
   }
   if (program_->transaction_access() == ProgramTransactionAccess::kWrite &&
       context.writer_ == nullptr) {
-    return std::unexpected(
-        VmError(ErrorCode::kMisuse, "write bytecode requires a transaction writer"));
+    bool has_extra_writer = false;
+    for (const VmAttachedDatabase& extra : context.extra_databases_) {
+      if (extra.writer != nullptr) {
+        has_extra_writer = true;
+        break;
+      }
+    }
+    if (!has_extra_writer) {
+      return std::unexpected(
+          VmError(ErrorCode::kMisuse, "write bytecode requires a transaction writer"));
+    }
   }
   const SchemaVersionRequirement expected = program_->schema_version();
   bool schema_fast_ok = false;
@@ -92,6 +101,7 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
   writer_ = context.writer_;
   temporary_storage_ = context.temporary_storage_;
   interrupt_flag_ = context.interrupt_flag_;
+  extra_databases_.assign(context.extra_databases_.begin(), context.extra_databases_.end());
   attached_data_version_ = program_->requires_database_snapshot()
                                ? std::optional<std::uint64_t>{pager_->data_version()}
                                : std::nullopt;
@@ -112,6 +122,7 @@ Status Vm::Impl::DetachExecutionContext() {
   writer_ = nullptr;
   temporary_storage_ = nullptr;
   interrupt_flag_ = nullptr;
+  extra_databases_.clear();
   attached_data_version_.reset();
   return {};
 }
@@ -625,7 +636,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       case InstructionKind::kOpenRead: {
         const auto& op = std::get<OpenReadCursorInstruction>(instruction);
         const ReadCursorDescriptor& desc = program_->cursor(op.cursor);
-        if (desc.storage == CursorStorageKind::kRowIdTable) {
+        if (desc.database_index == 0U && desc.storage == CursorStorageKind::kRowIdTable) {
           RuntimeCursor& rt = cursors_[op.cursor.value()];
           if (rt.reusable_table_cursor.has_value()) {
             rt.row_state = RuntimeCursor::RowState::Ordinary;
@@ -656,7 +667,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
             }
             continue;
           }
-        } else if (desc.storage == CursorStorageKind::kIndex) {
+        } else if (desc.database_index == 0U && desc.storage == CursorStorageKind::kIndex) {
           RuntimeCursor& rt = cursors_[op.cursor.value()];
           if (rt.reusable_index_cursor.has_value()) {
             rt.row_state = RuntimeCursor::RowState::Ordinary;
@@ -1461,7 +1472,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       case InstructionKind::kOpenWrite: {
         const auto& op = std::get<OpenWriteCursorInstruction>(instruction);
         const WriteCursorDescriptor& desc = program_->write_cursor(op.cursor);
-        if (writer_ != nullptr && !desc.pending_root &&
+        if (desc.database_index == 0U && writer_ != nullptr && !desc.pending_root &&
             desc.storage == WriteCursorStorageKind::kRowIdTable &&
             writer_->TryOpenTableBtreeFast(PageNumber(desc.root_page.value()),
                                            write_cursors_[op.cursor.value()].table)) {

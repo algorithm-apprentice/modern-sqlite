@@ -347,6 +347,8 @@ class AstValidator final {
   [[nodiscard]] Status ValidateBegin(const BeginTransactionStatement& transaction) const;
   [[nodiscard]] Status ValidateCommit(const CommitTransactionStatement& transaction) const;
   [[nodiscard]] Status ValidateSavepoint(SourceSpan span, SourceSpan name) const;
+  [[nodiscard]] Status ValidateAttach(const AttachDatabaseStatement& attach);
+  [[nodiscard]] Status ValidateDetach(const DetachDatabaseStatement& detach) const;
 
   std::size_t source_size_;
   std::span<const Expression> expressions_;

@@ -927,13 +927,25 @@ struct ReindexStatement {
   std::optional<QualifiedName> target{};
 };
 
+struct AttachDatabaseStatement {
+  SourceSpan span;
+  ExpressionId file_expression;
+  SourceSpan schema_name;
+};
+
+struct DetachDatabaseStatement {
+  SourceSpan span;
+  SourceSpan schema_name;
+};
+
 using Statement =
     std::variant<SelectStatement, CreateTableStatement, CreateIndexStatement, CreateViewStatement,
                  CreateTriggerStatement, CreateVirtualTableStatement, DropStatement,
                  ReindexStatement, PragmaStatement, AlterTableStatement, AnalyzeStatement,
                  InsertStatement, UpdateStatement, DeleteStatement, BeginTransactionStatement,
                  CommitTransactionStatement, RollbackTransactionStatement, SavepointStatement,
-                 ReleaseSavepointStatement, RollbackToSavepointStatement>;
+                 ReleaseSavepointStatement, RollbackToSavepointStatement, AttachDatabaseStatement,
+                 DetachDatabaseStatement>;
 
 class SyntaxTree final {
  public:

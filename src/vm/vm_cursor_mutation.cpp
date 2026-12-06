@@ -26,16 +26,21 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
   runtime.ClearRecordCache();
   runtime.column_cache.bytes.reset();
   if (descriptor.storage == CursorStorageKind::kRowIdTable) {
+    BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
+    if (db == nullptr) {
+      return std::unexpected(
+          VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+    }
     if (runtime.reusable_table_cursor.has_value()) {
-      auto reopened = runtime.reusable_table_cursor->Reopen(
-          *database_, PageNumber(descriptor.root_page.value()));
+      auto reopened =
+          runtime.reusable_table_cursor->Reopen(*db, PageNumber(descriptor.root_page.value()));
       if (!reopened.has_value()) {
         return std::unexpected(std::move(reopened.error()));
       }
       runtime.storage = std::move(*runtime.reusable_table_cursor);
       runtime.reusable_table_cursor.reset();
     } else {
-      auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
+      auto cursor = TableBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()));
       if (!cursor.has_value()) {
         return std::unexpected(std::move(cursor.error()));
       }
@@ -65,21 +70,26 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
     runtime.storage = std::move(*vcursor);
     return std::nullopt;
   } else {
+    BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
+    if (db == nullptr) {
+      return std::unexpected(
+          VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+    }
     auto info = RuntimeIndexInfo(descriptor.index_columns, descriptor.index_key_field_count);
     if (!info.has_value()) {
       return std::unexpected(std::move(info.error()));
     }
     if (runtime.reusable_index_cursor.has_value()) {
       auto reopened = runtime.reusable_index_cursor->Reopen(
-          *database_, PageNumber(descriptor.root_page.value()), std::move(*info));
+          *db, PageNumber(descriptor.root_page.value()), std::move(*info));
       if (!reopened.has_value()) {
         return std::unexpected(std::move(reopened.error()));
       }
       runtime.storage = std::move(*runtime.reusable_index_cursor);
       runtime.reusable_index_cursor.reset();
     } else {
-      auto cursor = IndexBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()),
-                                           std::move(*info));
+      auto cursor =
+          IndexBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()), std::move(*info));
       if (!cursor.has_value()) {
         return std::unexpected(std::move(cursor.error()));
       }
@@ -93,16 +103,17 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenReadCursorInstruction&
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenMutationCursorInstruction& operation) {
-  if (writer_ == nullptr) {
+  RuntimeCursor& runtime = Cursor(operation.cursor);
+  const ReadCursorDescriptor& descriptor = program_->cursor(operation.cursor);
+  TransactionWriter* const target_writer = WriterFor(descriptor.database_index);
+  if (target_writer == nullptr) {
     return std::unexpected(
         VmError(ErrorCode::kMisuse, "mutation cursor requires a transaction writer"));
   }
-  RuntimeCursor& runtime = Cursor(operation.cursor);
-  const ReadCursorDescriptor& descriptor = program_->cursor(operation.cursor);
   assert(descriptor.storage == CursorStorageKind::kRowIdTable);
   runtime.ClearRecordCache();
   runtime.column_cache.bytes.reset();
-  auto table = writer_->OpenTableBtree(PageNumber(descriptor.root_page.value()));
+  auto table = target_writer->OpenTableBtree(PageNumber(descriptor.root_page.value()));
   if (!table.has_value()) {
     return std::unexpected(std::move(table.error()));
   }
@@ -156,16 +167,18 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const NullRowInstruction& operat
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenWriteCursorInstruction& operation) {
-  if (writer_ == nullptr) {
+  const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
+  TransactionWriter* const target_writer = WriterFor(descriptor.database_index);
+  if (target_writer == nullptr) {
     return std::unexpected(
         VmError(ErrorCode::kMisuse, "write cursor requires a transaction writer"));
   }
-  const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
   assert(!descriptor.pending_root);
   RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
   if (descriptor.storage == WriteCursorStorageKind::kRowIdTable) {
-    if (!writer_->TryOpenTableBtreeFast(PageNumber(descriptor.root_page.value()), runtime.table)) {
-      auto table = writer_->OpenTableBtree(PageNumber(descriptor.root_page.value()));
+    if (!target_writer->TryOpenTableBtreeFast(PageNumber(descriptor.root_page.value()),
+                                              runtime.table)) {
+      auto table = target_writer->OpenTableBtree(PageNumber(descriptor.root_page.value()));
       if (!table.has_value()) {
         return std::unexpected(std::move(table.error()));
       }
@@ -179,7 +192,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenWriteCursorInstruction
       return std::unexpected(std::move(info.error()));
     }
     auto index =
-        writer_->OpenIndexBtree(PageNumber(descriptor.root_page.value()), std::move(*info));
+        target_writer->OpenIndexBtree(PageNumber(descriptor.root_page.value()), std::move(*info));
     if (!index.has_value()) {
       return std::unexpected(std::move(index.error()));
     }
@@ -240,7 +253,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
       }
     }
   }
-  auto cursor = TableBtreeCursor::Open(*database_, root_page);
+  const WriteCursorDescriptor& target_desc = program_->write_cursor(operation.cursor);
+  BtreeDatabase* const target_db = DatabaseFor(target_desc.database_index);
+  if (target_db == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+  }
+  auto cursor = TableBtreeCursor::Open(*target_db, root_page);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
@@ -290,7 +309,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruct
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) >> 1U;
   for (std::size_t attempt = 0; attempt < 100U; ++attempt) {
     std::array<std::byte, sizeof(std::uint64_t)> random{};
-    Status generated = writer_->RandomBytes(MutableByteView{random});
+    TransactionWriter* const target_writer = WriterFor(target_desc.database_index);
+    if (target_writer == nullptr) {
+      return std::unexpected(VmError(ErrorCode::kMisuse, "random rowid requires a writer"));
+    }
+    Status generated = target_writer->RandomBytes(MutableByteView{random});
     if (!generated.has_value()) {
       return std::unexpected(std::move(generated.error()));
     }
@@ -333,7 +356,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckRowIdExistsInstructio
     return std::nullopt;
   }
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
-  auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
+  BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
+  if (db == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+  }
+  auto cursor = TableBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()));
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
@@ -389,7 +417,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteConflictingRowInstru
   std::vector<SqlValue> decoded_fields;
   bool row_exists = false;
   {
-    auto cursor = TableBtreeCursor::Open(*database_, PageNumber(table_desc.root_page.value()));
+    BtreeDatabase* const db = DatabaseFor(table_desc.database_index);
+    if (db == nullptr) {
+      return std::unexpected(
+          VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+    }
+    auto cursor = TableBtreeCursor::Open(*db, PageNumber(table_desc.root_page.value()));
     if (!cursor.has_value()) {
       return std::unexpected(std::move(cursor.error()));
     }
@@ -465,7 +498,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const LoadAutoIncrementInstructi
   if (!table_name.has_value()) {
     return std::unexpected(VmError(ErrorCode::kInternal, "autoincrement table name is not text"));
   }
-  auto cursor = TableBtreeCursor::Open(*database_, PageNumber(seq_desc.root_page.value()));
+  BtreeDatabase* const seq_db = DatabaseFor(seq_desc.database_index);
+  if (seq_db == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+  }
+  auto cursor = TableBtreeCursor::Open(*seq_db, PageNumber(seq_desc.root_page.value()));
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
@@ -548,7 +586,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const StoreAutoIncrementInstruct
   if (const auto existing = Register(rowid_reg).integer_value(); existing.has_value()) {
     target_rowid = *existing;
   } else {
-    auto cursor = TableBtreeCursor::Open(*database_, PageNumber(seq_desc.root_page.value()));
+    BtreeDatabase* const seq_db = DatabaseFor(seq_desc.database_index);
+    if (seq_db == nullptr) {
+      return std::unexpected(
+          VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+    }
+    auto cursor = TableBtreeCursor::Open(*seq_db, PageNumber(seq_desc.root_page.value()));
     if (!cursor.has_value()) {
       return std::unexpected(std::move(cursor.error()));
     }
@@ -852,7 +895,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckInsertRowIdInstructio
     return std::nullopt;
   }
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
-  auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
+  BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
+  if (db == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+  }
+  auto cursor = TableBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()));
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
@@ -886,7 +934,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CheckUpdateRowIdInstructio
     return std::nullopt;
   }
   const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
-  auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
+  BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
+  if (db == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+  }
+  auto cursor = TableBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()));
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
@@ -1304,8 +1357,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
     ++column_write_counter_;
   } else {
     const WriteCursorDescriptor& descriptor = program_->write_cursor(operation.cursor);
+    BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
+    if (db == nullptr) {
+      return std::unexpected(
+          VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+    }
     {
-      auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
+      auto cursor = TableBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()));
       if (!cursor.has_value()) {
         return std::unexpected(std::move(cursor.error()));
       }
@@ -1344,15 +1402,18 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
   ++change_count_;
   return std::nullopt;
 }
-DispatchResult Vm::Impl::Execute(std::uint32_t, const EnsureDatabaseInitializedInstruction&) {
-  if (writer_ == nullptr) {
+DispatchResult Vm::Impl::Execute(std::uint32_t,
+                                 const EnsureDatabaseInitializedInstruction& operation) {
+  TransactionWriter* const target_writer = WriterFor(operation.database_index);
+  const Pager* const target_pager = PagerFor(operation.database_index);
+  if (target_writer == nullptr || target_pager == nullptr) {
     return std::unexpected(
         VmError(ErrorCode::kMisuse, "database initialization requires a transaction writer"));
   }
-  if (pager_->page_count() != 0U) {
+  if (target_pager->page_count() != 0U) {
     return std::nullopt;
   }
-  Status initialized = writer_->InitializeDatabase();
+  Status initialized = target_writer->InitializeDatabase();
   if (!initialized.has_value()) {
     return std::unexpected(std::move(initialized.error()));
   }
@@ -1360,11 +1421,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EnsureDatabaseInitializedI
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CreateTableRootInstruction& operation) {
-  if (writer_ == nullptr) {
+  TransactionWriter* const target_writer = WriterFor(operation.database_index);
+  if (target_writer == nullptr) {
     return std::unexpected(
         VmError(ErrorCode::kMisuse, "table root creation requires a transaction writer"));
   }
-  auto table = writer_->CreateTableBtree();
+  auto table = target_writer->CreateTableBtree();
   if (!table.has_value()) {
     return std::unexpected(std::move(table.error()));
   }
@@ -1375,7 +1437,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CreateTableRootInstruction
   return SetRegister(operation.output, root_page);
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const CreateIndexRootInstruction& operation) {
-  if (writer_ == nullptr) {
+  TransactionWriter* const target_writer = WriterFor(operation.database_index);
+  if (target_writer == nullptr) {
     return std::unexpected(
         VmError(ErrorCode::kMisuse, "index root creation requires a transaction writer"));
   }
@@ -1386,7 +1449,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CreateIndexRootInstruction
   if (!info.has_value()) {
     return std::unexpected(std::move(info.error()));
   }
-  auto index = writer_->CreateIndexBtree(std::move(*info));
+  auto index = target_writer->CreateIndexBtree(std::move(*info));
   if (!index.has_value()) {
     return std::unexpected(std::move(index.error()));
   }
@@ -1408,9 +1471,15 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ClearStat1Instruction& ope
     return std::unexpected(
         VmError(ErrorCode::kTypeMismatch, "sqlite_stat1 clear name is not text"));
   }
+  const WriteCursorDescriptor& stat_desc = program_->write_cursor(operation.cursor);
+  BtreeDatabase* const stat_db = DatabaseFor(stat_desc.database_index);
+  if (stat_db == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+  }
   std::vector<std::int64_t> rowids;
   {
-    auto cursor = TableBtreeCursor::Open(*database_, table.root_page());
+    auto cursor = TableBtreeCursor::Open(*stat_db, table.root_page());
     if (!cursor.has_value()) {
       return std::unexpected(std::move(cursor.error()));
     }
@@ -1479,7 +1548,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ComputeIndexStat1Instructi
     return std::unexpected(std::move(info.error()));
   }
   const auto columns = info->columns();
-  auto cursor = IndexBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()), *info);
+  BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
+  if (db == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+  }
+  auto cursor = IndexBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()), *info);
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
@@ -1551,7 +1625,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ComputeIndexStat1Instructi
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ComputeTableStat1Instruction& operation) {
   const ReadCursorDescriptor& descriptor = program_->cursor(operation.cursor);
-  auto cursor = TableBtreeCursor::Open(*database_, PageNumber(descriptor.root_page.value()));
+  BtreeDatabase* const db = DatabaseFor(descriptor.database_index);
+  if (db == nullptr) {
+    return std::unexpected(
+        VmError(ErrorCode::kMisuse, "attached database is not available in VM context"));
+  }
+  auto cursor = TableBtreeCursor::Open(*db, PageNumber(descriptor.root_page.value()));
   if (!cursor.has_value()) {
     return std::unexpected(std::move(cursor.error()));
   }
@@ -1565,11 +1644,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const ComputeTableStat1Instructi
   return SetRegister(operation.output, SqlValue::Text(std::to_string(*rows)));
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const IncrementSchemaCookieInstruction& operation) {
-  if (writer_ == nullptr) {
+  TransactionWriter* const target_writer = WriterFor(operation.database_index);
+  if (target_writer == nullptr) {
     return std::unexpected(
         VmError(ErrorCode::kMisuse, "schema cookie increment requires a transaction writer"));
   }
-  auto cookie = writer_->IncrementSchemaCookie();
+  auto cookie = target_writer->IncrementSchemaCookie();
   if (!cookie.has_value()) {
     return std::unexpected(std::move(cookie.error()));
   }

@@ -192,6 +192,7 @@ set(
     src/session/write_session.cpp
     src/session/write_session_alter.cpp
     src/session/write_session_alter_rewrite.cpp
+    src/session/write_session_attached.cpp
     src/session/write_session_drop_ctas.cpp
     src/session/write_session_pragma.cpp
     src/session/write_session_triggers.cpp
@@ -1063,6 +1064,8 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_alter_rewrite.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_attached.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_attached.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_ddl_steps.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_drop_ctas.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_drop_ctas.hpp"
@@ -1236,6 +1239,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_smoke_test.c"
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/in_memory_and_extensions_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/temp_table_and_attach_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/sqllogictest/sqllogictest_main.cpp"
   "${PROJECT_SOURCE_DIR}/tests/sqllogictest/sqllogictest_runner.cpp"
   "${PROJECT_SOURCE_DIR}/tests/sqllogictest/sqllogictest_runner.hpp"

@@ -564,9 +564,10 @@ bool StatementBinder::QualifiedSourceMatches(
            NamesEqual(qualification.name, effective);
   }
   const std::string_view schema =
-      source.table.has_value() || source.schema_table || source.virtual_table
-          ? catalog_->schema_name()
-          : "*";
+      source.table.has_value()
+          ? std::string_view{catalog_->table(*source.table).schema_name}
+          : (source.schema_table || source.virtual_table ? catalog_->schema_name()
+                                                         : std::string_view{"*"});
   if (qualification.schema.has_value() && !NamesEqual(*qualification.schema, schema)) {
     return false;
   }
@@ -670,7 +671,7 @@ BindExpected<std::optional<BoundExpressionId>> StatementBinder::ResolveSourceNam
   for (const SourceState& source : sources) {
     if (!source.column_qualifiers.empty()) {
       if (qualification.has_value() && qualification->schema.has_value() &&
-          !NamesEqual(*qualification->schema, catalog_->schema_name())) {
+          !catalog_->FindSchemaDatabaseIndex(*qualification->schema).has_value()) {
         continue;
       }
       for (std::size_t col_idx = 0; col_idx < source.source_column_count; ++col_idx) {

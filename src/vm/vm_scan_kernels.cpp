@@ -1090,6 +1090,9 @@ void Vm::Impl::AnalyzeFastKernels() noexcept {
   if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION != 0) {
     return;
   }
+  if (program_->uses_extra_databases()) {
+    return;
+  }
   if (TryAnalyzeWriteKernels()) {
     return;
   }

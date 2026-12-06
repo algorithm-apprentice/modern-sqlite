@@ -378,6 +378,7 @@ struct ReadCursorDescriptor {
   std::optional<RelationId> relation{};
   std::uint32_t index_key_field_count = 0;
   std::optional<VirtualTableCursorInfo> virtual_table{};
+  std::uint16_t database_index = 0;
 };
 
 struct WriteColumnDescriptor {
@@ -399,6 +400,7 @@ struct WriteCursorDescriptor {
   bool unique_not_null = false;
   bool pending_root = false;
   WriteCursorStorageKind storage = WriteCursorStorageKind::kRowIdTable;
+  std::uint16_t database_index = 0;
 };
 
 struct MutationResultMetadata {
@@ -801,16 +803,20 @@ struct UpdateTableInstruction {
   RegisterId record;
 };
 
-struct EnsureDatabaseInitializedInstruction {};
+struct EnsureDatabaseInitializedInstruction {
+  std::uint16_t database_index = 0;
+};
 
 struct CreateTableRootInstruction {
   std::optional<WriteCursorId> cursor{};
   RegisterId output;
+  std::uint16_t database_index = 0;
 };
 
 struct CreateIndexRootInstruction {
   WriteCursorId cursor;
   RegisterId output;
+  std::uint16_t database_index = 0;
 };
 
 struct ClearStat1Instruction {
@@ -834,6 +840,7 @@ struct ComputeTableStat1Instruction {
 
 struct IncrementSchemaCookieInstruction {
   RegisterId output;
+  std::uint16_t database_index = 0;
 };
 
 struct CompareInstruction {
@@ -1476,6 +1483,92 @@ class BytecodeProgram final {
   [[nodiscard]] std::uint32_t once_site_count() const noexcept { return input_.once_site_count; }
   [[nodiscard]] bool requires_database_snapshot() const noexcept {
     return input_.requires_database_snapshot;
+  }
+  [[nodiscard]] bool uses_extra_databases() const noexcept {
+    for (const ReadCursorDescriptor& c : input_.cursors) {
+      if (c.database_index != 0U) {
+        return true;
+      }
+    }
+    for (const WriteCursorDescriptor& wc : input_.write_cursors) {
+      if (wc.database_index != 0U) {
+        return true;
+      }
+    }
+    return false;
+  }
+  [[nodiscard]] bool writes_database(std::uint16_t database_index) const noexcept {
+    if (input_.transaction_access != ProgramTransactionAccess::kWrite) {
+      return false;
+    }
+    for (const WriteCursorDescriptor& wc : input_.write_cursors) {
+      if (wc.database_index == database_index) {
+        return true;
+      }
+    }
+    for (const Instruction& inst : input_.instructions) {
+      if (const auto* mut = std::get_if<OpenMutationCursorInstruction>(&inst); mut != nullptr) {
+        if (input_.cursors[mut->cursor.value()].database_index == database_index) {
+          return true;
+        }
+      } else if (const auto* init = std::get_if<EnsureDatabaseInitializedInstruction>(&inst);
+                 init != nullptr) {
+        if (init->database_index == database_index) {
+          return true;
+        }
+      } else if (const auto* ct = std::get_if<CreateTableRootInstruction>(&inst); ct != nullptr) {
+        if (ct->database_index == database_index) {
+          return true;
+        }
+      } else if (const auto* ci = std::get_if<CreateIndexRootInstruction>(&inst); ci != nullptr) {
+        if (ci->database_index == database_index) {
+          return true;
+        }
+      } else if (const auto* inc = std::get_if<IncrementSchemaCookieInstruction>(&inst);
+                 inc != nullptr) {
+        if (inc->database_index == database_index) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  [[nodiscard]] std::optional<std::uint16_t> extra_write_database_index() const noexcept {
+    if (input_.transaction_access != ProgramTransactionAccess::kWrite) {
+      return std::nullopt;
+    }
+    for (const WriteCursorDescriptor& wc : input_.write_cursors) {
+      if (wc.database_index != 0U) {
+        return wc.database_index;
+      }
+    }
+    for (const Instruction& inst : input_.instructions) {
+      if (const auto* mut = std::get_if<OpenMutationCursorInstruction>(&inst); mut != nullptr) {
+        const std::uint16_t idx = input_.cursors[mut->cursor.value()].database_index;
+        if (idx != 0U) {
+          return idx;
+        }
+      } else if (const auto* init = std::get_if<EnsureDatabaseInitializedInstruction>(&inst);
+                 init != nullptr && init->database_index != 0U) {
+        return init->database_index;
+      } else if (const auto* ct = std::get_if<CreateTableRootInstruction>(&inst);
+                 ct != nullptr && ct->database_index != 0U) {
+        return ct->database_index;
+      } else if (const auto* ci = std::get_if<CreateIndexRootInstruction>(&inst);
+                 ci != nullptr && ci->database_index != 0U) {
+        return ci->database_index;
+      } else if (const auto* inc = std::get_if<IncrementSchemaCookieInstruction>(&inst);
+                 inc != nullptr && inc->database_index != 0U) {
+        return inc->database_index;
+      }
+    }
+    return std::nullopt;
+  }
+  [[nodiscard]] bool writes_main_database() const noexcept {
+    if (input_.transaction_access != ProgramTransactionAccess::kWrite) {
+      return false;
+    }
+    return writes_database(0U) || !uses_extra_databases();
   }
   [[nodiscard]] std::span<const SqlValue> constants() const noexcept { return input_.constants; }
   [[nodiscard]] std::span<const std::string> symbols() const noexcept { return input_.symbols; }

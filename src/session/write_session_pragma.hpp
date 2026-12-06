@@ -19,6 +19,7 @@
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "session_registrations.hpp"
+#include "write_session_attached.hpp"
 
 namespace modern_sqlite::session_detail {
 
@@ -45,6 +46,7 @@ struct PragmaExecutionContext {
   std::span<const TempSchemaEntry> temp_schema_entries{};
   std::string_view display_path{};
   const SessionRegistrationSnapshot* registrations = nullptr;
+  AttachedDatabaseManager* attached_dbs = nullptr;
 };
 
 [[nodiscard]] std::vector<ResultColumnMetadata> PragmaResultColumns(const BoundPragma& pragma);
