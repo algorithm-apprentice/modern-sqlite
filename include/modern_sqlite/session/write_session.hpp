@@ -87,6 +87,12 @@ struct WriteSessionOptions {
 
 class WriteSession final {
  public:
+  enum class TransactionState : std::uint8_t {
+    kNone = 0,
+    kRead = 1,
+    kWrite = 2,
+  };
+
   enum class CheckpointMode : std::uint8_t {
     kPassive = 0,
     kFull = 1,
@@ -123,7 +129,11 @@ class WriteSession final {
   [[nodiscard]] std::uint64_t changes() const noexcept;
   [[nodiscard]] std::uint64_t total_changes() const noexcept;
   [[nodiscard]] std::int64_t last_insert_rowid() const noexcept;
+  void SetLastInsertRowId(std::int64_t rowid) noexcept;
   [[nodiscard]] bool autocommit() const noexcept;
+  [[nodiscard]] TransactionState transaction_state() const noexcept;
+  [[nodiscard]] bool foreign_keys() const noexcept;
+  [[nodiscard]] bool SetForeignKeys(bool enabled) noexcept;
   void SetBusyHandler(BusyHandler handler);
   void SetBusyTimeout(std::chrono::milliseconds timeout);
   void Interrupt() noexcept;

@@ -783,4 +783,17 @@ std::string_view TokenKindName(TokenKind kind) noexcept {
   return kTokenKindNames[index];
 }
 
+std::size_t SqliteKeywordCount() noexcept { return kKeywords.size(); }
+
+std::optional<std::string_view> SqliteKeywordName(std::size_t index) noexcept {
+  if (index >= kKeywords.size()) {
+    return std::nullopt;
+  }
+  return kKeywords[index].text;
+}
+
+bool IsSqliteKeyword(std::string_view text) noexcept {
+  return LookupKeyword(text) != TokenKind::kIdentifier;
+}
+
 }  // namespace modern_sqlite

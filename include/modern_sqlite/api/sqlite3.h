@@ -97,6 +97,14 @@ extern "C" {
 #define SQLITE_CHECKPOINT_TRUNCATE 3
 #define SQLITE_CHECKPOINT_NOOP (-1)
 
+/* Transaction states returned by sqlite3_txn_state(). */
+#define SQLITE_TXN_NONE 0
+#define SQLITE_TXN_READ 1
+#define SQLITE_TXN_WRITE 2
+
+/* Database connection configuration options for sqlite3_db_config(). */
+#define SQLITE_DBCONFIG_ENABLE_FKEY 1002
+
 #if defined(_MSC_VER) || defined(__BORLANDC__)
 typedef __int64 sqlite_int64;
 typedef unsigned __int64 sqlite_uint64;
@@ -157,10 +165,13 @@ SQLITE_API sqlite3_int64 sqlite3_changes64(sqlite3* db);
 SQLITE_API int sqlite3_total_changes(sqlite3* db);
 SQLITE_API sqlite3_int64 sqlite3_total_changes64(sqlite3* db);
 SQLITE_API sqlite3_int64 sqlite3_last_insert_rowid(sqlite3* db);
+SQLITE_API void sqlite3_set_last_insert_rowid(sqlite3* db, sqlite3_int64 rowid);
 
 SQLITE_API int sqlite3_get_autocommit(sqlite3* db);
+SQLITE_API int sqlite3_txn_state(sqlite3* db, const char* zSchema);
 SQLITE_API int sqlite3_db_readonly(sqlite3* db, const char* zDbName);
 SQLITE_API const char* sqlite3_db_filename(sqlite3* db, const char* zDbName);
+SQLITE_API int sqlite3_db_config(sqlite3* db, int op, ...);
 
 SQLITE_API void sqlite3_interrupt(sqlite3* db);
 SQLITE_API int sqlite3_is_interrupted(sqlite3* db);
@@ -188,7 +199,9 @@ SQLITE_API int sqlite3_finalize(sqlite3_stmt* pStmt);
 SQLITE_API int sqlite3_clear_bindings(sqlite3_stmt* pStmt);
 
 SQLITE_API const char* sqlite3_sql(sqlite3_stmt* pStmt);
+SQLITE_API char* sqlite3_expanded_sql(sqlite3_stmt* pStmt);
 SQLITE_API int sqlite3_stmt_readonly(sqlite3_stmt* pStmt);
+SQLITE_API int sqlite3_stmt_isexplain(sqlite3_stmt* pStmt);
 SQLITE_API int sqlite3_stmt_busy(sqlite3_stmt* pStmt);
 SQLITE_API sqlite3* sqlite3_db_handle(sqlite3_stmt* pStmt);
 SQLITE_API sqlite3_stmt* sqlite3_next_stmt(sqlite3* pDb, sqlite3_stmt* pStmt);
@@ -296,6 +309,11 @@ SQLITE_API int sqlite3_wal_checkpoint_v2(sqlite3* db, const char* zDb, int eMode
 SQLITE_API int sqlite3_wal_autocheckpoint(sqlite3* db, int N);
 
 SQLITE_API int sqlite3_complete(const char* sql);
+SQLITE_API int sqlite3_compileoption_used(const char* zOptName);
+SQLITE_API const char* sqlite3_compileoption_get(int N);
+SQLITE_API int sqlite3_keyword_count(void);
+SQLITE_API int sqlite3_keyword_name(int index, const char** pzName, int* pnName);
+SQLITE_API int sqlite3_keyword_check(const char* zName, int nName);
 SQLITE_API int sqlite3_stricmp(const char* left, const char* right);
 SQLITE_API int sqlite3_strnicmp(const char* left, const char* right, int n);
 SQLITE_API char* sqlite3_vmprintf(const char* fmt, va_list ap);

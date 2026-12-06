@@ -13,6 +13,7 @@
 #include "session_internal.hpp"
 #include "write_session_alter.hpp"
 #include "write_session_drop_ctas.hpp"
+#include "write_session_triggers.hpp"
 #include "write_session_vtab.hpp"
 
 namespace modern_sqlite::session_detail {
@@ -699,6 +700,160 @@ template <typename Statement>
 } catch (const std::bad_alloc&) {
   return std::unexpected(stmt.FailForOutOfMemory(true));
 } catch (const std::length_error&) {
+  return std::unexpected(stmt.FailForOutOfMemory(true));
+}
+
+template <typename Statement>
+[[nodiscard]] Result<WriteStep> StepTriggeredImpl(Statement& stmt,
+                                                  bool already_recompiled = false) try {
+  if (!stmt.state->catalog_initialized || stmt.state->catalog == nullptr) {
+    auto refreshed = stmt.state->RefreshCatalog();
+    if (!refreshed.has_value()) {
+      return stmt.Fail(std::move(refreshed.error()));
+    }
+    if (stmt.triggered->required_catalog_version != stmt.state->catalog->version()) {
+      auto recompiled = stmt.Recompile();
+      if (!recompiled.has_value()) {
+        return stmt.Fail(std::move(recompiled.error()));
+      }
+      already_recompiled = true;
+      if (stmt.triggered == nullptr) {
+        return StepDataStatement(stmt, true);
+      }
+    }
+  }
+  auto statement = stmt.state->coordinator.BeginStatement(TransactionStatementOptions{
+      .access = StatementAccess::kWrite,
+      .rollback = StatementRollbackMode::kStatement,
+      .uses_statement_journal = true,
+      .read_only = false,
+  });
+  if (!statement.has_value()) {
+    if (statement.error().code() == ErrorCode::kInterrupted) {
+      stmt.state->interrupted.store(false, std::memory_order_release);
+      return stmt.Fail(std::move(statement.error()));
+    }
+    return statement.error().code() == ErrorCode::kBusy
+               ? stmt.Fail(std::move(statement.error()))
+               : stmt.FailAndRollback(std::move(statement.error()));
+  }
+  stmt.active_statement.emplace(std::move(*statement));
+  TransactionWriter* const writer = stmt.active_statement->writer();
+  if (writer == nullptr) {
+    return stmt.FailAndRollback(
+        DdlStepInternal("triggered write execution requires a transaction writer"));
+  }
+  if (stmt.state->pager->header() != nullptr &&
+      stmt.state->pager->header()->schema_cookie() !=
+          stmt.triggered->required_catalog_version.schema_cookie) {
+    auto rolled = stmt.RollbackActiveStatement();
+    if (!rolled.has_value()) {
+      return stmt.Fail(std::move(rolled.error()));
+    }
+    stmt.state->catalog_initialized = false;
+    if (already_recompiled) {
+      return stmt.Fail(DdlStepError(ErrorCode::kSchemaChanged, "database schema has changed"));
+    }
+    auto recompiled = stmt.Recompile();
+    if (!recompiled.has_value()) {
+      return stmt.Fail(std::move(recompiled.error()));
+    }
+    if (stmt.triggered == nullptr) {
+      return StepDataStatement(stmt, true);
+    }
+    return StepTriggeredImpl(stmt, true);
+  }
+  const auto reg_snap = stmt.state->registrations.snapshot();
+  const TriggeredExecutionContext exec_ctx{
+      .catalog = stmt.state->catalog,
+      .catalog_generation = stmt.state->catalog_generation,
+      .database = stmt.state->database,
+      .writer = writer,
+      .temporary_storage = &stmt.state->temporary_storage,
+      .interrupted = &stmt.state->interrupted,
+      .recursive_triggers = stmt.state->recursive_triggers,
+      .foreign_keys = stmt.state->foreign_keys,
+      .defer_foreign_keys = stmt.state->defer_foreign_keys,
+      .initial_deferred_fk = stmt.state->deferred_fk_violations,
+      .initial_deferred_imm_fk = stmt.state->deferred_imm_fk_violations,
+      .registrations = reg_snap.get(),
+  };
+  auto outcome = ExecuteTriggeredMutation(exec_ctx, *stmt.triggered, stmt.triggered_parameters);
+  if (!outcome.has_value()) {
+    const auto& fail = outcome.error();
+    if (fail.last_insert_rowid.has_value()) {
+      stmt.state->last_insert_rowid = *fail.last_insert_rowid;
+    }
+    if (fail.error.code() == ErrorCode::kConstraint) {
+      if (fail.action == VmFailureAction::kFail) {
+        const std::int64_t next_deferred =
+            stmt.state->deferred_fk_violations + fail.delta_deferred_fk;
+        const std::int64_t next_deferred_imm =
+            stmt.state->deferred_imm_fk_violations + fail.delta_deferred_imm_fk;
+        if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
+          auto rolled = stmt.FailAndRollback(
+              DdlStepError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
+          stmt.state->ResetTransactionForeignKeyState(true);
+          stmt.state->changes = 0;
+          return rolled;
+        }
+        stmt.pending_changes = fail.partial_changes;
+        stmt.success_pending = true;
+        auto completed = stmt.CompletePendingSuccess();
+        if (!completed.has_value()) {
+          return stmt.Fail(
+              CombineErrors(fail.error, completed.error(), "OR FAIL statement completion"));
+        }
+        if (!stmt.state->coordinator.autocommit()) {
+          stmt.state->deferred_fk_violations = next_deferred;
+          stmt.state->deferred_imm_fk_violations = next_deferred_imm;
+        }
+        return stmt.Fail(fail.error);
+      }
+      if (fail.action == VmFailureAction::kRollback) {
+        auto rolled = stmt.FailAndRollback(fail.error, StatementRollbackMode::kTransaction);
+        stmt.state->ResetTransactionForeignKeyState(true);
+        stmt.state->changes = 0;
+        return rolled;
+      }
+    }
+    auto rolled = stmt.FailAndRollback(fail.error);
+    stmt.state->changes = 0;
+    return rolled;
+  }
+  const std::int64_t next_deferred =
+      stmt.state->deferred_fk_violations + outcome->delta_deferred_fk;
+  const std::int64_t next_deferred_imm =
+      stmt.state->deferred_imm_fk_violations + outcome->delta_deferred_imm_fk;
+  if (stmt.state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
+    auto rolled =
+        stmt.FailAndRollback(DdlStepError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
+    stmt.state->ResetTransactionForeignKeyState(true);
+    stmt.state->changes = 0;
+    return rolled;
+  }
+  if (outcome->last_insert_rowid.has_value()) {
+    stmt.state->last_insert_rowid = *outcome->last_insert_rowid;
+  }
+  stmt.pending_changes = outcome->top_level_changes;
+  if (!stmt.state->coordinator.autocommit()) {
+    stmt.pending_deferred_fk = next_deferred;
+    stmt.pending_deferred_imm_fk = next_deferred_imm;
+  }
+  stmt.success_pending = true;
+  if (!outcome->returning_rows.empty()) {
+    stmt.returning_rows = std::move(outcome->returning_rows);
+    stmt.returning_row_index = 0U;
+    stmt.lifecycle = decltype(stmt.lifecycle)::kRow;
+    return WriteStep::kRow;
+  }
+  auto completed = stmt.CompletePendingSuccess();
+  if (!completed.has_value()) {
+    return stmt.Fail(std::move(completed.error()));
+  }
+  stmt.lifecycle = decltype(stmt.lifecycle)::kDone;
+  return WriteStep::kDone;
+} catch (const std::bad_alloc&) {
   return std::unexpected(stmt.FailForOutOfMemory(true));
 }
 

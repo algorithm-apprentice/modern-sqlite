@@ -1,9 +1,14 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <compare>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -22,6 +27,7 @@
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/session/write_session.hpp"
+#include "modern_sqlite/syntax/lexer.hpp"
 #include "modern_sqlite/text/text.hpp"
 #include "sqlite3_c_api_internal.hpp"
 
@@ -359,6 +365,8 @@ void PopulateStatementMetadata(sqlite3_stmt& stmt) {
       stmt.param_names.emplace_back(std::nullopt);
     }
   }
+  stmt.bound_values.clear();
+  stmt.bound_values.resize(pcount);
 }
 
 void EnsureRowValues(sqlite3_stmt& stmt) {
@@ -386,6 +394,9 @@ void EnsureRowValues(sqlite3_stmt& stmt) {
   }
   if (pStmt->pending_clear_bindings && !pStmt->statement->busy()) {
     if (pStmt->statement->ClearBindings().has_value()) {
+      for (SqlValue& slot : pStmt->bound_values) {
+        slot = SqlValue{};
+      }
       pStmt->pending_clear_bindings = false;
     }
   }
@@ -399,8 +410,75 @@ void EnsureRowValues(sqlite3_stmt& stmt) {
     pStmt->db->SetError(rc, st.error().message());
     return rc;
   }
+  if (static_cast<std::size_t>(idx) <= pStmt->bound_values.size()) {
+    try {
+      pStmt->bound_values[static_cast<std::size_t>(idx) - 1U] = value.Clone();
+    } catch (const std::bad_alloc&) {
+      pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+      return SQLITE_NOMEM;
+    }
+  }
   pStmt->db->SetOk();
   return SQLITE_OK;
+}
+
+void AppendExpandedSqlLiteral(const SqlValue& value, std::string& out) {
+  switch (value.type()) {
+    case SqlValueType::kNull:
+      out.append("NULL");
+      return;
+    case SqlValueType::kInteger:
+      out.append(std::to_string(value.integer_value().value_or(0)));
+      return;
+    case SqlValueType::kReal: {
+      const double d = value.real_value().value_or(0.0);
+      if (std::isnan(d)) {
+        out.append("NULL");
+        return;
+      }
+      if (std::isinf(d)) {
+        out.append(d < 0.0 ? "-9.0e999" : "9.0e999");
+        return;
+      }
+      std::array<char, 64> buf{};
+      const int n = std::snprintf(buf.data(), buf.size(), "%.17g", d);
+      if (n <= 0) {
+        out.append("0.0");
+        return;
+      }
+      const std::string_view text{buf.data(), static_cast<std::size_t>(n)};
+      out.append(text);
+      if (text.find('.') == std::string_view::npos && text.find('e') == std::string_view::npos &&
+          text.find('E') == std::string_view::npos) {
+        out.append(".0");
+      }
+      return;
+    }
+    case SqlValueType::kText: {
+      out.push_back('\'');
+      const std::string_view sv = value.text_value().value_or(Utf8View{}).bytes();
+      for (const char ch : sv) {
+        if (ch == '\'') {
+          out.push_back('\'');
+        }
+        out.push_back(ch);
+      }
+      out.push_back('\'');
+      return;
+    }
+    case SqlValueType::kBlob: {
+      static constexpr std::string_view kHex = "0123456789ABCDEF";
+      out.append("X'");
+      const ByteView bv = value.blob_value().value_or(ByteView{});
+      for (const std::byte b : bv) {
+        const auto byte = std::to_integer<unsigned int>(b);
+        out.push_back(kHex[(byte >> 4U) & 0xFU]);
+        out.push_back(kHex[byte & 0xFU]);
+      }
+      out.push_back('\'');
+      return;
+    }
+  }
 }
 
 [[nodiscard]] char* DuplicateToSqliteMalloc(std::string_view text) noexcept {
@@ -830,15 +908,44 @@ sqlite3_int64 sqlite3_last_insert_rowid(sqlite3* db) {
   return session != nullptr ? session->last_insert_rowid() : 0;
 }
 
+void sqlite3_set_last_insert_rowid(sqlite3* db, sqlite3_int64 rowid) {
+  if (auto* const session = GetUsableSession(db); session != nullptr) {
+    session->SetLastInsertRowId(rowid);
+  }
+}
+
 int sqlite3_get_autocommit(sqlite3* db) {
   const auto* const session = GetUsableSession(db);
   return (session == nullptr || session->autocommit()) ? 1 : 0;
+}
+
+int sqlite3_txn_state(sqlite3* db, const char* zSchema) {
+  const auto* const session = GetUsableSession(db);
+  if (session == nullptr) {
+    return -1;
+  }
+  if (zSchema != nullptr && !CaseInsensitiveAsciiEqual(zSchema, "main") &&
+      !CaseInsensitiveAsciiEqual(zSchema, "temp")) {
+    return -1;
+  }
+  switch (session->transaction_state()) {
+    case WriteSession::TransactionState::kNone:
+      return SQLITE_TXN_NONE;
+    case WriteSession::TransactionState::kRead:
+      return SQLITE_TXN_READ;
+    case WriteSession::TransactionState::kWrite:
+      return SQLITE_TXN_WRITE;
+  }
+  return SQLITE_TXN_NONE;
 }
 
 int sqlite3_db_readonly(sqlite3* db, const char* zDbName) {
   const auto* const session = GetUsableSession(db);
   if (session == nullptr) {
     return -1;
+  }
+  if (zDbName != nullptr && CaseInsensitiveAsciiEqual(zDbName, "temp")) {
+    return 0;
   }
   if (zDbName != nullptr && !CaseInsensitiveAsciiEqual(zDbName, "main")) {
     return -1;
@@ -851,10 +958,42 @@ const char* sqlite3_db_filename(sqlite3* db,  // NOLINT(misc-const-correctness)
   if (!IsUsableDb(db)) {
     return nullptr;
   }
+  if (zDbName != nullptr && CaseInsensitiveAsciiEqual(zDbName, "temp")) {
+    return "";
+  }
   if (zDbName != nullptr && !CaseInsensitiveAsciiEqual(zDbName, "main")) {
     return nullptr;
   }
   return db->filename.c_str();
+}
+
+int sqlite3_db_config(sqlite3* db, int op, ...) {
+  auto* const session = GetUsableSession(db);
+  if (session == nullptr) {
+    return SQLITE_MISUSE;
+  }
+  va_list ap{};
+  va_start(ap, op);
+  int rc = SQLITE_ERROR;
+  if (op == SQLITE_DBCONFIG_ENABLE_FKEY) {
+    const int arg = va_arg(ap, int);
+    int* const out = va_arg(ap, int*);
+    bool current = session->foreign_keys();
+    if (arg >= 0) {
+      current = session->SetForeignKeys(arg != 0);
+    }
+    if (out != nullptr) {
+      *out = current ? 1 : 0;
+    }
+    rc = SQLITE_OK;
+  }
+  va_end(ap);
+  if (rc == SQLITE_OK) {
+    db->SetOk();
+  } else {
+    db->SetError(rc, "unsupported db_config operation");
+  }
+  return rc;
 }
 
 void sqlite3_interrupt(sqlite3* db) {
@@ -979,10 +1118,16 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   pStmt->column_values_populated = false;
   if (pStmt->pending_clear_bindings && !was_busy) {
     if (pStmt->statement->ClearBindings().has_value()) {
+      for (SqlValue& slot : pStmt->bound_values) {
+        slot = SqlValue{};
+      }
       pStmt->pending_clear_bindings = false;
     } else {
       [[maybe_unused]] const auto reset_res = pStmt->statement->Reset();
       [[maybe_unused]] const auto clear_res = pStmt->statement->ClearBindings();
+      for (SqlValue& slot : pStmt->bound_values) {
+        slot = SqlValue{};
+      }
       pStmt->pending_clear_bindings = false;
     }
   }
@@ -1094,6 +1239,9 @@ int sqlite3_clear_bindings(sqlite3_stmt* pStmt) {
     }
     return rc;
   }
+  for (SqlValue& slot : pStmt->bound_values) {
+    slot = SqlValue{};
+  }
   pStmt->pending_clear_bindings = false;
   return SQLITE_OK;
 }
@@ -1102,11 +1250,94 @@ const char* sqlite3_sql(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctness
   return pStmt != nullptr ? pStmt->sql_text.c_str() : nullptr;
 }
 
+char* sqlite3_expanded_sql(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctness)
+  if (pStmt == nullptr) {
+    return nullptr;
+  }
+  try {
+    const std::string_view sql = pStmt->sql_text;
+    std::string out;
+    out.reserve(sql.size() + 32U);
+    Lexer lexer(Utf8View{sql});
+    std::size_t next_index = 1U;
+    std::size_t cursor = 0U;
+    while (true) {
+      const Token tok = lexer.Next();
+      if (tok.kind == TokenKind::kEndOfInput) {
+        break;
+      }
+      if (tok.kind != TokenKind::kVariable) {
+        continue;
+      }
+      const std::size_t begin = tok.span.begin().value();
+      const std::size_t end = tok.span.end().value();
+      if (begin > cursor) {
+        out.append(sql.substr(cursor, begin - cursor));
+      }
+      const std::string_view text = sql.substr(begin, end - begin);
+      std::size_t param_idx = 0U;
+      if (text == "?") {
+        param_idx = next_index++;
+      } else if (text.size() > 1U && text.front() == '?') {
+        std::size_t parsed = 0U;
+        const auto [ptr, ec] = std::from_chars(text.data() + 1U, text.data() + text.size(), parsed);
+        if (ec == std::errc{} && ptr == text.data() + text.size() && parsed >= 1U) {
+          param_idx = parsed;
+          if (parsed >= next_index) {
+            next_index = parsed + 1U;
+          }
+        }
+      } else {
+        for (std::size_t i = 0U; i < pStmt->param_names.size(); ++i) {
+          if (const auto& pname = pStmt->param_names[i]; pname.has_value() && *pname == text) {
+            param_idx = i + 1U;
+            break;
+          }
+        }
+      }
+      if (param_idx >= 1U && param_idx <= pStmt->bound_values.size()) {
+        AppendExpandedSqlLiteral(pStmt->bound_values[param_idx - 1U], out);
+      } else {
+        out.append("NULL");
+      }
+      cursor = end;
+    }
+    if (cursor < sql.size()) {
+      out.append(sql.substr(cursor));
+    }
+    return DuplicateToSqliteMalloc(out);
+  } catch (...) {
+    return nullptr;
+  }
+}
+
 int sqlite3_stmt_readonly(sqlite3_stmt* pStmt) {
   if (pStmt == nullptr || !pStmt->statement.has_value()) {
     return 1;
   }
   return pStmt->statement->read_only() ? 1 : 0;
+}
+
+int sqlite3_stmt_isexplain(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctness)
+  if (pStmt == nullptr || !pStmt->statement.has_value()) {
+    return 0;
+  }
+  Lexer lexer(Utf8View{pStmt->sql_text});
+  const auto next_significant = [&]() -> TokenKind {
+    while (true) {
+      const Token tok = lexer.Next();
+      if (!IsTrivia(tok.kind)) {
+        return tok.kind;
+      }
+    }
+  };
+  if (next_significant() != TokenKind::kExplain) {
+    return 0;
+  }
+  if (next_significant() == TokenKind::kQuery && next_significant() == TokenKind::kPlan) {
+    return 2;
+  }
+  return 1;
 }
 
 int sqlite3_stmt_busy(sqlite3_stmt* pStmt) {
@@ -1168,6 +1399,9 @@ int sqlite3_bind_int64(sqlite3_stmt* pStmt, int idx, sqlite3_int64 value) {
   }
   if (pStmt->pending_clear_bindings && !pStmt->has_row) {
     if (pStmt->statement->ClearBindings().has_value()) {
+      for (SqlValue& slot : pStmt->bound_values) {
+        slot = SqlValue{};
+      }
       pStmt->pending_clear_bindings = false;
     }
   }
@@ -1176,6 +1410,9 @@ int sqlite3_bind_int64(sqlite3_stmt* pStmt, int idx, sqlite3_int64 value) {
     return SQLITE_RANGE;
   }
   if (pStmt->statement->TryBindInt64Fast(static_cast<std::size_t>(idx), value)) {
+    if (static_cast<std::size_t>(idx) <= pStmt->bound_values.size()) {
+      pStmt->bound_values[static_cast<std::size_t>(idx) - 1U] = SqlValue::Integer(value);
+    }
     pStmt->db->SetOk();
     return SQLITE_OK;
   }
@@ -1184,6 +1421,9 @@ int sqlite3_bind_int64(sqlite3_stmt* pStmt, int idx, sqlite3_int64 value) {
     const int rc = MapErrorCode(st.error().code());
     pStmt->db->SetError(rc, st.error().message());
     return rc;
+  }
+  if (static_cast<std::size_t>(idx) <= pStmt->bound_values.size()) {
+    pStmt->bound_values[static_cast<std::size_t>(idx) - 1U] = SqlValue::Integer(value);
   }
   pStmt->db->SetOk();
   return SQLITE_OK;

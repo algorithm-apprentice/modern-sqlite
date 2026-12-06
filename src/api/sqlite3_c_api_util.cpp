@@ -20,10 +20,32 @@
 #include "modern_sqlite/api/sqlite3.h"
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/syntax/lexer.hpp"
 #include "sqlite3_c_api_internal.hpp"
 
 namespace modern_sqlite::c_api_detail {
 namespace {
+
+[[nodiscard]] bool AsciiCaseInsensitiveEqual(std::string_view left,
+                                             std::string_view right) noexcept {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < left.size(); ++i) {
+    if (AsciiToLower(static_cast<unsigned char>(left[i])) !=
+        AsciiToLower(static_cast<unsigned char>(right[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+constexpr std::array<const char*, 4U> kCompileOptions = {
+    "ENABLE_FTS5",
+    "ENABLE_JSON1",
+    "ENABLE_RTREE",
+    "THREADSAFE=1",
+};
 
 constexpr sqlite3_uint64 kMaxResultBytes = 1'000'000'000ULL;
 
@@ -1199,6 +1221,63 @@ int sqlite3_complete(const char* sql) {
     state = kTrans[static_cast<std::size_t>(state)][static_cast<std::size_t>(tok)];
   }
   return state == State::kStart ? 1 : 0;
+}
+
+const char* sqlite3_compileoption_get(int n) {
+  if (n < 0 || static_cast<std::size_t>(n) >= kCompileOptions.size()) {
+    return nullptr;
+  }
+  return kCompileOptions[static_cast<std::size_t>(n)];
+}
+
+int sqlite3_compileoption_used(const char* zOptName) {
+  if (zOptName == nullptr) {
+    return 0;
+  }
+  std::string_view opt{zOptName};
+  if (opt.size() >= 7U && AsciiCaseInsensitiveEqual(opt.substr(0U, 7U), "SQLITE_")) {
+    opt.remove_prefix(7U);
+  }
+  if (opt.empty()) {
+    return 0;
+  }
+  for (const char* const entry_cstr : kCompileOptions) {
+    const std::string_view entry{entry_cstr};
+    if (AsciiCaseInsensitiveEqual(entry, opt)) {
+      return 1;
+    }
+    const std::size_t eq = entry.find('=');
+    if (eq != std::string_view::npos && AsciiCaseInsensitiveEqual(entry.substr(0U, eq), opt)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int sqlite3_keyword_count(void) { return static_cast<int>(SqliteKeywordCount()); }
+
+int sqlite3_keyword_name(int index, const char** pzName, int* pnName) {
+  if (index < 0) {
+    return SQLITE_ERROR;
+  }
+  const auto kw = SqliteKeywordName(static_cast<std::size_t>(index));
+  if (!kw.has_value()) {
+    return SQLITE_ERROR;
+  }
+  if (pzName != nullptr) {
+    *pzName = kw->data();
+  }
+  if (pnName != nullptr) {
+    *pnName = static_cast<int>(kw->size());
+  }
+  return SQLITE_OK;
+}
+
+int sqlite3_keyword_check(const char* zName, int nName) {
+  if (zName == nullptr || nName <= 0) {
+    return 0;
+  }
+  return IsSqliteKeyword(std::string_view{zName, static_cast<std::size_t>(nName)}) ? 1 : 0;
 }
 
 int sqlite3_stricmp(const char* left, const char* right) {
