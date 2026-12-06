@@ -1447,6 +1447,8 @@ class BytecodeProgram final {
 
   [[nodiscard]] static ProgramResult<BytecodeProgram> Create(const ProgramInput& input,
                                                              ProgramLimits limits = {});
+  [[nodiscard]] static ProgramResult<BytecodeProgram> Create(ProgramInput&& input,
+                                                             ProgramLimits limits = {});
 
   [[nodiscard]] const SchemaVersionRequirement& schema_version() const noexcept {
     return input_.schema_version;

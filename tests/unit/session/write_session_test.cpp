@@ -3149,5 +3149,79 @@ TEST(WriteSession, FastWindowQueriesHandlePartitionsOrderingLimitPeerTiesAndOver
   }
 }
 
+TEST(WriteSession, PreparedReadCacheReusesProgramsRecyclesVmsAndInvalidatesCleanly) {
+  auto session = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
+  ExecuteDone(session, "INSERT INTO t VALUES(1, 100), (2, 200), (3, 300)");
+
+  // 1. Repeated prepare/bind/step/finalize recycles VM and clears stale bindings.
+  for (int i = 1; i <= 3; ++i) {
+    auto st = PrepareOne(session, "SELECT v FROM t WHERE id = ?1");
+    RequireStatus(st.Bind(1, SqlValue::Integer(i)));
+    ASSERT_EQ(WriteStep::kRow, TakeValue(st.Step()));
+    EXPECT_EQ(i * 100, st.row()[0].integer_value());
+    ASSERT_EQ(WriteStep::kDone, TakeValue(st.Step()));
+    RequireStatus(st.Finalize());
+  }
+  {
+    // Unbound parameter on recycled VM must evaluate as NULL (0 matching rows).
+    auto st = PrepareOne(session, "SELECT v FROM t WHERE id = ?1");
+    EXPECT_EQ(WriteStep::kDone, TakeValue(st.Step()));
+    RequireStatus(st.Finalize());
+  }
+
+  // 2. Concurrent live statements for the same SQL keep independent bindings and VMs.
+  {
+    auto st1 = PrepareOne(session, "SELECT v FROM t WHERE id = ?1");
+    auto st2 = PrepareOne(session, "SELECT v FROM t WHERE id = ?1");
+    RequireStatus(st1.Bind(1, SqlValue::Integer(1)));
+    RequireStatus(st2.Bind(1, SqlValue::Integer(3)));
+    ASSERT_EQ(WriteStep::kRow, TakeValue(st1.Step()));
+    EXPECT_EQ(100, st1.row()[0].integer_value());
+    ASSERT_EQ(WriteStep::kDone, TakeValue(st1.Step()));
+    ASSERT_EQ(WriteStep::kRow, TakeValue(st2.Step()));
+    EXPECT_EQ(300, st2.row()[0].integer_value());
+    ASSERT_EQ(WriteStep::kDone, TakeValue(st2.Step()));
+    RequireStatus(st1.Finalize());
+    RequireStatus(st2.Finalize());
+  }
+
+  // 3. Multi-statement SQL tail offset is preserved across cache miss and cache hit.
+  constexpr std::string_view kMultiSql = "SELECT v FROM t WHERE id = ?1; SELECT 99;";
+  for (int round = 0; round < 2; ++round) {
+    auto out = TakeValue(session.Prepare(Utf8View{kMultiSql}));
+    ASSERT_TRUE(out.statement.has_value());
+    EXPECT_EQ(" SELECT 99;", kMultiSql.substr(out.next_offset.value()));
+    RequireStatus(out.statement->Bind(1, SqlValue::Integer(2)));
+    ASSERT_EQ(WriteStep::kRow, TakeValue(out.statement->Step()));
+    EXPECT_EQ(200, out.statement->row()[0].integer_value());
+    RequireStatus(out.statement->Finalize());
+  }
+
+  // 4. Schema change invalidates cached SELECT * and sees the newly added column.
+  {
+    auto st = PrepareOne(session, "SELECT * FROM t WHERE id = 1");
+    EXPECT_EQ(2U, st.result_columns().size());
+    RequireStatus(st.Finalize());
+  }
+  ExecuteDone(session, "ALTER TABLE t ADD COLUMN extra INT DEFAULT 42");
+  {
+    auto st = PrepareOne(session, "SELECT * FROM t WHERE id = 1");
+    ASSERT_EQ(3U, st.result_columns().size());
+    ASSERT_EQ(WriteStep::kRow, TakeValue(st.Step()));
+    EXPECT_EQ(42, st.row()[2].integer_value());
+    RequireStatus(st.Finalize());
+  }
+
+  // 5. Capacity overflow (> 64 distinct cached queries) evicts cleanly without corruption.
+  for (int i = 0; i < 80; ++i) {
+    const std::string q = "SELECT " + std::to_string(i) + " + v FROM t WHERE id = 1";
+    auto st = PrepareOne(session, q);
+    ASSERT_EQ(WriteStep::kRow, TakeValue(st.Step()));
+    EXPECT_EQ(100 + i, st.row()[0].integer_value());
+    RequireStatus(st.Finalize());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

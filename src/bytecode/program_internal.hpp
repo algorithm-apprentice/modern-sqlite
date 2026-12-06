@@ -555,6 +555,7 @@ inline constexpr std::uint64_t kCoroutineEnded = 4U;
 [[nodiscard]] ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input,
                                                            const ProgramLimits& limits,
                                                            OwnedByteMeasure measure);
+void NormalizeRequiresDatabaseSnapshot(ProgramInput& input) noexcept;
 [[nodiscard]] ProgramInput CloneProgramInput(const ProgramInput& input);
 [[nodiscard]] ProgramResult<void> CheckCounts(const ProgramInput& input,
                                               const ProgramLimits& limits);

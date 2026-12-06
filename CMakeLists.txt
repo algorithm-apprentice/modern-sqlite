@@ -1048,6 +1048,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/runtime/sql_value.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sql_value_access.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/virtual_table.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/prepared_statement_cache.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/read_session.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/session_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/session_registrations.cpp"

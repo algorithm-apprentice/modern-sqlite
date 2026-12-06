@@ -6167,5 +6167,55 @@ TEST(BytecodeProgramTest, VerifiesQueueRelationsAndPopRelationDataflow) {
   EXPECT_EQ(ProgramErrorCode::kInvalidOrderingDescriptor, VerifyError(bad_seq));
 }
 
+TEST(BytecodeProgramTest, MoveCreateMatchesCopyCreateAndNormalizesSnapshotRequirement) {
+  auto make_input = [] {
+    ProgramInput input{};
+    input.schema_version = SchemaVersionRequirement{.schema_cookie = 7, .generation = 3};
+    input.register_count = 2;
+    input.parameter_count = 1;
+    input.requires_database_snapshot = false;
+    input.constants.push_back(SqlValue::Text("hello"));
+    input.symbols.emplace_back("BINARY");
+    input.cursors.push_back(ReadCursorDescriptor{
+        .root_page = RootPageNumber(2),
+        .storage = CursorStorageKind::kRowIdTable,
+        .record_field_count = 1,
+        .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::kRowId, .record_field = 0}},
+        .index_columns = {},
+    });
+    input.instructions = {
+        LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
+        HaltInstruction{},
+    };
+    input.result_columns.push_back(ResultColumnMetadata{
+        .name = "c0",
+        .declared_type = std::nullopt,
+        .affinity = TypeAffinity::kNone,
+    });
+    return input;
+  };
+
+  const ProgramInput copy_src = make_input();
+  const auto from_copy = BytecodeProgram::Create(copy_src);
+  ASSERT_TRUE(from_copy.has_value());
+
+  ProgramInput move_src = make_input();
+  const auto from_move = BytecodeProgram::Create(std::move(move_src));
+  ASSERT_TRUE(from_move.has_value());
+
+  EXPECT_TRUE(from_copy->requires_database_snapshot());
+  EXPECT_TRUE(from_move->requires_database_snapshot());
+  EXPECT_EQ(from_copy->instructions().size(), from_move->instructions().size());
+  EXPECT_EQ(from_copy->verification_metrics(), from_move->verification_metrics());
+  EXPECT_EQ(from_copy->constant(Constant(0)).text_value()->bytes(),
+            from_move->constant(Constant(0)).text_value()->bytes());
+  EXPECT_EQ(from_copy->symbol(Symbol(0)), from_move->symbol(Symbol(0)));
+
+  ProgramInput invalid{};
+  const auto rejected = BytecodeProgram::Create(std::move(invalid));
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(ProgramErrorCode::kEmptyProgram, rejected.error().code);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

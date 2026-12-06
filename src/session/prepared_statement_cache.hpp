@@ -1,0 +1,331 @@
+#ifndef MODERN_SQLITE_SRC_SESSION_PREPARED_STATEMENT_CACHE_HPP_
+#define MODERN_SQLITE_SRC_SESSION_PREPARED_STATEMENT_CACHE_HPP_
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "modern_sqlite/base/result.hpp"
+#include "modern_sqlite/binder/bound_statement.hpp"
+#include "modern_sqlite/bytecode/program.hpp"
+#include "modern_sqlite/transaction/transaction_coordinator.hpp"
+#include "modern_sqlite/vm/vm.hpp"
+#include "session_registrations.hpp"
+
+namespace modern_sqlite::session_detail {
+
+template <typename Statement>
+inline void CopyParameterNames(const Statement& statement,
+                               std::vector<std::optional<std::string>>& output) {
+  output.reserve(statement.parameters().size());
+  for (const BoundParameter& parameter : statement.parameters()) {
+    output.push_back(parameter.name);
+  }
+}
+
+[[nodiscard]] inline std::vector<std::optional<std::string>> ExtractParameterNames(
+    const BoundStatement& statement) {
+  std::vector<std::optional<std::string>> result;
+  std::visit(
+      [&](const auto& value) {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<T, BoundSelect> || std::is_same_v<T, BoundInsert> ||
+                      std::is_same_v<T, BoundUpdate> || std::is_same_v<T, BoundDelete>) {
+          CopyParameterNames(value, result);
+        } else if constexpr (std::is_same_v<T, BoundCreateTableAsSelect>) {
+          result = value.parameter_names;
+        }
+      },
+      statement);
+  return result;
+}
+
+[[nodiscard]] inline StatementAccess ToStatementAccess(ProgramTransactionAccess access) noexcept {
+  return access == ProgramTransactionAccess::kWrite ? StatementAccess::kWrite
+                                                    : StatementAccess::kRead;
+}
+
+[[nodiscard]] inline StatementRollbackMode ToRollbackMode(ProgramRollbackMode mode) noexcept {
+  return mode == ProgramRollbackMode::kStatement ? StatementRollbackMode::kStatement
+                                                 : StatementRollbackMode::kTransaction;
+}
+
+struct PreparedStatementExecution {
+  PreparedStatementExecution(std::shared_ptr<const SessionRegistrationSnapshot> owned_registrations,
+                             std::shared_ptr<const BytecodeProgram> owned_program,
+                             Vm owned_vm) noexcept
+      : registrations(std::move(owned_registrations)),
+        program(std::move(owned_program)),
+        vm(std::move(owned_vm)) {}
+
+  // registrations and program are declared before vm so VM states release before either drops.
+  std::shared_ptr<const SessionRegistrationSnapshot> registrations;
+  std::shared_ptr<const BytecodeProgram> program;
+  Vm vm;
+};
+
+class PreparedReadCache final {
+ public:
+  static constexpr std::size_t kCapacity = 64U;
+  static constexpr std::size_t kNoSlot = std::numeric_limits<std::size_t>::max();
+  static constexpr std::size_t kMaxCachedSqlBytes = 4096U;
+  static constexpr std::uint32_t kMaxCachedRegisters = 256U;
+
+  struct LookupKey {
+    std::string_view source_sql;
+    std::uint64_t catalog_generation = 0U;
+    std::uint64_t registration_generation = 0U;
+    bool allow_virtual_tables = true;
+    bool allow_auto_index = false;
+  };
+
+  struct Hit {
+    std::size_t slot = kNoSlot;
+    std::size_t consumed_offset = 0U;
+    std::string retained_sql;
+    std::vector<std::optional<std::string>> parameter_names;
+    std::unique_ptr<PreparedStatementExecution> execution;
+  };
+
+  PreparedReadCache() = default;
+  PreparedReadCache(const PreparedReadCache&) = delete;
+  PreparedReadCache& operator=(const PreparedReadCache&) = delete;
+  PreparedReadCache(PreparedReadCache&&) = delete;
+  PreparedReadCache& operator=(PreparedReadCache&&) = delete;
+  ~PreparedReadCache() { Clear(); }
+
+  void Clear() noexcept {
+    for (Entry& entry : entries_) {
+      entry.Reset();
+    }
+    bucket_heads_.fill(kNoBucket);
+    next_evict_ = 0U;
+    size_ = 0U;
+  }
+
+  [[nodiscard]] static bool IsCacheableReadProgram(const BytecodeProgram& prog) noexcept {
+    if (prog.statement_kind() != ProgramStatementKind::kSelect ||
+        prog.transaction_access() != ProgramTransactionAccess::kRead ||
+        prog.register_count() > kMaxCachedRegisters) {
+      return false;
+    }
+    for (const ReadCursorDescriptor& c : prog.cursors()) {
+      if (c.storage == CursorStorageKind::kVirtualTable) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
+
+  [[nodiscard]] bool MightContain(std::string_view sql) const noexcept {
+    if (size_ == 0U || sql.empty() || sql.size() > kMaxCachedSqlBytes) {
+      return false;
+    }
+    const std::uint64_t hash = HashSql(sql);
+    const std::size_t mask = kBucketCount - 1U;
+    std::size_t bucket = static_cast<std::size_t>(hash) & mask;
+    for (std::size_t probes = 0U; probes < kBucketCount; ++probes) {
+      const std::uint8_t slot = bucket_heads_[bucket];
+      if (slot == kNoBucket) {
+        return false;
+      }
+      const Entry& entry = entries_[slot];
+      if (entry.occupied && entry.hash == hash && entry.source_sql == sql) {
+        return true;
+      }
+      bucket = (bucket + 1U) & mask;
+    }
+    return false;
+  }
+
+  [[nodiscard]] Result<std::optional<Hit>> Lookup(const LookupKey& key) {
+    if (size_ == 0U || key.source_sql.empty() || key.source_sql.size() > kMaxCachedSqlBytes) {
+      return std::optional<Hit>{};
+    }
+    const std::uint64_t hash = HashSql(key.source_sql);
+    const std::size_t mask = kBucketCount - 1U;
+    std::size_t bucket = static_cast<std::size_t>(hash) & mask;
+    for (std::size_t probes = 0U; probes < kBucketCount; ++probes) {
+      const std::uint8_t slot = bucket_heads_[bucket];
+      if (slot == kNoBucket) {
+        return std::optional<Hit>{};
+      }
+      Entry& entry = entries_[slot];
+      if (entry.occupied && entry.hash == hash &&
+          entry.catalog_generation == key.catalog_generation &&
+          entry.registration_generation == key.registration_generation &&
+          entry.allow_virtual_tables == key.allow_virtual_tables &&
+          entry.allow_auto_index == key.allow_auto_index && entry.source_sql == key.source_sql) {
+        std::unique_ptr<PreparedStatementExecution> exec;
+        if (entry.recycled_execution != nullptr) {
+          exec = std::move(entry.recycled_execution);
+        } else {
+          auto vm = Vm::Create(*entry.program, entry.registrations->vm_environment());
+          if (!vm.has_value()) {
+            return std::unexpected(std::move(vm.error()));
+          }
+          exec = std::make_unique<PreparedStatementExecution>(entry.registrations, entry.program,
+                                                              std::move(*vm));
+        }
+        Hit hit{
+            .slot = slot,
+            .consumed_offset = entry.consumed_offset,
+            .retained_sql = entry.retained_sql,
+            .parameter_names = entry.parameter_names,
+            .execution = std::move(exec),
+        };
+        return std::optional<Hit>{std::move(hit)};
+      }
+      bucket = (bucket + 1U) & mask;
+    }
+    return std::optional<Hit>{};
+  }
+
+  // Best-effort insert: swallows std::bad_alloc so caching never introduces OOM failures.
+  [[nodiscard]] std::size_t TryInsert(
+      const LookupKey& key, std::size_t consumed_offset, std::string_view retained_sql,
+      std::shared_ptr<const SessionRegistrationSnapshot> registrations,
+      std::shared_ptr<const BytecodeProgram> program,
+      const std::vector<std::optional<std::string>>& parameter_names) noexcept {
+    if (key.source_sql.empty() || key.source_sql.size() > kMaxCachedSqlBytes ||
+        registrations == nullptr || program == nullptr ||
+        program->register_count() > kMaxCachedRegisters) {
+      return kNoSlot;
+    }
+    std::size_t slot = next_evict_;
+    bool was_occupied = false;
+    try {
+      const std::uint64_t hash = HashSql(key.source_sql);
+      next_evict_ = (next_evict_ + 1U) % kCapacity;
+      Entry& entry = entries_[slot];
+      was_occupied = entry.occupied;
+      entry.Reset();
+      if (was_occupied) {
+        --size_;
+      }
+      entry.hash = hash;
+      entry.source_sql.assign(key.source_sql);
+      entry.retained_sql.assign(retained_sql);
+      entry.consumed_offset = consumed_offset;
+      entry.catalog_generation = key.catalog_generation;
+      entry.registration_generation = key.registration_generation;
+      entry.allow_virtual_tables = key.allow_virtual_tables;
+      entry.allow_auto_index = key.allow_auto_index;
+      entry.registrations = std::move(registrations);
+      entry.program = std::move(program);
+      entry.parameter_names = parameter_names;
+      entry.occupied = true;
+      ++size_;
+      RebuildBuckets();
+      return slot;
+    } catch (const std::bad_alloc&) {
+      entries_[slot].Reset();
+      RebuildBuckets();
+      return kNoSlot;
+    } catch (const std::length_error&) {
+      entries_[slot].Reset();
+      RebuildBuckets();
+      return kNoSlot;
+    }
+  }
+
+  void TryRecycle(std::size_t slot, std::unique_ptr<PreparedStatementExecution> exec,
+                  std::uint64_t catalog_generation,
+                  std::uint64_t registration_generation) noexcept {
+    if (slot >= kCapacity || exec == nullptr) {
+      return;
+    }
+    Entry& entry = entries_[slot];
+    if (!entry.occupied || entry.recycled_execution != nullptr ||
+        entry.catalog_generation != catalog_generation ||
+        entry.registration_generation != registration_generation ||
+        entry.program.get() != exec->program.get() || exec->vm.schema_expired() ||
+        exec->vm.state() != VmState::kReady) {
+      return;
+    }
+    if (!exec->vm.ClearBindings().has_value()) {
+      return;
+    }
+    entry.recycled_execution = std::move(exec);
+  }
+
+ private:
+  static constexpr std::size_t kBucketCount = 128U;
+  static constexpr std::uint8_t kNoBucket = 0xFFU;
+
+  struct Entry {
+    std::uint64_t hash = 0U;
+    std::string source_sql;
+    std::string retained_sql;
+    std::size_t consumed_offset = 0U;
+    std::uint64_t catalog_generation = 0U;
+    std::uint64_t registration_generation = 0U;
+    bool allow_virtual_tables = true;
+    bool allow_auto_index = false;
+    std::shared_ptr<const SessionRegistrationSnapshot> registrations;
+    std::shared_ptr<const BytecodeProgram> program;
+    std::vector<std::optional<std::string>> parameter_names;
+    // Declared AFTER registrations & program so recycled VM destroys first.
+    std::unique_ptr<PreparedStatementExecution> recycled_execution;
+    bool occupied = false;
+
+    void Reset() noexcept {
+      recycled_execution.reset();
+      program.reset();
+      registrations.reset();
+      source_sql.clear();
+      retained_sql.clear();
+      parameter_names.clear();
+      occupied = false;
+    }
+  };
+
+  [[nodiscard]] static std::uint64_t HashSql(std::string_view sql) noexcept {
+    std::uint64_t h = 14695981039346656037ULL ^ sql.size();
+    for (const char ch : sql) {
+      h ^= static_cast<unsigned char>(ch);
+      h *= 1099511628211ULL;
+    }
+    h ^= h >> 30U;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27U;
+    return h;
+  }
+
+  void RebuildBuckets() noexcept {
+    bucket_heads_.fill(kNoBucket);
+    const std::size_t mask = kBucketCount - 1U;
+    for (std::size_t slot = 0U; slot < kCapacity; ++slot) {
+      if (!entries_[slot].occupied) {
+        continue;
+      }
+      std::size_t bucket = static_cast<std::size_t>(entries_[slot].hash) & mask;
+      while (bucket_heads_[bucket] != kNoBucket) {
+        bucket = (bucket + 1U) & mask;
+      }
+      bucket_heads_[bucket] = static_cast<std::uint8_t>(slot);
+    }
+  }
+
+  std::array<Entry, kCapacity> entries_{};
+  std::array<std::uint8_t, kBucketCount> bucket_heads_ = []() {
+    std::array<std::uint8_t, kBucketCount> init{};
+    init.fill(kNoBucket);
+    return init;
+  }();
+  std::size_t next_evict_ = 0U;
+  std::size_t size_ = 0U;
+};
+
+}  // namespace modern_sqlite::session_detail
+
+#endif  // MODERN_SQLITE_SRC_SESSION_PREPARED_STATEMENT_CACHE_HPP_

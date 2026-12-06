@@ -18,6 +18,7 @@
 
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog_loader.hpp"
+#include "modern_sqlite/instrumentation/counters.hpp"
 #include "modern_sqlite/lowering/plan_lowering.hpp"
 #include "modern_sqlite/optimizer/physical_plan.hpp"
 #include "modern_sqlite/pager/pager.hpp"
@@ -27,6 +28,7 @@
 #include "modern_sqlite/syntax/parser.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "modern_sqlite/vm/vm.hpp"
+#include "prepared_statement_cache.hpp"
 #include "session_internal.hpp"
 #include "session_registrations.hpp"
 #include "write_session_alter.hpp"
@@ -74,19 +76,7 @@ using TransactionCommand =
     std::variant<BoundBeginTransaction, BoundCommitTransaction, BoundRollbackTransaction,
                  BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
 
-struct StatementExecution {
-  StatementExecution(
-      std::shared_ptr<const session_detail::SessionRegistrationSnapshot> owned_registrations,
-      std::unique_ptr<BytecodeProgram> owned_program, Vm owned_vm) noexcept
-      : registrations(std::move(owned_registrations)),
-        program(std::move(owned_program)),
-        vm(std::move(owned_vm)) {}
-
-  // registrations is declared before vm so VM aggregate states release before snapshot drops.
-  std::shared_ptr<const session_detail::SessionRegistrationSnapshot> registrations;
-  std::unique_ptr<BytecodeProgram> program;
-  Vm vm;
-};
+using StatementExecution = session_detail::PreparedStatementExecution;
 
 struct CompiledStatement {
   std::unique_ptr<StatementExecution> execution;
@@ -106,43 +96,16 @@ struct CompiledStatement {
   std::optional<session_detail::CtasExecutionSpec> ctas;
   std::optional<TransactionCommand> transaction;
   std::vector<std::optional<std::string>> parameter_names;
+  std::size_t cache_slot = session_detail::PreparedReadCache::kNoSlot;
   bool refreshes_catalog = false;
 };
 
-template <typename Statement>
-void CopyParameterNames(const Statement& statement,
-                        std::vector<std::optional<std::string>>& output) {
-  output.reserve(statement.parameters().size());
-  for (const BoundParameter& parameter : statement.parameters()) {
-    output.push_back(parameter.name);
-  }
-}
+using session_detail::ToRollbackMode;
+using session_detail::ToStatementAccess;
 
 [[nodiscard]] std::vector<std::optional<std::string>> ParameterNames(
     const BoundStatement& statement) {
-  std::vector<std::optional<std::string>> result;
-  std::visit(
-      [&](const auto& value) {
-        using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, BoundSelect> || std::is_same_v<T, BoundInsert> ||
-                      std::is_same_v<T, BoundUpdate> || std::is_same_v<T, BoundDelete>) {
-          CopyParameterNames(value, result);
-        } else if constexpr (std::is_same_v<T, BoundCreateTableAsSelect>) {
-          result = value.parameter_names;
-        }
-      },
-      statement);
-  return result;
-}
-
-[[nodiscard]] StatementAccess ToStatementAccess(ProgramTransactionAccess access) noexcept {
-  return access == ProgramTransactionAccess::kWrite ? StatementAccess::kWrite
-                                                    : StatementAccess::kRead;
-}
-
-[[nodiscard]] StatementRollbackMode ToRollbackMode(ProgramRollbackMode mode) noexcept {
-  return mode == ProgramRollbackMode::kStatement ? StatementRollbackMode::kStatement
-                                                 : StatementRollbackMode::kTransaction;
+  return session_detail::ExtractParameterNames(statement);
 }
 
 [[nodiscard]] Error SqlTransactionError(Error error) {
@@ -167,6 +130,7 @@ struct WriteSession::State final {
   }
 
   ~State() {
+    prepared_cache.Clear();
     if (coordinator.valid()) {
       coordinator.SetInterruptFlag(nullptr);
     }
@@ -186,6 +150,7 @@ struct WriteSession::State final {
     if (coordinator.TakeSchemaResetRequest()) {
       expired_catalog_generation = catalog_generation;
       catalog_initialized = false;
+      prepared_cache.Clear();
     }
     return prepare_read.Finish(*pager);
   }
@@ -244,6 +209,7 @@ struct WriteSession::State final {
                                                         "catalog load rollback"))}
                  : Status{std::unexpected(std::move(refreshed.error()))};
     }
+    prepared_cache.Clear();
     if (catalog != nullptr) {
       if (auto synced = registrations.SyncConnectedVirtualTables(*catalog); !synced.has_value()) {
         [[maybe_unused]] const Status rb = statement->Rollback(synced.error().code());
@@ -413,7 +379,7 @@ struct WriteSession::State final {
       if (!lowered.has_value()) {
         return std::unexpected(LoweringFailure(lowered.error()));
       }
-      auto program = std::make_unique<BytecodeProgram>(std::move(*lowered));
+      auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
       auto vm = Vm::Create(*program, reg_snap->vm_environment());
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
@@ -441,7 +407,7 @@ struct WriteSession::State final {
       if (!lowered.has_value()) {
         return std::unexpected(LoweringFailure(lowered.error()));
       }
-      auto program = std::make_unique<BytecodeProgram>(std::move(*lowered));
+      auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
       auto vm = Vm::Create(*program, reg_snap->vm_environment());
       if (!vm.has_value()) {
         return std::unexpected(std::move(vm.error()));
@@ -576,6 +542,7 @@ struct WriteSession::State final {
   std::optional<std::vector<TempSchemaEntry>> temp_tx_baseline{};
   bool temp_schema_ever_opened = false;
   std::atomic<bool> interrupted{false};
+  session_detail::PreparedReadCache prepared_cache{};
 };
 
 struct WriteStatement::Impl final {
@@ -602,6 +569,7 @@ struct WriteStatement::Impl final {
         transaction(std::move(compiled.transaction)),
         compiled_fk_config_generation(state != nullptr ? state->fk_config_generation : 0U),
         compiled_registration_generation(state != nullptr ? state->registrations.generation() : 0U),
+        cache_slot(compiled.cache_slot),
         allow_virtual_tables(allow_vtabs),
         refreshes_catalog(compiled.refreshes_catalog) {
     RefreshFastStepEligible();
@@ -693,6 +661,7 @@ struct WriteStatement::Impl final {
       triggered_parameters = std::move(copied);
     }
     execution = std::move(compiled->execution);
+    cache_slot = session_detail::PreparedReadCache::kNoSlot;
     triggered = std::move(compiled->triggered);
     vtab_mutation = std::move(compiled->vtab_mutation);
     pragma = std::move(compiled->pragma);
@@ -1516,6 +1485,12 @@ struct WriteStatement::Impl final {
     if (had_active && state != nullptr && !state->coordinator.statement_active()) {
       state->interrupted.store(false, std::memory_order_release);
     }
+    if (!error.has_value() && execution != nullptr && state != nullptr &&
+        cache_slot != session_detail::PreparedReadCache::kNoSlot) {
+      state->prepared_cache.TryRecycle(cache_slot, std::move(execution), state->catalog_generation,
+                                       state->registrations.generation());
+    }
+    cache_slot = session_detail::PreparedReadCache::kNoSlot;
     execution.reset();
     triggered.reset();
     vtab_mutation.reset();
@@ -1611,6 +1586,12 @@ struct WriteStatement::Impl final {
     }
     active_statement.reset();
     active_fast_statement.reset();
+    if (execution != nullptr && state != nullptr &&
+        cache_slot != session_detail::PreparedReadCache::kNoSlot) {
+      state->prepared_cache.TryRecycle(cache_slot, std::move(execution), state->catalog_generation,
+                                       state->registrations.generation());
+    }
+    cache_slot = session_detail::PreparedReadCache::kNoSlot;
     execution.reset();
     triggered.reset();
     vtab_mutation.reset();
@@ -1672,6 +1653,7 @@ struct WriteStatement::Impl final {
   std::uint64_t compiled_fk_config_generation = 0;
   std::uint64_t compiled_registration_generation = 0;
   std::uint64_t metadata_version = 1U;
+  std::size_t cache_slot = session_detail::PreparedReadCache::kNoSlot;
   StatementState lifecycle = StatementState::kReady;
   bool allow_virtual_tables = true;
   bool refreshes_catalog = false;
@@ -2128,6 +2110,43 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
     if (!valid()) {
       return std::unexpected(Misuse("cannot prepare on a moved-from write session"));
     }
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    const auto make_cache_key = [&]() noexcept {
+      return session_detail::PreparedReadCache::LookupKey{
+          .source_sql = source.bytes(),
+          .catalog_generation = state_->catalog_generation,
+          .registration_generation = state_->registrations.generation(),
+          .allow_virtual_tables = options.allow_virtual_tables,
+          .allow_auto_index = state_->temporary_storage.file_spill_enabled() || state_->in_memory,
+      };
+    };
+    if (state_->catalog_initialized && state_->catalog != nullptr &&
+        !state_->coordinator.pending_completion().has_value() &&
+        state_->prepared_cache.MightContain(source.bytes())) {
+      if (auto cleaned = state_->CleanupPreparation(); !cleaned.has_value()) {
+        return std::unexpected(std::move(cleaned.error()));
+      }
+      if (state_->catalog_initialized && state_->catalog != nullptr &&
+          !state_->coordinator.pending_completion().has_value()) {
+        auto hit = state_->prepared_cache.Lookup(make_cache_key());
+        if (!hit.has_value()) {
+          return std::unexpected(std::move(hit.error()));
+        }
+        if (hit->has_value()) {
+          CompiledStatement cached{};
+          cached.execution = std::move((*hit)->execution);
+          cached.parameter_names = std::move((*hit)->parameter_names);
+          cached.cache_slot = (*hit)->slot;
+          WritePrepareOutput out{.statement = std::nullopt,
+                                 .next_offset = ByteOffset{(*hit)->consumed_offset}};
+          out.statement.emplace(WriteStatement(std::make_unique<WriteStatement::Impl>(
+              state_, std::move((*hit)->retained_sql), std::move(cached),
+              options.allow_virtual_tables)));
+          return out;
+        }
+      }
+    }
+#endif
     ParseResult parsed = ParseOne(source);
     if (!parsed.has_value()) {
       return std::unexpected(ParseFailure(parsed.error()));
@@ -2176,6 +2195,16 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
       }
       return std::unexpected(std::move(compiled.error()));
     }
+#if MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0
+    if (compiled->execution != nullptr && !compiled->refreshes_catalog &&
+        state_->catalog_initialized && state_->catalog != nullptr &&
+        !state_->coordinator.pending_completion().has_value() &&
+        session_detail::PreparedReadCache::IsCacheableReadProgram(*compiled->execution->program)) {
+      compiled->cache_slot = state_->prepared_cache.TryInsert(
+          make_cache_key(), consumed, retained_sql, compiled->execution->registrations,
+          compiled->execution->program, compiled->parameter_names);
+    }
+#endif
     auto impl = std::make_unique<WriteStatement::Impl>(
         state_, std::move(retained_sql), std::move(*compiled), options.allow_virtual_tables);
     WritePrepareOutput output{
@@ -2379,6 +2408,7 @@ Status WriteSession::RegisterScalarFunction(std::string name, FunctionArity arit
   if (!valid()) {
     return std::unexpected(Misuse("cannot register function on a moved-from write session"));
   }
+  state_->prepared_cache.Clear();
   return state_->registrations.RegisterScalar(std::move(name), arity, determinism, callback,
                                               std::move(user_data));
 }
@@ -2390,6 +2420,7 @@ Status WriteSession::RegisterAggregateFunction(std::string name, FunctionArity a
   if (!valid()) {
     return std::unexpected(Misuse("cannot register aggregate on a moved-from write session"));
   }
+  state_->prepared_cache.Clear();
   return state_->registrations.RegisterAggregate(std::move(name), arity, determinism, hooks,
                                                  std::move(user_data));
 }
@@ -2398,6 +2429,7 @@ Status WriteSession::RemoveFunction(std::string_view name, std::optional<Functio
   if (!valid()) {
     return std::unexpected(Misuse("cannot remove function on a moved-from write session"));
   }
+  state_->prepared_cache.Clear();
   return state_->registrations.RemoveFunction(name, arity);
 }
 
@@ -2405,6 +2437,7 @@ Status WriteSession::RegisterCollation(std::shared_ptr<Collation> collation) {
   if (!valid()) {
     return std::unexpected(Misuse("cannot register collation on a moved-from write session"));
   }
+  state_->prepared_cache.Clear();
   return state_->registrations.RegisterCollation(std::move(collation));
 }
 
@@ -2412,6 +2445,7 @@ Status WriteSession::RemoveCollation(std::string_view name) {
   if (!valid()) {
     return std::unexpected(Misuse("cannot remove collation on a moved-from write session"));
   }
+  state_->prepared_cache.Clear();
   return state_->registrations.RemoveCollation(name);
 }
 
@@ -2420,6 +2454,7 @@ Status WriteSession::RegisterVirtualTableModule(std::shared_ptr<VirtualTableModu
     return std::unexpected(
         Misuse("cannot register virtual table module on a moved-from write session"));
   }
+  state_->prepared_cache.Clear();
   return state_->registrations.RegisterModule(std::move(module));
 }
 
@@ -2428,6 +2463,7 @@ Status WriteSession::RemoveVirtualTableModule(std::string_view name) {
     return std::unexpected(
         Misuse("cannot remove virtual table module on a moved-from write session"));
   }
+  state_->prepared_cache.Clear();
   return state_->registrations.RemoveModule(name);
 }
 
@@ -2436,6 +2472,7 @@ Status WriteSession::DropVirtualTableModules(std::span<const std::string_view> k
     return std::unexpected(
         Misuse("cannot drop virtual table modules on a moved-from write session"));
   }
+  state_->prepared_cache.Clear();
   return state_->registrations.DropModules(keep_names);
 }
 
