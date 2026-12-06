@@ -1759,4 +1759,39 @@ TEST(Sqlite3CApiTest, DateTimeAndPrintfEndToEndSqlAndIndexes) {
   ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
 }
 
+TEST(Sqlite3CApiTest, TempTableAndAttachDetachDatabase) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db,
+                         "CREATE TABLE main_t(id INT PRIMARY KEY, v TEXT);"
+                         "INSERT INTO main_t VALUES (1, 'm1'), (2, 'm2');"
+                         "CREATE TEMP TABLE temp_t(id INT PRIMARY KEY, w INT);"
+                         "INSERT INTO temp_t VALUES (1, 100), (2, 200);"
+                         "ATTACH ':memory:' AS aux;"
+                         "CREATE TABLE aux.aux_t(id INT PRIMARY KEY, tag TEXT);"
+                         "INSERT INTO aux.aux_t VALUES (1, 'a1'), (2, 'a2');",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  sqlite3_stmt* st = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db,
+                               "SELECT m.v || ':' || a.tag, t.w FROM main_t m "
+                               "JOIN temp_t t ON m.id = t.id "
+                               "JOIN aux.aux_t a ON a.id = m.id ORDER BY m.id;",
+                               -1, &st, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(st, 0)), "m1:a1");
+  EXPECT_EQ(sqlite3_column_int64(st, 1), 100);
+  ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(st, 0)), "m2:a2");
+  EXPECT_EQ(sqlite3_column_int64(st, 1), 200);
+  ASSERT_EQ(sqlite3_step(st), SQLITE_DONE);
+  ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_exec(db, "DETACH DATABASE aux;", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_NE(sqlite3_exec(db, "SELECT * FROM aux.aux_t;", nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
 }  // namespace

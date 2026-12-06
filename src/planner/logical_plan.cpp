@@ -1185,6 +1185,8 @@ class LogicalStatementPlanBuilder final {
           LogicalCreateTableAsSelectPlan{
               .catalog = std::move(ctas.catalog),
               .required_catalog_version = ctas.required_catalog_version,
+              .database_index = ctas.database_index,
+              .schema_name = std::move(ctas.schema_name),
               .table_name = std::move(ctas.table_name),
               .canonical_sql = std::move(ctas.canonical_sql),
               .columns = std::move(ctas.columns),
@@ -1275,9 +1277,21 @@ class LogicalStatementPlanBuilder final {
           std::get<BoundReleaseSavepoint>(std::move(bound_statement)),
       };
     }
+    if (std::holds_alternative<BoundRollbackToSavepoint>(bound_statement)) {
+      return LogicalStatementPlan{
+          std::in_place_type<BoundRollbackToSavepoint>,
+          std::get<BoundRollbackToSavepoint>(std::move(bound_statement)),
+      };
+    }
+    if (std::holds_alternative<BoundAttachDatabase>(bound_statement)) {
+      return LogicalStatementPlan{
+          std::in_place_type<BoundAttachDatabase>,
+          std::get<BoundAttachDatabase>(std::move(bound_statement)),
+      };
+    }
     return LogicalStatementPlan{
-        std::in_place_type<BoundRollbackToSavepoint>,
-        std::get<BoundRollbackToSavepoint>(std::move(bound_statement)),
+        std::in_place_type<BoundDetachDatabase>,
+        std::get<BoundDetachDatabase>(std::move(bound_statement)),
     };
   }
 

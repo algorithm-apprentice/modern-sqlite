@@ -42,6 +42,7 @@ struct DropExecutionOutcome {
 
 struct CtasExecutionSpec {
   CatalogVersion required_catalog_version{};
+  std::uint16_t database_index = kMainDatabaseIndex;
   std::string table_name{};
   std::string canonical_sql{};
   std::vector<BoundCreateTableAsSelectColumn> columns{};
@@ -52,6 +53,8 @@ struct CtasExecutionContext {
   BtreeDatabase* database = nullptr;
   Pager* pager = nullptr;
   TransactionWriter* writer = nullptr;
+  BtreeDatabase* query_database = nullptr;
+  std::span<const VmAttachedDatabase> extra_databases{};
   std::uint64_t catalog_generation = 0U;
   TemporaryStorageFactory* temporary_storage = nullptr;
   const std::atomic<bool>* interrupted = nullptr;

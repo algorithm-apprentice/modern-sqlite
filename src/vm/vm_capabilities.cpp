@@ -1065,7 +1065,8 @@ Status Vm::Impl::ValidateSchema(const Pager& pager,
 }
 
 bool Vm::Impl::TryAttachExecutionContextFast(VmExecutionContext context) noexcept {
-  if (state_ != VmState::kReady || pager_ != nullptr || context.pager_ == nullptr) {
+  if (state_ != VmState::kReady || pager_ != nullptr || context.pager_ == nullptr ||
+      !context.extra_databases_.empty() || program_->uses_extra_databases()) {
     return false;
   }
   if (context.temporary_storage_ != nullptr &&

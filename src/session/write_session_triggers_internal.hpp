@@ -126,7 +126,8 @@ struct SubQueryResult {
     const CatalogSnapshotPtr& catalog, std::uint64_t catalog_generation, BtreeDatabase& database,
     const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
     std::string_view sql, std::span<const SqlValue> params,
-    const SessionRegistrationSnapshot* registrations = nullptr);
+    const SessionRegistrationSnapshot* registrations = nullptr,
+    std::span<const VmAttachedDatabase> extra_databases = {});
 
 struct SubDmlResult {
   std::uint64_t changes = 0;

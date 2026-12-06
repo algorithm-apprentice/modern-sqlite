@@ -1147,6 +1147,42 @@ struct Vm::Impl {
                                              std::uint32_t field_index, RegisterId output,
                                              vm_detail::ColumnFunctionConsumer* consumer = nullptr);
 
+  [[nodiscard]] BtreeDatabase* DatabaseFor(std::uint16_t database_index) const noexcept {
+    if (database_index == 0U) {
+      return database_;
+    }
+    for (const VmAttachedDatabase& extra : extra_databases_) {
+      if (extra.database_index == database_index) {
+        return extra.database;
+      }
+    }
+    return nullptr;
+  }
+
+  [[nodiscard]] Pager* PagerFor(std::uint16_t database_index) const noexcept {
+    if (database_index == 0U) {
+      return pager_;
+    }
+    for (const VmAttachedDatabase& extra : extra_databases_) {
+      if (extra.database_index == database_index) {
+        return extra.pager;
+      }
+    }
+    return nullptr;
+  }
+
+  [[nodiscard]] TransactionWriter* WriterFor(std::uint16_t database_index) const noexcept {
+    if (database_index == 0U) {
+      return writer_;
+    }
+    for (const VmAttachedDatabase& extra : extra_databases_) {
+      if (extra.database_index == database_index) {
+        return extra.writer;
+      }
+    }
+    return nullptr;
+  }
+
   void ClearRow() noexcept;
 
   [[nodiscard]] Result<StatementTemporaryStorage*> EnsureStatementTemporaryStorage();
@@ -1248,6 +1284,7 @@ struct Vm::Impl {
   vm_detail::VmFastKernelPlan fast_kernels_{};
   vm_detail::VmFastStreamState fast_stream_{};
   std::optional<Error> pending_fast_error_{};
+  std::vector<VmAttachedDatabase> extra_databases_{};
 };
 
 }  // namespace modern_sqlite

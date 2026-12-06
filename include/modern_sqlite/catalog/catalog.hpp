@@ -186,10 +186,21 @@ struct CatalogForeignKey {
   std::uint32_t fkid = 0;
 };
 
+inline constexpr std::uint16_t kMainDatabaseIndex = 0U;
+inline constexpr std::uint16_t kTempDatabaseIndex = 1U;
+
+struct CatalogAttachedSchema {
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name{};
+  std::string file_path{};
+};
+
 struct CatalogTableInput {
   SchemaDefinitionId definition{};
   std::string name{};
   RootPageId root_page{};
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name = "main";
   std::vector<CatalogColumnInput> columns{};
   std::vector<SchemaExpression> check_constraints{};
   std::vector<CatalogForeignKey> foreign_keys{};
@@ -206,6 +217,8 @@ struct CatalogIndexInput {
   std::string name{};
   TableId table{};
   RootPageId root_page{};
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name = "main";
   IndexOrigin origin = IndexOrigin::kCreateIndex;
   bool unique = false;
   std::optional<ConflictAction> conflict_action{};
@@ -246,6 +259,8 @@ struct CatalogTable {
   SchemaDefinitionId definition{};
   std::string name{};
   RootPageId root_page{};
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name = "main";
   std::vector<CatalogColumn> columns{};
   std::vector<SchemaExpression> check_constraints{};
   std::vector<CatalogForeignKey> foreign_keys{};
@@ -265,6 +280,8 @@ struct CatalogIndex {
   std::string name{};
   TableId table{};
   RootPageId root_page{};
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name = "main";
   IndexOrigin origin = IndexOrigin::kCreateIndex;
   bool unique = false;
   bool unique_not_null = false;
@@ -343,6 +360,7 @@ struct CatalogInput {
   std::vector<CatalogViewInput> views{};
   std::vector<CatalogTriggerInput> triggers{};
   std::vector<CatalogVirtualTableInput> virtual_tables{};
+  std::vector<CatalogAttachedSchema> attached_schemas{};
 };
 
 class CatalogSnapshot;
@@ -374,6 +392,9 @@ class CatalogSnapshot final {
   [[nodiscard]] std::span<const CatalogVirtualTable> virtual_tables() const noexcept {
     return virtual_tables_;
   }
+  [[nodiscard]] std::span<const CatalogAttachedSchema> attached_schemas() const noexcept {
+    return attached_schemas_;
+  }
 
   [[nodiscard]] const SyntaxTree& definition(SchemaDefinitionId id) const noexcept;
   [[nodiscard]] const Expression& expression(SchemaExpression expression) const noexcept;
@@ -386,8 +407,16 @@ class CatalogSnapshot final {
   [[nodiscard]] std::span<const IndexId> table_indexes(TableId table) const noexcept;
   [[nodiscard]] std::optional<IndexId> primary_key_index(TableId table) const noexcept;
 
+  [[nodiscard]] std::optional<std::uint16_t> FindSchemaDatabaseIndex(
+      std::string_view schema_name) const noexcept;
+  [[nodiscard]] std::optional<std::string_view> SchemaNameForDatabase(
+      std::uint16_t database_index) const noexcept;
   [[nodiscard]] std::optional<TableId> FindTable(std::string_view name) const noexcept;
+  [[nodiscard]] std::optional<TableId> FindTable(std::string_view name,
+                                                 std::uint16_t database_index) const noexcept;
   [[nodiscard]] std::optional<IndexId> FindIndex(std::string_view name) const noexcept;
+  [[nodiscard]] std::optional<IndexId> FindIndex(std::string_view name,
+                                                 std::uint16_t database_index) const noexcept;
   [[nodiscard]] std::optional<ViewId> FindView(std::string_view name) const noexcept;
   [[nodiscard]] std::optional<ViewId> FindView(std::string_view name,
                                                SchemaScope scope) const noexcept;
@@ -399,23 +428,32 @@ class CatalogSnapshot final {
   [[nodiscard]] std::optional<ColumnId> FindColumn(TableId table,
                                                    std::string_view name) const noexcept;
   [[nodiscard]] bool has_temp_objects() const noexcept {
-    return has_temp_views_ || has_temp_triggers_;
+    return has_temp_views_ || has_temp_triggers_ || has_temp_tables_;
   }
+  [[nodiscard]] bool has_extra_database_objects() const noexcept { return has_extra_db_objects_; }
 
  private:
+  struct TempFlags {
+    bool has_temp_views = false;
+    bool has_temp_triggers = false;
+    bool has_temp_tables = false;
+    bool has_extra_db_objects = false;
+  };
+
   CatalogSnapshot(std::string schema_name, CatalogVersion version,
                   std::vector<SyntaxTree> definitions, std::vector<CatalogTable> tables,
                   std::vector<CatalogIndex> indexes, std::vector<CatalogView> views,
                   std::vector<CatalogTrigger> triggers,
                   std::vector<CatalogVirtualTable> virtual_tables,
+                  std::vector<CatalogAttachedSchema> attached_schemas,
                   std::vector<TableId> table_lookup, std::vector<IndexId> index_lookup,
                   std::vector<ViewId> view_lookup, std::vector<ViewId> temp_view_lookup,
                   std::vector<TriggerId> trigger_lookup, std::vector<TriggerId> temp_trigger_lookup,
                   std::vector<VirtualTableId> virtual_table_lookup,
                   std::vector<std::vector<ColumnId>> column_lookups,
                   std::vector<std::vector<IndexId>> table_indexes,
-                  std::vector<std::optional<IndexId>> primary_key_indexes, bool has_temp_views,
-                  bool has_temp_triggers) noexcept;
+                  std::vector<std::optional<IndexId>> primary_key_indexes,
+                  TempFlags flags) noexcept;
 
   std::string schema_name_;
   CatalogVersion version_;
@@ -425,6 +463,7 @@ class CatalogSnapshot final {
   std::vector<CatalogView> views_;
   std::vector<CatalogTrigger> triggers_;
   std::vector<CatalogVirtualTable> virtual_tables_;
+  std::vector<CatalogAttachedSchema> attached_schemas_;
   std::vector<TableId> table_lookup_;
   std::vector<IndexId> index_lookup_;
   std::vector<ViewId> view_lookup_;
@@ -437,6 +476,8 @@ class CatalogSnapshot final {
   std::vector<std::optional<IndexId>> primary_key_indexes_;
   bool has_temp_views_ = false;
   bool has_temp_triggers_ = false;
+  bool has_temp_tables_ = false;
+  bool has_extra_db_objects_ = false;
 };
 
 }  // namespace modern_sqlite

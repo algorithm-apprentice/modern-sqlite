@@ -442,6 +442,41 @@ StatementResult Parser::ParseCreate() {
   return std::unexpected(Unexpected(Peek(), ParseExpectation::kStatement));
 }
 
+StatementResult Parser::ParseAttach() {
+  const Token attach_kw = Consume();
+  (void)ConsumeIf(TokenKind::kDatabase);
+  auto file_expr = ParseGeneralExpression();
+  if (!file_expr.has_value()) {
+    return std::unexpected(file_expr.error());
+  }
+  auto as_kw = Expect(TokenKind::kAs, ParseExpectation::kStatement);
+  if (!as_kw.has_value()) {
+    return std::unexpected(as_kw.error());
+  }
+  auto schema_name = ParseNameToken(NameClass::kNm);
+  if (!schema_name.has_value()) {
+    return std::unexpected(schema_name.error());
+  }
+  return Statement{AttachDatabaseStatement{
+      .span = MakeSpan(attach_kw.span.begin(), schema_name->span.end()),
+      .file_expression = *file_expr,
+      .schema_name = schema_name->span,
+  }};
+}
+
+StatementResult Parser::ParseDetach() {
+  const Token detach_kw = Consume();
+  (void)ConsumeIf(TokenKind::kDatabase);
+  auto schema_name = ParseNameToken(NameClass::kNm);
+  if (!schema_name.has_value()) {
+    return std::unexpected(schema_name.error());
+  }
+  return Statement{DetachDatabaseStatement{
+      .span = MakeSpan(detach_kw.span.begin(), schema_name->span.end()),
+      .schema_name = schema_name->span,
+  }};
+}
+
 StatementResult Parser::ParseCreateVirtualTable(Token create_keyword) {
   auto table_kw = Expect(TokenKind::kTable, ParseExpectation::kStatement);
   if (!table_kw.has_value()) {

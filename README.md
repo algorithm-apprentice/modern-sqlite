@@ -30,9 +30,11 @@ All **52/52** roadmap DAG nodes are complete.
   - Window functions (`OVER`, `WINDOW`, `PARTITION BY`, `ORDER BY`,
     `ROWS`/`RANGE`/`GROUPS`, `EXCLUDE`, `FILTER`, all 11 built-in window
     functions plus aggregate window functions).
-  - `CREATE`/`DROP` tables, indexes, persistent & `TEMP`/`TEMPORARY` views and
+  - `CREATE`/`DROP` persistent & `TEMP`/`TEMPORARY` tables, indexes, views, and
     triggers (`BEFORE`/`AFTER`/`INSTEAD OF`, `OLD`/`NEW`, `RAISE`,
-    `temp.*` shadowing, `sqlite_temp_schema`, transactional rollback),
+    `temp.*` shadowing, `sqlite_temp_schema`, transactional/savepoint rollback),
+    `ATTACH`/`DETACH DATABASE` (file-backed & `:memory:`, cross-DB `JOIN` /
+    `INSERT ... SELECT` / `CTAS` / `ALTER` / `DROP` / multi-DB transactions),
     `ALTER TABLE` (`RENAME TO`, `ADD COLUMN`, `RENAME COLUMN`, `DROP COLUMN`),
     `CREATE TABLE AS SELECT`, `REINDEX`, `ANALYZE` (`sqlite_stat1`).
   - Complete constraints & DML: `NOT NULL`, `CHECK`, `UNIQUE`, composite
@@ -54,8 +56,8 @@ All **52/52** roadmap DAG nodes are complete.
     and `sqlite3_keyword_*`.
 
 See [docs/known-divergences.md](docs/known-divergences.md) for the explicit,
-tracked list of deferred long-tail features (such as `CREATE TEMP TABLE`,
-`ATTACH DATABASE`, `WITHOUT ROWID` writes, binary JSONB, and UTF-16).
+tracked list of deferred long-tail features (such as `WITHOUT ROWID` writes,
+binary JSONB, and UTF-16).
 
 ## Verification & Performance
 

@@ -50,9 +50,10 @@ using trigger_internal::QualifiedTargetSql;
 
 [[nodiscard]] Status DeleteMatchingRowsByTextColumn(
     BtreeDatabase& database, TransactionWriter& writer, const CatalogSnapshot& catalog,
-    std::string_view table_name, std::size_t col_index, std::string_view match_value,
-    const RecordCodecOptions& record_options, const std::atomic<bool>* interrupted) {
-  const auto tid = catalog.FindTable(table_name);
+    std::uint16_t database_index, std::string_view table_name, std::size_t col_index,
+    std::string_view match_value, const RecordCodecOptions& record_options,
+    const std::atomic<bool>* interrupted) {
+  const auto tid = catalog.FindTable(table_name, database_index);
   if (!tid.has_value()) {
     return {};
   }
@@ -120,7 +121,7 @@ struct StatTableClearFilter {
 };
 
 [[nodiscard]] Status ClearStatTables(BtreeDatabase& database, TransactionWriter& writer,
-                                     const CatalogSnapshot& catalog,
+                                     const CatalogSnapshot& catalog, std::uint16_t database_index,
                                      const StatTableClearFilter& filter,
                                      const RecordCodecOptions& record_options,
                                      const std::atomic<bool>* interrupted) {
@@ -134,9 +135,9 @@ struct StatTableClearFilter {
     if (!filter.skip_table_name.empty() && CatalogNamesEqual(stat_name, filter.skip_table_name)) {
       continue;
     }
-    if (auto cleared =
-            DeleteMatchingRowsByTextColumn(database, writer, catalog, stat_name, filter.col_index,
-                                           filter.match_value, record_options, interrupted);
+    if (auto cleared = DeleteMatchingRowsByTextColumn(
+            database, writer, catalog, database_index, stat_name, filter.col_index,
+            filter.match_value, record_options, interrupted);
         !cleared.has_value()) {
       return cleared;
     }
@@ -366,38 +367,42 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
           DdlError(ErrorCode::kLocked, "database table is locked: " + drop.object_name));
     }
   } else if (drop.kind == BoundDropObjectKind::kTable) {
-    auto fk_res = RunForeignKeyDropTableDelete(drop, ctx);
-    if (!fk_res.has_value()) {
-      return std::unexpected(std::move(fk_res.error()));
+    if (drop.database_index == kMainDatabaseIndex) {
+      auto fk_res = RunForeignKeyDropTableDelete(drop, ctx);
+      if (!fk_res.has_value()) {
+        return std::unexpected(std::move(fk_res.error()));
+      }
+      outcome = *fk_res;
     }
-    outcome = *fk_res;
 
-    if (auto cleared = ClearStatTables(*ctx.database, *ctx.writer, *ctx.current_catalog,
-                                       StatTableClearFilter{
-                                           .col_index = 0U,
-                                           .match_value = drop.object_name,
-                                           .skip_table_name = drop.object_name,
-                                       },
-                                       *record_options, ctx.interrupted);
+    if (auto cleared =
+            ClearStatTables(*ctx.database, *ctx.writer, *ctx.current_catalog, drop.database_index,
+                            StatTableClearFilter{
+                                .col_index = 0U,
+                                .match_value = drop.object_name,
+                                .skip_table_name = drop.object_name,
+                            },
+                            *record_options, ctx.interrupted);
         !cleared.has_value()) {
       return std::unexpected(std::move(cleared.error()));
     }
     if (drop.clear_sqlite_sequence) {
       if (auto cleared = DeleteMatchingRowsByTextColumn(
-              *ctx.database, *ctx.writer, *ctx.current_catalog, "sqlite_sequence", 0U,
-              drop.object_name, *record_options, ctx.interrupted);
+              *ctx.database, *ctx.writer, *ctx.current_catalog, drop.database_index,
+              "sqlite_sequence", 0U, drop.object_name, *record_options, ctx.interrupted);
           !cleared.has_value()) {
         return std::unexpected(std::move(cleared.error()));
       }
     }
   } else {
-    if (auto cleared = ClearStatTables(*ctx.database, *ctx.writer, *ctx.current_catalog,
-                                       StatTableClearFilter{
-                                           .col_index = 1U,
-                                           .match_value = drop.object_name,
-                                           .skip_table_name = {},
-                                       },
-                                       *record_options, ctx.interrupted);
+    if (auto cleared =
+            ClearStatTables(*ctx.database, *ctx.writer, *ctx.current_catalog, drop.database_index,
+                            StatTableClearFilter{
+                                .col_index = 1U,
+                                .match_value = drop.object_name,
+                                .skip_table_name = {},
+                            },
+                            *record_options, ctx.interrupted);
         !cleared.has_value()) {
       return std::unexpected(std::move(cleared.error()));
     }
@@ -554,12 +559,16 @@ Status ExecuteCreateTableAsSelect(const CtasExecutionSpec& ctas, Vm* select_vm,
   const PageNumber new_root = dest_table->root_page();
 
   // Stream rows from the SELECT VM directly into the new table B-tree.
-  auto attached =
+  BtreeDatabase& query_db = ctx.query_database != nullptr ? *ctx.query_database : *ctx.database;
+  VmExecutionContext vm_ctx =
       ctx.temporary_storage != nullptr
-          ? select_vm->AttachExecutionContext(VmExecutionContext{
-                *ctx.database, ctx.catalog_generation, *ctx.temporary_storage, ctx.interrupted})
-          : select_vm->AttachExecutionContext(
-                VmExecutionContext{*ctx.database, ctx.catalog_generation, ctx.interrupted});
+          ? VmExecutionContext{query_db, ctx.catalog_generation, *ctx.temporary_storage,
+                               ctx.interrupted}
+          : VmExecutionContext{query_db, ctx.catalog_generation, ctx.interrupted};
+  if (!ctx.extra_databases.empty()) {
+    vm_ctx.WithExtraDatabases(ctx.extra_databases);
+  }
+  auto attached = select_vm->AttachExecutionContext(vm_ctx);
   if (!attached.has_value()) {
     return std::unexpected(std::move(attached.error()));
   }

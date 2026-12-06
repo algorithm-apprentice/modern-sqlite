@@ -286,7 +286,8 @@ struct ResolvedForeignKey {
     const CatalogSnapshotPtr& catalog, std::uint64_t catalog_generation, BtreeDatabase& database,
     const TemporaryStorageFactory* temporary_storage, const std::atomic<bool>* interrupted,
     std::string_view sql, std::span<const SqlValue> params,
-    const SessionRegistrationSnapshot* registrations) {
+    const SessionRegistrationSnapshot* registrations,
+    std::span<const VmAttachedDatabase> extra_databases) {
   auto parsed = ParseOne(Utf8View{sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
     return std::unexpected(
@@ -328,11 +329,14 @@ struct ResolvedForeignKey {
       return std::unexpected(std::move(status.error()));
     }
   }
-  auto attached = temporary_storage != nullptr
-                      ? vm->AttachExecutionContext(VmExecutionContext{
-                            database, catalog_generation, *temporary_storage, interrupted})
-                      : vm->AttachExecutionContext(
-                            VmExecutionContext{database, catalog_generation, interrupted});
+  VmExecutionContext vm_ctx =
+      temporary_storage != nullptr
+          ? VmExecutionContext{database, catalog_generation, *temporary_storage, interrupted}
+          : VmExecutionContext{database, catalog_generation, interrupted};
+  if (!extra_databases.empty()) {
+    vm_ctx.WithExtraDatabases(extra_databases);
+  }
+  auto attached = vm->AttachExecutionContext(vm_ctx);
   if (!attached.has_value()) {
     return std::unexpected(std::move(attached.error()));
   }

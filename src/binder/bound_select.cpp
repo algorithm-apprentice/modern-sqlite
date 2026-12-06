@@ -907,6 +907,15 @@ std::string_view BoundCreateTable::table_name() const noexcept {
   return impl_ != nullptr ? std::string_view{impl_->table_name} : std::string_view{};
 }
 
+std::uint16_t BoundCreateTable::database_index() const noexcept {
+  const auto* const impl = impl_.get();
+  return impl != nullptr ? impl->database_index : kMainDatabaseIndex;
+}
+
+std::string_view BoundCreateTable::schema_name() const noexcept {
+  return impl_ != nullptr ? std::string_view{impl_->schema_name} : std::string_view{};
+}
+
 bool BoundCreateTable::if_not_exists() const noexcept {
   return impl_ != nullptr && impl_->if_not_exists;
 }
@@ -976,6 +985,15 @@ std::string_view BoundCreateIndex::index_name() const noexcept {
 
 std::string_view BoundCreateIndex::table_name() const noexcept {
   return impl_ != nullptr ? std::string_view{impl_->table_name} : std::string_view{};
+}
+
+std::uint16_t BoundCreateIndex::database_index() const noexcept {
+  const auto* const impl = impl_.get();
+  return impl != nullptr ? impl->database_index : kMainDatabaseIndex;
+}
+
+std::string_view BoundCreateIndex::schema_name() const noexcept {
+  return impl_ != nullptr ? std::string_view{impl_->schema_name} : std::string_view{};
 }
 
 bool BoundCreateIndex::unique() const noexcept { return impl_ != nullptr && impl_->unique; }

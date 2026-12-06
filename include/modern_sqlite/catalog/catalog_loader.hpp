@@ -22,6 +22,13 @@ struct TempSchemaEntry {
   [[nodiscard]] bool operator==(const TempSchemaEntry&) const noexcept = default;
 };
 
+struct AttachedCatalogDatabase {
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name{};
+  std::string file_path{};
+  BtreeDatabase* database = nullptr;
+};
+
 struct CatalogLoadOptions {
   std::string schema_name = "main";
   std::uint64_t generation = 0;
@@ -30,6 +37,8 @@ struct CatalogLoadOptions {
   std::size_t maximum_sql_bytes = 1'000'000'000;
   std::size_t maximum_columns = 2'000;
   std::span<const TempSchemaEntry> temp_entries{};
+  BtreeDatabase* temp_database = nullptr;
+  std::span<const AttachedCatalogDatabase> attached_databases{};
 };
 
 [[nodiscard]] Result<CatalogSnapshotPtr> LoadCatalog(BtreeDatabase& database);

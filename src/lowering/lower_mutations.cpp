@@ -362,7 +362,8 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
       return std::unexpected(std::move(halted.error()));
     }
   } else {
-    auto schema_cursor = AddSchemaWriteCursorDescriptor();
+    const std::uint16_t target_db = bound_create_->database_index();
+    auto schema_cursor = AddSchemaWriteCursorDescriptor(target_db);
     if (!schema_cursor.has_value()) {
       return std::unexpected(std::move(schema_cursor.error()));
     }
@@ -380,6 +381,7 @@ LowerPlanResult PlanLowerer::RunCreateTable(const PhysicalCreateTableMutation& c
           .unique_not_null = auto_index.unique_not_null,
           .pending_root = true,
           .storage = WriteCursorStorageKind::kIndex,
+          .database_index = target_db,
       };
       index_desc.index_columns.reserve(auto_index.terms.size() + 1U);
       for (const BoundCreateIndexTerm& term : auto_index.terms) {
@@ -1822,10 +1824,14 @@ LoweringResult<void> PlanLowerer::EmitCreateTable() {
   if (bound_create_->table_name().empty() || bound_create_->canonical_sql().empty()) {
     return std::unexpected(InternalFailure("CREATE TABLE metadata is incomplete"));
   }
-  if (auto ensured = Append(EnsureDatabaseInitializedInstruction{}); !ensured.has_value()) {
+  const std::uint16_t target_db = bound_create_->database_index();
+  if (auto ensured = Append(EnsureDatabaseInitializedInstruction{.database_index = target_db});
+      !ensured.has_value()) {
     return ensured;
   }
-  if (auto root = Append(CreateTableRootInstruction{.output = RegisterId{3}}); !root.has_value()) {
+  if (auto root =
+          Append(CreateTableRootInstruction{.output = RegisterId{3}, .database_index = target_db});
+      !root.has_value()) {
     return root;
   }
   if (auto schema = EmitSchemaRecord("table", bound_create_->table_name(),
@@ -1841,6 +1847,7 @@ LoweringResult<void> PlanLowerer::EmitCreateTable() {
     if (auto root = Append(CreateIndexRootInstruction{
             .cursor = create_table_auto_index_cursors_[idx],
             .output = RegisterId{3},
+            .database_index = target_db,
         });
         !root.has_value()) {
       return root;
@@ -1857,7 +1864,8 @@ LoweringResult<void> PlanLowerer::EmitCreateTable() {
     }
   }
   if (bound_create_->creates_sqlite_sequence()) {
-    if (auto root = Append(CreateTableRootInstruction{.output = RegisterId{3}});
+    if (auto root = Append(
+            CreateTableRootInstruction{.output = RegisterId{3}, .database_index = target_db});
         !root.has_value()) {
       return root;
     }
@@ -1867,7 +1875,8 @@ LoweringResult<void> PlanLowerer::EmitCreateTable() {
       return schema;
     }
   }
-  if (auto cookie = Append(IncrementSchemaCookieInstruction{.output = RegisterId{7}});
+  if (auto cookie = Append(
+          IncrementSchemaCookieInstruction{.output = RegisterId{7}, .database_index = target_db});
       !cookie.has_value()) {
     return cookie;
   }
@@ -1881,6 +1890,7 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
       bound_create_index_->canonical_sql().empty()) {
     return std::unexpected(InternalFailure("CREATE INDEX lowering resources are incomplete"));
   }
+  const std::uint16_t target_db = bound_create_index_->database_index();
   const std::span<const BoundCreateIndexTerm> terms = bound_create_index_->terms();
   const auto key_count = static_cast<std::uint32_t>(terms.size());
   constexpr RegisterId kRootPage{3};
@@ -1894,6 +1904,7 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
   if (auto root = Append(CreateIndexRootInstruction{
           .cursor = index_cursor,
           .output = kRootPage,
+          .database_index = target_db,
       });
       !root.has_value()) {
     return root;
@@ -2040,7 +2051,8 @@ LoweringResult<void> PlanLowerer::EmitCreateIndex() {
   if (auto closed = Append(CloseSorterInstruction{.sorter = sorter}); !closed.has_value()) {
     return closed;
   }
-  if (auto cookie = Append(IncrementSchemaCookieInstruction{.output = kSchemaCookie});
+  if (auto cookie = Append(
+          IncrementSchemaCookieInstruction{.output = kSchemaCookie, .database_index = target_db});
       !cookie.has_value()) {
     return cookie;
   }

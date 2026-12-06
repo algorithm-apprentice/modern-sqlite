@@ -951,6 +951,7 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
       .record_field_count = table.stored_column_count,
       .fields = {},
       .index_columns = {},
+      .database_index = table.database_index,
   };
   OrderingRecordDescriptor relation{
       .field_count = static_cast<std::uint32_t>(field_count),
@@ -1092,6 +1093,7 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
         .index_columns = {},
         .index_key_field_count = static_cast<std::uint32_t>(
             index.unique_not_null ? index.key_term_count : index.terms.size()),
+        .database_index = index.database_index,
     };
     if (index_scan_->covering) {
       descriptor.fields.reserve(index.terms.size());
@@ -1182,6 +1184,9 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
       .record_field_count = 0,
       .fields = {},
       .index_columns = {},
+      .database_index = (source_kind == BoundSourceKind::kCatalogTable && access_table.has_value())
+                            ? bound_select_->catalog()->table(*access_table).database_index
+                            : kMainDatabaseIndex,
   };
   std::optional<RelationId> materialized_relation;
   if (source_kind == BoundSourceKind::kSubquery) {
@@ -1452,6 +1457,7 @@ LoweringResult<void> PlanLowerer::AddMutationReadCursorDescriptor(const BoundMut
       .record_field_count = table.stored_column_count,
       .fields = {},
       .index_columns = {},
+      .database_index = table.database_index,
   };
   descriptor.fields.reserve(source_columns_.size());
   source_field_real_affinity_.assign(source_columns_.size(), false);
@@ -1494,6 +1500,7 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
       .unique = false,
       .unique_not_null = false,
       .storage = WriteCursorStorageKind::kRowIdTable,
+      .database_index = target.database_index,
   };
   descriptor.columns.reserve(target.columns.size());
   if (default_constants != nullptr) {
@@ -1604,6 +1611,7 @@ LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
         .unique = index.unique,
         .unique_not_null = index.unique_not_null,
         .storage = WriteCursorStorageKind::kIndex,
+        .database_index = target.database_index,
     };
     descriptor.index_columns.reserve(index.terms.size());
     for (const BoundIndexTerm& term : index.terms) {
@@ -1637,7 +1645,8 @@ LoweringResult<void> PlanLowerer::AddMutationIndexWriteCursorDescriptors(
   return {};
 }
 
-LoweringResult<WriteCursorId> PlanLowerer::AddSchemaWriteCursorDescriptor() {
+LoweringResult<WriteCursorId> PlanLowerer::AddSchemaWriteCursorDescriptor(
+    std::uint16_t database_index) {
   WriteCursorDescriptor descriptor{
       .root_page = RootPageNumber(1),
       .columns =
@@ -1670,6 +1679,7 @@ LoweringResult<WriteCursorId> PlanLowerer::AddSchemaWriteCursorDescriptor() {
       .unique_not_null = false,
       .pending_root = false,
       .storage = WriteCursorStorageKind::kRowIdTable,
+      .database_index = database_index,
   };
   return ConvertProgramResult(AssumeValue(builder_).AddWriteCursor(std::move(descriptor)),
                               "unable to add the schema write cursor");
@@ -1694,6 +1704,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
       .record_field_count = table.stored_column_count,
       .fields = {},
       .index_columns = {},
+      .database_index = table.database_index,
   };
   if (bound_create_index_->virtual_target() != nullptr) {
     read_descriptor.fields.reserve(table.columns.size());
@@ -1735,7 +1746,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
   }
   create_index_table_cursor_ = *read_cursor;
 
-  auto schema_cursor = AddSchemaWriteCursorDescriptor();
+  auto schema_cursor = AddSchemaWriteCursorDescriptor(bound_create_index_->database_index());
   if (!schema_cursor.has_value()) {
     return std::unexpected(std::move(schema_cursor.error()));
   }
@@ -1751,6 +1762,7 @@ LoweringResult<void> PlanLowerer::AddCreateIndexDescriptors() {
       .unique_not_null = bound_create_index_->unique_not_null(),
       .pending_root = true,
       .storage = WriteCursorStorageKind::kIndex,
+      .database_index = bound_create_index_->database_index(),
   };
   OrderingRecordDescriptor sorter_descriptor{
       .field_count = static_cast<std::uint32_t>(terms.size() + 1U),

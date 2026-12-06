@@ -64,6 +64,13 @@ class VmEnvironment final {
   const VirtualTableRegistry* virtual_tables_;
 };
 
+struct VmAttachedDatabase {
+  std::uint16_t database_index = 0;
+  BtreeDatabase* database = nullptr;
+  Pager* pager = nullptr;
+  TransactionWriter* writer = nullptr;
+};
+
 class VmExecutionContext final {
  public:
   // Every referenced capability must outlive the attached VM execution context.
@@ -79,6 +86,12 @@ class VmExecutionContext final {
                      const TemporaryStorageFactory& temporary_storage,
                      const std::atomic<bool>* interrupt_flag = nullptr) noexcept;
 
+  VmExecutionContext& WithExtraDatabases(
+      std::span<const VmAttachedDatabase> extra_databases) noexcept {
+    extra_databases_ = extra_databases;
+    return *this;
+  }
+
  private:
   friend class Vm;
 
@@ -88,6 +101,7 @@ class VmExecutionContext final {
   TransactionWriter* writer_ = nullptr;
   const TemporaryStorageFactory* temporary_storage_ = nullptr;
   const std::atomic<bool>* interrupt_flag_ = nullptr;
+  std::span<const VmAttachedDatabase> extra_databases_{};
 };
 
 class Vm final {

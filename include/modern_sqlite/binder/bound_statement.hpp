@@ -70,6 +70,7 @@ struct BoundCheckConstraint {
 struct BoundMutationTarget {
   TableId table{};
   RootPageId root_page{};
+  std::uint16_t database_index = kMainDatabaseIndex;
   std::string_view table_name{};
   SourceSpan span{};
   std::vector<BoundMutationColumn> columns{};
@@ -258,6 +259,8 @@ class BoundCreateTable final {
   [[nodiscard]] const CatalogSnapshot* catalog() const noexcept;
   [[nodiscard]] CatalogVersion required_catalog_version() const noexcept;
   [[nodiscard]] std::string_view table_name() const noexcept;
+  [[nodiscard]] std::uint16_t database_index() const noexcept;
+  [[nodiscard]] std::string_view schema_name() const noexcept;
   [[nodiscard]] bool if_not_exists() const noexcept;
   [[nodiscard]] bool no_op() const noexcept;
   [[nodiscard]] std::string_view canonical_sql() const noexcept;
@@ -293,6 +296,8 @@ class BoundCreateIndex final {
   [[nodiscard]] RootPageId table_root_page() const noexcept;
   [[nodiscard]] std::string_view index_name() const noexcept;
   [[nodiscard]] std::string_view table_name() const noexcept;
+  [[nodiscard]] std::uint16_t database_index() const noexcept;
+  [[nodiscard]] std::string_view schema_name() const noexcept;
   [[nodiscard]] bool unique() const noexcept;
   [[nodiscard]] bool unique_not_null() const noexcept;
   [[nodiscard]] bool if_not_exists() const noexcept;
@@ -427,6 +432,7 @@ struct BoundPragma {
   std::optional<std::string> text_value{};
   std::optional<std::string> target_name{};
   std::optional<SchemaScope> schema_scope{};
+  std::optional<std::string> attached_schema_name{};
   bool has_argument = false;
   bool schema_qualified = false;
 };
@@ -442,6 +448,8 @@ struct BoundAlterTable {
   CatalogSnapshotPtr catalog{};
   CatalogVersion required_catalog_version{};
   BoundAlterTableKind kind = BoundAlterTableKind::kRenameTable;
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name = "main";
   TableId table_id{};
   std::string table_name{};
   std::string new_table_name{};
@@ -470,6 +478,8 @@ enum class BoundDropObjectKind : std::uint8_t {
 struct BoundDropObject {
   CatalogSnapshotPtr catalog{};
   CatalogVersion required_catalog_version{};
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name = "main";
   std::string object_name{};
   std::vector<RootPageId> root_pages_to_drop{};
   std::optional<TableId> table_id{};
@@ -514,6 +524,8 @@ struct BoundCreateTableAsSelectColumn {
 struct BoundCreateTableAsSelect {
   CatalogSnapshotPtr catalog{};
   CatalogVersion required_catalog_version{};
+  std::uint16_t database_index = kMainDatabaseIndex;
+  std::string schema_name = "main";
   std::string table_name{};
   std::string canonical_sql{};
   std::vector<BoundCreateTableAsSelectColumn> columns{};
@@ -568,11 +580,24 @@ struct BoundRollbackToSavepoint {
   std::string name{};
 };
 
-using BoundStatement = std::variant<
-    BoundSelect, BoundInsert, BoundUpdate, BoundDelete, BoundCreateTable, BoundCreateTableAsSelect,
-    BoundCreateIndex, BoundCreateVirtualTable, BoundSchemaDdl, BoundDropObject, BoundReindex,
-    BoundPragma, BoundAlterTable, BoundAnalyze, BoundBeginTransaction, BoundCommitTransaction,
-    BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint, BoundRollbackToSavepoint>;
+struct BoundAttachDatabase {
+  std::optional<std::string> literal_path{};
+  std::optional<BoundSelect> path_query{};
+  std::vector<std::optional<std::string>> parameter_names{};
+  std::string schema_name{};
+};
+
+struct BoundDetachDatabase {
+  std::string schema_name{};
+};
+
+using BoundStatement =
+    std::variant<BoundSelect, BoundInsert, BoundUpdate, BoundDelete, BoundCreateTable,
+                 BoundCreateTableAsSelect, BoundCreateIndex, BoundCreateVirtualTable,
+                 BoundSchemaDdl, BoundDropObject, BoundReindex, BoundPragma, BoundAlterTable,
+                 BoundAnalyze, BoundBeginTransaction, BoundCommitTransaction,
+                 BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint,
+                 BoundRollbackToSavepoint, BoundAttachDatabase, BoundDetachDatabase>;
 
 using BindStatementResult = std::expected<BoundStatement, BindError>;
 

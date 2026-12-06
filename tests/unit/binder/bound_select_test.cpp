@@ -3980,12 +3980,23 @@ TEST(StatementBinder, RejectsUnsupportedCreateTableShapes) {
                            BindErrorCode::InvalidDefault, ErrorCode::kGeneric, "not constant");
 
   for (const std::string_view sql : {
-           "CREATE TEMP TABLE temp_items(id)",
            "CREATE TABLE bad(value TEXT) WITHOUT ROWID",
        }) {
     const BindStatementResult bound = BindStatement(ParseTree(sql), catalog);
     ASSERT_FALSE(bound.has_value()) << sql;
     EXPECT_EQ(BindErrorCode::kUnsupportedFeature, bound.error().code) << sql;
+  }
+
+  // CREATE TEMP TABLE binds into the temp schema (database_index = kTempDatabaseIndex).
+  {
+    const BindStatementResult bound =
+        BindStatement(ParseTree("CREATE TEMP TABLE temp_items(id)"), catalog);
+    ASSERT_TRUE(bound.has_value());
+    const auto* create = std::get_if<BoundCreateTable>(&*bound);
+    ASSERT_NE(nullptr, create);
+    EXPECT_EQ(kTempDatabaseIndex, create->database_index());
+    EXPECT_EQ("temp", create->schema_name());
+    EXPECT_EQ("temp_items", create->table_name());
   }
 }
 

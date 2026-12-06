@@ -69,6 +69,8 @@ Status AstValidator::Validate(const Statement& statement) {
           [this](const RollbackToSavepointStatement& savepoint) {
             return ValidateSavepoint(savepoint.span, savepoint.name);
           },
+          [this](const AttachDatabaseStatement& attach) { return ValidateAttach(attach); },
+          [this](const DetachDatabaseStatement& detach) { return ValidateDetach(detach); },
       },
       statement);
   if (!statement_status.has_value()) {

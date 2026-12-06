@@ -852,7 +852,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       const BoundMutationTarget& target, const BoundUpdate* update = nullptr,
       bool include_all_for_replace = false);
 
-  [[nodiscard]] LoweringResult<WriteCursorId> AddSchemaWriteCursorDescriptor();
+  [[nodiscard]] LoweringResult<WriteCursorId> AddSchemaWriteCursorDescriptor(
+      std::uint16_t database_index = kMainDatabaseIndex);
 
   [[nodiscard]] LoweringResult<void> AddCreateIndexDescriptors();
 

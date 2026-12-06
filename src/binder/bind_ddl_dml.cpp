@@ -1,3 +1,4 @@
+#include "modern_sqlite/syntax/parser.hpp"
 #include "statement_binder_internal.hpp"
 
 namespace modern_sqlite::binder_detail {
@@ -177,6 +178,60 @@ BindStatementResult StatementBinder::RunStatement() {
       return std::unexpected(std::move(name.error()));
     }
     return BoundStatement{BoundRollbackToSavepoint{.name = std::move(*name)}};
+  }
+  if (const auto* attach = std::get_if<AttachDatabaseStatement>(&tree_.statement());
+      attach != nullptr) {
+    BindExpected<std::string> schema_name = Dequote(attach->schema_name);
+    if (!schema_name.has_value()) {
+      return std::unexpected(std::move(schema_name.error()));
+    }
+    const Expression& expr = tree_.expression(attach->file_expression);
+    if (const auto* lit = std::get_if<LiteralExpression>(&expr.payload);
+        lit != nullptr && lit->kind == LiteralKind::kString) {
+      auto decoded = Dequote(lit->token);
+      if (!decoded.has_value()) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+                                           "invalid ATTACH database path literal"));
+      }
+      return BoundStatement{BoundAttachDatabase{
+          .literal_path = std::move(*decoded),
+          .schema_name = std::move(*schema_name),
+      }};
+    }
+    std::string select_sql = "SELECT ";
+    select_sql.append(SpanText(expr.span));
+    auto parsed = ParseOne(Utf8View{select_sql});
+    if (!parsed.has_value() || !parsed->tree.has_value()) {
+      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+                                         "invalid ATTACH filename expression"));
+    }
+    auto bound_query = BindStatement(std::move(*parsed->tree), catalog_, environment_, options_);
+    if (!bound_query.has_value()) {
+      return std::unexpected(std::move(bound_query.error()));
+    }
+    auto* sel = std::get_if<BoundSelect>(&*bound_query);
+    if (sel == nullptr) {
+      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, expr.span,
+                                         "ATTACH filename must be a scalar expression"));
+    }
+    std::vector<std::optional<std::string>> param_names;
+    param_names.reserve(sel->parameters().size());
+    for (const BoundParameter& param : sel->parameters()) {
+      param_names.push_back(param.name);
+    }
+    return BoundStatement{BoundAttachDatabase{
+        .path_query = std::move(*sel),
+        .parameter_names = std::move(param_names),
+        .schema_name = std::move(*schema_name),
+    }};
+  }
+  if (const auto* detach = std::get_if<DetachDatabaseStatement>(&tree_.statement());
+      detach != nullptr) {
+    BindExpected<std::string> schema_name = Dequote(detach->schema_name);
+    if (!schema_name.has_value()) {
+      return std::unexpected(std::move(schema_name.error()));
+    }
+    return BoundStatement{BoundDetachDatabase{.schema_name = std::move(*schema_name)}};
   }
   const SourceSpan span =
       std::visit([](const auto& statement) { return statement.span; }, tree_.statement());
@@ -562,10 +617,28 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   if (!parts.has_value()) {
     return std::unexpected(std::move(parts.error()));
   }
-  if (parts->empty() || parts->size() > 2U ||
-      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, table.name.span,
-                                       "only the main schema is writable"));
+  if (parts->empty() || parts->size() > 2U) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kUnsupportedFeature, table.name.span, "invalid table name"));
+  }
+  std::uint16_t target_db_index = kMainDatabaseIndex;
+  std::string target_schema_name{catalog_->schema_name()};
+  if (table.temporary) {
+    if (parts->size() == 2U && !IsTempSchemaName(parts->front())) {
+      return std::unexpected(BinderError(BindErrorCode::kInvalidInput, table.name.span,
+                                         "temporary table name must be unqualified"));
+    }
+    target_db_index = kTempDatabaseIndex;
+    target_schema_name = "temp";
+  } else if (parts->size() == 2U) {
+    const auto resolved_db = catalog_->FindSchemaDatabaseIndex(parts->front());
+    if (!resolved_db.has_value()) {
+      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, table.name.span,
+                                               "unknown database " + std::string{parts->front()}));
+    }
+    target_db_index = *resolved_db;
+    const auto sname = catalog_->SchemaNameForDatabase(target_db_index);
+    target_schema_name = sname.has_value() ? std::string{*sname} : std::string{parts->front()};
   }
   const std::string_view table_name = parts->back();
   if (HasSqlitePrefix(table_name)) {
@@ -573,7 +646,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
         SchemaLookupError(BindErrorCode::kObjectNameReserved, table.name.span,
                           "object name reserved for internal use: " + std::string{table_name}));
   }
-  if (catalog_->FindIndex(table_name).has_value()) {
+  if (catalog_->FindIndex(table_name, target_db_index).has_value()) {
     return std::unexpected(
         SchemaLookupError(BindErrorCode::kTableAlreadyExists, table.name.span,
                           "there is already an index named " + std::string{table_name}));
@@ -582,11 +655,18 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   auto output = std::make_unique<BoundCreateTable::Impl>();
   output->source.assign(tree_.source().bytes());
   output->catalog = catalog_;
+  output->database_index = target_db_index;
+  output->schema_name = target_schema_name;
   output->table_name = std::string{table_name};
   output->if_not_exists = table.if_not_exists;
-  if (catalog_->FindTable(table_name).has_value() ||
-      catalog_->FindView(table_name, SchemaScope::kMain).has_value() ||
-      catalog_->FindVirtualTable(table_name).has_value()) {
+  const bool conflict_view = (target_db_index == kMainDatabaseIndex &&
+                              catalog_->FindView(table_name, SchemaScope::kMain).has_value()) ||
+                             (target_db_index == kTempDatabaseIndex &&
+                              catalog_->FindView(table_name, SchemaScope::kTemp).has_value());
+  const bool conflict_vtab =
+      target_db_index == kMainDatabaseIndex && catalog_->FindVirtualTable(table_name).has_value();
+  if (catalog_->FindTable(table_name, target_db_index).has_value() || conflict_view ||
+      conflict_vtab) {
     if (!table.if_not_exists) {
       return std::unexpected(
           SchemaLookupError(BindErrorCode::kTableAlreadyExists, table.name.span,
@@ -596,7 +676,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
     return BoundCreateTable(std::move(output));
   }
 
-  if (table.temporary || table.without_rowid) {
+  if (table.without_rowid) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, table.span,
                                        "CREATE TABLE shape is not supported"));
   }
@@ -1188,7 +1268,7 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   output->rowid_alias = rowid_alias;
   output->autoincrement = autoincrement;
   output->creates_sqlite_sequence =
-      autoincrement && !catalog_->FindTable("sqlite_sequence").has_value();
+      autoincrement && !catalog_->FindTable("sqlite_sequence", target_db_index).has_value();
   return BoundCreateTable(std::move(output));
 }
 
@@ -1203,10 +1283,18 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
   if (!index_parts.has_value()) {
     return std::unexpected(std::move(index_parts.error()));
   }
-  if (index_parts->empty() || index_parts->size() > 2U ||
-      (index_parts->size() == 2U && !NamesEqual(index_parts->front(), catalog_->schema_name()))) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, index.name.span,
-                                       "only the main schema is writable"));
+  if (index_parts->empty() || index_parts->size() > 2U) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kUnsupportedFeature, index.name.span, "invalid index name"));
+  }
+  std::optional<std::uint16_t> explicit_db;
+  if (index_parts->size() == 2U) {
+    explicit_db = catalog_->FindSchemaDatabaseIndex(index_parts->front());
+    if (!explicit_db.has_value()) {
+      return std::unexpected(
+          SchemaLookupError(BindErrorCode::kNoSuchTable, index.name.span,
+                            "unknown database " + std::string{index_parts->front()}));
+    }
   }
   BindExpected<DecodedNameParts> table_parts = NameParts(index.table);
   if (!table_parts.has_value()) {
@@ -1219,12 +1307,17 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
 
   const std::string_view index_name = index_parts->back();
   const std::string_view table_name = table_parts->back();
-  const std::optional<TableId> table_id = catalog_->FindTable(table_name);
+  const std::optional<TableId> table_id = explicit_db.has_value()
+                                              ? catalog_->FindTable(table_name, *explicit_db)
+                                              : catalog_->FindTable(table_name);
   if (!table_id.has_value()) {
+    const std::string prefix =
+        explicit_db.has_value() ? (std::string{index_parts->front()} + ".") : std::string{"main."};
     return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, index.table.span,
-                                             "no such table: main." + std::string{table_name}));
+                                             "no such table: " + prefix + std::string{table_name}));
   }
   const CatalogTable& table = catalog_->table(*table_id);
+  const std::uint16_t target_db_index = table.database_index;
   if (table.without_rowid || HasSqlitePrefix(table.name)) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, index.table.span,
                                        "table shape is not supported for CREATE INDEX"));
@@ -1234,9 +1327,14 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
         BinderError(BindErrorCode::kObjectNameReserved, index.name.span,
                     "object name reserved for internal use: " + std::string{index_name}));
   }
-  if (catalog_->FindTable(index_name).has_value() ||
-      catalog_->FindView(index_name, SchemaScope::kMain).has_value() ||
-      catalog_->FindVirtualTable(index_name).has_value()) {
+  const bool conflict_view = (target_db_index == kMainDatabaseIndex &&
+                              catalog_->FindView(index_name, SchemaScope::kMain).has_value()) ||
+                             (target_db_index == kTempDatabaseIndex &&
+                              catalog_->FindView(index_name, SchemaScope::kTemp).has_value());
+  const bool conflict_vtab =
+      target_db_index == kMainDatabaseIndex && catalog_->FindVirtualTable(index_name).has_value();
+  if (catalog_->FindTable(index_name, target_db_index).has_value() || conflict_view ||
+      conflict_vtab) {
     return std::unexpected(
         BinderError(BindErrorCode::kTableAlreadyExists, index.name.span,
                     "there is already a table or view named " + std::string{index_name}));
@@ -1245,6 +1343,8 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
   auto output = std::make_unique<BoundCreateIndex::Impl>();
   output->source.assign(tree_.source().bytes());
   output->catalog = catalog_;
+  output->database_index = target_db_index;
+  output->schema_name = table.schema_name;
   output->table = *table_id;
   output->table_root_page = table.root_page;
   output->index_name = std::string{index_name};
@@ -1253,7 +1353,7 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
   output->unique_not_null = index.unique;
   output->if_not_exists = index.if_not_exists;
 
-  if (catalog_->FindIndex(index_name).has_value()) {
+  if (catalog_->FindIndex(index_name, target_db_index).has_value()) {
     if (!index.if_not_exists) {
       return std::unexpected(BinderError(BindErrorCode::kIndexAlreadyExists, index.name.span,
                                          "index " + std::string{index_name} + " already exists"));
@@ -1626,42 +1726,47 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
     return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
                                              "no such table: " + std::string{SpanText(name.span)}));
   }
-  const bool explicit_temp = parts->size() == 2U && IsTempSchemaName(parts->front());
-  const bool explicit_main =
-      parts->size() == 2U && NamesEqual(parts->front(), catalog_->schema_name());
-  if (parts->size() == 2U && !explicit_temp && !explicit_main) {
-    return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
-                                             "no such table: " + std::string{SpanText(name.span)}));
+  std::optional<std::uint16_t> explicit_db;
+  if (parts->size() == 2U) {
+    explicit_db = catalog_->FindSchemaDatabaseIndex(parts->front());
+    if (!explicit_db.has_value()) {
+      return std::unexpected(
+          SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
+                            "no such table: " + std::string{SpanText(name.span)}));
+    }
   }
+  const bool explicit_temp = explicit_db == kTempDatabaseIndex;
+  const bool explicit_main = explicit_db == kMainDatabaseIndex;
   const std::string_view requested_name = parts->back();
   if (IsSchemaTableName(requested_name) ||
       (!explicit_main && IsTempSchemaTableName(requested_name))) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, name.span,
                                        "sqlite_schema mutation is not supported"));
   }
-  if (explicit_temp) {
-    if (catalog_->FindView(requested_name, SchemaScope::kTemp).has_value()) {
-      return std::unexpected(
-          BinderError(BindErrorCode::kUnsupportedFeature, name.span,
-                      "cannot modify " + std::string{requested_name} + " because it is a view"));
-    }
-    return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
-                                             "no such table: temp." + std::string{requested_name}));
-  }
-  if (!explicit_main && catalog_->FindView(requested_name, SchemaScope::kTemp).has_value()) {
+  if (explicit_temp && catalog_->FindView(requested_name, SchemaScope::kTemp).has_value()) {
     return std::unexpected(
         BinderError(BindErrorCode::kUnsupportedFeature, name.span,
                     "cannot modify " + std::string{requested_name} + " because it is a view"));
   }
-  const std::optional<TableId> table_id = catalog_->FindTable(requested_name);
+  if (!explicit_db.has_value() &&
+      !catalog_->FindTable(requested_name, kTempDatabaseIndex).has_value() &&
+      catalog_->FindView(requested_name, SchemaScope::kTemp).has_value()) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kUnsupportedFeature, name.span,
+                    "cannot modify " + std::string{requested_name} + " because it is a view"));
+  }
+  const std::optional<TableId> table_id = explicit_db.has_value()
+                                              ? catalog_->FindTable(requested_name, *explicit_db)
+                                              : catalog_->FindTable(requested_name);
   if (!table_id.has_value()) {
-    if (catalog_->FindView(requested_name, SchemaScope::kMain).has_value()) {
+    if ((!explicit_db.has_value() || explicit_main) &&
+        catalog_->FindView(requested_name, SchemaScope::kMain).has_value()) {
       return std::unexpected(
           BinderError(BindErrorCode::kUnsupportedFeature, name.span,
                       "cannot modify " + std::string{requested_name} + " because it is a view"));
     }
     return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
-                                             "no such table: " + std::string{requested_name}));
+                                             "no such table: " + std::string{SpanText(name.span)}));
   }
   const CatalogTable& table = catalog_->table(*table_id);
   if (table.without_rowid) {
@@ -1671,7 +1776,8 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
 
   std::optional<RootPageId> sequence_root_page;
   if (table.autoincrement) {
-    const std::optional<TableId> seq_id = catalog_->FindTable("sqlite_sequence");
+    const std::optional<TableId> seq_id =
+        catalog_->FindTable("sqlite_sequence", table.database_index);
     if (!seq_id.has_value()) {
       return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, name.span,
                                          "sqlite_sequence table is missing"));
@@ -1708,6 +1814,7 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
   BoundMutationTarget target{
       .table = *table_id,
       .root_page = table.root_page,
+      .database_index = table.database_index,
       .table_name = table.name,
       .span = name.span,
       .rowid_alias = table.rowid_alias,

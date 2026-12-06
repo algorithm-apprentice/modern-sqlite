@@ -1013,4 +1013,40 @@ Status AstValidator::ValidateSavepoint(SourceSpan span, SourceSpan name) const {
   return {};
 }
 
+Status AstValidator::ValidateAttach(const AttachDatabaseStatement& attach) {
+  const Status root_status = ValidateRootSpan(attach.span);
+  if (!root_status.has_value()) {
+    return root_status;
+  }
+  const Status expr_status = ReferenceExpression(attach.file_expression, attach.span, std::nullopt);
+  if (!expr_status.has_value()) {
+    return expr_status;
+  }
+  const Status name_status = ValidateContainedSpan(attach.schema_name, attach.span);
+  if (!name_status.has_value()) {
+    return name_status;
+  }
+  if (attach.schema_name.begin() <= attach.span.begin() ||
+      attach.schema_name.end() != attach.span.end()) {
+    return Misuse("ATTACH schema name must be the final statement component");
+  }
+  return {};
+}
+
+Status AstValidator::ValidateDetach(const DetachDatabaseStatement& detach) const {
+  const Status root_status = ValidateRootSpan(detach.span);
+  if (!root_status.has_value()) {
+    return root_status;
+  }
+  const Status name_status = ValidateContainedSpan(detach.schema_name, detach.span);
+  if (!name_status.has_value()) {
+    return name_status;
+  }
+  if (detach.schema_name.begin() <= detach.span.begin() ||
+      detach.schema_name.end() != detach.span.end()) {
+    return Misuse("DETACH schema name must be the final statement component");
+  }
+  return {};
+}
+
 }  // namespace modern_sqlite::syntax_detail

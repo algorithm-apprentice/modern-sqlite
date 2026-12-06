@@ -1029,12 +1029,15 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   if (parts->empty() || parts->size() > 2U) {
     return NoSuchTable(source.name.span);
   }
-  const bool explicit_temp = parts->size() == 2U && IsTempSchemaName((*parts)[0]);
-  const bool explicit_main =
-      parts->size() == 2U && NamesEqual((*parts)[0], catalog_->schema_name());
-  if (parts->size() == 2U && !explicit_temp && !explicit_main) {
-    return NoSuchTable(source.name.span);
+  std::optional<std::uint16_t> explicit_db;
+  if (parts->size() == 2U) {
+    explicit_db = catalog_->FindSchemaDatabaseIndex((*parts)[0]);
+    if (!explicit_db.has_value()) {
+      return NoSuchTable(source.name.span);
+    }
   }
+  const bool explicit_temp = explicit_db == kTempDatabaseIndex;
+  const bool explicit_main = explicit_db == kMainDatabaseIndex;
 
   const std::string_view requested_name = parts->back();
   const auto reject_unexpected_args = [&]() -> BindExpected<void> {
@@ -1059,7 +1062,7 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .subquery = std::nullopt,
         .cte = std::nullopt,
         .view = std::nullopt,
-        .temp_schema_table = true,
+        .schema_table_db_index = kTempDatabaseIndex,
         .name = "sqlite_temp_schema",
         .alias = std::move(alias),
         .subquery_columns = {"type", "name", "tbl_name", "rootpage", "sql"},
@@ -1093,9 +1096,53 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     if (IsSchemaTableName(requested_name) || IsTempSchemaTableName(requested_name)) {
       return make_temp_schema_def();
     }
+    if (const auto temp_table_id = catalog_->FindTable(requested_name, kTempDatabaseIndex);
+        temp_table_id.has_value()) {
+      if (auto ok = reject_unexpected_args(); !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+      return TableSourceDefinition{
+          .kind = BoundSourceKind::kCatalogTable,
+          .table = temp_table_id,
+          .name = catalog_->table(*temp_table_id).name,
+          .alias = std::move(alias),
+      };
+    }
     if (const auto temp_view_id = catalog_->FindView(requested_name, SchemaScope::kTemp);
         temp_view_id.has_value()) {
       return make_view_def(*temp_view_id);
+    }
+    return NoSuchTable(source.name.span);
+  }
+
+  if (explicit_db.has_value() && *explicit_db > kTempDatabaseIndex) {
+    if (IsSchemaTableName(requested_name)) {
+      if (auto ok = reject_unexpected_args(); !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+      return TableSourceDefinition{
+          .kind = BoundSourceKind::kSubquery,
+          .table = std::nullopt,
+          .subquery = std::nullopt,
+          .cte = std::nullopt,
+          .view = std::nullopt,
+          .schema_table_db_index = explicit_db,
+          .name = "sqlite_schema",
+          .alias = std::move(alias),
+          .subquery_columns = {"type", "name", "tbl_name", "rootpage", "sql"},
+      };
+    }
+    if (const auto attached_table_id = catalog_->FindTable(requested_name, *explicit_db);
+        attached_table_id.has_value()) {
+      if (auto ok = reject_unexpected_args(); !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+      return TableSourceDefinition{
+          .kind = BoundSourceKind::kCatalogTable,
+          .table = attached_table_id,
+          .name = catalog_->table(*attached_table_id).name,
+          .alias = std::move(alias),
+      };
     }
     return NoSuchTable(source.name.span);
   }
@@ -1169,7 +1216,11 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     }
   }
 
-  const std::optional<TableId> table_id = catalog_->FindTable(requested_name);
+  const std::optional<TableId> table_id =
+      explicit_main
+          ? catalog_->FindTable(requested_name, kMainDatabaseIndex)
+          : (restrict_to_main_schema_ ? catalog_->FindTable(requested_name, kMainDatabaseIndex)
+                                      : catalog_->FindTable(requested_name));
   if (table_id.has_value()) {
     if (auto ok = reject_unexpected_args(); !ok.has_value()) {
       return std::unexpected(std::move(ok.error()));
@@ -1612,8 +1663,12 @@ BindExpected<void> StatementBinder::BindWildcardColumn(std::size_t owner_index,
             ? std::nullopt
             : (value_owner->subquery
                    ? std::optional{SourceQualification{.name = source_name, .subquery_only = true}}
-                   : std::optional{SourceQualification{.schema = catalog_->schema_name(),
-                                                       .name = source_name}});
+                   : std::optional{SourceQualification{
+                         .schema = value_owner->table.has_value()
+                                       ? std::string_view{catalog_->table(*value_owner->table)
+                                                              .schema_name}
+                                       : catalog_->schema_name(),
+                         .name = source_name}});
     resolved = ResolveSourceName(value_column->name, span, qualification, source_scope_.states,
                                  source_scope_.table_sources);
   }
@@ -1666,6 +1721,7 @@ BindExpected<void> StatementBinder::ExpandWildcard(const std::optional<DecodedNa
 bool StatementBinder::WildcardQualifierMatches(std::string_view name,
                                                const std::optional<std::string>& alias,
                                                bool schema_table, bool subquery,
+                                               std::string_view schema_name,
                                                const DecodedNameParts& parts) const noexcept {
   if (parts.empty() || parts.size() > 2U) {
     return false;
@@ -1674,7 +1730,7 @@ bool StatementBinder::WildcardQualifierMatches(std::string_view name,
     const std::string_view effective = alias.has_value() ? std::string_view{*alias} : name;
     return parts.size() == 1U && !effective.empty() && NamesEqual(parts.back(), effective);
   }
-  if (parts.size() == 2U && !NamesEqual(parts.front(), catalog_->schema_name())) {
+  if (parts.size() == 2U && !NamesEqual(parts.front(), schema_name)) {
     return false;
   }
   const std::string_view qualifier = parts.back();
@@ -1689,18 +1745,25 @@ bool StatementBinder::WildcardQualifierMatches(std::string_view name,
 
 bool StatementBinder::WildcardQualifierMatches(const SourceState& source,
                                                const DecodedNameParts& parts) const noexcept {
+  const std::string_view schema_name =
+      source.table.has_value() ? std::string_view{catalog_->table(*source.table).schema_name}
+                               : catalog_->schema_name();
   return WildcardQualifierMatches(source.name, source.alias, source.schema_table, source.subquery,
-                                  parts);
+                                  schema_name, parts);
 }
 
 bool StatementBinder::WildcardQualifierMatches(const PreparedTableSource& source,
                                                const DecodedNameParts& parts) const noexcept {
   const auto& definition = source.definition;
+  const std::string_view schema_name =
+      definition.table.has_value()
+          ? std::string_view{catalog_->table(*definition.table).schema_name}
+          : catalog_->schema_name();
   return WildcardQualifierMatches(definition.name, definition.alias,
                                   definition.kind == BoundSourceKind::kSchemaTable,
                                   definition.kind == BoundSourceKind::kSubquery ||
                                       definition.kind == BoundSourceKind::kRecursiveWorkingTable,
-                                  parts);
+                                  schema_name, parts);
 }
 
 }  // namespace modern_sqlite::binder_detail

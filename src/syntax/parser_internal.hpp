@@ -395,6 +395,8 @@ class Parser final {
   [[nodiscard]] StatementResult ParseAlter();
   [[nodiscard]] StatementResult ParseAnalyze();
   [[nodiscard]] StatementResult ParseCreate();
+  [[nodiscard]] StatementResult ParseAttach();
+  [[nodiscard]] StatementResult ParseDetach();
   [[nodiscard]] bool IsUnsupportedStatementStart(TokenKind kind) const noexcept;
   [[nodiscard]] StatementResult ParseStatement();
   [[nodiscard]] static SourceSpan StatementSpan(const Statement& statement);
