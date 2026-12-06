@@ -979,9 +979,11 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
 }
 void Vm::Impl::ClearExecution() noexcept {
   if (!execution_dirty_) {
+    fast_stream_.Reset();
     return;
   }
   execution_dirty_ = false;
+  fast_stream_.Reset();
   if (!subroutine_continuations_.empty()) {
     subroutine_continuations_.clear();
   }
@@ -1529,6 +1531,7 @@ Status Vm::Impl::Initialize() {
   }
   functions_ = nullptr;
   available_collations_ = {};
+  AnalyzeFastKernels();
   return {};
 }
 

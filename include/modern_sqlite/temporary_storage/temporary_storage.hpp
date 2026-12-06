@@ -328,6 +328,11 @@ enum class TopNCheckResult : std::uint8_t {
 
 [[nodiscard]] std::string_view BoundedTopNStateName(BoundedTopNState state) noexcept;
 
+struct TopNInt64Threshold {
+  bool descending = false;
+  std::int64_t worst_key = 0;
+};
+
 class BoundedTopN final {
  public:
   BoundedTopN(const BoundedTopN&) = delete;
@@ -345,6 +350,7 @@ class BoundedTopN final {
 
   [[nodiscard]] Result<TopNCheckResult> CheckCandidate(ByteBuffer key);
   [[nodiscard]] Result<TopNCheckResult> CheckCandidateValues(std::span<const SqlValue> key);
+  [[nodiscard]] std::optional<TopNInt64Threshold> TryGetInt64RejectThreshold() const noexcept;
   [[nodiscard]] Status Insert(ByteBuffer record);
   // Borrows input only until return; queue records own their bytes.
   [[nodiscard]] Status InsertEncoded(ByteView record);

@@ -39,6 +39,7 @@
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "modern_sqlite/vm/vm.hpp"
+#include "vm_scan_kernels.hpp"
 
 namespace modern_sqlite {
 namespace vm_detail {
@@ -1129,6 +1130,22 @@ struct Vm::Impl {
 
   void ClearExecution() noexcept;
 
+  struct FastKernelOutcome {
+    enum class Kind : std::uint8_t {
+      kFallback = 0,
+      kJumpToPc = 1,
+      kReturnStep = 2,
+    };
+    Kind kind = Kind::kFallback;
+    std::uint32_t next_pc = 0;
+    VmStep step = VmStep::kDone;
+    bool disable_fast_entry = false;
+  };
+
+  void AnalyzeFastKernels() noexcept;
+  [[nodiscard]] Result<std::optional<VmStep>> TryStepFastStream();
+  [[nodiscard]] Result<FastKernelOutcome> TryRunFastKernel(std::uint64_t& step_instruction_count);
+
   const BytecodeProgram* program_;
   BtreeDatabase* database_ = nullptr;
   Pager* pager_ = nullptr;
@@ -1187,6 +1204,8 @@ struct Vm::Impl {
   bool has_last_table_leaf_hint_ = false;
   const Pager* last_validated_pager_ = nullptr;
   const TemporaryStorageFactory* last_validated_temp_ = nullptr;
+  vm_detail::VmFastKernelPlan fast_kernels_{};
+  vm_detail::VmFastStreamState fast_stream_{};
 };
 
 }  // namespace modern_sqlite

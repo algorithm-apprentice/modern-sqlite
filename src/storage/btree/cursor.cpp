@@ -62,6 +62,9 @@ using btree_internal::TryParseCachedPage;
 
 class CursorCore final : public btree_internal::CursorState {
  private:
+  template <typename CursorCoreT>
+  friend Result<std::uint64_t> btree_internal::CountBtreeEntries(CursorCoreT&);
+
   struct Frame {
     explicit Frame(ReadPagePin page_pin) noexcept : pin(std::move(page_pin)) {}
 
@@ -69,28 +72,11 @@ class CursorCore final : public btree_internal::CursorState {
     std::size_t index = 0;
   };
 
-  struct RootPage {
-    ReadPagePin pin;
-    BtreePageView view;
-  };
+  using RootPage = btree_internal::LoadedBtreeRoot;
 
   [[nodiscard]] static Result<RootPage> LoadRoot(Pager& pager, PageNumber root_page,
                                                  BtreePageGeometry geometry, bool table) {
-    auto pin = pager.ReadPage(root_page);
-    if (!pin.has_value()) {
-      return std::unexpected(std::move(pin.error()));
-    }
-    auto page = ParseCachedPage(pin->frame(), root_page, geometry);
-    if (!page.has_value()) {
-      return std::unexpected(std::move(page.error()));
-    }
-    if (page->is_table() != table) {
-      return std::unexpected(Corruption("B-tree root has the wrong tree kind"));
-    }
-    if (page->cell_count() == 0 && !page->is_leaf() && root_page != PageNumber{1}) {
-      return std::unexpected(Corruption("only page one may contain an empty interior B-tree root"));
-    }
-    return RootPage{.pin = std::move(*pin), .view = *page};
+    return btree_internal::LoadBtreeRoot(pager, root_page, geometry, table);
   }
 
  public:
@@ -377,6 +363,33 @@ class CursorCore final : public btree_internal::CursorState {
       }
     }
     return false;
+  }
+
+  [[nodiscard]] bool TryBorrowLeafBatch(BtreeLeafBatch& out) const noexcept {
+    if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() && page_view_->is_leaf() &&
+        pager_->in_read_transaction() && pager_->data_version() == data_version_ &&
+        frame_count_ > 0U) {
+      if (const auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
+        out = BtreeLeafBatch{
+            .page = &*page_view_,
+            .current_index = opt->index,
+            .cell_count = page_view_->cell_count(),
+        };
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void CommitLeafIndex(std::size_t cell_index) noexcept {
+    if (state_ == BtreeCursorPhase::Valid && page_view_.has_value() && page_view_->is_leaf() &&
+        frame_count_ > 0U && cell_index < page_view_->cell_count()) {
+      if (auto& opt = frames_[frame_count_ - 1U]; opt.has_value()) {
+        cell_view_.reset();
+        InvalidateOverflowPages();
+        opt->index = cell_index;
+      }
+    }
   }
 
   [[nodiscard]] bool TryBorrowLocalPayload(ByteView& local_payload_out,
@@ -1771,48 +1784,12 @@ class CursorCore final : public btree_internal::CursorState {
     --frame_count_;
   }
 
+  [[nodiscard]] bool is_table_cursor() const noexcept { return table_; }
+  [[nodiscard]] std::size_t frame_depth() const noexcept { return frame_count_; }
+  [[nodiscard]] std::size_t current_frame_index() const noexcept { return CurrentFrame().index; }
+
   [[nodiscard]] Result<std::uint64_t> CountEntriesImpl() {
-    auto ready = ResetToRoot();
-    if (!ready.has_value()) {
-      return std::unexpected(std::move(ready.error()));
-    }
-    if (!*ready) {
-      return 0;
-    }
-    std::uint64_t entries = 0;
-    while (true) {
-      auto page = CurrentPage();
-      if (!page.has_value()) {
-        return std::unexpected(std::move(page.error()));
-      }
-      if ((*page)->is_leaf() || !table_) {
-        const auto cells = static_cast<std::uint64_t>((*page)->cell_count());
-        if (cells > std::numeric_limits<std::uint64_t>::max() - entries) {
-          return std::unexpected(Corruption("B-tree entry count is out of range"));
-        }
-        entries += cells;
-      }
-      if ((*page)->is_leaf()) {
-        while (true) {
-          if (frame_count_ == 1U) {
-            return entries;
-          }
-          PopFrame();
-          page = CurrentPage();
-          if (!page.has_value()) {
-            return std::unexpected(std::move(page.error()));
-          }
-          if (CurrentFrame().index < (*page)->cell_count()) {
-            SetCurrentIndex(CurrentFrame().index + 1U);
-            break;
-          }
-        }
-      }
-      auto descended = DescendChild(CurrentFrame().index, **page);
-      if (!descended.has_value()) {
-        return std::unexpected(std::move(descended.error()));
-      }
-    }
+    return btree_internal::CountBtreeEntries(*this);
   }
 
   [[nodiscard]] Result<bool> NextImpl() {
@@ -2083,6 +2060,16 @@ bool TableBtreeCursor::TryNextLeafLocal(ByteView& local_payload_out,
 bool TableBtreeCursor::TryBorrowLocalPayload(ByteView& local_payload_out,
                                              std::int64_t* rowid_out) const noexcept {
   return impl_ != nullptr && impl_->core.TryBorrowLocalPayload(local_payload_out, rowid_out);
+}
+
+bool TableBtreeCursor::TryBorrowLeafBatch(BtreeLeafBatch& out) const noexcept {
+  return impl_ != nullptr && impl_->core.TryBorrowLeafBatch(out);
+}
+
+void TableBtreeCursor::CommitLeafIndex(std::size_t cell_index) noexcept {
+  if (impl_ != nullptr) {
+    impl_->core.CommitLeafIndex(cell_index);
+  }
 }
 
 Result<bool> TableBtreeCursor::Previous() {
@@ -2368,6 +2355,16 @@ bool IndexBtreeCursor::TryNextLeafLocal(ByteView& local_payload_out) noexcept {
 
 bool IndexBtreeCursor::TryBorrowLocalPayload(ByteView& local_payload_out) const noexcept {
   return impl_ != nullptr && impl_->core.TryBorrowLocalPayload(local_payload_out, nullptr);
+}
+
+bool IndexBtreeCursor::TryBorrowLeafBatch(BtreeLeafBatch& out) const noexcept {
+  return impl_ != nullptr && impl_->core.TryBorrowLeafBatch(out);
+}
+
+void IndexBtreeCursor::CommitLeafIndex(std::size_t cell_index) noexcept {
+  if (impl_ != nullptr) {
+    impl_->core.CommitLeafIndex(cell_index);
+  }
 }
 
 Result<bool> IndexBtreeCursor::Previous() {
