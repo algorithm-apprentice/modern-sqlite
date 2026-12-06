@@ -1456,4 +1456,73 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseAggregateInstruction&
   return std::nullopt;
 }
 
+Status Vm::Bind(ParameterId parameter, const SqlValue& value) {
+  try {
+    if (impl_ == nullptr) {
+      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot bind a moved-from VM"));
+    }
+    return impl_->Bind(parameter, value);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Status Vm::BindInt64(ParameterId parameter, std::int64_t value) {
+  try {
+    if (impl_ == nullptr) {
+      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot bind a moved-from VM"));
+    }
+    return impl_->BindInt64(parameter, value);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Status Vm::TransferBindingsFrom(Vm& source) {
+  try {
+    if (impl_ == nullptr || source.impl_ == nullptr) {
+      return std::unexpected(VmError(ErrorCode::kMisuse, "binding transfer requires valid VMs"));
+    }
+    return impl_->TransferBindingsFrom(*source.impl_);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Status Vm::ClearBindings() {
+  try {
+    if (impl_ == nullptr) {
+      return std::unexpected(
+          VmError(ErrorCode::kMisuse, "cannot clear bindings on a moved-from VM"));
+    }
+    return impl_->ClearBindings();
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Status Vm::AttachExecutionContext(VmExecutionContext context) {
+  try {
+    if (impl_ == nullptr) {
+      return std::unexpected(
+          VmError(ErrorCode::kMisuse, "cannot attach execution context to a moved-from VM"));
+    }
+    return impl_->AttachExecutionContext(context);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Status Vm::DetachExecutionContext() {
+  try {
+    if (impl_ == nullptr) {
+      return std::unexpected(
+          VmError(ErrorCode::kMisuse, "cannot detach execution context from a moved-from VM"));
+    }
+    return impl_->DetachExecutionContext();
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
 }  // namespace modern_sqlite

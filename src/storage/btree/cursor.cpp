@@ -38,9 +38,11 @@ namespace {
 using btree_internal::BtreeCursorPhase;
 using btree_internal::CursorAccess;
 using btree_internal::IsValidSeekMode;
+using btree_internal::ParseCachedPage;
 using btree_internal::PayloadReadExtent;
 using btree_internal::PrefixResultFor;
 using btree_internal::RecordOptionsFor;
+using btree_internal::TryParseCachedPage;
 
 [[nodiscard]] Error MakeError(ErrorCode code, std::string_view message) noexcept {
   return btree_internal::MakeCursorError(code, message);
@@ -71,17 +73,6 @@ class CursorCore final : public btree_internal::CursorState {
     ReadPagePin pin;
     BtreePageView view;
   };
-
-  [[nodiscard]] static std::optional<BtreePageView> TryParseCachedPage(
-      const PageFrame& frame, PageNumber expected_page, BtreePageGeometry geometry) noexcept {
-    return btree_internal::TryParseCachedPage(frame, expected_page, geometry);
-  }
-
-  [[nodiscard]] static Result<BtreePageView> ParseCachedPage(const PageFrame& frame,
-                                                             PageNumber expected_page,
-                                                             BtreePageGeometry geometry) {
-    return btree_internal::ParseCachedPage(frame, expected_page, geometry);
-  }
 
   [[nodiscard]] static Result<RootPage> LoadRoot(Pager& pager, PageNumber root_page,
                                                  BtreePageGeometry geometry, bool table) {
@@ -514,16 +505,27 @@ class CursorCore final : public btree_internal::CursorState {
     if (!child_pin.has_value()) {
       return false;
     }
-    auto view = TryParseCachedPage(child_pin->frame(), child_page, geom);
-    if (!view.has_value() || view->cell_count() == 0U || view->is_table() != expect_table) {
+    const PageFrame& frame = child_pin->frame();
+    const ByteView bytes = frame.bytes();
+    const std::uint64_t key = BtreePageView::HeaderHintKey(child_page, geom);
+    const PageFrame::HeaderHint& hint = frame.header_hint();
+    if (bytes.size() != geom.page_size().value() || child_page.value() == 0U ||
+        frame.page_number() != child_page || hint.key != key) {
       return false;
     }
+    const BtreePageView view =
+        BtreePageView::FromCachedHeader(bytes, child_page, geom, hint.word0, hint.word1);
+    if (view.cell_count() == 0U || view.is_table() != expect_table) {
+      return false;
+    }
+    MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(
+        instrumentation::BtreeReadWorkMetric::PageHeaderParse);
     for (std::size_t fi = next_depth; fi < frame_count_; ++fi) {
       frames_[fi].reset();
     }
     frames_[next_depth].emplace(std::move(*child_pin));
     frame_count_ = next_depth + 1U;
-    page_view_.emplace(*view);
+    page_view_.emplace(view);
     return true;
   }
 

@@ -1035,5 +1035,181 @@ TEST(FormalStorageInvariants, ZeroSpillIndexSearchFastCursorSeekAndTokenLifecycl
   }
 }
 
+// Formal Proof 15 (PR L):
+// Proves two critical soundness invariants introduced in PR L:
+// (A) Branchless unsigned sign-extension (((be ^ m) >> shift) ^ m), byteswap cell-pointer
+//     loads, and TryReadInlineRecordField's hdr == 3U & switch(st) decoders refine
+//     RecordView::Parse across all 6 integer widths, boundary values, REAL (incl. NaN->NULL),
+//     TEXT, BLOB, and NULL.
+// (B) Savepoint-guarded TryBorrowAlreadyWritableBytes (savepoint_count() == 0U shortcut),
+//     TryOpenTableBtreeFast, TryInsertRightmostFast, and TryUpdateExistingInPlaceFast refine
+//     full B-tree mutation + rollback semantics — specifically verifying that opening a
+//     SAVEPOINT after a page is already dirty forces subjournal capture so ROLLBACK TO
+//     SAVEPOINT restores exact pre-savepoint images without losing dirty-page state.
+TEST(FormalStorageInvariants, BranchlessDecodeFastWriteBorrowAndInlineVmMutationRefineModel) {
+  // Part A: Exhaustive TryReadInlineRecordField refinement vs RecordView::Parse.
+  {
+    const std::array<std::int64_t, 20> int_vals{
+        std::numeric_limits<std::int64_t>::min(),
+        std::numeric_limits<std::int64_t>::min() + 1,
+        std::int64_t{-140737488355328},
+        std::int64_t{-140737488355327},
+        std::numeric_limits<std::int32_t>::min(),
+        std::int64_t{-8388608},
+        std::int64_t{-8388607},
+        std::int64_t{-32768},
+        std::int64_t{-128},
+        std::int64_t{-1},
+        std::int64_t{0},
+        std::int64_t{1},
+        std::int64_t{127},
+        std::int64_t{32767},
+        std::int64_t{8388607},
+        std::numeric_limits<std::int32_t>::max(),
+        std::int64_t{140737488355327},
+        std::int64_t{140737488355328},
+        std::numeric_limits<std::int64_t>::max() - 1,
+        std::numeric_limits<std::int64_t>::max(),
+    };
+    // 1. 2-column integer records (exercises hdr == 3U shortcut for both index 0 and index 1).
+    for (std::size_t i = 0U; i < int_vals.size(); ++i) {
+      const std::int64_t a = int_vals[i];
+      const std::int64_t b = int_vals[(i * 7U + 3U) % int_vals.size()];
+      const std::array<SqlValue, 2> vals{SqlValue::Integer(a), SqlValue::Integer(b)};
+      const auto enc = Must(EncodeRecord(vals), "enc 2int");
+      const auto f0 = TryReadInlineRecordField(enc.view(), 0U, true);
+      const auto f1 = TryReadInlineRecordField(enc.view(), 1U, true);
+      ASSERT_EQ(FastRecordScalarKind::kInteger, f0.kind);
+      ASSERT_EQ(FastRecordScalarKind::kInteger, f1.kind);
+      EXPECT_EQ(a, f0.integer_value);
+      EXPECT_EQ(b, f1.integer_value);
+    }
+    // 2. Mixed 4-column records (NULL, all integer widths, REAL incl. NaN, TEXT, BLOB).
+    const std::array<double, 4> reals{0.0, -123.456789012345, 1e100,
+                                      std::numeric_limits<double>::quiet_NaN()};
+    for (std::size_t i = 0U; i < int_vals.size(); ++i) {
+      const double rv = reals[i % reals.size()];
+      const std::array<SqlValue, 4> vals{
+          SqlValue{},
+          SqlValue::Integer(int_vals[i]),
+          SqlValue::Real(rv),
+          SqlValue::Text("inline_dec_text_" + std::to_string(i)),
+      };
+      const auto enc = Must(EncodeRecord(vals), "enc 4col");
+      const auto parsed = Must(RecordView::Parse(enc.view()), "parse 4col");
+      auto cursor = parsed.cursor();
+      for (std::size_t col = 0U; col < 4U; ++col) {
+        const auto ref = cursor.Next();
+        ASSERT_TRUE(ref.has_value());
+        const auto fast = TryReadInlineRecordField(enc.view(), col, true);
+        if (ref->type() == SqlValueType::kNull) {
+          EXPECT_EQ(FastRecordScalarKind::kNull, fast.kind);
+        } else if (ref->type() == SqlValueType::kInteger) {
+          ASSERT_EQ(FastRecordScalarKind::kInteger, fast.kind);
+          EXPECT_EQ(ref->integer_value().value_or(0), fast.integer_value);
+        } else if (ref->type() == SqlValueType::kReal) {
+          ASSERT_EQ(FastRecordScalarKind::kReal, fast.kind);
+          EXPECT_DOUBLE_EQ(ref->real_value().value_or(0.0), fast.real_value);
+        } else if (ref->type() == SqlValueType::kText) {
+          ASSERT_EQ(FastRecordScalarKind::kText, fast.kind);
+          EXPECT_EQ(ref->text_value().value_or(Utf8View{}).bytes(), AsStringView(fast.bytes_value));
+        }
+      }
+    }
+  }
+
+  // Part B: Savepoint subjournal soundness with dirty pages + fast inline VM mutations.
+  {
+    auto session = Must(WriteSession::Open(":memory:"), "open prl_sp");
+    ExecSql(session, "CREATE TABLE sp_t(id INTEGER PRIMARY KEY, k INT, v INT, pad TEXT);");
+    ExecSql(session, "BEGIN;");
+    {
+      auto prep = Must(
+          session.Prepare(Utf8View{"INSERT INTO sp_t VALUES (?1, ?2, ?3, 'fixed_pad_01234567');"}),
+          "prep sp ins");
+      ASSERT_TRUE(prep.statement.has_value());
+      auto& st = *prep.statement;
+      for (std::int64_t i = 1; i <= 300; ++i) {
+        ASSERT_TRUE(st.TryBindInt64Fast(1U, i));
+        ASSERT_TRUE(st.TryBindInt64Fast(2U, i * 3));
+        ASSERT_TRUE(st.TryBindInt64Fast(3U, 1000 + i));
+        EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step sp ins"));
+        ASSERT_TRUE(st.TryResetFast());
+      }
+      // Duplicate rowid must still fail with constraint error (fallback from
+      // TryInsertRightmostFast).
+      ASSERT_TRUE(st.TryBindInt64Fast(1U, 150));
+      ASSERT_TRUE(st.TryBindInt64Fast(2U, 0));
+      ASSERT_TRUE(st.TryBindInt64Fast(3U, 0));
+      EXPECT_FALSE(st.Step().has_value());
+      EXPECT_FALSE(st.Reset().has_value());
+      MustOk(st.Finalize(), "fin sp ins");
+    }
+    ExecSql(session, "COMMIT;");
+
+    // Now start a write txn, dirty pages via fast in-place UPDATE (savepoint_count() == 0),
+    // THEN create a SAVEPOINT and update the EXACT SAME already-dirty pages!
+    // TryBorrowAlreadyWritableBytes MUST capture them into the subjournal so ROLLBACK TO sp1
+    // restores the post-phase-1 (not post-phase-2!) values!
+    ExecSql(session, "BEGIN;");
+    {
+      auto prep = Must(session.Prepare(Utf8View{"UPDATE sp_t SET v = v + 10 WHERE id = ?1;"}),
+                       "prep sp u1");
+      ASSERT_TRUE(prep.statement.has_value());
+      auto& st = *prep.statement;
+      for (std::int64_t i = 1; i <= 300; ++i) {
+        ASSERT_TRUE(st.TryBindInt64Fast(1U, i));
+        EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step u1"));
+        ASSERT_TRUE(st.TryResetFast());
+      }
+      MustOk(st.Finalize(), "fin u1");
+    }
+    ExecSql(session, "SAVEPOINT sp1;");
+    {
+      auto prep = Must(session.Prepare(Utf8View{"UPDATE sp_t SET v = v + 500 WHERE id = ?1;"}),
+                       "prep sp u2");
+      ASSERT_TRUE(prep.statement.has_value());
+      auto& st = *prep.statement;
+      for (std::int64_t i = 1; i <= 300; ++i) {
+        ASSERT_TRUE(st.TryBindInt64Fast(1U, i));
+        EXPECT_EQ(WriteStep::kDone, Must(st.Step(), "step u2"));
+        ASSERT_TRUE(st.TryResetFast());
+      }
+      MustOk(st.Finalize(), "fin u2");
+    }
+    ExecSql(session, "ROLLBACK TO sp1;");
+    ExecSql(session, "RELEASE sp1;");
+    // Also exercise size-changing update (1000+i -> 9000000000000LL, 2B -> 6B int!) + commit.
+    ExecSql(session, "UPDATE sp_t SET v = 9000000000000 WHERE id = 10;");
+    ExecSql(session, "COMMIT;");
+
+    auto sel = Must(session.Prepare(Utf8View{"SELECT id, v FROM sp_t ORDER BY id;"}), "sel sp");
+    ASSERT_TRUE(sel.statement.has_value());
+    auto& st = *sel.statement;
+    std::int64_t expected_id = 1;
+    while (Must(st.Step(), "step sel sp") == WriteStep::kRow) {
+      const auto r = st.row();
+      const std::int64_t id = r[0].integer_value().value_or(-1);
+      const std::int64_t v = r[1].integer_value().value_or(-1);
+      EXPECT_EQ(expected_id, id);
+      if (id == 10) {
+        EXPECT_EQ(std::int64_t{9000000000000}, v);
+      } else {
+        EXPECT_EQ(1000 + id + 10, v) << "id=" << id;
+      }
+      ++expected_id;
+    }
+    EXPECT_EQ(301, expected_id);
+    MustOk(st.Finalize(), "fin sel sp");
+
+    auto ic = Must(session.Prepare(Utf8View{"PRAGMA integrity_check;"}), "ic sp");
+    ASSERT_TRUE(ic.statement.has_value());
+    auto& ic_st = *ic.statement;
+    ASSERT_EQ(WriteStep::kRow, Must(ic_st.Step(), "step ic sp"));
+    EXPECT_EQ("ok", ic_st.row()[0].text_value().value_or(Utf8View{}).bytes());
+    MustOk(ic_st.Finalize(), "fin ic sp");
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite::formal_test

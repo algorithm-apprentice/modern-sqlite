@@ -958,6 +958,13 @@ class CoordinatorState final {
     return pager_->EnsureMinimumSchemaFormat(static_cast<std::uint32_t>(minimum_format));
   }
 
+  [[nodiscard]] bool TryOpenTableBtreeFast(std::uint64_t token, PageNumber root_page,
+                                           std::optional<TableBtreeWriter>& out) noexcept {
+    return active_.has_value() && active_->token == token &&
+           active_->options.access == StatementAccess::kWrite && writer_.has_value() &&
+           !active_->epoch_ended && writer_->TryOpenTableBtreeFast(root_page, out);
+  }
+
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(std::uint64_t token, PageNumber root_page) {
     if (active_.has_value() && active_->token == token &&
         active_->options.access == StatementAccess::kWrite && writer_.has_value() &&
@@ -1392,6 +1399,11 @@ Status TransactionWriter::EnsureMinimumSchemaFormat(DatabaseSchemaFormat minimum
 
 Result<TableBtreeWriter> TransactionWriter::OpenTableBtree(PageNumber root_page) {
   return state_->OpenTableBtree(token_, root_page);
+}
+
+bool TransactionWriter::TryOpenTableBtreeFast(PageNumber root_page,
+                                              std::optional<TableBtreeWriter>& out) noexcept {
+  return state_->TryOpenTableBtreeFast(token_, root_page, out);
 }
 
 Result<IndexBtreeWriter> TransactionWriter::OpenIndexBtree(PageNumber root_page,

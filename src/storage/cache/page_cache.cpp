@@ -259,12 +259,25 @@ Result<std::optional<PageCache::Pin>> PageCache::LookupExclusive(PageNumber page
 }
 
 std::optional<PageCache::Pin> PageCache::TryLookupFast(PageNumber page_number) noexcept {
-  Entry* const entry = Find(page_number);
+  const std::uint32_t pg = page_number.value();
+  const std::size_t bucket_count = buckets_.size();
+  if (pg == 0U || bucket_count == 0U) {
+    return std::nullopt;
+  }
+  Entry* entry = buckets_[static_cast<std::size_t>(pg) & (bucket_count - 1U)];
+  while (entry != nullptr && entry->frame.page_number_ != page_number) {
+    entry = entry->hash_next;
+  }
   if (entry == nullptr || entry->exclusively_pinned) {
     return std::nullopt;
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheHits, 1U);
-  return Acquire(*entry, false);
+  if (entry->in_clean_list) {
+    RemoveClean(*entry);
+  }
+  ++entry->pin_count;
+  ++total_pin_count_;
+  return Pin{*this, *entry, entry->frame, false};
 }
 
 std::optional<PageCache::Pin> PageCache::TryLookupExclusiveFast(PageNumber page_number) noexcept {
@@ -636,7 +649,9 @@ void PageCache::Release(Entry& entry) noexcept {
   } else {
     AppendCleanNewest(entry);
   }
-  EnforceCapacity();
+  if (active_page_count_ > capacity_pages_) [[unlikely]] {
+    EnforceCapacity();
+  }
 }
 
 void PageCache::MarkDirty(Entry& entry) noexcept {

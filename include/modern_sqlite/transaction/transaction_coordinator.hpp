@@ -90,6 +90,8 @@ class TransactionWriter final {
   [[nodiscard]] Status SetApplicationId(std::uint32_t application_id);
   [[nodiscard]] Status EnsureMinimumSchemaFormat(DatabaseSchemaFormat minimum_format);
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(PageNumber root_page);
+  [[nodiscard]] bool TryOpenTableBtreeFast(PageNumber root_page,
+                                           std::optional<TableBtreeWriter>& out) noexcept;
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);
   [[nodiscard]] Status DropBtree(PageNumber root_page);

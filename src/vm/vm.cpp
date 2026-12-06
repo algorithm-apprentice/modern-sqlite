@@ -1513,16 +1513,31 @@ Result<VmStep> Vm::Impl::Step() {
         break;
       }
       case InstructionKind::kOpenWrite: {
-        auto res = Execute(address, std::get<OpenWriteCursorInstruction>(instruction));
+        const auto& op = std::get<OpenWriteCursorInstruction>(instruction);
+        const WriteCursorDescriptor& desc = program_->write_cursor(op.cursor);
+        if (writer_ != nullptr && !desc.pending_root &&
+            desc.storage == WriteCursorStorageKind::kRowIdTable &&
+            writer_->TryOpenTableBtreeFast(PageNumber(desc.root_page.value()),
+                                           write_cursors_[op.cursor.value()].table)) {
+          continue;
+        }
+        auto res = Execute(address, op);
         if (!res.has_value()) {
           return Fail(std::move(res.error()));
         }
         continue;
       }
       case InstructionKind::kCloseWrite: {
-        auto res = Execute(address, std::get<CloseWriteCursorInstruction>(instruction));
-        if (!res.has_value()) {
-          return Fail(std::move(res.error()));
+        const auto& op = std::get<CloseWriteCursorInstruction>(instruction);
+        auto& rt = write_cursors_[op.cursor.value()];
+        if (rt.index_refill.has_value()) {
+          rt.index_refill.reset();
+        }
+        if (rt.table.has_value()) {
+          rt.table.reset();
+        }
+        if (rt.index.has_value()) {
+          rt.index.reset();
         }
         continue;
       }
@@ -1534,7 +1549,28 @@ Result<VmStep> Vm::Impl::Step() {
         continue;
       }
       case InstructionKind::kInsertTable: {
-        auto res = Execute(address, std::get<InsertTableInstruction>(instruction));
+        const auto& op = std::get<InsertTableInstruction>(instruction);
+        auto& rt = write_cursors_[op.cursor.value()];
+        const SqlValue& rid_reg = regs[op.rowid.value()];
+        const SqlValue& rec_reg = regs[op.record.value()];
+        if (rt.table.has_value() && rid_reg.type() == SqlValueType::kInteger &&
+            rec_reg.type() == SqlValueType::kBlob &&
+            rt.table->TryInsertRightmostFast(SqlValueAccess::Integer(rid_reg),
+                                             SqlValueAccess::Blob(rec_reg))) {
+          ++column_write_counter_;
+          if (program_->mutation_result().publishes_changes) {
+            if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
+              return Fail(VmError(ErrorCode::kTooLarge, "VM change count is exhausted"));
+            }
+            ++change_count_;
+          }
+          if (program_->mutation_result().publishes_last_insert_rowid) {
+            last_insert_rowid_event_ = SqlValueAccess::Integer(rid_reg);
+          }
+          fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+          continue;
+        }
+        auto res = Execute(address, op);
         if (!res.has_value()) {
           return Fail(std::move(res.error()));
         }
@@ -1542,7 +1578,34 @@ Result<VmStep> Vm::Impl::Step() {
         continue;
       }
       case InstructionKind::kUpdateTable: {
-        auto res = Execute(address, std::get<UpdateTableInstruction>(instruction));
+        const auto& op = std::get<UpdateTableInstruction>(instruction);
+        auto& rt = write_cursors_[op.cursor.value()];
+        const SqlValue& old_reg = regs[op.old_rowid.value()];
+        const SqlValue& new_reg = regs[op.new_rowid.value()];
+        const SqlValue& rec_reg = regs[op.record.value()];
+        if (rt.table.has_value() && has_last_table_leaf_hint_ &&
+            old_reg.type() == SqlValueType::kInteger && new_reg.type() == SqlValueType::kInteger &&
+            rec_reg.type() == SqlValueType::kBlob) {
+          const std::int64_t old_id = SqlValueAccess::Integer(old_reg);
+          if (SqlValueAccess::Integer(new_reg) == old_id &&
+              last_table_root_ == rt.table->root_page() && last_table_rowid_ == old_id &&
+              last_table_write_counter_ == column_write_counter_ && pager_ != nullptr &&
+              last_table_data_version_ == pager_->data_version() &&
+              rt.table->TryUpdateExistingInPlaceFast(old_id, SqlValueAccess::Blob(rec_reg),
+                                                     TableLeafHint{
+                                                         .leaf_page = last_table_leaf_,
+                                                         .cell_index = last_table_cell_index_,
+                                                     })) {
+            ++column_write_counter_;
+            if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
+              return Fail(VmError(ErrorCode::kTooLarge, "VM change count is exhausted"));
+            }
+            ++change_count_;
+            fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
+            continue;
+          }
+        }
+        auto res = Execute(address, op);
         if (!res.has_value()) {
           return Fail(std::move(res.error()));
         }
@@ -2342,75 +2405,6 @@ Vm::Vm(Vm&&) noexcept = default;
 Vm& Vm::operator=(Vm&&) noexcept = default;
 
 Vm::~Vm() = default;
-
-Status Vm::Bind(ParameterId parameter, const SqlValue& value) {
-  try {
-    if (impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot bind a moved-from VM"));
-    }
-    return impl_->Bind(parameter, value);
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory());
-  }
-}
-
-Status Vm::BindInt64(ParameterId parameter, std::int64_t value) {
-  try {
-    if (impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "cannot bind a moved-from VM"));
-    }
-    return impl_->BindInt64(parameter, value);
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory());
-  }
-}
-
-Status Vm::TransferBindingsFrom(Vm& source) {
-  try {
-    if (impl_ == nullptr || source.impl_ == nullptr) {
-      return std::unexpected(VmError(ErrorCode::kMisuse, "binding transfer requires valid VMs"));
-    }
-    return impl_->TransferBindingsFrom(*source.impl_);
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory());
-  }
-}
-
-Status Vm::ClearBindings() {
-  try {
-    if (impl_ == nullptr) {
-      return std::unexpected(
-          VmError(ErrorCode::kMisuse, "cannot clear bindings on a moved-from VM"));
-    }
-    return impl_->ClearBindings();
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory());
-  }
-}
-
-Status Vm::AttachExecutionContext(VmExecutionContext context) {
-  try {
-    if (impl_ == nullptr) {
-      return std::unexpected(
-          VmError(ErrorCode::kMisuse, "cannot attach execution context to a moved-from VM"));
-    }
-    return impl_->AttachExecutionContext(context);
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory());
-  }
-}
-
-Status Vm::DetachExecutionContext() {
-  try {
-    if (impl_ == nullptr) {
-      return std::unexpected(
-          VmError(ErrorCode::kMisuse, "cannot detach execution context from a moved-from VM"));
-    }
-    return impl_->DetachExecutionContext();
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory());
-  }
-}
 
 Result<VmStep> Vm::Step() {
   const bool owns_execution =

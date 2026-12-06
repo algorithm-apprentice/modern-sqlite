@@ -504,7 +504,9 @@ MutableByteView Pager::TryBorrowAlreadyWritableBytes(const ReadPagePin& read_pin
   const PageNumber page_number = read_pin.frame().page_number();
   const bool capture_clear =
       storage_mode_ == StorageMode::kEphemeral || wal_ != nullptr ||
-      (journal_transaction_ != nullptr && !journal_transaction_->NeedsCapture(page_number) &&
+      (journal_transaction_ != nullptr &&
+       (journal_transaction_->savepoint_count() == 0U ||
+        !journal_transaction_->NeedsCapture(page_number)) &&
        (read_pin.pin_.needs_sync() || !(page_number.value() > transaction_start_page_count_ &&
                                         !journal_transaction_->journal_ever_synced())));
   if (!capture_clear) {
