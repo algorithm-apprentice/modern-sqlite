@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "modern_sqlite/bytecode/program.hpp"
@@ -36,6 +37,7 @@ enum class FastKernelKind : std::uint8_t {
   kFastFilteredScanAgg = 13,
   kFastHashJoinAgg = 14,
   kFastWindowQuery = 15,
+  kPeekCompositeIndexRangeAgg = 16,
 };
 
 enum class FastReadSourceKind : std::uint8_t {
@@ -154,6 +156,7 @@ struct PeekIndexPointLookupPlan {
   ParameterId param{0};
   TypeAffinity affinity = TypeAffinity::kNone;
   bool index_descending = false;
+  bool key_collation_is_binary = false;
   std::uint32_t index_rowid_field = 0;
   RegisterId result_first{0};
   std::uint8_t output_count = 0;
@@ -168,8 +171,10 @@ struct PeekIndexRangeTableAggPlan {
   std::uint32_t next_pc = 0;
   IndexRangeEndMode range_mode = IndexRangeEndMode::kInclusive;
   RegisterId range_key_reg{0};
+  std::uint8_t range_key_count = 1U;
   std::uint32_t range_exit_pc = 0;
   bool index_descending = false;
+  bool index_descending2 = false;
   std::uint32_t index_rowid_field = 0;
   std::uint8_t read_col_count = 0;
   std::array<FastReadColumn, kMaxFastReadCols> read_cols{};
@@ -319,6 +324,23 @@ struct FastWindowQueryPlan {
   RegisterId unlimited_reg{0};
 };
 
+struct PeekCompositeIndexRangeAggPlan {
+  CursorId index_cursor{0};
+  CursorId table_cursor{0};
+  ParameterId param{0};
+  std::int64_t lo_const = 0;
+  std::int64_t hi_const = 0;
+  IndexSeekMode seek_mode = IndexSeekMode::kGreaterOrEqual;
+  IndexRangeEndMode range_mode = IndexRangeEndMode::kInclusive;
+  bool desc0 = false;
+  bool desc1 = false;
+  std::uint32_t index_rowid_field = 0;
+  BuiltinAggregateKind agg_kind = BuiltinAggregateKind::kOther;
+  bool has_agg_arg = false;
+  FastReadColumn val_col{};
+  RegisterId result_reg{0};
+};
+
 struct VmFastKernelPlan {
   FastKernelKind kind = FastKernelKind::kNone;
   std::uint32_t entry_pc = kNoFastPc;
@@ -337,6 +359,7 @@ struct VmFastKernelPlan {
   FastFilteredScanAggPlan filtered_scan_agg{};
   FastHashJoinAggPlan hash_join_agg{};
   FastWindowQueryPlan window_query{};
+  PeekCompositeIndexRangeAggPlan composite_range_agg{};
 };
 
 enum class FastStreamKind : std::uint8_t {
@@ -352,10 +375,13 @@ struct FastGroupValue {
     kNull = 0,
     kInteger = 1,
     kReal = 2,
+    kTextSlice = 3,
   };
   Kind kind = Kind::kNull;
   std::int64_t integer = 0;
   double real = 0.0;
+  std::uint32_t text_off = 0U;
+  std::uint32_t text_len = 0U;
 };
 
 struct FastGroupRow {
@@ -374,6 +400,7 @@ struct VmFastStreamState {
   std::vector<std::int64_t> int_rows;
   std::vector<std::int64_t> radix_scratch;
   std::vector<FastGroupRow> group_rows;
+  std::string group_text_arena;
 
   void Reset() noexcept {
     kind = FastStreamKind::kNone;
@@ -386,6 +413,7 @@ struct VmFastStreamState {
     group_output_count = 0;
     int_rows.clear();
     group_rows.clear();
+    group_text_arena.clear();
   }
 };
 

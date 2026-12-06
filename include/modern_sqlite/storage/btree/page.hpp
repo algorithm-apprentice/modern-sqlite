@@ -1,11 +1,13 @@
 #ifndef MODERN_SQLITE_STORAGE_BTREE_PAGE_HPP_
 #define MODERN_SQLITE_STORAGE_BTREE_PAGE_HPP_
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <string_view>
 
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
@@ -192,9 +194,23 @@ struct IndexInt64ProbeOptions {
 struct IndexTwoInt64ProbeOptions {
   std::int64_t target0 = 0;
   std::int64_t target1 = 0;
+  int prefix_bias = 0;
   bool descending0 = false;
   bool descending1 = false;
   bool allow_const_ints = true;
+};
+
+struct IndexTextProbeOptions {
+  std::string_view target{};
+  int prefix_bias = 0;
+  bool descending = false;
+  bool allow_const_ints = true;
+};
+
+struct IndexTextPivotBuildResult {
+  std::uint8_t prefix_len = 0;
+  std::uint64_t prefix_word = 0;
+  std::array<std::int64_t, 15> pivots{};
 };
 
 struct BtreeCellSpan {
@@ -378,6 +394,13 @@ class BtreePageView final {
       std::span<std::int64_t, 15> pivots_out) const noexcept;
   [[nodiscard]] bool TrySearchIndexTwoInt64(IndexTwoInt64ProbeOptions options,
                                             BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TrySearchIndexTextBinary(IndexTextProbeOptions options,
+                                              BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TrySearchIndexTextBinaryRange(IndexTextProbeOptions options, std::uint32_t lo,
+                                                   std::uint32_t hi,
+                                                   BtreePageSearchResult& result) const noexcept;
+  [[nodiscard]] bool TryBuildIndexTextPivots(bool allow_const_ints, bool descending,
+                                             IndexTextPivotBuildResult& out) const noexcept;
   [[nodiscard]] bool TryCompareIndexCellInt64(std::size_t index, IndexInt64ProbeOptions options,
                                               int& cmp_out) const noexcept;
   [[nodiscard]] Result<BtreePageSearchResult> SearchRowid(std::int64_t rowid) const;

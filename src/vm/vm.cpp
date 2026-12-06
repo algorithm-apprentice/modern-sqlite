@@ -282,6 +282,14 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
         return false;
       }
     }
+    if (fast_kernels_.kind == vm_detail::FastKernelKind::kPeekCompositeIndexRangeAgg) {
+      if (TryRunZeroPinCompositeRangeAggFast(step_out)) {
+        return true;
+      }
+      if (pending_fast_error_.has_value()) {
+        return false;
+      }
+    }
     if ((fast_kernels_.kind == vm_detail::FastKernelKind::kFastTablePointInsert ||
          fast_kernels_.kind == vm_detail::FastKernelKind::kFastTablePointUpdate) &&
         TryRunZeroPinPointMutationFast(step_out)) {
@@ -392,6 +400,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
        fast_kernels_.entry_pc != vm_detail::kNoFastPc &&
        fast_kernels_.kind != vm_detail::FastKernelKind::kPeekTablePointLookup &&
        fast_kernels_.kind != vm_detail::FastKernelKind::kPeekIndexPointLookup &&
+       fast_kernels_.kind != vm_detail::FastKernelKind::kPeekCompositeIndexRangeAgg &&
        fast_kernels_.kind != vm_detail::FastKernelKind::kFastTablePointInsert &&
        fast_kernels_.kind != vm_detail::FastKernelKind::kFastTablePointUpdate)
           ? (instructions + fast_kernels_.entry_pc)
@@ -2438,52 +2447,6 @@ Status Vm::Reset() {
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
-}
-
-bool Vm::TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexcept {
-  return impl_ != nullptr && impl_->TryBindInt64Fast(parameter, value);
-}
-
-bool Vm::TryAttachExecutionContextFast(VmExecutionContext context) noexcept {
-  return impl_ != nullptr && impl_->TryAttachExecutionContextFast(context);
-}
-
-bool Vm::TryDetachExecutionContextFast() noexcept {
-  return impl_ != nullptr && impl_->TryDetachExecutionContextFast();
-}
-
-bool Vm::TryResetFast() noexcept { return impl_ != nullptr && impl_->TryResetFast(); }
-
-VmState Vm::state() const noexcept { return impl_ == nullptr ? VmState::kInvalid : impl_->state_; }
-
-bool Vm::has_execution_context() const noexcept {
-  return impl_ != nullptr && impl_->pager_ != nullptr;
-}
-
-bool Vm::schema_expired() const noexcept { return impl_ != nullptr && impl_->schema_expired_; }
-
-std::span<const SqlValue> Vm::row() const noexcept {
-  return impl_ == nullptr ? std::span<const SqlValue>{} : impl_->row();
-}
-
-std::span<const SqlValue> Vm::bindings() const noexcept {
-  return impl_ == nullptr ? std::span<const SqlValue>{} : impl_->bindings();
-}
-
-std::uint64_t Vm::executed_instruction_count() const noexcept {
-  return impl_ == nullptr ? 0U : impl_->executed_instruction_count_;
-}
-
-std::uint64_t Vm::change_count() const noexcept {
-  return impl_ == nullptr ? 0U : impl_->change_count_;
-}
-
-std::optional<std::int64_t> Vm::last_insert_rowid_event() const noexcept {
-  return impl_ == nullptr ? std::nullopt : impl_->last_insert_rowid_event_;
-}
-
-VmFailureAction Vm::failure_action() const noexcept {
-  return impl_ == nullptr ? VmFailureAction::kAbort : impl_->failure_action_;
 }
 
 }  // namespace modern_sqlite

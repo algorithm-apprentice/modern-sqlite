@@ -6,9 +6,12 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -552,6 +555,8 @@ constexpr std::size_t kMaxInlineFieldIndex = 7U;
   const auto* jf_chg = std::get_if<JumpIfInstruction>(&insns[dpos + 2U]);
   if (jf_has == nullptr || cmp_grp == nullptr || jf_chg == nullptr ||
       jf_has->condition != JumpCondition::kIfFalse || cmp_grp->comparison != SqlComparison::kIs ||
+      cmp_grp->affinity != TypeAffinity::kNone ||
+      program.symbol(cmp_grp->collation) != BinaryCollation().name() ||
       cmp_grp->right != cur_key_reg || jf_chg->condition != JumpCondition::kIfFalse ||
       jf_chg->input != cmp_grp->output) {
     return false;
@@ -639,6 +644,33 @@ constexpr std::size_t kMaxInlineFieldIndex = 7U;
     return false;
   }
 
+  // Check if the first-group block [jf_has->target .. next_sorter) populates a representative
+  // register copied directly from a sorter field with the exact same source column as key_source.
+  std::optional<RegisterId> rep_key_reg;
+  if (!plan.has_key_binary) {
+    const std::size_t first_pc = jf_has->target.value();
+    const std::size_t next_sorter_pc = jmp_next->target.value();
+    if (first_pc < next_sorter_pc && next_sorter_pc < insns.size()) {
+      for (std::size_t fp = first_pc; fp < next_sorter_pc; ++fp) {
+        if (const auto* cp = std::get_if<CopyInstruction>(&insns[fp]); cp != nullptr) {
+          if (cp->input.value() < reg_to_sorter_field.size() && cp->output != prev_key_reg) {
+            const std::int32_t sf = reg_to_sorter_field[cp->input.value()];
+            if (sf > 0) {
+              const auto& opt_src = sorter_field_sources[static_cast<std::size_t>(sf)];
+              if (opt_src.has_value()) {
+                const FastReadColumn& src = *opt_src;
+                if (src.kind == plan.key_source.kind &&
+                    src.record_field == plan.key_source.record_field) {
+                  rep_key_reg = cp->output;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Parse changed_pc block: finalize_aggregate -> copy -> result_row (no HAVING / LIMIT / ORDER!).
   std::array<std::int32_t, 64> reg_to_agg_slot{};
   reg_to_agg_slot.fill(-1);
@@ -663,7 +695,7 @@ constexpr std::size_t kMaxInlineFieldIndex = 7U;
       if (cp->output.value() >= reg_to_out_term.size()) {
         return false;
       }
-      if (cp->input == prev_key_reg) {
+      if (cp->input == prev_key_reg || (rep_key_reg.has_value() && cp->input == *rep_key_reg)) {
         reg_to_out_term[cp->output.value()] = FastGroupOutputTerm{
             .source = FastGroupOutputSource::kGroupKey,
             .agg_slot = 0U,
@@ -1121,6 +1153,13 @@ Result<std::optional<VmStep>> Vm::Impl::TryStepFastStream() {
           SqlValueAccess::SetInteger(registers_[first + i], v.integer);
         } else if (v.kind == FastGroupValue::Kind::kReal) {
           SqlValueAccess::SetReal(registers_[first + i], v.real);
+        } else if (v.kind == FastGroupValue::Kind::kTextSlice) {
+          const std::string_view sv{fast_stream_.group_text_arena.data() + v.text_off, v.text_len};
+          if (auto copied = SqlValueAccess::CopyText(registers_[first + i], Utf8View{sv});
+              !copied.has_value()) {
+            fast_stream_.Reset();
+            return std::unexpected(std::move(copied.error()));
+          }
         } else {
           SqlValueAccess::SetNull(registers_[first + i]);
         }
@@ -1840,8 +1879,33 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
       };
       struct HashSlot {
         std::int64_t key = 0;
+        std::uint64_t hash = 0U;
+        std::uint32_t text_off = 0U;
+        std::uint32_t text_len = 0U;
         bool occupied = false;
         std::array<InlineAgg, kMaxFastAggregates> aggs{};
+      };
+      enum class GroupKeyMode : std::uint8_t { kUnset = 0, kInteger = 1, kText = 2 };
+      const auto hash_text = [](std::string_view s) noexcept -> std::uint64_t {
+        if (s.size() <= 8U) {
+          std::uint64_t v = 0U;
+          if (!s.empty()) {
+            std::memcpy(&v, s.data(), s.size());
+          }
+          v ^= static_cast<std::uint64_t>(s.size()) << 56U;
+          v ^= v >> 30U;
+          v *= 0xbf58476d1ce4e5b9ULL;
+          v ^= v >> 27U;
+          return v;
+        }
+        std::uint64_t h = 14695981039346656037ULL ^ s.size();
+        for (const char ch : s) {
+          h ^= static_cast<unsigned char>(ch);
+          h *= 1099511628211ULL;
+        }
+        h ^= h >> 30U;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        return h;
       };
 
       const auto run_cursor = [&]<typename CursorT>(CursorT& cursor) -> Result<FastKernelOutcome> {
@@ -1864,6 +1928,9 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
         };
 
         std::vector<HashSlot> table;
+        std::string text_arena;
+        GroupKeyMode key_mode = GroupKeyMode::kUnset;
+        constexpr std::size_t kMaxGroupTextArenaBytes = std::size_t{4} * 1024U * 1024U;
         std::size_t group_count = 0U;
         try {
           table.resize(512U);
@@ -1883,10 +1950,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
               if (!old.occupied) {
                 continue;
               }
-              std::size_t s =
-                  static_cast<std::size_t>(
-                      (std::bit_cast<std::uint64_t>(old.key) * 11400714819323198485ULL) >> 32U) &
-                  new_mask;
+              std::size_t s = static_cast<std::size_t>(old.hash) & new_mask;
               while (grown[s].occupied) {
                 s = (s + 1U) & new_mask;
               }
@@ -1918,12 +1982,83 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
             }
             const FastRecordScalar key_raw =
                 ReadFastColumn(payload, rid, kIsTable, plan.key_source, allow_format4);
-            if (key_raw.kind != FastRecordScalarKind::kInteger) {
-              return abort_to_fallback();
-            }
-            std::int64_t gkey = key_raw.integer_value;
-            if (plan.has_key_binary &&
-                !ApplyFastIntBinaryOp(plan.key_binary_op, gkey, plan.key_binary_const, gkey)) {
+            std::size_t slot_idx = 0U;
+            if (key_raw.kind == FastRecordScalarKind::kInteger) {
+              if (key_mode == GroupKeyMode::kText) {
+                return abort_to_fallback();
+              }
+              key_mode = GroupKeyMode::kInteger;
+              std::int64_t gkey = key_raw.integer_value;
+              if (plan.has_key_binary &&
+                  !ApplyFastIntBinaryOp(plan.key_binary_op, gkey, plan.key_binary_const, gkey)) {
+                return abort_to_fallback();
+              }
+              const std::uint64_t h =
+                  (std::bit_cast<std::uint64_t>(gkey) * 11400714819323198485ULL) >> 32U;
+              std::size_t s = static_cast<std::size_t>(h) & mask;
+              while (table[s].occupied && table[s].key != gkey) {
+                s = (s + 1U) & mask;
+              }
+              if (!table[s].occupied) {
+                if ((group_count + 1U) * 2U > table.size()) {
+                  if (!grow_table()) {
+                    return abort_to_fallback();
+                  }
+                  s = static_cast<std::size_t>(h) & mask;
+                  while (table[s].occupied) {
+                    s = (s + 1U) & mask;
+                  }
+                }
+                table[s].occupied = true;
+                table[s].key = gkey;
+                table[s].hash = h;
+                ++group_count;
+              }
+              slot_idx = s;
+            } else if (key_raw.kind == FastRecordScalarKind::kText && !plan.has_key_binary) {
+              if (key_mode == GroupKeyMode::kInteger ||
+                  key_raw.bytes_value.size() > limits_.maximum_value_bytes) {
+                return abort_to_fallback();
+              }
+              key_mode = GroupKeyMode::kText;
+              const std::string_view sv{reinterpret_cast<const char*>(key_raw.bytes_value.data()),
+                                        key_raw.bytes_value.size()};
+              const std::uint64_t h = hash_text(sv);
+              std::size_t s = static_cast<std::size_t>(h) & mask;
+              const char* const adata = text_arena.data();
+              while (table[s].occupied &&
+                     (table[s].hash != h || table[s].text_len != sv.size() ||
+                      (!sv.empty() &&
+                       std::memcmp(adata + table[s].text_off, sv.data(), sv.size()) != 0))) {
+                s = (s + 1U) & mask;
+              }
+              if (!table[s].occupied) {
+                if (sv.size() > kMaxGroupTextArenaBytes - text_arena.size()) {
+                  return abort_to_fallback();
+                }
+                if ((group_count + 1U) * 2U > table.size()) {
+                  if (!grow_table()) {
+                    return abort_to_fallback();
+                  }
+                  s = static_cast<std::size_t>(h) & mask;
+                  while (table[s].occupied) {
+                    s = (s + 1U) & mask;
+                  }
+                }
+                const auto off = static_cast<std::uint32_t>(text_arena.size());
+                try {
+                  text_arena.append(sv.data(), sv.size());
+                } catch (const std::bad_alloc&) {
+                  return abort_to_fallback();
+                }
+                table[s].occupied = true;
+                table[s].hash = h;
+                table[s].text_off = off;
+                table[s].text_len = static_cast<std::uint32_t>(sv.size());
+                ++group_count;
+              }
+              slot_idx = s;
+            } else {
               return abort_to_fallback();
             }
             for (std::uint8_t c = 0U; c < plan.read_col_count; ++c) {
@@ -1934,42 +2069,21 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
                 decoded[c] =
                     ReadFastColumn(payload, rid, kIsTable, plan.read_cols[c], allow_format4);
                 if (decoded[c].kind != FastRecordScalarKind::kInteger &&
-                    decoded[c].kind != FastRecordScalarKind::kNull) {
+                    decoded[c].kind != FastRecordScalarKind::kNull &&
+                    decoded[c].kind != FastRecordScalarKind::kMissing) {
                   return abort_to_fallback();
                 }
               }
             }
-            std::size_t s =
-                static_cast<std::size_t>(
-                    (std::bit_cast<std::uint64_t>(gkey) * 11400714819323198485ULL) >> 32U) &
-                mask;
-            while (table[s].occupied && table[s].key != gkey) {
-              s = (s + 1U) & mask;
-            }
-            if (!table[s].occupied) {
-              if ((group_count + 1U) * 2U > table.size()) {
-                if (!grow_table()) {
-                  return abort_to_fallback();
-                }
-                s = static_cast<std::size_t>(
-                        (std::bit_cast<std::uint64_t>(gkey) * 11400714819323198485ULL) >> 32U) &
-                    mask;
-                while (table[s].occupied) {
-                  s = (s + 1U) & mask;
-                }
-              }
-              table[s].occupied = true;
-              table[s].key = gkey;
-              ++group_count;
-            }
-            HashSlot& slot = table[s];
+            HashSlot& slot = table[slot_idx];
             for (std::uint8_t a = 0U; a < plan.agg_count; ++a) {
               const auto& op = plan.aggs[a];
               InlineAgg& agg = slot.aggs[a];
               switch (op.kind) {
                 case BuiltinAggregateKind::kCount:
                   if (!op.has_argument ||
-                      decoded[op.read_col_slot].kind != FastRecordScalarKind::kNull) {
+                      (decoded[op.read_col_slot].kind != FastRecordScalarKind::kNull &&
+                       decoded[op.read_col_slot].kind != FastRecordScalarKind::kMissing)) {
                     ++agg.count;
                   }
                   break;
@@ -1984,6 +2098,9 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
                     }
                     ++agg.count;
                     agg.value = *next_val;
+                  } else if (d.kind != FastRecordScalarKind::kNull &&
+                             d.kind != FastRecordScalarKind::kMissing) {
+                    return abort_to_fallback();
                   }
                   break;
                 }
@@ -1994,6 +2111,9 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
                       agg.value = d.integer_value;
                       agg.has_value = true;
                     }
+                  } else if (d.kind != FastRecordScalarKind::kNull &&
+                             d.kind != FastRecordScalarKind::kMissing) {
+                    return abort_to_fallback();
                   }
                   break;
                 }
@@ -2004,6 +2124,9 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
                       agg.value = d.integer_value;
                       agg.has_value = true;
                     }
+                  } else if (d.kind != FastRecordScalarKind::kNull &&
+                             d.kind != FastRecordScalarKind::kMissing) {
+                    return abort_to_fallback();
                   }
                   break;
                 }
@@ -2032,7 +2155,16 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
               sorted_groups.push_back(&slot);
             }
           }
-          if (plan.key_descending) {
+          if (key_mode == GroupKeyMode::kText) {
+            const char* const adata = text_arena.data();
+            const bool kdesc = plan.key_descending;
+            std::ranges::sort(sorted_groups,
+                              [adata, kdesc](const HashSlot* a, const HashSlot* b) noexcept {
+                                const std::string_view sa{adata + a->text_off, a->text_len};
+                                const std::string_view sb{adata + b->text_off, b->text_len};
+                                return kdesc ? (sa > sb) : (sa < sb);
+                              });
+          } else if (plan.key_descending) {
             std::ranges::sort(sorted_groups,
                               [](const HashSlot* a, const HashSlot* b) { return a->key > b->key; });
           } else {
@@ -2040,16 +2172,25 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
                               [](const HashSlot* a, const HashSlot* b) { return a->key < b->key; });
           }
           fast_stream_.group_rows.clear();
+          fast_stream_.group_text_arena = std::move(text_arena);
           fast_stream_.group_rows.reserve(sorted_groups.size());
           for (const HashSlot* slot : sorted_groups) {
             FastGroupRow out_row{};
             for (std::uint8_t o = 0U; o < plan.output_count; ++o) {
               const FastGroupOutputTerm& term = plan.outputs[o];
               if (term.source == FastGroupOutputSource::kGroupKey) {
-                out_row.values[o] = FastGroupValue{
-                    .kind = FastGroupValue::Kind::kInteger,
-                    .integer = slot->key,
-                };
+                if (key_mode == GroupKeyMode::kText) {
+                  out_row.values[o] = FastGroupValue{
+                      .kind = FastGroupValue::Kind::kTextSlice,
+                      .text_off = slot->text_off,
+                      .text_len = slot->text_len,
+                  };
+                } else {
+                  out_row.values[o] = FastGroupValue{
+                      .kind = FastGroupValue::Kind::kInteger,
+                      .integer = slot->key,
+                  };
+                }
               } else {
                 const auto& op = plan.aggs[term.agg_slot];
                 const InlineAgg& agg = slot->aggs[term.agg_slot];
@@ -2255,6 +2396,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
       return TryRunJoinFilterWindowKernel(step_instruction_count);
     case FastKernelKind::kFastTablePointInsert:
     case FastKernelKind::kFastTablePointUpdate:
+    case FastKernelKind::kPeekCompositeIndexRangeAgg:
       return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
   }
   return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};

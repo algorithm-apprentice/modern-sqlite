@@ -108,6 +108,7 @@ class Vm final {
   [[nodiscard]] Status Bind(ParameterId parameter, const SqlValue& value);
   [[nodiscard]] Status BindInt64(ParameterId parameter, std::int64_t value);
   [[nodiscard]] bool TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexcept;
+  [[nodiscard]] bool TryBindTextFast(ParameterId parameter, std::string_view text) noexcept;
   // Transfers owned values between distinct detached ready VMs, leaving source bindings NULL.
   [[nodiscard]] Status TransferBindingsFrom(Vm& source);
   [[nodiscard]] Status ClearBindings();

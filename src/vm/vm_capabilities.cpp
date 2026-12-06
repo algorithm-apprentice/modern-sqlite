@@ -1137,6 +1137,14 @@ bool Vm::Impl::TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexc
   return true;
 }
 
+bool Vm::Impl::TryBindTextFast(ParameterId parameter, std::string_view text) noexcept {
+  if (state_ != VmState::kReady || parameter.value() >= parameters_.size() ||
+      text.size() > limits_.maximum_value_bytes) {
+    return false;
+  }
+  return SqlValueAccess::CopyText(parameters_[parameter.value()], Utf8View{text}).has_value();
+}
+
 bool Vm::Impl::TryResetFast() noexcept {
   if (state_ != VmState::kDone || pager_ != nullptr || execution_dirty_ || !rowid_list_.empty() ||
       pending_fast_error_.has_value()) {
@@ -1555,6 +1563,56 @@ Status Vm::DetachExecutionContext() {
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
+}
+
+bool Vm::TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexcept {
+  return impl_ != nullptr && impl_->TryBindInt64Fast(parameter, value);
+}
+
+bool Vm::TryBindTextFast(ParameterId parameter, std::string_view text) noexcept {
+  return impl_ != nullptr && impl_->TryBindTextFast(parameter, text);
+}
+
+bool Vm::TryAttachExecutionContextFast(VmExecutionContext context) noexcept {
+  return impl_ != nullptr && impl_->TryAttachExecutionContextFast(context);
+}
+
+bool Vm::TryDetachExecutionContextFast() noexcept {
+  return impl_ != nullptr && impl_->TryDetachExecutionContextFast();
+}
+
+bool Vm::TryResetFast() noexcept { return impl_ != nullptr && impl_->TryResetFast(); }
+
+VmState Vm::state() const noexcept { return impl_ == nullptr ? VmState::kInvalid : impl_->state_; }
+
+bool Vm::has_execution_context() const noexcept {
+  return impl_ != nullptr && impl_->pager_ != nullptr;
+}
+
+bool Vm::schema_expired() const noexcept { return impl_ != nullptr && impl_->schema_expired_; }
+
+std::span<const SqlValue> Vm::row() const noexcept {
+  return impl_ == nullptr ? std::span<const SqlValue>{} : impl_->row();
+}
+
+std::span<const SqlValue> Vm::bindings() const noexcept {
+  return impl_ == nullptr ? std::span<const SqlValue>{} : impl_->bindings();
+}
+
+std::uint64_t Vm::executed_instruction_count() const noexcept {
+  return impl_ == nullptr ? 0U : impl_->executed_instruction_count_;
+}
+
+std::uint64_t Vm::change_count() const noexcept {
+  return impl_ == nullptr ? 0U : impl_->change_count_;
+}
+
+std::optional<std::int64_t> Vm::last_insert_rowid_event() const noexcept {
+  return impl_ == nullptr ? std::nullopt : impl_->last_insert_rowid_event_;
+}
+
+VmFailureAction Vm::failure_action() const noexcept {
+  return impl_ == nullptr ? VmFailureAction::kAbort : impl_->failure_action_;
 }
 
 }  // namespace modern_sqlite

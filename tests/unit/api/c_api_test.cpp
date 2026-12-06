@@ -1278,4 +1278,444 @@ TEST(Sqlite3CApiTest, LazyStatementMetadataAndPooledStatementReuse) {
   ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
 }
 
+TEST(Sqlite3CApiTest, TextBindAndColumnZeroAllocFastPath) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT, b BLOB);", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+
+  static int g_dtor_count = 0;
+  g_dtor_count = 0;
+  auto counting_dtor = [](void*) { ++g_dtor_count; };
+
+  sqlite3_stmt* ins = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "INSERT INTO t VALUES(?1, ?2, ?3);", -1, &ins, nullptr),
+            SQLITE_OK);
+  // Row 1: long text (48 bytes)
+  const std::string long_txt(48, 'X');
+  ASSERT_EQ(sqlite3_bind_int64(ins, 1, 1), SQLITE_OK);
+  ASSERT_EQ(
+      sqlite3_bind_text(ins, 2, long_txt.data(), static_cast<int>(long_txt.size()), counting_dtor),
+      SQLITE_OK);
+  EXPECT_EQ(g_dtor_count, 1);
+  constexpr std::array<unsigned char, 4> blob1 = {0x01, 0x00, 0xFE, 0xFF};
+  ASSERT_EQ(sqlite3_bind_blob(ins, 3, blob1.data(), 4, SQLITE_STATIC), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(ins), SQLITE_DONE);
+  ASSERT_EQ(sqlite3_reset(ins), SQLITE_OK);
+
+  // Row 2: shorter text after long text (exercises NUL refresh on retained buffer reuse)
+  ASSERT_EQ(sqlite3_bind_int64(ins, 1, 2), SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_text(ins, 2, "hi", -1, SQLITE_TRANSIENT), SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_null(ins, 3), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(ins), SQLITE_DONE);
+  ASSERT_EQ(sqlite3_reset(ins), SQLITE_OK);
+
+  // Row 3: empty string and embedded NUL
+  const char emb[4] = {'a', '\0', 'b', 'c'};
+  ASSERT_EQ(sqlite3_bind_int64(ins, 1, 3), SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_text(ins, 2, emb, 4, SQLITE_STATIC), SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_text(ins, 3, "", 0, SQLITE_STATIC), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(ins), SQLITE_DONE);
+  ASSERT_EQ(sqlite3_reset(ins), SQLITE_OK);
+
+  // Row 4: NULL text via nullptr bind
+  ASSERT_EQ(sqlite3_bind_int64(ins, 1, 4), SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_text(ins, 2, nullptr, 0, SQLITE_STATIC), SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_null(ins, 3), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(ins), SQLITE_DONE);
+  ASSERT_EQ(sqlite3_finalize(ins), SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_exec(db, "ALTER TABLE t ADD COLUMN def TEXT DEFAULT 'fallback';", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+
+  sqlite3_stmt* sel = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT s, b, def FROM t WHERE id = ?1;", -1, &sel, nullptr),
+            SQLITE_OK);
+
+  // Query row 1 (long) then row 2 (short) on the same statement to verify retained NUL terminator.
+  ASSERT_EQ(sqlite3_bind_int64(sel, 1, 1), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_bytes(sel, 0), 48);
+  ASSERT_NE(sqlite3_column_text(sel, 0), nullptr);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(sel, 0)), long_txt.c_str());
+  EXPECT_EQ(sqlite3_column_bytes(sel, 1), 4);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(sel, 2)), "fallback");
+  ASSERT_EQ(sqlite3_step(sel), SQLITE_DONE);
+  ASSERT_EQ(sqlite3_reset(sel), SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_bind_int64(sel, 1, 2), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_bytes(sel, 0), 2);
+  ASSERT_NE(sqlite3_column_text(sel, 0), nullptr);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(sel, 0)), "hi");
+  EXPECT_EQ(sqlite3_column_type(sel, 1), SQLITE_NULL);
+  ASSERT_EQ(sqlite3_step(sel), SQLITE_DONE);
+  ASSERT_EQ(sqlite3_reset(sel), SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_bind_int64(sel, 1, 3), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_bytes(sel, 0), 4);
+  const auto* emb_ptr = reinterpret_cast<const char*>(sqlite3_column_text(sel, 0));
+  ASSERT_NE(emb_ptr, nullptr);
+  EXPECT_EQ(std::string_view(emb_ptr, 4), std::string_view(emb, 4));
+  EXPECT_EQ(emb_ptr[4], '\0');
+  EXPECT_EQ(sqlite3_column_bytes(sel, 1), 0);
+  ASSERT_EQ(sqlite3_step(sel), SQLITE_DONE);
+  ASSERT_EQ(sqlite3_reset(sel), SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_bind_int64(sel, 1, 4), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(sel), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_text(sel, 0), nullptr);
+  EXPECT_EQ(sqlite3_column_bytes(sel, 0), 0);
+  ASSERT_EQ(sqlite3_step(sel), SQLITE_DONE);
+  ASSERT_EQ(sqlite3_finalize(sel), SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(Sqlite3CApiTest, TextIndexPointLookupAndPivotHintEdgeCases) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE u(id INTEGER PRIMARY KEY, email TEXT, v INT);", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "BEGIN;", nullptr, nullptr, nullptr), SQLITE_OK);
+  {
+    sqlite3_stmt* ins = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "INSERT INTO u VALUES(?1, ?2, ?3);", -1, &ins, nullptr),
+              SQLITE_OK);
+    char buf[64];
+    for (int i = 1; i <= 500; ++i) {
+      const int n = std::snprintf(buf, sizeof(buf), "user_%06d@example.com", i);
+      ASSERT_EQ(sqlite3_bind_int64(ins, 1, i), SQLITE_OK);
+      ASSERT_EQ(sqlite3_bind_text(ins, 2, buf, n, SQLITE_STATIC), SQLITE_OK);
+      ASSERT_EQ(sqlite3_bind_int64(ins, 3, i * 10), SQLITE_OK);
+      ASSERT_EQ(sqlite3_step(ins), SQLITE_DONE);
+      ASSERT_EQ(sqlite3_reset(ins), SQLITE_OK);
+    }
+    // Duplicate email key, empty string, short string, and embedded NUL.
+    ASSERT_EQ(sqlite3_bind_int64(ins, 1, 501), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text(ins, 2, "user_000250@example.com", -1, SQLITE_STATIC), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_int64(ins, 3, 9999), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(ins), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_reset(ins), SQLITE_OK);
+
+    ASSERT_EQ(sqlite3_bind_int64(ins, 1, 502), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text(ins, 2, "", 0, SQLITE_STATIC), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_int64(ins, 3, 42), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(ins), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_reset(ins), SQLITE_OK);
+
+    const char nul_key[10] = {'u', 's', 'e', 'r', '_', '\0', '1', '2', '3', '4'};
+    ASSERT_EQ(sqlite3_bind_int64(ins, 1, 503), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text(ins, 2, nul_key, 10, SQLITE_STATIC), SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_int64(ins, 3, 777), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(ins), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(ins), SQLITE_OK);
+  }
+  ASSERT_EQ(sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr), SQLITE_OK);
+
+  // Test ASC index (multi-leaf, warms and uses Eytzinger TEXT pivot hint).
+  ASSERT_EQ(
+      sqlite3_exec(db, "CREATE INDEX idx_u_email_asc ON u(email);", nullptr, nullptr, nullptr),
+      SQLITE_OK);
+  auto verify_queries = [&](const char* sql) {
+    sqlite3_stmt* st = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, sql, -1, &st, nullptr), SQLITE_OK);
+    char buf[64];
+    // Run 3 passes so pivot hint transitions 0 -> 1 -> 4 and hits Eytzinger on every page.
+    for (int pass = 0; pass < 3; ++pass) {
+      for (int id : {1, 2, 17, 128, 249, 251, 399, 500}) {
+        const int n = std::snprintf(buf, sizeof(buf), "user_%06d@example.com", id);
+        ASSERT_EQ(sqlite3_bind_text(st, 1, buf, n, SQLITE_STATIC), SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+        EXPECT_EQ(sqlite3_column_int64(st, 0), id * 10);
+        ASSERT_EQ(sqlite3_step(st), SQLITE_DONE);
+        ASSERT_EQ(sqlite3_reset(st), SQLITE_OK);
+      }
+      // Duplicate key returns both rows.
+      ASSERT_EQ(sqlite3_bind_text(st, 1, "user_000250@example.com", -1, SQLITE_STATIC), SQLITE_OK);
+      std::int64_t dup_sum = 0;
+      int dup_cnt = 0;
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        dup_sum += sqlite3_column_int64(st, 0);
+        ++dup_cnt;
+      }
+      EXPECT_EQ(dup_cnt, 2);
+      EXPECT_EQ(dup_sum, 2500 + 9999);
+      ASSERT_EQ(sqlite3_reset(st), SQLITE_OK);
+
+      // Missing keys: before min, short prefix, between, after max, NULL.
+      for (const char* miss : {"a", "user", "user_000250@example.org", "zzzz"}) {
+        ASSERT_EQ(sqlite3_bind_text(st, 1, miss, -1, SQLITE_STATIC), SQLITE_OK);
+        EXPECT_EQ(sqlite3_step(st), SQLITE_DONE);
+        ASSERT_EQ(sqlite3_reset(st), SQLITE_OK);
+      }
+      ASSERT_EQ(sqlite3_bind_null(st, 1), SQLITE_OK);
+      EXPECT_EQ(sqlite3_step(st), SQLITE_DONE);
+      ASSERT_EQ(sqlite3_reset(st), SQLITE_OK);
+
+      // Empty string and embedded NUL key.
+      ASSERT_EQ(sqlite3_bind_text(st, 1, "", 0, SQLITE_STATIC), SQLITE_OK);
+      ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+      EXPECT_EQ(sqlite3_column_int64(st, 0), 42);
+      ASSERT_EQ(sqlite3_step(st), SQLITE_DONE);
+      ASSERT_EQ(sqlite3_reset(st), SQLITE_OK);
+
+      const char nul_key[10] = {'u', 's', 'e', 'r', '_', '\0', '1', '2', '3', '4'};
+      ASSERT_EQ(sqlite3_bind_text(st, 1, nul_key, 10, SQLITE_STATIC), SQLITE_OK);
+      ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+      EXPECT_EQ(sqlite3_column_int64(st, 0), 777);
+      ASSERT_EQ(sqlite3_step(st), SQLITE_DONE);
+      ASSERT_EQ(sqlite3_reset(st), SQLITE_OK);
+    }
+    ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+  };
+  verify_queries("SELECT v FROM u WHERE email = ?1;");
+
+  // Mutate page to confirm pivot hint invalidation works cleanly.
+  ASSERT_EQ(sqlite3_exec(db, "UPDATE u SET v = 12345 WHERE email = 'user_000128@example.com';",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  {
+    sqlite3_stmt* st = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT v FROM u WHERE email = ?1;", -1, &st, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text(st, 1, "user_000128@example.com", -1, SQLITE_STATIC), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_column_int64(st, 0), 12345);
+    ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+  }
+  ASSERT_EQ(sqlite3_exec(db, "UPDATE u SET v = 1280 WHERE email = 'user_000128@example.com';",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  // Switch to DESC index and re-verify every case.
+  ASSERT_EQ(sqlite3_exec(db, "DROP INDEX idx_u_email_asc;", nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "CREATE INDEX idx_u_email_desc ON u(email DESC);", nullptr, nullptr,
+                         nullptr),
+            SQLITE_OK);
+  verify_queries("SELECT v FROM u WHERE email = ?1;");
+
+  // Non-BINARY collation (NOCASE) must not use binary fast path.
+  ASSERT_EQ(
+      sqlite3_exec(db, "CREATE TABLE nc(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE, v INT);",
+                   nullptr, nullptr, nullptr),
+      SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "CREATE INDEX idx_nc_k ON nc(k);", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "INSERT INTO nc VALUES(1, 'Alpha', 100), (2, 'Beta', 200);", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  {
+    sqlite3_stmt* st = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT v FROM nc WHERE k = ?1;", -1, &st, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_bind_text(st, 1, "alpha", -1, SQLITE_STATIC), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_column_int64(st, 0), 100);
+    ASSERT_EQ(sqlite3_step(st), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+  }
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(Sqlite3CApiTest, TextBinaryHashGroupByEdgeCases) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE g(id INTEGER PRIMARY KEY, tag TEXT, v INT);", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "BEGIN;", nullptr, nullptr, nullptr), SQLITE_OK);
+  {
+    sqlite3_stmt* ins = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "INSERT INTO g VALUES(?1, ?2, ?3);", -1, &ins, nullptr),
+              SQLITE_OK);
+    char tag[32];
+    for (int i = 1; i <= 400; ++i) {
+      const int bucket = i % 20;
+      const int n = bucket == 0 ? 0 : std::snprintf(tag, sizeof(tag), "tag_%02d", bucket);
+      ASSERT_EQ(sqlite3_bind_int64(ins, 1, i), SQLITE_OK);
+      ASSERT_EQ(sqlite3_bind_text(ins, 2, tag, n, SQLITE_STATIC), SQLITE_OK);
+      if (i % 40 == 0) {
+        ASSERT_EQ(sqlite3_bind_null(ins, 3), SQLITE_OK);
+      } else {
+        ASSERT_EQ(sqlite3_bind_int64(ins, 3, i), SQLITE_OK);
+      }
+      ASSERT_EQ(sqlite3_step(ins), SQLITE_DONE);
+      ASSERT_EQ(sqlite3_reset(ins), SQLITE_OK);
+    }
+    ASSERT_EQ(sqlite3_finalize(ins), SQLITE_OK);
+  }
+  ASSERT_EQ(sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr), SQLITE_OK);
+
+  // Verify sorted TEXT BINARY group order (empty string "" first, then tag_01..tag_19) +
+  // aggregates.
+  {
+    sqlite3_stmt* st = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(
+                  db, "SELECT tag, count(*), count(v), sum(v), min(v), max(v) FROM g GROUP BY tag;",
+                  -1, &st, nullptr),
+              SQLITE_OK);
+    int rows = 0;
+    std::string prev;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      const auto* t = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+      ASSERT_NE(t, nullptr);
+      const std::string cur(t, static_cast<std::size_t>(sqlite3_column_bytes(st, 0)));
+      if (rows > 0) {
+        EXPECT_LT(prev, cur);
+      }
+      if (rows == 0) {
+        EXPECT_EQ(cur, "");
+        EXPECT_EQ(sqlite3_column_int64(st, 1), 20);
+        EXPECT_EQ(sqlite3_column_int64(st, 2), 10);  // half of bucket 0 had NULL v
+      } else {
+        EXPECT_EQ(sqlite3_column_int64(st, 1), 20);
+        EXPECT_EQ(sqlite3_column_int64(st, 2), 20);
+      }
+      prev = cur;
+      ++rows;
+    }
+    EXPECT_EQ(rows, 20);
+    ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+  }
+
+  // GROUP BY COLLATE NOCASE must merge 'Abc' and 'abc' via fallback (not binary hash).
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE gnc(tag TEXT, v INT);", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "INSERT INTO gnc VALUES('Abc', 1), ('abc', 2), ('XYZ', 3);", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  {
+    sqlite3_stmt* st = nullptr;
+    ASSERT_EQ(
+        sqlite3_prepare_v2(db, "SELECT count(*), sum(v) FROM gnc GROUP BY tag COLLATE NOCASE;", -1,
+                           &st, nullptr),
+        SQLITE_OK);
+    int groups = 0;
+    std::int64_t total_sum = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      ++groups;
+      total_sum += sqlite3_column_int64(st, 1);
+    }
+    EXPECT_EQ(groups, 2);
+    EXPECT_EQ(total_sum, 6);
+    ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+  }
+
+  // Mixed NULL + INTEGER + TEXT keys must fall back cleanly to exact SQLite grouping.
+  ASSERT_EQ(sqlite3_exec(db, "INSERT INTO g VALUES(401, NULL, 5), (402, NULL, 7);", nullptr,
+                         nullptr, nullptr),
+            SQLITE_OK);
+  {
+    sqlite3_stmt* st = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT tag, sum(v) FROM g GROUP BY tag;", -1, &st, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_column_type(st, 0), SQLITE_NULL);
+    EXPECT_EQ(sqlite3_column_int64(st, 1), 12);
+    ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+  }
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(Sqlite3CApiTest, CompositeIndexRangeTableAggregateEdgeCases) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_EQ(
+      sqlite3_exec(db, "CREATE TABLE orders(id INTEGER PRIMARY KEY, cust_id INT, ts INT, v INT);",
+                   nullptr, nullptr, nullptr),
+      SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "BEGIN;", nullptr, nullptr, nullptr), SQLITE_OK);
+  {
+    sqlite3_stmt* ins = nullptr;
+    ASSERT_EQ(
+        sqlite3_prepare_v2(db, "INSERT INTO orders VALUES(?1, ?2, ?3, ?4);", -1, &ins, nullptr),
+        SQLITE_OK);
+    // Insert 1,200 rows with duplicate (cust_id, ts) pairs spanning multiple leaves.
+    for (int i = 1; i <= 1200; ++i) {
+      const int cust = (i % 10) + 1;
+      const int ts = ((i / 10) % 20) * 50;  // 0, 50, 100, ..., 950 (6 duplicates per (cust, ts))
+      ASSERT_EQ(sqlite3_bind_int64(ins, 1, i), SQLITE_OK);
+      ASSERT_EQ(sqlite3_bind_int64(ins, 2, cust), SQLITE_OK);
+      ASSERT_EQ(sqlite3_bind_int64(ins, 3, ts), SQLITE_OK);
+      if (i % 30 == 0) {
+        ASSERT_EQ(sqlite3_bind_null(ins, 4), SQLITE_OK);
+      } else {
+        ASSERT_EQ(sqlite3_bind_int64(ins, 4, i * 3), SQLITE_OK);
+      }
+      ASSERT_EQ(sqlite3_step(ins), SQLITE_DONE);
+      ASSERT_EQ(sqlite3_reset(ins), SQLITE_OK);
+    }
+    ASSERT_EQ(sqlite3_finalize(ins), SQLITE_OK);
+  }
+  ASSERT_EQ(sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr), SQLITE_OK);
+
+  auto verify_against_full_scan = [&](const char* index_ddl) {
+    ASSERT_EQ(sqlite3_exec(db, index_ddl, nullptr, nullptr, nullptr), SQLITE_OK);
+    const std::array<const char*, 6> queries = {
+        "SELECT sum(v) FROM orders WHERE cust_id = ?1 AND ts BETWEEN 200 AND 700;",
+        "SELECT sum(v) FROM orders WHERE cust_id = ?1 AND ts > 200 AND ts < 700;",
+        "SELECT count(v) FROM orders WHERE cust_id = ?1 AND ts BETWEEN 200 AND 700;",
+        "SELECT min(v) FROM orders WHERE cust_id = ?1 AND ts BETWEEN 200 AND 700;",
+        "SELECT max(v) FROM orders WHERE cust_id = ?1 AND ts BETWEEN 200 AND 700;",
+        "SELECT total(v) FROM orders WHERE cust_id = ?1 AND ts BETWEEN 9999 AND 10000;",
+    };
+    const std::array<const char*, 6> ref_queries = {
+        "SELECT sum(v) FROM orders WHERE +cust_id = ?1 AND +ts BETWEEN 200 AND 700;",
+        "SELECT sum(v) FROM orders WHERE +cust_id = ?1 AND +ts > 200 AND +ts < 700;",
+        "SELECT count(v) FROM orders WHERE +cust_id = ?1 AND +ts BETWEEN 200 AND 700;",
+        "SELECT min(v) FROM orders WHERE +cust_id = ?1 AND +ts BETWEEN 200 AND 700;",
+        "SELECT max(v) FROM orders WHERE +cust_id = ?1 AND +ts BETWEEN 200 AND 700;",
+        "SELECT total(v) FROM orders WHERE +cust_id = ?1 AND +ts BETWEEN 9999 AND 10000;",
+    };
+    for (std::size_t q = 0; q < queries.size(); ++q) {
+      sqlite3_stmt* st = nullptr;
+      sqlite3_stmt* ref = nullptr;
+      ASSERT_EQ(sqlite3_prepare_v2(db, queries[q], -1, &st, nullptr), SQLITE_OK);
+      ASSERT_EQ(sqlite3_prepare_v2(db, ref_queries[q], -1, &ref, nullptr), SQLITE_OK);
+      for (int c = 1; c <= 11; ++c) {
+        if (c == 11) {
+          ASSERT_EQ(sqlite3_bind_null(st, 1), SQLITE_OK);
+          ASSERT_EQ(sqlite3_bind_null(ref, 1), SQLITE_OK);
+        } else {
+          ASSERT_EQ(sqlite3_bind_int64(st, 1, c), SQLITE_OK);
+          ASSERT_EQ(sqlite3_bind_int64(ref, 1, c), SQLITE_OK);
+        }
+        ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+        const int st_type = sqlite3_column_type(st, 0);
+        const std::int64_t st_int = st_type == SQLITE_INTEGER ? sqlite3_column_int64(st, 0) : 0;
+        const double st_dbl = st_type == SQLITE_FLOAT ? sqlite3_column_double(st, 0) : 0.0;
+        ASSERT_EQ(sqlite3_step(st), SQLITE_DONE);
+        ASSERT_EQ(sqlite3_reset(st), SQLITE_OK);
+
+        ASSERT_EQ(sqlite3_step(ref), SQLITE_ROW);
+        EXPECT_EQ(st_type, sqlite3_column_type(ref, 0));
+        if (st_type == SQLITE_INTEGER) {
+          EXPECT_EQ(st_int, sqlite3_column_int64(ref, 0));
+        } else if (st_type == SQLITE_FLOAT) {
+          EXPECT_DOUBLE_EQ(st_dbl, sqlite3_column_double(ref, 0));
+        }
+        ASSERT_EQ(sqlite3_step(ref), SQLITE_DONE);
+        ASSERT_EQ(sqlite3_reset(ref), SQLITE_OK);
+      }
+      ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+      ASSERT_EQ(sqlite3_finalize(ref), SQLITE_OK);
+    }
+    ASSERT_EQ(sqlite3_exec(db, "DROP INDEX idx_ord;", nullptr, nullptr, nullptr), SQLITE_OK);
+  };
+
+  verify_against_full_scan("CREATE INDEX idx_ord ON orders(cust_id ASC, ts ASC);");
+  verify_against_full_scan("CREATE INDEX idx_ord ON orders(cust_id ASC, ts DESC);");
+  verify_against_full_scan("CREATE INDEX idx_ord ON orders(cust_id DESC, ts ASC);");
+  verify_against_full_scan("CREATE INDEX idx_ord ON orders(cust_id DESC, ts DESC);");
+
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
 }  // namespace

@@ -226,6 +226,7 @@ set(
     src/transaction/transaction_coordinator.cpp
     src/vm/vm.cpp
     src/vm/vm_capabilities.cpp
+    src/vm/vm_composite_kernels.cpp
     src/vm/vm_cursor_mutation.cpp
     src/vm/vm_join_filter_kernels.cpp
     src/vm/vm_point_kernels.cpp
@@ -1109,6 +1110,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/invocation_epoch.hpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_capabilities.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_composite_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_cursor_mutation.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_join_filter_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_window.cpp"

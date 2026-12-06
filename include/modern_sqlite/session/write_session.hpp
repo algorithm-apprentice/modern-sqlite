@@ -56,6 +56,7 @@ class WriteStatement final {
   [[nodiscard]] Status Bind(std::size_t parameter_index, const SqlValue& value);
   [[nodiscard]] Status BindInt64(std::size_t parameter_index, std::int64_t value);
   [[nodiscard]] bool TryBindInt64Fast(std::size_t parameter_index, std::int64_t value) noexcept;
+  [[nodiscard]] bool TryBindTextFast(std::size_t parameter_index, std::string_view text) noexcept;
   [[nodiscard]] Status ClearBindings();
   [[nodiscard]] Result<WriteStep> Step();
   [[nodiscard]] bool TryStepFast(WriteStep& out) noexcept;

@@ -634,6 +634,7 @@ struct Vm::Impl {
   [[nodiscard]] Status BindInt64(ParameterId parameter, std::int64_t value);
 
   [[nodiscard]] bool TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexcept;
+  [[nodiscard]] bool TryBindTextFast(ParameterId parameter, std::string_view text) noexcept;
 
   [[nodiscard]] Status TransferBindingsFrom(Impl& source);
 
@@ -1168,9 +1169,11 @@ struct Vm::Impl {
 
   void AnalyzeFastKernels() noexcept;
   [[nodiscard]] bool TryAnalyzePointAndJoinKernels() noexcept;
+  [[nodiscard]] bool TryAnalyzePeekCompositeIndexRangeAgg() noexcept;
   [[nodiscard]] bool TryAnalyzeWriteKernels() noexcept;
   [[nodiscard]] bool TryAnalyzeJoinFilterWindowKernels() noexcept;
   [[nodiscard]] bool TryRunZeroPinPointLookupFast(VmStep& step_out) noexcept;
+  [[nodiscard]] bool TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept;
   [[nodiscard]] bool TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept;
   [[nodiscard]] Result<std::optional<VmStep>> TryStepFastStream();
   [[nodiscard]] Result<FastKernelOutcome> TryRunFastKernel(std::uint64_t& step_instruction_count);
