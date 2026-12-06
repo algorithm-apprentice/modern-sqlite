@@ -322,7 +322,7 @@ int main() try {
                       "SELECT Payload, Name FROM Items WHERE Name=?1 "
                       "ORDER BY id DESC LIMIT ?2 OFFSET ?3"),
   };
-  constexpr std::array<std::size_t, 8> kExpectedAllocations{17U, 29U, 28U, 35U, 33U, 39U, 39U, 44U};
+  constexpr std::array<std::size_t, 8> kExpectedAllocations{14U, 24U, 23U, 29U, 27U, 32U, 32U, 36U};
   std::unique_ptr<BytecodeProgram> published;
   for (std::size_t plan_index = 0; plan_index < physical_plans.size(); ++plan_index) {
     for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
@@ -349,7 +349,7 @@ int main() try {
       PhysicalFixture(indexed_catalog, "SELECT min(Name) FROM Items WHERE Payload=?1"),
       PhysicalFixture(indexed_catalog, "SELECT Payload,min(Name) FROM Items"),
   };
-  constexpr std::array<std::size_t, 5> kExpectedAggregateAllocations{43U, 39U, 48U, 53U, 57U};
+  constexpr std::array<std::size_t, 5> kExpectedAggregateAllocations{37U, 33U, 40U, 44U, 48U};
   std::unique_ptr<BytecodeProgram> aggregate_published;
   for (std::size_t plan_index = 0; plan_index < aggregate_plans.size(); ++plan_index) {
     for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
@@ -380,7 +380,7 @@ int main() try {
                       "SELECT Name||'',count(),min(id) FROM Items "
                       "GROUP BY Name||'' ORDER BY count() DESC LIMIT ?1"),
   };
-  constexpr std::array<std::size_t, 2> kExpectedGroupedAllocations{58U, 74U};
+  constexpr std::array<std::size_t, 2> kExpectedGroupedAllocations{50U, 62U};
   std::unique_ptr<BytecodeProgram> grouped_published;
   for (std::size_t plan_index = 0; plan_index < grouped_plans.size(); ++plan_index) {
     for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
@@ -415,7 +415,7 @@ int main() try {
                       "count(DISTINCT id) FILTER (WHERE id>?1) "
                       "FROM Items GROUP BY Name||'' ORDER BY 1"),
   };
-  constexpr std::array<std::size_t, 3> kExpectedModifierAllocations{56U, 66U, 78U};
+  constexpr std::array<std::size_t, 3> kExpectedModifierAllocations{44U, 54U, 63U};
   std::unique_ptr<BytecodeProgram> modifier_published;
   for (std::size_t plan_index = 0; plan_index < modifier_plans.size(); ++plan_index) {
     for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
@@ -604,7 +604,7 @@ int main() try {
   }
 
   const PhysicalMutationPlan mutation = MutationFixture(catalog);
-  constexpr std::size_t kExpectedMutationAllocations = 21U;
+  constexpr std::size_t kExpectedMutationAllocations = 17U;
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
     allocation_count.store(0, std::memory_order_relaxed);
     count_allocations = true;
@@ -623,7 +623,7 @@ int main() try {
   }
 
   const PhysicalMutationPlan indexed_insert = MutationFixture(indexed_catalog);
-  constexpr std::size_t kExpectedIndexedInsertAllocations = 29U;
+  constexpr std::size_t kExpectedIndexedInsertAllocations = 23U;
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
     allocation_count.store(0, std::memory_order_relaxed);
     count_allocations = true;
@@ -654,9 +654,9 @@ int main() try {
   const PhysicalMutationPlan indexed_deletion = DeleteFixture(indexed_catalog);
   const PhysicalMutationPlan indexed_update = UpdateFixture(indexed_catalog);
   const PhysicalMutationPlan indexed_stable_update = StableUpdateFixture(indexed_catalog);
-  constexpr std::size_t kExpectedIndexedDeleteAllocations = 38U;
-  constexpr std::size_t kExpectedIndexedUpdateAllocations = 40U;
-  constexpr std::size_t kExpectedIndexedStableUpdateAllocations = 38U;
+  constexpr std::size_t kExpectedIndexedDeleteAllocations = 31U;
+  constexpr std::size_t kExpectedIndexedUpdateAllocations = 32U;
+  constexpr std::size_t kExpectedIndexedStableUpdateAllocations = 31U;
   if (!verify_mutation_allocations(indexed_deletion, kExpectedIndexedDeleteAllocations) ||
       !verify_mutation_allocations(indexed_update, kExpectedIndexedUpdateAllocations) ||
       !verify_mutation_allocations(indexed_stable_update,
@@ -665,7 +665,7 @@ int main() try {
   }
 
   const PhysicalMutationPlan deletion = DeleteFixture(catalog);
-  constexpr std::size_t kExpectedDeleteAllocations = 27U;
+  constexpr std::size_t kExpectedDeleteAllocations = 23U;
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
     allocation_count.store(0, std::memory_order_relaxed);
     count_allocations = true;
@@ -681,7 +681,7 @@ int main() try {
   }
 
   const PhysicalMutationPlan update = UpdateFixture(catalog);
-  constexpr std::size_t kExpectedUpdateAllocations = 36U;
+  constexpr std::size_t kExpectedUpdateAllocations = 29U;
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
     allocation_count.store(0, std::memory_order_relaxed);
     count_allocations = true;
@@ -697,7 +697,7 @@ int main() try {
   }
 
   const PhysicalMutationPlan stable_update = StableUpdateFixture(catalog);
-  constexpr std::size_t kExpectedStableUpdateAllocations = 32U;
+  constexpr std::size_t kExpectedStableUpdateAllocations = 26U;
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
     allocation_count.store(0, std::memory_order_relaxed);
     count_allocations = true;
@@ -713,7 +713,7 @@ int main() try {
   }
 
   const PhysicalMutationPlan create = CreateFixture(catalog);
-  constexpr std::size_t kExpectedCreateAllocations = 23U;
+  constexpr std::size_t kExpectedCreateAllocations = 18U;
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
     allocation_count.store(0, std::memory_order_relaxed);
     count_allocations = true;
@@ -729,7 +729,7 @@ int main() try {
   }
 
   const PhysicalMutationPlan create_index = CreateIndexFixture(catalog);
-  constexpr std::size_t kExpectedCreateIndexAllocations = 36U;
+  constexpr std::size_t kExpectedCreateIndexAllocations = 25U;
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
     allocation_count.store(0, std::memory_order_relaxed);
     count_allocations = true;
@@ -747,7 +747,7 @@ int main() try {
   }
 
   const PhysicalMutationPlan analyze = AnalyzeFixture(indexed_catalog);
-  constexpr std::size_t kExpectedAnalyzeAllocations = 37U;
+  constexpr std::size_t kExpectedAnalyzeAllocations = 28U;
   for (std::size_t iteration = 0; iteration < 8U; ++iteration) {
     allocation_count.store(0, std::memory_order_relaxed);
     count_allocations = true;

@@ -6180,13 +6180,18 @@ TEST(BytecodeProgramTest, MoveCreateMatchesCopyCreateAndNormalizesSnapshotRequir
         .root_page = RootPageNumber(2),
         .storage = CursorStorageKind::kRowIdTable,
         .record_field_count = 1,
-        .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::kRowId}},
+        .fields = {CursorFieldSource{.kind = CursorFieldSourceKind::kRowId, .record_field = 0}},
+        .index_columns = {},
     });
     input.instructions = {
         LoadConstantInstruction{.constant = Constant(0), .output = Reg(0)},
         HaltInstruction{},
     };
-    input.result_columns.push_back(ResultColumnMetadata{.name = "c0"});
+    input.result_columns.push_back(ResultColumnMetadata{
+        .name = "c0",
+        .declared_type = std::nullopt,
+        .affinity = TypeAffinity::kNone,
+    });
     return input;
   };
 
