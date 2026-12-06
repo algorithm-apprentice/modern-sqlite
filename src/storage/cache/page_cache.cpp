@@ -165,6 +165,11 @@ Result<std::unique_ptr<PageCache>> PageCache::Create(PageCacheOptions options) {
   try {
     auto cache = std::make_unique<PageCache>(ConstructionKey{}, options);
     cache->buckets_.assign(kInitialHashBuckets, nullptr);
+    const std::size_t direct_target =
+        options.capacity_pages <= (kMaximumDirectPages / 2U)
+            ? std::max<std::size_t>(kInitialHashBuckets, options.capacity_pages * 2U)
+            : kMaximumDirectPages;
+    cache->direct_pages_.assign(direct_target, nullptr);
     cache->entries_.reserve(options.capacity_pages);
     return cache;
   } catch (const std::bad_alloc&) {
@@ -788,30 +793,6 @@ void PageCache::LinkHash(Entry& entry) noexcept {
   buckets_[bucket] = &entry;
   if (pg < direct_pages_.size()) {
     direct_pages_[pg] = &entry;
-  } else if (pg < kMaximumDirectPages && active_page_count_ >= 8U) {
-    try {
-      std::size_t target = std::max<std::size_t>(256U, direct_pages_.size() * 2U);
-      while (target <= pg && target < kMaximumDirectPages) {
-        target *= 2U;
-      }
-      if (target > kMaximumDirectPages) {
-        target = kMaximumDirectPages;
-      }
-      direct_pages_.resize(target, nullptr);
-      for (const std::unique_ptr<Entry>& owned : entries_) {
-        if (owned->active) {
-          const std::uint32_t existing_pg = owned->frame.page_number_.value();
-          if (existing_pg != 0U && existing_pg < direct_pages_.size()) {
-            direct_pages_[existing_pg] = owned.get();
-          }
-        }
-      }
-      direct_pages_[pg] = &entry;
-    } catch (const std::bad_alloc&) {
-      return;
-    } catch (const std::length_error&) {
-      return;
-    }
   }
 }
 

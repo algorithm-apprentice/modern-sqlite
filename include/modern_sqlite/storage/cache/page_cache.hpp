@@ -321,7 +321,7 @@ class PageCache final {
   void EnforceCapacity() noexcept;
 
   static constexpr std::size_t kInitialHashBuckets = 256;
-  static constexpr std::size_t kMaximumDirectPages = 65536;
+  static constexpr std::size_t kMaximumDirectPages = 8192;
   static constexpr std::size_t kMaximumPermutationPages = 5;
 
   ByteCount page_size_;

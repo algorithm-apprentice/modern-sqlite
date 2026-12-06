@@ -225,7 +225,7 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
 
 [[nodiscard]] inline bool TryMakePagerGeometry(const Pager& pager,
                                                BtreePageGeometry& out) noexcept {
-  const DatabaseHeader* const hdr = pager.header();
+  const DatabaseHeader* const hdr = pager.TryHeaderFast();
   if (hdr == nullptr || hdr->text_encoding() != 1U) {
     return false;
   }
@@ -1431,7 +1431,7 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
   if (pager_ == nullptr) {
     return false;
   }
-  const DatabaseHeader* const hdr = pager_->header();
+  const DatabaseHeader* const hdr = pager_->TryHeaderFast();
   if (hdr == nullptr || hdr->text_encoding() != 1U) {
     return false;
   }

@@ -315,7 +315,8 @@ class Pager final {
   [[nodiscard]] bool in_read_transaction() const noexcept {
     return state_ != PagerState::kOpen && state_ != PagerState::kError;
   }
-  [[nodiscard]] const DatabaseHeader* header() const noexcept {
+  [[nodiscard]] const DatabaseHeader* header() const noexcept;
+  [[nodiscard]] const DatabaseHeader* TryHeaderFast() const noexcept {
     if (!in_read_transaction()) {
       return nullptr;
     }

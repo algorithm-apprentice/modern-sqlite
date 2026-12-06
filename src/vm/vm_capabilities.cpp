@@ -1092,7 +1092,7 @@ bool Vm::Impl::TryAttachExecutionContextFast(VmExecutionContext context) noexcep
     }
     schema_expired_ = false;
   } else {
-    const DatabaseHeader* const header = context.pager_->header();
+    const DatabaseHeader* const header = context.pager_->TryHeaderFast();
     if (header == nullptr || header->schema_cookie() != expected.schema_cookie ||
         header->schema_format() != 4U || header->text_encoding() != 1U) {
       return false;

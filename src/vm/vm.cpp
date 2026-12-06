@@ -2408,7 +2408,7 @@ bool Vm::has_pending_fast_error() const noexcept {
   return impl_ != nullptr && impl_->has_pending_fast_error();
 }
 
-Error Vm::TakePendingFastError() noexcept {
+Error Vm::TakePendingFastError() {
   if (impl_ == nullptr) {
     return VmError(ErrorCode::kMisuse, "cannot read pending error from a moved-from VM");
   }

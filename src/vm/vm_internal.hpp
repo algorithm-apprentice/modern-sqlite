@@ -644,7 +644,7 @@ struct Vm::Impl {
   [[nodiscard]] bool has_pending_fast_error() const noexcept {
     return pending_fast_error_.has_value();
   }
-  [[nodiscard]] Error TakePendingFastError() noexcept {
+  [[nodiscard]] Error TakePendingFastError() {
     if (pending_fast_error_.has_value()) {
       Error err = std::move(*pending_fast_error_);
       pending_fast_error_.reset();

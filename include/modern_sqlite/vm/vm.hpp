@@ -118,7 +118,7 @@ class Vm final {
   [[nodiscard]] Result<VmStep> Step();
   [[nodiscard]] bool TryStepFast(VmStep& out) noexcept;
   [[nodiscard]] bool has_pending_fast_error() const noexcept;
-  [[nodiscard]] Error TakePendingFastError() noexcept;
+  [[nodiscard]] Error TakePendingFastError();
   [[nodiscard]] Status Reset();
   [[nodiscard]] bool TryResetFast() noexcept;
 
