@@ -42,7 +42,7 @@ using vm_detail::VmError;
     return null_placement == BytecodeNullPlacement::kFirst ? 1 : -1;
   }
   const std::weak_ordering cmp = CompareSqlValues(left, right, collation);
-  int raw = cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+  int raw = cmp == std::weak_ordering::less ? -1 : (cmp == std::weak_ordering::greater ? 1 : 0);
   if (order == BytecodeSortOrder::kDescending) {
     raw = -raw;
   }
@@ -55,33 +55,28 @@ using vm_detail::VmError;
     case SqlValueType::kNull:
       return SqlValue{};
     case SqlValueType::kInteger:
-      return SqlValue::Integer(field.integer_value().value_or(0));
+      return SqlValue::Integer(vm_detail::VerifiedOpen(field.integer_value()));
     case SqlValueType::kReal:
-      return SqlValue::Real(field.real_value().value_or(0.0));
+      return SqlValue::Real(vm_detail::VerifiedOpen(field.real_value()));
     case SqlValueType::kText: {
-      const auto text = field.text_value();
-      if (!text.has_value()) {
-        return std::unexpected(VmError(ErrorCode::kInternal, "invalid text record field"));
-      }
-      if (text->size_bytes() > max_bytes) {
+      const Utf8View text = vm_detail::VerifiedOpen(field.text_value());
+      if (text.size_bytes() > max_bytes) {
         return std::unexpected(
             VmError(ErrorCode::kTooLarge, "record text field exceeds the VM value limit"));
       }
-      return SqlValue::Text(std::string{text->bytes()});
+      return SqlValue::Text(std::string{text.bytes()});
     }
     case SqlValueType::kBlob: {
-      const auto blob = field.blob_value();
-      if (!blob.has_value()) {
-        return std::unexpected(VmError(ErrorCode::kInternal, "invalid blob record field"));
-      }
-      if (blob->size_bytes() > max_bytes) {
+      const ByteView blob = vm_detail::VerifiedOpen(field.blob_value());
+      if (blob.size_bytes() > max_bytes) {
         return std::unexpected(
             VmError(ErrorCode::kTooLarge, "record blob field exceeds the VM value limit"));
       }
-      return SqlValue::Blob(ByteBuffer::CopyOf(*blob));
+      return SqlValue::Blob(ByteBuffer::CopyOf(blob));
     }
   }
-  return std::unexpected(VmError(ErrorCode::kInternal, "unknown SQL record field type"));
+  assert(false && "RecordFieldView guarantees valid SqlValueType");
+  std::unreachable();
 }
 
 [[nodiscard]] Result<std::int64_t> ValidateIntegerFrameOffset(const SqlValue& value,
@@ -259,16 +254,8 @@ struct EvaluatedFrameOffsets {
 
 DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction& operation) {
   try {
-    auto input_res = Relation(operation.input_relation);
-    if (!input_res.has_value()) {
-      return std::unexpected(std::move(input_res.error()));
-    }
-    auto output_res = Relation(operation.output_relation);
-    if (!output_res.has_value()) {
-      return std::unexpected(std::move(output_res.error()));
-    }
-    EphemeralRelation& input = **input_res;
-    EphemeralRelation& output = **output_res;
+    EphemeralRelation& input = Relation(operation.input_relation);
+    EphemeralRelation& output = Relation(operation.output_relation);
     InvalidateRelationBorrower(operation.input_relation);
     InvalidateRelationBorrower(operation.output_relation);
 

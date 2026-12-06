@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <compare>
 #include <cstddef>
@@ -47,6 +48,21 @@ inline constexpr std::size_t kSharedColumnThresholdBytes = 4'000U;
 
 [[nodiscard]] inline Error VmError(ErrorCode code, std::string message) {
   return Error::Create(code, std::move(message));
+}
+
+// Accessors for invariants statically proven by BytecodeProgram::Build()
+// (program_descriptors.cpp, program_validation.cpp, program_dataflow.cpp)
+// and Vm::Create().
+template <typename Optional>
+[[nodiscard]] inline decltype(auto) VerifiedOpen(Optional& opt) noexcept {
+  assert(opt.has_value());
+  return *opt;  // NOLINT(bugprone-unchecked-optional-access)
+}
+
+template <typename Optional>
+[[nodiscard]] inline decltype(auto) VerifiedOpen(const Optional& opt) noexcept {
+  assert(opt.has_value());
+  return *opt;  // NOLINT(bugprone-unchecked-optional-access)
 }
 
 [[nodiscard]] inline bool EqualAsciiCaseInsensitive(std::string_view left,
@@ -398,6 +414,20 @@ struct RuntimeCursor {
   using Storage =
       std::variant<std::monostate, TableBtreeCursor, IndexBtreeCursor, TableBtreeMutationCursor,
                    RelationId, std::unique_ptr<VirtualTableCursor>>;
+
+  template <typename T>
+  [[nodiscard]] T& VerifiedStorage() noexcept {
+    auto* value = std::get_if<T>(&storage);
+    assert(value != nullptr);
+    return *value;
+  }
+
+  template <typename T>
+  [[nodiscard]] const T& VerifiedStorage() const noexcept {
+    const auto* value = std::get_if<T>(&storage);
+    assert(value != nullptr);
+    return *value;
+  }
 
   void ClearRecordCache() noexcept {
     row_state = RowState::Ordinary;
@@ -1006,22 +1036,15 @@ struct Vm::Impl {
       }
     }
     runtime.ClearRecordCache();
-    const auto* id = std::get_if<RelationId>(&runtime.storage);
-    if (id == nullptr) {
-      return std::unexpected(vm_detail::VmError(ErrorCode::kInternal,
-                                                "lookup requires an open ephemeral-index cursor"));
-    }
-    auto relation = Relation(*id);
-    if (!relation.has_value()) {
-      return std::unexpected(std::move(relation.error()));
-    }
+    const RelationId id = runtime.VerifiedStorage<RelationId>();
+    EphemeralRelation& relation = Relation(id);
     const auto key = std::span<const SqlValue>{registers_}.subspan(operation.first_key.value(),
                                                                    operation.key_count);
     auto positioned = [&]() -> Result<bool> {
       if constexpr (std::is_same_v<Operation, SeekRelationPrefixInstruction>) {
-        return (*relation)->SeekPrefix(key);
+        return relation.SeekPrefix(key);
       } else {
-        return (*relation)->NextPrefix(key);
+        return relation.NextPrefix(key);
       }
     }();
     if (!positioned.has_value()) {
@@ -1062,7 +1085,7 @@ struct Vm::Impl {
 
   [[nodiscard]] vm_detail::RuntimeCursor& Cursor(CursorId cursor_id) noexcept;
 
-  [[nodiscard]] Result<EphemeralRelation*> Relation(RelationId id);
+  [[nodiscard]] EphemeralRelation& Relation(RelationId id) noexcept;
 
   void InvalidateRelationBorrower(RelationId id) noexcept;
 

@@ -161,13 +161,13 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
     return begun;
   }
 
-  Result<Snapshot> snapshot = std::unexpected(Error::OutOfMemory());
-  try {
-    snapshot = ReadWalSnapshot();
-  } catch (const std::bad_alloc&) {
-    [[maybe_unused]] const auto ended = wal_->EndReadTransaction();
-    return std::unexpected(Error::OutOfMemory());
-  }
+  auto snapshot = [&]() -> Result<Snapshot> {
+    try {
+      return ReadWalSnapshot();
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error::OutOfMemory());
+    }
+  }();
   if (!snapshot.has_value()) {
     [[maybe_unused]] const auto ended = wal_->EndReadTransaction();
     return std::unexpected(std::move(snapshot.error()));

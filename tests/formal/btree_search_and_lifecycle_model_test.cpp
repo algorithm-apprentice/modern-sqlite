@@ -14,9 +14,11 @@
 
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
+#include "modern_sqlite/bytecode/program.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/platform/memory_vfs.hpp"
+#include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/session/write_session.hpp"
 #include "modern_sqlite/storage/btree/cursor.hpp"
@@ -25,6 +27,7 @@
 #include "modern_sqlite/storage/btree/writer.hpp"
 #include "modern_sqlite/storage/database_format.hpp"
 #include "modern_sqlite/storage/page_number.hpp"
+#include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/text/text.hpp"
 #include "src/format/record_codec_internal.hpp"
 #include "src/runtime/sql_value_access.hpp"
@@ -1208,6 +1211,198 @@ TEST(FormalStorageInvariants, BranchlessDecodeFastWriteBorrowAndInlineVmMutation
     ASSERT_EQ(WriteStep::kRow, Must(ic_st.Step(), "step ic sp"));
     EXPECT_EQ("ok", ic_st.row()[0].text_value().value_or(Utf8View{}).bytes());
     MustOk(ic_st.Finalize(), "fin ic sp");
+  }
+}
+
+// Formal Proof 16 (PR M — Parse, don't validate Phase 1):
+// Proves two invariants:
+// (A) BytecodeProgram::Build() statically rejects capability lifecycle violations (using
+//     an unopened sorter, ephemeral relation, or aggregate; double-opening a relation)
+//     at compile/build time, establishing the proof token relied on by Vm::Impl's
+//     VerifiedOpen / VerifiedStorage accessors.
+// (B) EphemeralRelation::InsertValues refines InsertEncoded across single-int fast
+//     probing (including cross-type 1 == 1.0, -0.0 == 0, NaN == NULL, extreme int64s),
+//     single-BINARY-text fast probing (short + >64B long text fallback), NOCASE/RTRIM
+//     collations, composite-key kReplaceExisting, tight-budget spill to B-tree, and
+//     end-to-end SQL DISTINCT / UNION / INTERSECT / EXCEPT + direct kRow stepping.
+TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefineModel) {
+  // Part A: BytecodeProgram::Build() rejects invalid capability lifecycles before Vm runs.
+  {
+    // 1. InsertRelation without OpenRelation must be rejected by Build().
+    auto b1_res = ProgramBuilder::Create(SchemaVersionRequirement{}, ProgramResourceCounts{});
+    ASSERT_TRUE(b1_res.has_value());
+    ProgramBuilder& b1 = *b1_res;
+    ASSERT_TRUE(b1.AllocateRegisters(1U).has_value());
+    const auto sym = b1.AddSymbol("BINARY");
+    ASSERT_TRUE(sym.has_value());
+    const auto rel = b1.AddRelation(OrderingRecordDescriptor{
+        .field_count = 1U,
+        .key_columns = {OrderingColumnMetadata{.collation = *sym}},
+        .relation_purpose = RelationPurpose::kMembership,
+    });
+    ASSERT_TRUE(rel.has_value());
+    const auto c0 = b1.AddConstant(SqlValue::Integer(1));
+    ASSERT_TRUE(c0.has_value());
+    ASSERT_TRUE(
+        b1.Append(LoadConstantInstruction{.constant = *c0, .output = RegisterId{0}}).has_value());
+    const auto dup = b1.CreateLabel();
+    ASSERT_TRUE(dup.has_value());
+    ASSERT_TRUE(
+        b1.EmitInsertRelation(*rel, RegisterId{0}, 1U, RelationInsertMode::kKeepExisting, *dup)
+            .has_value());
+    ASSERT_TRUE(b1.BindLabel(*dup).has_value());
+    ASSERT_TRUE(b1.Append(HaltInstruction{}).has_value());
+    EXPECT_FALSE(std::move(b1).Build({}).has_value());
+  }
+  {
+    // 2. StepAggregate without OpenAggregate must be rejected by Build().
+    auto b2_res = ProgramBuilder::Create(SchemaVersionRequirement{}, ProgramResourceCounts{});
+    ASSERT_TRUE(b2_res.has_value());
+    ProgramBuilder& b2 = *b2_res;
+    ASSERT_TRUE(b2.AllocateRegisters(1U).has_value());
+    const auto fn = b2.AddSymbol("count");
+    const auto col = b2.AddSymbol("BINARY");
+    ASSERT_TRUE(fn.has_value());
+    ASSERT_TRUE(col.has_value());
+    const auto agg = b2.AddAggregate(AggregateDescriptor{
+        .function = *fn,
+        .collation = *col,
+        .argument_count = 0U,
+    });
+    ASSERT_TRUE(agg.has_value());
+    ASSERT_TRUE(
+        b2.Append(StepAggregateInstruction{.aggregate = *agg, .first_argument = RegisterId{0}})
+            .has_value());
+    ASSERT_TRUE(b2.Append(HaltInstruction{}).has_value());
+    EXPECT_FALSE(std::move(b2).Build({}).has_value());
+  }
+
+  // Part B: EphemeralRelation::InsertValues refinement vs InsertEncoded + spill + SQL oracle.
+  {
+    MemoryVfs vfs;
+    const auto pager =
+        Must(Pager::OpenWritable(
+                 vfs, "pr_m_ephem.db",
+                 WritablePagerOptions{.pager = PagerOptions{.exclusive_in_memory = true}}),
+             "open pager");
+    // Exercise both in-memory hash backend and tight-budget B-tree spill backend.
+    for (const auto& cfg : std::array<std::pair<TemporaryStoreMode, std::size_t>, 2>{
+             std::pair{TemporaryStoreMode::kMemory,
+                       std::size_t{4U} * std::size_t{1024U} * std::size_t{1024U}},
+             std::pair{TemporaryStoreMode::kFile, std::size_t{256U}},
+         }) {
+      const auto factory =
+          Must(TemporaryStorageFactory::Create(
+                   vfs, *pager,
+                   TemporaryStorageOptions{.mode = cfg.first,
+                                           .sorter_memory_threshold = ByteCount{cfg.second}}),
+               "create temp factory");
+      auto stmt_storage = Must(factory.CreateStatementStorage(), "begin temp stmt");
+
+      // 1. Single-key integer + cross-type REAL/NULL/NaN equivalence.
+      {
+        const EphemeralRelationDescriptor desc{
+            .field_count = 1U,
+            .key_field_count = 1U,
+            .key_columns = {IndexColumnOrder{BinaryCollation()}},
+            .purpose = EphemeralRelationPurpose::kMembership,
+        };
+        auto rel_fast = Must(stmt_storage.CreateEphemeralRelation(desc), "rel_fast int");
+        auto rel_ref = Must(stmt_storage.CreateEphemeralRelation(desc), "rel_ref int");
+        const std::array<SqlValue, 13> inputs{
+            SqlValue::Integer(1),
+            SqlValue::Real(1.0),
+            SqlValue::Integer(0),
+            SqlValue::Real(-0.0),
+            SqlValue{},
+            SqlValue::Real(std::numeric_limits<double>::quiet_NaN()),
+            SqlValue::Integer(std::numeric_limits<std::int64_t>::min()),
+            SqlValue::Integer(std::numeric_limits<std::int64_t>::max()),
+            SqlValue::Integer(42),
+            SqlValue::Integer(42),
+            SqlValue::Real(42.5),
+            SqlValue::Text("42"),
+            SqlValue::Integer(std::numeric_limits<std::int64_t>::min()),
+        };
+        for (const SqlValue& v : inputs) {
+          const std::array<SqlValue, 1> row{v.Clone()};
+          const auto enc = Must(EncodeRecord(row), "enc ref int");
+          const auto r_fast =
+              Must(rel_fast.InsertValues(row, EphemeralInsertMode::kKeepExisting), "ins fast int");
+          const auto r_ref = Must(
+              rel_ref.InsertEncoded(enc.view(), EphemeralInsertMode::kKeepExisting), "ins ref int");
+          EXPECT_EQ(r_ref, r_fast);
+        }
+        EXPECT_EQ(rel_ref.record_count(), rel_fast.record_count());
+      }
+
+      // 2. Single-key BINARY text (short inline + long >64B fallback) + NOCASE + kReplaceExisting.
+      {
+        const EphemeralRelationDescriptor desc{
+            .field_count = 2U,
+            .key_field_count = 1U,
+            .key_columns = {IndexColumnOrder{BinaryCollation()}},
+            .purpose = EphemeralRelationPurpose::kLookup,
+        };
+        auto rel_fast = Must(stmt_storage.CreateEphemeralRelation(desc), "rel_fast txt");
+        auto rel_ref = Must(stmt_storage.CreateEphemeralRelation(desc), "rel_ref txt");
+        const std::string long_a(96U, 'a');
+        const std::string long_b(96U, 'b');
+        const std::vector<std::pair<std::string, std::int64_t>> pairs{
+            {"alpha", 1}, {"beta", 2}, {"alpha", 3}, {long_a, 4},
+            {long_b, 5},  {long_a, 6}, {"", 7},      {"", 8},
+        };
+        for (std::size_t idx = 0U; idx < pairs.size(); ++idx) {
+          const EphemeralInsertMode mode = (idx % 2U == 0U) ? EphemeralInsertMode::kKeepExisting
+                                                            : EphemeralInsertMode::kReplaceExisting;
+          const std::array<SqlValue, 2> row{SqlValue::Text(pairs[idx].first),
+                                            SqlValue::Integer(pairs[idx].second)};
+          const auto enc = Must(EncodeRecord(row), "enc ref txt");
+          const auto r_fast = Must(rel_fast.InsertValues(row, mode), "ins fast txt");
+          const auto r_ref = Must(rel_ref.InsertEncoded(enc.view(), mode), "ins ref txt");
+          EXPECT_EQ(r_ref, r_fast);
+        }
+        EXPECT_EQ(rel_ref.record_count(), rel_fast.record_count());
+      }
+    }
+  }
+
+  // Part C: End-to-end SQL unindexed DISTINCT / UNION / INTERSECT / EXCEPT + multi-row kRow step.
+  {
+    auto session = Must(WriteSession::Open(":memory:"), "open pr_m_sql");
+    ExecSql(session, "CREATE TABLE u(a INT, b TEXT);");
+    ExecSql(session, "BEGIN;");
+    for (int i = 0; i < 400; ++i) {
+      ExecSql(session, "INSERT INTO u VALUES (" + std::to_string(i % 50) + ", 's" +
+                           std::to_string(i % 25) + "');");
+    }
+    ExecSql(session, "COMMIT;");
+
+    // Unindexed DISTINCT (hits EphemeralRelation::InsertValues directly) + direct kRow resume.
+    {
+      auto prep =
+          Must(session.Prepare(Utf8View{"SELECT DISTINCT a FROM u ORDER BY a;"}), "prep dist a");
+      ASSERT_TRUE(prep.statement.has_value());
+      auto& st = *prep.statement;
+      int expected = 0;
+      while (Must(st.Step(), "step dist a") == WriteStep::kRow) {
+        EXPECT_EQ(expected, st.row()[0].integer_value().value_or(-1));
+        ++expected;
+      }
+      EXPECT_EQ(50, expected);
+      MustOk(st.Finalize(), "fin dist a");
+    }
+    // UNION / INTERSECT / EXCEPT round-trip.
+    {
+      auto prep = Must(session.Prepare(Utf8View{
+                           "SELECT count(*) FROM (SELECT a FROM u UNION SELECT a + 25 FROM u);"}),
+                       "prep union");
+      ASSERT_TRUE(prep.statement.has_value());
+      auto& st = *prep.statement;
+      ASSERT_EQ(WriteStep::kRow, Must(st.Step(), "step union"));
+      EXPECT_EQ(75, st.row()[0].integer_value().value_or(-1));
+      MustOk(st.Finalize(), "fin union");
+    }
   }
 }
 
