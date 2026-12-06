@@ -436,24 +436,15 @@ LoweringResult<void> PlanLowerer::BuildAggregateModifierRegisterLayout() {
       return std::unexpected(InternalFailure("aggregate argument/order reuse metadata is invalid"));
     }
 
-    lowering_internal::AggregateModifierStrategy strategy =
-        lowering_internal::AggregateModifierStrategy::Direct;
-    if (invocation.distinct && has_effective_order && invocation.argument_reuses_single_order_key) {
-      strategy = lowering_internal::AggregateModifierStrategy::UniqueOrdered;
-    } else if (invocation.distinct && has_effective_order) {
-      strategy = lowering_internal::AggregateModifierStrategy::DistinctOrdered;
-    } else if (has_effective_order) {
-      strategy = lowering_internal::AggregateModifierStrategy::Ordered;
-    } else if (invocation.distinct) {
-      strategy = lowering_internal::AggregateModifierStrategy::Distinct;
-    }
+    const bool unique_ordered =
+        invocation.distinct && has_effective_order && invocation.argument_reuses_single_order_key;
+    const bool distinct_ordered = invocation.distinct && has_effective_order && !unique_ordered;
+    const bool ordered_only = !invocation.distinct && has_effective_order;
+    const bool distinct_only = invocation.distinct && !has_effective_order;
 
-    std::optional<RegisterId> record_first;
-    std::uint32_t order_key_count = 0;
-    std::uint32_t record_field_count = 0;
-    if (strategy == lowering_internal::AggregateModifierStrategy::Ordered ||
-        strategy == lowering_internal::AggregateModifierStrategy::DistinctOrdered ||
-        strategy == lowering_internal::AggregateModifierStrategy::UniqueOrdered) {
+    lowering_internal::AggregateModifierStorage storage =
+        lowering_internal::DirectAggregateModifier{};
+    if (unique_ordered || distinct_ordered || ordered_only) {
       const std::size_t field_count =
           invocation.argument_reuses_single_order_key
               ? 1U
@@ -468,21 +459,35 @@ LoweringResult<void> PlanLowerer::BuildAggregateModifierRegisterLayout() {
       if (!record.has_value()) {
         return std::unexpected(std::move(record.error()));
       }
-      record_first = *record;
-      order_key_count = static_cast<std::uint32_t>(invocation.order_by.size());
-      record_field_count = static_cast<std::uint32_t>(field_count);
+      const auto order_key_count = static_cast<std::uint32_t>(invocation.order_by.size());
+      const auto record_field_count = static_cast<std::uint32_t>(field_count);
+      if (unique_ordered) {
+        storage = lowering_internal::UniqueOrderedAggregateModifier{
+            .record_first = *record,
+            .order_key_count = order_key_count,
+            .record_field_count = record_field_count,
+        };
+      } else if (distinct_ordered) {
+        storage = lowering_internal::DistinctOrderedAggregateModifier{
+            .record_first = *record,
+            .order_key_count = order_key_count,
+            .record_field_count = record_field_count,
+        };
+      } else {
+        storage = lowering_internal::OrderedAggregateModifier{
+            .record_first = *record,
+            .order_key_count = order_key_count,
+            .record_field_count = record_field_count,
+            .argument_reuses_single_order_key = invocation.argument_reuses_single_order_key,
+        };
+      }
+    } else if (distinct_only) {
+      storage = lowering_internal::DistinctAggregateModifier{};
     }
 
     aggregate_modifier_runtimes_[invocation_id.value()] =
         lowering_internal::AggregateModifierRuntime{
-            .strategy = strategy,
-            .relation = std::nullopt,
-            .sorter = std::nullopt,
-            .record_first = record_first,
-            .order_key_count = order_key_count,
-            .record_field_count = record_field_count,
-            .argument_reuses_single_order_key =
-                has_effective_order && invocation.argument_reuses_single_order_key,
+            .storage = storage,
             .representative_controller = controller,
     };
     if (controller && invocation.filter.has_value()) {

@@ -22,47 +22,27 @@ LoweringResult<void> PlanLowerer::EmitAggregatePredicate(
 }
 
 LoweringResult<void> PlanLowerer::OpenGroupedAggregateInvocations() {
-  auto input = MakeAggregateModifierInput();
-  if (!input.has_value()) {
-    return std::unexpected(std::move(input.error()));
-  }
-  return lowering_internal::EmitAggregateModifierOpen(*input);
+  return lowering_internal::EmitAggregateModifierOpen(MakeAggregateModifierInput());
 }
 
 LoweringResult<void> PlanLowerer::StepGroupedAggregateInvocations(
     lowering_internal::AggregateExpressionSource source, bool first_row) {
-  auto input = MakeAggregateModifierInput();
-  if (!input.has_value()) {
-    return std::unexpected(std::move(input.error()));
-  }
   return lowering_internal::EmitAggregateModifierSteps(
-      *input, *this, source,
+      MakeAggregateModifierInput(), *this, source,
       first_row ? lowering_internal::AggregateRowKind::FirstGroupRow
                 : lowering_internal::AggregateRowKind::SubsequentGroupRow);
 }
 
 LoweringResult<void> PlanLowerer::FinalizeGroupedAggregateInvocations() {
-  auto input = MakeAggregateModifierInput();
-  if (!input.has_value()) {
-    return std::unexpected(std::move(input.error()));
-  }
-  return lowering_internal::EmitAggregateModifierFinalization(*input);
+  return lowering_internal::EmitAggregateModifierFinalization(MakeAggregateModifierInput());
 }
 
 LoweringResult<void> PlanLowerer::ResetGroupedAggregateInvocations() {
-  auto input = MakeAggregateModifierInput();
-  if (!input.has_value()) {
-    return std::unexpected(std::move(input.error()));
-  }
-  return lowering_internal::EmitAggregateModifierReset(*input);
+  return lowering_internal::EmitAggregateModifierReset(MakeAggregateModifierInput());
 }
 
 LoweringResult<void> PlanLowerer::CloseGroupedAggregateInvocations() {
-  auto input = MakeAggregateModifierInput();
-  if (!input.has_value()) {
-    return std::unexpected(std::move(input.error()));
-  }
-  return lowering_internal::EmitAggregateModifierClose(*input);
+  return lowering_internal::EmitAggregateModifierClose(MakeAggregateModifierInput());
 }
 
 LoweringResult<void> PlanLowerer::EmitPredicate(BoundExpressionId predicate, Label false_target) {
@@ -346,20 +326,13 @@ LoweringResult<void> PlanLowerer::OpenGlobalAggregates() {
   if (auto initialized = InitializeGlobalRepresentatives(); !initialized.has_value()) {
     return initialized;
   }
-  auto input = MakeAggregateModifierInput();
-  if (!input.has_value()) {
-    return std::unexpected(std::move(input.error()));
-  }
-  return lowering_internal::EmitAggregateModifierOpen(*input);
+  return lowering_internal::EmitAggregateModifierOpen(MakeAggregateModifierInput());
 }
 
 LoweringResult<void> PlanLowerer::StepGlobalAggregates() {
-  auto input = MakeAggregateModifierInput();
-  if (!input.has_value()) {
-    return std::unexpected(std::move(input.error()));
-  }
   if (auto stepped = lowering_internal::EmitAggregateModifierSteps(
-          *input, *this, lowering_internal::AggregateExpressionSource::AccessRow,
+          MakeAggregateModifierInput(), *this,
+          lowering_internal::AggregateExpressionSource::AccessRow,
           lowering_internal::AggregateRowKind::Global);
       !stepped.has_value()) {
     return stepped;
@@ -466,15 +439,12 @@ LoweringResult<void> PlanLowerer::UpdateGlobalRepresentative() {
 }
 
 LoweringResult<void> PlanLowerer::FinalizeAndCloseGlobalAggregates() {
-  auto input = MakeAggregateModifierInput();
-  if (!input.has_value()) {
-    return std::unexpected(std::move(input.error()));
-  }
-  if (auto finalized = lowering_internal::EmitAggregateModifierFinalization(*input);
+  const auto input = MakeAggregateModifierInput();
+  if (auto finalized = lowering_internal::EmitAggregateModifierFinalization(input);
       !finalized.has_value()) {
     return finalized;
   }
-  return lowering_internal::EmitAggregateModifierClose(*input);
+  return lowering_internal::EmitAggregateModifierClose(input);
 }
 
 LoweringResult<void> PlanLowerer::EmitGlobalAggregateOffset(Label rejected) {
@@ -1271,11 +1241,7 @@ LoweringResult<void> PlanLowerer::EmitReadCompletion(std::optional<CursorId> cur
     }
   }
   if (grouped_aggregate_query_) {
-    auto input = MakeGroupedAggregateInput();
-    if (!input.has_value()) {
-      return std::unexpected(std::move(input.error()));
-    }
-    return lowering_internal::EmitGroupedAggregateCompletion(*input, *this);
+    return lowering_internal::EmitGroupedAggregateCompletion(MakeGroupedAggregateInput(), *this);
   }
   return EmitOrdinaryReadCompletion();
 }
@@ -1435,11 +1401,7 @@ LoweringResult<void> PlanLowerer::EmitOrdinaryReadCompletion() {
 
 LoweringResult<void> PlanLowerer::EmitProjection(Label rejected) {
   if (grouped_aggregate_query_) {
-    auto input = MakeGroupedAggregateInput();
-    if (!input.has_value()) {
-      return std::unexpected(std::move(input.error()));
-    }
-    return lowering_internal::EmitGroupedAggregateRow(*input, *this);
+    return lowering_internal::EmitGroupedAggregateRow(MakeGroupedAggregateInput(), *this);
   }
   if (HasOrdering()) {
     return EmitOrderedCandidate(rejected);

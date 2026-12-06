@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <variant>
 
 #include "modern_sqlite/binder/bound_select.hpp"
 #include "modern_sqlite/bytecode/program.hpp"
@@ -11,29 +12,61 @@
 
 namespace modern_sqlite::lowering_internal {
 
-enum class AggregateModifierStrategy : std::uint8_t {
-  Direct,
-  Distinct,
-  Ordered,
-  DistinctOrdered,
-  UniqueOrdered,
-};
-
 enum class AggregateRowKind : std::uint8_t {
   Global,
   FirstGroupRow,
   SubsequentGroupRow,
 };
 
-struct AggregateModifierRuntime {
-  AggregateModifierStrategy strategy = AggregateModifierStrategy::Direct;
+struct DirectAggregateModifier {};
+
+struct DistinctAggregateModifier {
   std::optional<RelationId> relation{};
-  std::optional<SorterId> sorter{};
-  std::optional<RegisterId> record_first{};
+};
+
+struct OrderedAggregateModifier {
+  RegisterId record_first{0};
   std::uint32_t order_key_count = 0;
   std::uint32_t record_field_count = 0;
   bool argument_reuses_single_order_key = false;
+  std::optional<SorterId> sorter{};
+};
+
+struct DistinctOrderedAggregateModifier {
+  RegisterId record_first{0};
+  std::uint32_t order_key_count = 0;
+  std::uint32_t record_field_count = 0;
+  std::optional<RelationId> relation{};
+  std::optional<SorterId> sorter{};
+};
+
+struct UniqueOrderedAggregateModifier {
+  RegisterId record_first{0};
+  std::uint32_t order_key_count = 0;
+  std::uint32_t record_field_count = 0;
+  std::optional<RelationId> relation{};
+};
+
+using AggregateModifierStorage =
+    std::variant<DirectAggregateModifier, DistinctAggregateModifier, OrderedAggregateModifier,
+                 DistinctOrderedAggregateModifier, UniqueOrderedAggregateModifier>;
+
+struct AggregateModifierRuntime {
+  AggregateModifierStorage storage = DirectAggregateModifier{};
   bool representative_controller = false;
+};
+
+struct GlobalSeenRowTracking {
+  RegisterId seen_row_register{0};
+  ConstantId zero_constant{0};
+  ConstantId keep_constant{0};
+  bool filtered_controller_defaults = false;
+};
+
+struct AggregateRepresentativeConfig {
+  RegisterId effect_register{0};
+  ConstantId replace_constant{0};
+  std::optional<ConstantId> keep_constant{};
 };
 
 class AggregateModifierServices {
@@ -47,19 +80,15 @@ class AggregateModifierServices {
 };
 
 struct AggregateModifierInput {
-  ProgramBuilder* builder = nullptr;
-  const BoundAggregateProgram* program = nullptr;
+  ProgramBuilder& builder;
+  const BoundAggregateProgram& program;
   std::span<const BoundAggregateInvocation> invocations{};
   std::span<const std::optional<AggregateId>> aggregates{};
   std::span<const std::optional<RegisterId>> argument_blocks{};
   std::span<const std::optional<RegisterId>> result_registers{};
   std::span<const std::optional<AggregateModifierRuntime>> runtimes{};
-  std::optional<RegisterId> representative_effect_register{};
-  std::optional<ConstantId> representative_replace_constant{};
-  std::optional<ConstantId> representative_keep_constant{};
-  std::optional<RegisterId> global_seen_row_register{};
-  std::optional<ConstantId> zero_constant{};
-  bool global_filtered_controller_defaults = false;
+  std::optional<AggregateRepresentativeConfig> representative{};
+  std::optional<GlobalSeenRowTracking> global_seen_row{};
 };
 
 [[nodiscard]] LoweringResult<void> EmitAggregateModifierOpen(const AggregateModifierInput& input);

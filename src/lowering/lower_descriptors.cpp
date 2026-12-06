@@ -119,14 +119,14 @@ LoweringResult<OrderingRecordDescriptor> PlanLowerer::BuildAggregateDistinctDesc
 }
 
 LoweringResult<OrderingRecordDescriptor> PlanLowerer::BuildAggregateOrderDescriptor(
-    const BoundAggregateInvocation& invocation,
-    const lowering_internal::AggregateModifierRuntime& runtime) {
-  if (runtime.record_field_count == 0U || runtime.order_key_count != invocation.order_by.size()) {
+    const BoundAggregateInvocation& invocation, std::uint32_t order_key_count,
+    std::uint32_t record_field_count) {
+  if (record_field_count == 0U || order_key_count != invocation.order_by.size()) {
     return std::unexpected(InternalFailure("aggregate ordering descriptor is invalid"));
   }
   OrderingRecordDescriptor descriptor{
-      .field_count = runtime.record_field_count,
-      .key_field_count = runtime.order_key_count,
+      .field_count = record_field_count,
+      .key_field_count = order_key_count,
       .key_columns = {},
   };
   descriptor.key_columns.reserve(invocation.order_by.size());
@@ -155,50 +155,89 @@ LoweringResult<void> PlanLowerer::AddAggregateModifierDescriptors() {
     const BoundAggregateInvocation& invocation = aggregate_invocations_[invocation_id.value()];
     lowering_internal::AggregateModifierRuntime& runtime =
         AssumeValue(aggregate_modifier_runtimes_[invocation_id.value()]);
-    if (runtime.strategy == lowering_internal::AggregateModifierStrategy::Distinct ||
-        runtime.strategy == lowering_internal::AggregateModifierStrategy::DistinctOrdered) {
-      auto descriptor = BuildAggregateDistinctDescriptor(invocation);
-      if (!descriptor.has_value()) {
-        return std::unexpected(std::move(descriptor.error()));
-      }
-      auto relation =
-          ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(*descriptor)),
-                               "unable to add aggregate DISTINCT relation descriptor");
-      if (!relation.has_value()) {
-        return std::unexpected(std::move(relation.error()));
-      }
-      runtime.relation = *relation;
-    } else if (runtime.strategy == lowering_internal::AggregateModifierStrategy::UniqueOrdered) {
-      if (invocation.order_by.size() != 1U ||
-          invocation.order_by.front().collation != invocation.collation) {
-        return std::unexpected(
-            InternalFailure("unique ordered aggregate collation is inconsistent"));
-      }
-      auto descriptor = BuildAggregateOrderDescriptor(invocation, runtime);
-      if (!descriptor.has_value()) {
-        return std::unexpected(std::move(descriptor.error()));
-      }
-      auto relation =
-          ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(*descriptor)),
-                               "unable to add unique ordered aggregate relation descriptor");
-      if (!relation.has_value()) {
-        return std::unexpected(std::move(relation.error()));
-      }
-      runtime.relation = *relation;
-    }
-
-    if (runtime.strategy == lowering_internal::AggregateModifierStrategy::Ordered ||
-        runtime.strategy == lowering_internal::AggregateModifierStrategy::DistinctOrdered) {
-      auto descriptor = BuildAggregateOrderDescriptor(invocation, runtime);
-      if (!descriptor.has_value()) {
-        return std::unexpected(std::move(descriptor.error()));
-      }
-      auto sorter = ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(*descriptor)),
-                                         "unable to add aggregate ordering sorter descriptor");
-      if (!sorter.has_value()) {
-        return std::unexpected(std::move(sorter.error()));
-      }
-      runtime.sorter = *sorter;
+    auto added = std::visit(
+        [&](auto& state) -> LoweringResult<void> {
+          using T = std::remove_cvref_t<decltype(state)>;
+          if constexpr (std::is_same_v<T, lowering_internal::DirectAggregateModifier>) {
+            return {};
+          } else if constexpr (std::is_same_v<T, lowering_internal::DistinctAggregateModifier>) {
+            auto descriptor = BuildAggregateDistinctDescriptor(invocation);
+            if (!descriptor.has_value()) {
+              return std::unexpected(std::move(descriptor.error()));
+            }
+            auto relation =
+                ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(*descriptor)),
+                                     "unable to add aggregate DISTINCT relation descriptor");
+            if (!relation.has_value()) {
+              return std::unexpected(std::move(relation.error()));
+            }
+            state.relation = *relation;
+            return {};
+          } else if constexpr (std::is_same_v<T, lowering_internal::OrderedAggregateModifier>) {
+            auto descriptor = BuildAggregateOrderDescriptor(invocation, state.order_key_count,
+                                                            state.record_field_count);
+            if (!descriptor.has_value()) {
+              return std::unexpected(std::move(descriptor.error()));
+            }
+            auto sorter =
+                ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(*descriptor)),
+                                     "unable to add aggregate ordering sorter descriptor");
+            if (!sorter.has_value()) {
+              return std::unexpected(std::move(sorter.error()));
+            }
+            state.sorter = *sorter;
+            return {};
+          } else if constexpr (std::is_same_v<
+                                   T, lowering_internal::DistinctOrderedAggregateModifier>) {
+            auto distinct_descriptor = BuildAggregateDistinctDescriptor(invocation);
+            if (!distinct_descriptor.has_value()) {
+              return std::unexpected(std::move(distinct_descriptor.error()));
+            }
+            auto relation = ConvertProgramResult(
+                AssumeValue(builder_).AddRelation(std::move(*distinct_descriptor)),
+                "unable to add aggregate DISTINCT relation descriptor");
+            if (!relation.has_value()) {
+              return std::unexpected(std::move(relation.error()));
+            }
+            state.relation = *relation;
+            auto order_descriptor = BuildAggregateOrderDescriptor(invocation, state.order_key_count,
+                                                                  state.record_field_count);
+            if (!order_descriptor.has_value()) {
+              return std::unexpected(std::move(order_descriptor.error()));
+            }
+            auto sorter =
+                ConvertProgramResult(AssumeValue(builder_).AddSorter(std::move(*order_descriptor)),
+                                     "unable to add aggregate ordering sorter descriptor");
+            if (!sorter.has_value()) {
+              return std::unexpected(std::move(sorter.error()));
+            }
+            state.sorter = *sorter;
+            return {};
+          } else {
+            static_assert(std::is_same_v<T, lowering_internal::UniqueOrderedAggregateModifier>);
+            if (invocation.order_by.size() != 1U ||
+                invocation.order_by.front().collation != invocation.collation) {
+              return std::unexpected(
+                  InternalFailure("unique ordered aggregate collation is inconsistent"));
+            }
+            auto descriptor = BuildAggregateOrderDescriptor(invocation, state.order_key_count,
+                                                            state.record_field_count);
+            if (!descriptor.has_value()) {
+              return std::unexpected(std::move(descriptor.error()));
+            }
+            auto relation =
+                ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(*descriptor)),
+                                     "unable to add unique ordered aggregate relation descriptor");
+            if (!relation.has_value()) {
+              return std::unexpected(std::move(relation.error()));
+            }
+            state.relation = *relation;
+            return {};
+          }
+        },
+        runtime.storage);
+    if (!added.has_value()) {
+      return added;
     }
   }
   return {};

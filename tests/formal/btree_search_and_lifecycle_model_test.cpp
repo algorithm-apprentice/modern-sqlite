@@ -1408,5 +1408,102 @@ TEST(FormalStorageInvariants, VerifiedVmInvariantsAndEphemeralInsertValuesRefine
   }
 }
 
+// Formal Proof 17 (PR N — Parse, don't validate Phase 2):
+// Exhaustively exercises every algebraic lowering variant refactored in PR N:
+// - All 5 AggregateModifierStorage variants (Direct, Distinct, Ordered, DistinctOrdered,
+//   UniqueOrdered) with FILTER (WHERE ...) and representative controllers (MIN/MAX bare columns);
+// - Both GroupedAggregateMode variants (OrderedGroupMode via indexed GROUP BY and
+//   SortedGroupMode via unindexed GROUP BY) with HAVING + LIMIT early-stop;
+// - GlobalAggregateAccess across kGlobal, kIndexedMinMax (nullable + non-null), and
+//   compound queries reusing pooled aggregate registers across cores.
+TEST(FormalStorageInvariants, AlgebraicLoweringAggregateModifierGroupedAndGlobalAccessRefineModel) {
+  auto session = Must(WriteSession::Open(":memory:"), "open pr_n");
+  ExecSql(session,
+          "CREATE TABLE agg_t(id INTEGER PRIMARY KEY, grp INT, ugrp INT, ord INT, tag TEXT, "
+          "val INT);");
+  ExecSql(session, "CREATE INDEX idx_agg_grp ON agg_t(grp);");
+  ExecSql(session, "CREATE INDEX idx_agg_val ON agg_t(val);");
+  ExecSql(session, "BEGIN;");
+  ExecSql(session,
+          "INSERT INTO agg_t VALUES "
+          "(1, 1, 10, 30, 'b', 100),"
+          "(2, 1, 10, 10, 'a', 200),"
+          "(3, 1, 10, 20, 'b', 150),"
+          "(4, 1, 10, 40, 'c', NULL),"
+          "(5, 2, 20, 50, 'y', 50),"
+          "(6, 2, 20, 15, 'x', 300),"
+          "(7, 2, 20, 25, 'y', 300),"
+          "(8, 3, 30, 5,  'z', 10);");
+  ExecSql(session, "COMMIT;");
+
+  const auto query_text = [&](std::string_view sql) -> std::string {
+    auto prep = Must(session.Prepare(Utf8View{sql}), sql);
+    EXPECT_TRUE(prep.statement.has_value());
+    if (!prep.statement.has_value()) {
+      return {};
+    }
+    auto& st = *prep.statement;
+    std::string out;
+    while (Must(st.Step(), sql) == WriteStep::kRow) {
+      if (!out.empty()) {
+        out.push_back(';');
+      }
+      const auto row = st.row();
+      for (std::size_t i = 0U; i < row.size(); ++i) {
+        if (i > 0U) {
+          out.push_back('|');
+        }
+        if (row[i].type() == SqlValueType::kNull) {
+          out.append("NULL");
+        } else if (const auto iv = row[i].integer_value(); iv.has_value()) {
+          out.append(std::to_string(*iv));
+        } else if (const auto tv = row[i].text_value(); tv.has_value()) {
+          out.append(tv->bytes());
+        }
+      }
+    }
+    MustOk(st.Finalize(), sql);
+    return out;
+  };
+
+  // 1. All 5 AggregateModifierStorage variants in a single global query:
+  //    Direct: count(*), sum(val)
+  //    Distinct: count(DISTINCT tag)
+  //    Ordered: group_concat(tag, '-' ORDER BY ord ASC)
+  //    DistinctOrdered: group_concat(DISTINCT tag ORDER BY ord DESC)
+  //    UniqueOrdered: group_concat(DISTINCT tag ORDER BY tag DESC)
+  EXPECT_EQ("8|1110|6|z-a-x-b-y-b-c-y|y,c,b,x,a,z|z,y,x,c,b,a",
+            query_text("SELECT count(*), sum(val), count(DISTINCT tag), "
+                       "group_concat(tag, '-' ORDER BY ord ASC), "
+                       "group_concat(DISTINCT tag ORDER BY ord DESC), "
+                       "group_concat(DISTINCT tag ORDER BY tag DESC) FROM agg_t;"));
+
+  // 2. Filtered global representative controller (global_filtered_controller_defaults path)
+  //    + compound UNION ALL sharing pooled aggregate registers across two cores.
+  EXPECT_EQ("200|a;10|z", query_text("SELECT max(val) FILTER (WHERE grp = 1), tag FROM agg_t "
+                                     "UNION ALL "
+                                     "SELECT min(val), tag FROM agg_t;"));
+
+  // 3. Indexed MIN/MAX global aggregate access (nullable index idx_agg_val).
+  EXPECT_EQ("10", query_text("SELECT min(val) FROM agg_t;"));
+  EXPECT_EQ("300", query_text("SELECT max(val) FROM agg_t;"));
+
+  // 4. OrderedGroupMode (indexed GROUP BY grp) with all modifier variants + filtered MIN/MAX
+  //    representative + HAVING + LIMIT early-stop.
+  EXPECT_EQ(
+      "1|200|a|c,b,a|b,a;2|300|x|y,x|y,x",
+      query_text("SELECT grp, max(val) FILTER (WHERE val IS NOT NULL), tag, "
+                 "group_concat(DISTINCT tag ORDER BY tag DESC), "
+                 "group_concat(DISTINCT tag ORDER BY ord DESC) FILTER (WHERE val IS NOT NULL) "
+                 "FROM agg_t GROUP BY grp HAVING count(*) >= 2 ORDER BY grp LIMIT 2;"));
+
+  // 5. SortedGroupMode (unindexed GROUP BY ugrp) with modifiers + representative + LIMIT
+  // early-stop.
+  EXPECT_EQ("10|200|a|c,b,a;20|300|x|y,x",
+            query_text("SELECT ugrp, max(val) FILTER (WHERE val >= 100), tag, "
+                       "group_concat(DISTINCT tag ORDER BY tag DESC) "
+                       "FROM agg_t GROUP BY ugrp HAVING sum(val) > 50 LIMIT 2;"));
+}
+
 }  // namespace
 }  // namespace modern_sqlite::formal_test

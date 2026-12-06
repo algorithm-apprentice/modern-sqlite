@@ -1649,11 +1649,8 @@ LoweringResult<void> PlanLowerer::EmitAccessPlan() {
     return Append(HaltInstruction{});
   }
   if (grouped_aggregate_query_) {
-    auto input = MakeGroupedAggregateInput();
-    if (!input.has_value()) {
-      return std::unexpected(std::move(input.error()));
-    }
-    if (auto initialized = lowering_internal::EmitGroupedAggregateInitialization(*input, *this);
+    if (auto initialized = lowering_internal::EmitGroupedAggregateInitialization(
+            MakeGroupedAggregateInput(), *this);
         !initialized.has_value()) {
       return initialized;
     }
@@ -1853,10 +1850,12 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
 }
 
 LoweringResult<void> PlanLowerer::EmitGlobalAggregatePlan() {
+  assert(builder_.has_value() && bound_select_ != nullptr && leaf_ != nullptr &&
+         aggregate_ != nullptr);
   return lowering_internal::EmitGlobalAggregateAccess(
       lowering_internal::GlobalAggregateAccessInput{
-          .builder = builder_.has_value() ? &*builder_ : nullptr,
-          .bound_select = bound_select_,
+          .builder = AssumeValue(builder_),
+          .bound_select = *bound_select_,
           .expressions = expressions_,
           .aggregate_functions = aggregate_functions_,
           .aggregate_invocations = aggregate_invocations_,
@@ -1864,14 +1863,14 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregatePlan() {
               std::span<const std::optional<AggregateId>>{aggregate_descriptors_},
           .aggregate_argument_blocks =
               std::span<const std::optional<RegisterId>>{aggregate_argument_blocks_},
-          .leaf = leaf_,
+          .leaf = *leaf_,
           .table_scan = table_scan_,
           .rowid_lookup = rowid_lookup_,
           .rowid_range = rowid_range_,
           .index_scan = index_scan_,
           .filter = filter_,
           .limit = read_registers_->active_aggregate_output.has_value() ? nullptr : limit_,
-          .aggregate = aggregate_,
+          .aggregate = *aggregate_,
           .cursor = read_registers_->cursor,
           .index_cursor = read_registers_->index_cursor,
           .index_key_first = read_registers_->index_key_first,
@@ -1884,21 +1883,37 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregatePlan() {
       *this);
 }
 
-LoweringResult<lowering_internal::AggregateModifierInput>
-PlanLowerer::MakeAggregateModifierInput() {
-  if (!builder_.has_value() || aggregate_program_ == nullptr ||
-      aggregate_modifier_runtimes_.size() != aggregate_invocations_.size()) {
-    return std::unexpected(InternalFailure("aggregate modifier runtime input is incomplete"));
-  }
+lowering_internal::AggregateModifierInput PlanLowerer::MakeAggregateModifierInput() noexcept {
+  assert(builder_.has_value() && aggregate_program_ != nullptr &&
+         aggregate_modifier_runtimes_.size() == aggregate_invocations_.size());
   const std::optional<RegisterId> representative_effect =
       grouped_aggregate_query_ ? read_registers_->grouped_representative_effect_register
                                : read_registers_->global_representative_effect_register;
   const std::optional<ConstantId> representative_replace =
       grouped_aggregate_query_ ? grouped_representative_replace_constant_
                                : global_representative_replace_constant_;
+  std::optional<lowering_internal::AggregateRepresentativeConfig> representative;
+  if (representative_effect.has_value()) {
+    assert(representative_replace.has_value());
+    representative = lowering_internal::AggregateRepresentativeConfig{
+        .effect_register = *representative_effect,
+        .replace_constant = AssumeValue(representative_replace),
+        .keep_constant = one_constant_,
+    };
+  }
+  std::optional<lowering_internal::GlobalSeenRowTracking> global_seen_row;
+  if (read_registers_->global_modifier_seen_row_register.has_value()) {
+    assert(zero_constant_.has_value() && one_constant_.has_value());
+    global_seen_row = lowering_internal::GlobalSeenRowTracking{
+        .seen_row_register = *read_registers_->global_modifier_seen_row_register,
+        .zero_constant = AssumeValue(zero_constant_),
+        .keep_constant = AssumeValue(one_constant_),
+        .filtered_controller_defaults = read_registers_->global_filtered_controller_defaults,
+    };
+  }
   return lowering_internal::AggregateModifierInput{
-      .builder = &*builder_,
-      .program = aggregate_program_,
+      .builder = AssumeValue(builder_),
+      .program = *aggregate_program_,
       .invocations = aggregate_invocations_,
       .aggregates = std::span<const std::optional<AggregateId>>{aggregate_descriptors_},
       .argument_blocks = std::span<const std::optional<RegisterId>>{aggregate_argument_blocks_},
@@ -1906,12 +1921,8 @@ PlanLowerer::MakeAggregateModifierInput() {
       .runtimes =
           std::span<const std::optional<lowering_internal::AggregateModifierRuntime>>{
               aggregate_modifier_runtimes_},
-      .representative_effect_register = representative_effect,
-      .representative_replace_constant = representative_replace,
-      .representative_keep_constant = one_constant_,
-      .global_seen_row_register = read_registers_->global_modifier_seen_row_register,
-      .zero_constant = zero_constant_,
-      .global_filtered_controller_defaults = read_registers_->global_filtered_controller_defaults,
+      .representative = representative,
+      .global_seen_row = global_seen_row,
   };
 }
 
@@ -1940,37 +1951,52 @@ LoweringResult<void> PlanLowerer::PrepareGroupedAggregateConstants() {
   return {};
 }
 
-LoweringResult<lowering_internal::GroupedAggregateInput> PlanLowerer::MakeGroupedAggregateInput() {
-  if (!builder_.has_value() || aggregate_program_ == nullptr || aggregate_ == nullptr ||
-      !read_registers_->grouped_current_group_first.has_value() ||
-      !read_registers_->grouped_previous_group_first.has_value() ||
-      !read_registers_->grouped_has_group_register.has_value() ||
-      !read_registers_->grouped_comparison_register.has_value() || !zero_constant_.has_value() ||
-      !one_constant_.has_value() || !binary_symbol_.has_value()) {
-    return std::unexpected(InternalFailure("grouped aggregate runtime input is incomplete"));
+lowering_internal::GroupedAggregateInput PlanLowerer::MakeGroupedAggregateInput() noexcept {
+  assert(builder_.has_value() && aggregate_program_ != nullptr && aggregate_ != nullptr &&
+         read_registers_->grouped_current_group_first.has_value() &&
+         read_registers_->grouped_previous_group_first.has_value() &&
+         read_registers_->grouped_has_group_register.has_value() &&
+         read_registers_->grouped_comparison_register.has_value() && zero_constant_.has_value() &&
+         one_constant_.has_value() && binary_symbol_.has_value());
+  lowering_internal::GroupedAggregateMode mode = lowering_internal::OrderedGroupMode{};
+  if (aggregate_->strategy == PhysicalAggregateStrategy::kSortedGroup) {
+    assert(read_registers_->grouped_sorter.has_value() &&
+           read_registers_->grouped_sorter_record_first.has_value());
+    mode = lowering_internal::SortedGroupMode{
+        .sorter = AssumeValue(read_registers_->grouped_sorter),
+        .record_first = AssumeValue(read_registers_->grouped_sorter_record_first),
+    };
+  } else {
+    assert(aggregate_->strategy == PhysicalAggregateStrategy::kOrderedGroup);
   }
-  lowering_internal::GroupedAggregateInput input{
-      .builder = &*builder_,
-      .program = aggregate_program_,
-      .aggregate = aggregate_,
+  std::optional<lowering_internal::GroupedRepresentativeController> representative_controller;
+  if (read_registers_->grouped_representative_replace_register.has_value()) {
+    assert(read_registers_->grouped_representative_effect_register.has_value() &&
+           grouped_representative_replace_constant_.has_value());
+    representative_controller = lowering_internal::GroupedRepresentativeController{
+        .effect_register = AssumeValue(read_registers_->grouped_representative_effect_register),
+        .replace_register = *read_registers_->grouped_representative_replace_register,
+        .replace_constant = AssumeValue(grouped_representative_replace_constant_),
+        .active = !aggregate_program_->representative_leaves.empty() &&
+                  HasAggregateRepresentativeController(),
+    };
+  }
+  return lowering_internal::GroupedAggregateInput{
+      .builder = AssumeValue(builder_),
+      .program = *aggregate_program_,
+      .mode = mode,
       .collation_symbols = collation_symbols_,
       .retained_leaves = grouped_retained_leaves_,
       .retained_leaf_registers = read_registers_->grouped_retained_leaf_registers,
       .representative_registers = read_registers_->grouped_representative_registers,
-      .group_sorter = read_registers_->grouped_sorter,
-      .group_sorter_record_first = read_registers_->grouped_sorter_record_first,
       .current_group_first = AssumeValue(read_registers_->grouped_current_group_first),
       .previous_group_first = AssumeValue(read_registers_->grouped_previous_group_first),
       .has_group_register = AssumeValue(read_registers_->grouped_has_group_register),
       .comparison_register = AssumeValue(read_registers_->grouped_comparison_register),
-      .representative_effect_register = read_registers_->grouped_representative_effect_register,
-      .representative_replace_register = read_registers_->grouped_representative_replace_register,
-      .representative_replace_constant = grouped_representative_replace_constant_,
-      .binary_collation = *binary_symbol_,
-      .zero_constant = *zero_constant_,
-      .one_constant = *one_constant_,
-      .has_representative_controller = !aggregate_program_->representative_leaves.empty() &&
-                                       HasAggregateRepresentativeController(),
+      .representative_controller = representative_controller,
+      .binary_collation = AssumeValue(binary_symbol_),
+      .zero_constant = AssumeValue(zero_constant_),
+      .one_constant = AssumeValue(one_constant_),
       .may_stop_early =
           read_registers_->active_aggregate_output.has_value()
               ? read_registers_->active_aggregate_output->mode == SelectOutputMode::Streaming &&
@@ -1978,7 +2004,6 @@ LoweringResult<lowering_internal::GroupedAggregateInput> PlanLowerer::MakeGroupe
               : HasLimit() && !HasOrdering(),
       .stops_after_output = false,
   };
-  return input;
 }
 
 LoweringResult<void> PlanLowerer::EmitGroupedAggregatePlan() {
