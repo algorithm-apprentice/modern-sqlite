@@ -603,8 +603,8 @@ Result<VmStep> Vm::Impl::Step() {
         const SqlValue& lhs = regs[op.left.value()];
         const SqlValue& rhs = regs[op.right.value()];
         if (lhs.type() == SqlValueType::kInteger && rhs.type() == SqlValueType::kInteger) {
-          const std::int64_t lv = *lhs.integer_value();
-          const std::int64_t rv = *rhs.integer_value();
+          const std::int64_t lv = SqlValueAccess::Integer(lhs);
+          const std::int64_t rv = SqlValueAccess::Integer(rhs);
           bool res = false;
           switch (op.comparison) {
             case SqlComparison::kEqual:
@@ -638,8 +638,8 @@ Result<VmStep> Vm::Impl::Step() {
         const SqlValue& lhs = regs[op.left.value()];
         const SqlValue& rhs = regs[op.right.value()];
         if (lhs.type() == SqlValueType::kInteger && rhs.type() == SqlValueType::kInteger) {
-          const std::int64_t lv = *lhs.integer_value();
-          const std::int64_t rv = *rhs.integer_value();
+          const std::int64_t lv = SqlValueAccess::Integer(lhs);
+          const std::int64_t rv = SqlValueAccess::Integer(rhs);
           if (op.operation == BinaryOperation::kAdd) {
             if (const auto r = CheckedAdd(lv, rv); r.has_value()) {
               SqlValueAccess::SetInteger(regs[op.output.value()], *r);
@@ -847,176 +847,163 @@ Result<VmStep> Vm::Impl::Step() {
         const auto& op = std::get<SeekTableRowIdInstruction>(instruction);
         const SqlValue& key = regs[op.key.value()];
         RuntimeCursor& rt = cursors_[op.cursor.value()];
-        if (const auto rowid = key.integer_value(); rowid.has_value()) {
-          if (auto* tbl = std::get_if<TableBtreeCursor>(&rt.storage); tbl != nullptr) {
-            rt.ClearRecordCache();
-            BtreeSeekLocalResult seek_res{};
-            if (!tbl->TrySeekEqualLocalFast(*rowid, seek_res)) {
-              auto found = tbl->SeekWithLocal(*rowid, BtreeSeekMode::kEqual);
-              if (!found.has_value()) {
-                return Fail(std::move(found.error()));
-              }
-              seek_res = *found;
-            }
-            if (!seek_res.found) {
-              return Fail(VmError(ErrorCode::kCorruption,
-                                  "index rowid does not resolve to a table record"));
-            }
-            if (seek_res.has_local) {
-              rt.row_bytes = seek_res.local_payload;
-              rt.fast_rowid = seek_res.rowid;
-              rt.column_cache_status = 0;
-              rt.fast_row_counter = fast_row_epoch_;
-              rt.has_fast_local_row = true;
-              rt.has_fast_rowid = true;
-              rt.fast_columns_ready = false;
-            }
-            continue;
-          }
-        }
-        break;
-      }
-      case InstructionKind::kSeekIndex: {
-        const auto& op = std::get<SeekIndexInstruction>(instruction);
-        RuntimeCursor& rt = cursors_[op.cursor.value()];
-        if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
+        if (key.type() == SqlValueType::kInteger) {
+          const std::int64_t rowid = SqlValueAccess::Integer(key);
+          auto& tbl = rt.VerifiedStorage<TableBtreeCursor>();
           rt.ClearRecordCache();
           BtreeSeekLocalResult seek_res{};
-          bool fast_done = false;
-          if (op.mode == IndexSeekMode::kGreaterOrEqual && op.key_count == 1U) {
-            const SqlValue& k0 = regs[op.first_key.value()];
-            if (k0.type() == SqlValueType::kInteger) {
-              fast_done = idx->TrySeekInt64GeLocalFast(*k0.integer_value(), seek_res);
-            }
-          }
-          if (!fast_done) {
-            BtreeSeekMode mode = BtreeSeekMode::kEqual;
-            bool valid_mode = true;
-            switch (op.mode) {
-              case IndexSeekMode::kEqual:
-                break;
-              case IndexSeekMode::kGreaterOrEqual:
-                mode = BtreeSeekMode::kGreaterOrEqual;
-                break;
-              case IndexSeekMode::kGreater:
-                mode = BtreeSeekMode::kGreater;
-                break;
-              case IndexSeekMode::kLessOrEqual:
-                mode = BtreeSeekMode::kLessOrEqual;
-                break;
-              case IndexSeekMode::kLess:
-                mode = BtreeSeekMode::kLess;
-                break;
-              default:
-                valid_mode = false;
-                break;
-            }
-            if (!valid_mode) {
-              break;
-            }
-            const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
-            auto found = idx->SeekWithLocal(key, mode);
+          if (!tbl.TrySeekEqualLocalFast(rowid, seek_res)) {
+            auto found = tbl.SeekWithLocal(rowid, BtreeSeekMode::kEqual);
             if (!found.has_value()) {
               return Fail(std::move(found.error()));
             }
             seek_res = *found;
           }
           if (!seek_res.found) {
-            program_counter_ = op.missing_target.value();
-          } else if (seek_res.has_local) {
+            return Fail(
+                VmError(ErrorCode::kCorruption, "index rowid does not resolve to a table record"));
+          }
+          if (seek_res.has_local) {
             rt.row_bytes = seek_res.local_payload;
+            rt.fast_rowid = seek_res.rowid;
             rt.column_cache_status = 0;
             rt.fast_row_counter = fast_row_epoch_;
             rt.has_fast_local_row = true;
-            rt.has_fast_rowid = false;
+            rt.has_fast_rowid = true;
             rt.fast_columns_ready = false;
           }
           continue;
         }
         break;
       }
+      case InstructionKind::kSeekIndex: {
+        const auto& op = std::get<SeekIndexInstruction>(instruction);
+        RuntimeCursor& rt = cursors_[op.cursor.value()];
+        auto& idx = rt.VerifiedStorage<IndexBtreeCursor>();
+        rt.ClearRecordCache();
+        BtreeSeekLocalResult seek_res{};
+        bool fast_done = false;
+        if (op.mode == IndexSeekMode::kGreaterOrEqual && op.key_count == 1U) {
+          const SqlValue& k0 = regs[op.first_key.value()];
+          if (k0.type() == SqlValueType::kInteger) {
+            fast_done = idx.TrySeekInt64GeLocalFast(SqlValueAccess::Integer(k0), seek_res);
+          }
+        }
+        if (!fast_done) {
+          BtreeSeekMode mode = BtreeSeekMode::kEqual;
+          switch (op.mode) {
+            case IndexSeekMode::kEqual:
+              break;
+            case IndexSeekMode::kGreaterOrEqual:
+              mode = BtreeSeekMode::kGreaterOrEqual;
+              break;
+            case IndexSeekMode::kGreater:
+              mode = BtreeSeekMode::kGreater;
+              break;
+            case IndexSeekMode::kLessOrEqual:
+              mode = BtreeSeekMode::kLessOrEqual;
+              break;
+            case IndexSeekMode::kLess:
+              mode = BtreeSeekMode::kLess;
+              break;
+            default:
+              assert(false && "BytecodeProgram::Build validates IndexSeekMode");
+              std::unreachable();
+          }
+          const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
+          auto found = idx.SeekWithLocal(key, mode);
+          if (!found.has_value()) {
+            return Fail(std::move(found.error()));
+          }
+          seek_res = *found;
+        }
+        if (!seek_res.found) {
+          program_counter_ = op.missing_target.value();
+        } else if (seek_res.has_local) {
+          rt.row_bytes = seek_res.local_payload;
+          rt.column_cache_status = 0;
+          rt.fast_row_counter = fast_row_epoch_;
+          rt.has_fast_local_row = true;
+          rt.has_fast_rowid = false;
+          rt.fast_columns_ready = false;
+        }
+        continue;
+      }
       case InstructionKind::kCheckIndexRange: {
         const auto& op = std::get<CheckIndexRangeInstruction>(instruction);
         RuntimeCursor& rt = cursors_[op.cursor.value()];
         if (rt.row_state == RuntimeCursor::RowState::Ordinary) {
-          if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage);
-              idx != nullptr && idx->valid()) {
-            if (op.key_count == 1U && rt.has_fast_local_row &&
-                rt.fast_row_counter == fast_row_epoch_) {
-              const SqlValue& kv = regs[op.first_key.value()];
-              if (kv.type() == SqlValueType::kInteger) {
-                const ReadCursorDescriptor& desc = program_->cursor(op.cursor);
-                if (!desc.index_columns.empty()) {
-                  const FastRecordScalar col =
-                      TryReadInlineRecordField(rt.row_bytes, 0U, allow_format4_ints);
-                  if (col.kind == FastRecordScalarKind::kInteger) {
-                    const std::int64_t lv = col.integer_value;
-                    const std::int64_t rv = *kv.integer_value();
-                    int cmp = lv < rv ? -1 : (lv > rv ? 1 : 0);
-                    if (desc.index_columns[0].order == BytecodeSortOrder::kDescending) {
-                      cmp = -cmp;
-                    }
-                    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, 1);
-                    bool ended = false;
-                    bool valid_mode = true;
-                    switch (op.mode) {
-                      case IndexRangeEndMode::kInclusive:
-                        ended = cmp > 0;
-                        break;
-                      case IndexRangeEndMode::kExclusive:
-                        ended = cmp >= 0;
-                        break;
-                      case IndexRangeEndMode::kReverseInclusive:
-                        ended = cmp < 0;
-                        break;
-                      case IndexRangeEndMode::kReverseExclusive:
-                        ended = cmp <= 0;
-                        break;
-                      default:
-                        valid_mode = false;
-                        break;
-                    }
-                    if (valid_mode) {
-                      if (ended) {
-                        program_counter_ = op.end_target.value();
-                      }
-                      continue;
-                    }
+          auto& idx = rt.VerifiedStorage<IndexBtreeCursor>();
+          assert(idx.valid());
+          if (op.key_count == 1U && rt.has_fast_local_row &&
+              rt.fast_row_counter == fast_row_epoch_) {
+            const SqlValue& kv = regs[op.first_key.value()];
+            if (kv.type() == SqlValueType::kInteger) {
+              const ReadCursorDescriptor& desc = program_->cursor(op.cursor);
+              if (!desc.index_columns.empty()) {
+                const FastRecordScalar col =
+                    TryReadInlineRecordField(rt.row_bytes, 0U, allow_format4_ints);
+                if (col.kind == FastRecordScalarKind::kInteger) {
+                  const std::int64_t lv = col.integer_value;
+                  const std::int64_t rv = SqlValueAccess::Integer(kv);
+                  int cmp = lv < rv ? -1 : (lv > rv ? 1 : 0);
+                  if (desc.index_columns[0].order == BytecodeSortOrder::kDescending) {
+                    cmp = -cmp;
                   }
+                  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, 1);
+                  bool ended = false;
+                  switch (op.mode) {
+                    case IndexRangeEndMode::kInclusive:
+                      ended = cmp > 0;
+                      break;
+                    case IndexRangeEndMode::kExclusive:
+                      ended = cmp >= 0;
+                      break;
+                    case IndexRangeEndMode::kReverseInclusive:
+                      ended = cmp < 0;
+                      break;
+                    case IndexRangeEndMode::kReverseExclusive:
+                      ended = cmp <= 0;
+                      break;
+                    default:
+                      assert(false && "BytecodeProgram::Build validates IndexRangeEndMode");
+                      std::unreachable();
+                  }
+                  if (ended) {
+                    program_counter_ = op.end_target.value();
+                  }
+                  continue;
                 }
               }
             }
-            const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
-            auto comparison = idx->CompareCurrent(key);
-            if (!comparison.has_value()) {
-              return Fail(std::move(comparison.error()));
-            }
-            bool ended = false;
-            bool valid_mode = true;
-            switch (op.mode) {
-              case IndexRangeEndMode::kInclusive:
-                ended = *comparison == std::weak_ordering::greater;
-                break;
-              case IndexRangeEndMode::kExclusive:
-                ended = *comparison != std::weak_ordering::less;
-                break;
-              case IndexRangeEndMode::kReverseInclusive:
-                ended = *comparison == std::weak_ordering::less;
-                break;
-              case IndexRangeEndMode::kReverseExclusive:
-                ended = *comparison != std::weak_ordering::greater;
-                break;
-              default:
-                valid_mode = false;
-                break;
-            }
-            if (valid_mode) {
-              if (ended) {
-                program_counter_ = op.end_target.value();
-              }
-              continue;
-            }
           }
+          const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
+          auto comparison = idx.CompareCurrent(key);
+          if (!comparison.has_value()) {
+            return Fail(std::move(comparison.error()));
+          }
+          bool ended = false;
+          switch (op.mode) {
+            case IndexRangeEndMode::kInclusive:
+              ended = *comparison == std::weak_ordering::greater;
+              break;
+            case IndexRangeEndMode::kExclusive:
+              ended = *comparison != std::weak_ordering::less;
+              break;
+            case IndexRangeEndMode::kReverseInclusive:
+              ended = *comparison == std::weak_ordering::less;
+              break;
+            case IndexRangeEndMode::kReverseExclusive:
+              ended = *comparison != std::weak_ordering::greater;
+              break;
+            default:
+              assert(false && "BytecodeProgram::Build validates IndexRangeEndMode");
+              std::unreachable();
+          }
+          if (ended) {
+            program_counter_ = op.end_target.value();
+          }
+          continue;
         }
         break;
       }
@@ -1028,7 +1015,9 @@ Result<VmStep> Vm::Impl::Step() {
             ByteView local{};
             std::int64_t rid = 0;
             if (tbl->TryNextLeafLocal(local, &rid)) {
-              rt.columns.Invalidate();
+              if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+                rt.columns.Invalidate();
+              }
               rt.row_bytes = local;
               rt.column_cache_status = 0;
               rt.fast_row_counter = fast_row_epoch_;
@@ -1042,7 +1031,9 @@ Result<VmStep> Vm::Impl::Step() {
           } else if (auto* idx = std::get_if<IndexBtreeCursor>(&rt.storage); idx != nullptr) {
             ByteView local{};
             if (idx->TryNextLeafLocal(local)) {
-              rt.columns.Invalidate();
+              if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+                rt.columns.Invalidate();
+              }
               rt.row_bytes = local;
               rt.column_cache_status = 0;
               rt.fast_row_counter = fast_row_epoch_;
@@ -1069,7 +1060,9 @@ Result<VmStep> Vm::Impl::Step() {
                 ByteView local{};
                 std::int64_t rid = 0;
                 if (tbl->TryBorrowLocalPayload(local, &rid)) {
-                  rt.columns.Invalidate();
+                  if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+                    rt.columns.Invalidate();
+                  }
                   rt.row_bytes = local;
                   rt.fast_rowid = rid;
                   rt.column_cache_status = 0;
@@ -1083,7 +1076,9 @@ Result<VmStep> Vm::Impl::Step() {
                          idx != nullptr) {
                 ByteView local{};
                 if (idx->TryBorrowLocalPayload(local)) {
-                  rt.columns.Invalidate();
+                  if (rt.column_cache_status != 0U || rt.fast_columns_ready) {
+                    rt.columns.Invalidate();
+                  }
                   rt.row_bytes = local;
                   rt.column_cache_status = 0;
                   rt.fast_row_counter = fast_row_epoch_;
