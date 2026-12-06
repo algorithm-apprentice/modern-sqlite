@@ -56,24 +56,37 @@ Status SqlValueAccess::CopyBlob(SqlValue& value, ByteView source) noexcept {
 
 Result<MutableByteView> SqlValueAccess::PrepareBytes(SqlValue& value, ByteCount size) noexcept {
   SetNull(value);
-  auto* retained = std::get_if<SqlValue::RetainedBytes>(&value.storage_);
-  if (retained == nullptr) {
-    retained = &value.storage_.emplace<SqlValue::RetainedBytes>();
+  if (value.storage_kind_ == SqlValue::StorageKind::kRetained) {
+    return RetainStorage(value.storage_.bytes, size, kTerminatorBytes, std::nullopt);
   }
-  return RetainStorage(retained->buffer, size, kTerminatorBytes, std::nullopt);
+  ByteBuffer replacement;
+  auto retained = RetainStorage(replacement, size, kTerminatorBytes, std::nullopt);
+  if (!retained.has_value()) {
+    return std::unexpected(std::move(retained.error()));
+  }
+  std::construct_at(&value.storage_.bytes, std::move(replacement));
+  value.storage_kind_ = SqlValue::StorageKind::kRetained;
+  return value.storage_.bytes.mutable_view().first(size.value());
 }
 
 void SqlValueAccess::CommitBytes(SqlValue& value, ByteCount size, SqlValueType type) noexcept {
-  const auto* retained = std::get_if<SqlValue::RetainedBytes>(&value.storage_);
-  if (retained == nullptr || retained->buffer.size().value() < size.value() ||
-      retained->buffer.size().value() - size.value() < kTerminatorBytes.value()) {
+  if (value.storage_kind_ != SqlValue::StorageKind::kRetained ||
+      value.storage_.bytes.size().value() < size.value() ||
+      value.storage_.bytes.size().value() - size.value() < kTerminatorBytes.value()) {
     std::terminate();
   }
-  const ByteView bytes = retained->buffer.view().first(size.value());
+  const ByteView bytes = value.storage_.bytes.view().first(size.value());
   if (type == SqlValueType::kText) {
-    value.value_.emplace<Utf8View>(Utf8View{AsStringView(bytes)});
+    const std::string_view sv = AsStringView(bytes);
+    value.data_.text = sv.data();
+    value.size_ = sv.size();
+    value.type_ = SqlValueType::kText;
+    value.flags_ = 0U;
   } else if (type == SqlValueType::kBlob) {
-    value.value_.emplace<ByteView>(bytes);
+    value.data_.blob = bytes.data();
+    value.size_ = bytes.size();
+    value.type_ = SqlValueType::kBlob;
+    value.flags_ = 0U;
   } else {
     std::terminate();
   }
@@ -89,12 +102,19 @@ void SqlValueAccess::ShareColumnBytes(SqlValue& value, std::shared_ptr<const Byt
   }
   const ByteView bytes = storage->view().first(size.value());
   Release(value);
-  value.storage_.emplace<SqlValue::SharedBytes>(
-      SqlValue::SharedBytes{.buffer = std::move(storage)});
+  std::construct_at(&value.storage_.shared, std::move(storage));
+  value.storage_kind_ = SqlValue::StorageKind::kShared;
   if (type == SqlValueType::kText) {
-    value.value_.emplace<Utf8View>(Utf8View{AsStringView(bytes)});
+    const std::string_view sv = AsStringView(bytes);
+    value.data_.text = sv.data();
+    value.size_ = sv.size();
+    value.type_ = SqlValueType::kText;
+    value.flags_ = SqlValue::kFlagNeedsRelease;
   } else if (type == SqlValueType::kBlob) {
-    value.value_.emplace<ByteView>(bytes);
+    value.data_.blob = bytes.data();
+    value.size_ = bytes.size();
+    value.type_ = SqlValueType::kBlob;
+    value.flags_ = SqlValue::kFlagNeedsRelease;
   } else {
     std::terminate();
   }
@@ -133,40 +153,55 @@ Status SqlValueAccess::Copy(SqlValue& destination, const SqlValue& source) noexc
 }
 
 Status SqlValueAccess::CopyByteValue(SqlValue& value, ByteView source, SqlValueType type) noexcept {
-  auto* retained = std::get_if<SqlValue::RetainedBytes>(&value.storage_);
-  if (retained != nullptr &&
+  if (value.storage_kind_ == SqlValue::StorageKind::kRetained &&
       source.size() <= std::numeric_limits<std::size_t>::max() - kTerminatorBytes.value() &&
-      retained->buffer.size().value() >= source.size() + kTerminatorBytes.value()) {
-    const MutableByteView dst = retained->buffer.mutable_view();
+      value.storage_.bytes.size().value() >= source.size() + kTerminatorBytes.value()) {
+    const MutableByteView dst = value.storage_.bytes.mutable_view();
     if (!source.empty()) {
       std::memmove(dst.data(), source.data(), source.size());
     }
     dst[source.size()] = std::byte{0};
     dst[source.size() + 1U] = std::byte{0};
-    const ByteView view = retained->buffer.view().first(source.size());
+    const ByteView view = value.storage_.bytes.view().first(source.size());
     if (type == SqlValueType::kText) {
-      value.value_ = Utf8View{AsStringView(view)};
+      const std::string_view sv = AsStringView(view);
+      value.data_.text = sv.data();
+      value.size_ = sv.size();
+      value.type_ = SqlValueType::kText;
     } else {
-      value.value_ = view;
+      value.data_.blob = view.data();
+      value.size_ = view.size();
+      value.type_ = SqlValueType::kBlob;
     }
+    value.flags_ = 0U;
     return {};
   }
+  const bool is_retained = value.storage_kind_ == SqlValue::StorageKind::kRetained;
   ByteBuffer replacement;
-  ByteBuffer& buffer = retained != nullptr ? retained->buffer : replacement;
+  ByteBuffer& buffer = is_retained ? value.storage_.bytes : replacement;
   auto copied = RetainBytes(buffer, source, kTerminatorBytes);
   if (!copied.has_value()) {
     return std::unexpected(std::move(copied.error()));
   }
-  value.value_.emplace<std::monostate>();
-  if (retained == nullptr) {
-    value.storage_.emplace<SqlValue::RetainedBytes>(
-        SqlValue::RetainedBytes{std::move(replacement)});
+  if (!is_retained) {
+    if (value.storage_kind_ > SqlValue::StorageKind::kInlineText) {
+      value.DestroyStorage();
+    }
+    std::construct_at(&value.storage_.bytes, std::move(replacement));
+    value.storage_kind_ = SqlValue::StorageKind::kRetained;
   }
+  const ByteView view = value.storage_.bytes.view().first(source.size());
   if (type == SqlValueType::kText) {
-    value.value_.emplace<Utf8View>(Utf8View{AsStringView(*copied)});
+    const std::string_view sv = AsStringView(view);
+    value.data_.text = sv.data();
+    value.size_ = sv.size();
+    value.type_ = SqlValueType::kText;
   } else {
-    value.value_.emplace<ByteView>(*copied);
+    value.data_.blob = view.data();
+    value.size_ = view.size();
+    value.type_ = SqlValueType::kBlob;
   }
+  value.flags_ = 0U;
   return {};
 }
 
@@ -526,44 +561,94 @@ std::strong_ordering CompareSqlReals(double left, double right) noexcept {
   return CompareReals(left, right);
 }
 
-SqlValue::SqlValue(SqlValue&& other) noexcept
-    : storage_(std::move(other.storage_)), value_(other.value_) {
-  RebindOwnedText();
-  SqlValueAccess::Release(other);
+void SqlValue::DestroyStorage() noexcept {
+  switch (storage_kind_) {
+    case StorageKind::kNone:
+    case StorageKind::kInlineText:
+      break;
+    case StorageKind::kHeapString:
+      std::destroy_at(&storage_.heap_string);
+      break;
+    case StorageKind::kByteBuffer:
+    case StorageKind::kRetained:
+      std::destroy_at(&storage_.bytes);
+      break;
+    case StorageKind::kShared:
+      std::destroy_at(&storage_.shared);
+      break;
+  }
 }
 
-SqlValue& SqlValue::operator=(SqlValue&& other) noexcept {
-  if (this != &other) {
-    SqlValueAccess::Release(*this);
-    storage_ = std::move(other.storage_);
-    value_ = other.value_;
-    RebindOwnedText();
-    SqlValueAccess::Release(other);
+void SqlValue::ReleaseNonRetainedStorage() noexcept {
+  if (storage_kind_ > StorageKind::kInlineText) {
+    DestroyStorage();
   }
-  return *this;
+  storage_kind_ = StorageKind::kNone;
 }
 
-void SqlValue::RebindOwnedText() noexcept {
-  if (const auto* text = std::get_if<std::string>(&storage_); text != nullptr) {
-    if (std::holds_alternative<JsonText>(value_)) {
-      value_.emplace<JsonText>(JsonText{.view = Utf8View{*text}});
-    } else {
-      value_.emplace<Utf8View>(Utf8View{*text});
-    }
+void SqlValue::MoveStorageFrom(SqlValue& other) noexcept {
+  switch (other.storage_kind_) {
+    case StorageKind::kNone:
+      break;
+    case StorageKind::kInlineText:
+      std::construct_at(&storage_.inline_text, other.storage_.inline_text);
+      if (type_ == SqlValueType::kText && (flags_ & kFlagStaticBorrow) == 0U) {
+        data_.text = storage_.inline_text.data();
+      }
+      break;
+    case StorageKind::kHeapString:
+      std::construct_at(&storage_.heap_string, std::move(other.storage_.heap_string));
+      std::destroy_at(&other.storage_.heap_string);
+      break;
+    case StorageKind::kByteBuffer:
+    case StorageKind::kRetained:
+      std::construct_at(&storage_.bytes, std::move(other.storage_.bytes));
+      std::destroy_at(&other.storage_.bytes);
+      break;
+    case StorageKind::kShared:
+      std::construct_at(&storage_.shared, std::move(other.storage_.shared));
+      std::destroy_at(&other.storage_.shared);
+      break;
   }
+  other.type_ = SqlValueType::kNull;
+  other.flags_ = 0U;
+  other.storage_kind_ = StorageKind::kNone;
 }
 
 SqlValue SqlValue::Text(std::string value) {
   SqlValue result;
-  const auto& text = result.storage_.emplace<std::string>(std::move(value));
-  result.value_.emplace<Utf8View>(Utf8View{text});
+  if (value.size() <= kInlineTextCapacity && value.capacity() <= kInlineTextCapacity) {
+    std::construct_at(&result.storage_.inline_text);
+    if (!value.empty()) {
+      std::memcpy(result.storage_.inline_text.data(), value.data(), value.size());
+    }
+    result.storage_.inline_text[value.size()] = '\0';
+    result.data_.text = result.storage_.inline_text.data();
+    result.size_ = value.size();
+    result.type_ = SqlValueType::kText;
+    result.flags_ = kFlagNeedsRelease;
+    result.storage_kind_ = StorageKind::kInlineText;
+    return result;
+  }
+  auto heap = std::make_unique<std::string>(std::move(value));
+  result.data_.text = heap->data();
+  result.size_ = heap->size();
+  std::construct_at(&result.storage_.heap_string, std::move(heap));
+  result.type_ = SqlValueType::kText;
+  result.flags_ = kFlagNeedsRelease;
+  result.storage_kind_ = StorageKind::kHeapString;
   return result;
 }
 
 SqlValue SqlValue::Blob(ByteBuffer value) noexcept {
   SqlValue result;
-  const auto& blob = result.storage_.emplace<ByteBuffer>(std::move(value));
-  result.value_.emplace<ByteView>(blob.view());
+  std::construct_at(&result.storage_.bytes, std::move(value));
+  const ByteView view = result.storage_.bytes.view();
+  result.data_.blob = view.data();
+  result.size_ = view.size();
+  result.type_ = SqlValueType::kBlob;
+  result.flags_ = kFlagNeedsRelease;
+  result.storage_kind_ = StorageKind::kByteBuffer;
   return result;
 }
 
@@ -591,40 +676,21 @@ SqlValue SqlValue::Clone() const {
   return result;
 }
 
-void SqlValue::set_subtype(std::uint8_t subtype) noexcept {
-  if (subtype == kJsonSqlValueSubtype) {
-    if (const auto* text = std::get_if<Utf8View>(&value_); text != nullptr) {
-      const Utf8View view = *text;
-      value_.emplace<JsonText>(JsonText{.view = view});
-    } else if (const auto* borrowed = std::get_if<BorrowedText>(&value_); borrowed != nullptr) {
-      const Utf8View view = borrowed->view;
-      value_.emplace<BorrowedJsonText>(BorrowedJsonText{.view = view});
-    }
-  } else {
-    if (const auto* text = std::get_if<JsonText>(&value_); text != nullptr) {
-      const Utf8View view = text->view;
-      value_.emplace<Utf8View>(view);
-    } else if (const auto* borrowed = std::get_if<BorrowedJsonText>(&value_); borrowed != nullptr) {
-      const Utf8View view = borrowed->view;
-      value_.emplace<BorrowedText>(BorrowedText{.view = view});
-    }
-  }
-}
-
 std::size_t SqlValue::owned_capacity_bytes() const noexcept {
-  if (const auto* text = std::get_if<std::string>(&storage_); text != nullptr) {
-    return text->capacity();
+  switch (storage_kind_) {
+    case StorageKind::kNone:
+      return 0U;
+    case StorageKind::kInlineText:
+      return kInlineTextCapacity;
+    case StorageKind::kHeapString:
+      return storage_.heap_string->capacity();
+    case StorageKind::kByteBuffer:
+    case StorageKind::kRetained:
+      return storage_.bytes.capacity().value();
+    case StorageKind::kShared:
+      return storage_.shared->capacity().value();
   }
-  if (const auto* blob = std::get_if<ByteBuffer>(&storage_); blob != nullptr) {
-    return blob->capacity().value();
-  }
-  if (const auto* retained = std::get_if<RetainedBytes>(&storage_); retained != nullptr) {
-    return retained->buffer.capacity().value();
-  }
-  if (const auto* shared = std::get_if<SharedBytes>(&storage_); shared != nullptr) {
-    return shared->buffer->capacity().value();
-  }
-  return 0;
+  return 0U;
 }
 
 SqlValue ApplyAffinity(SqlValue value, TypeAffinity affinity) {
