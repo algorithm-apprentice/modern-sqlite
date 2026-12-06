@@ -19,6 +19,7 @@
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/storage/btree/cursor.hpp"
 #include "modern_sqlite/storage/btree/page.hpp"
+#include "modern_sqlite/storage/btree/writer.hpp"
 #include "modern_sqlite/storage/page_number.hpp"
 
 namespace modern_sqlite::btree_internal {
@@ -513,6 +514,10 @@ class WritableCursor final : public CursorState {
   std::size_t frame_count_ = 0;
   std::size_t current_index_ = 0;
 };
+
+[[nodiscard]] Result<bool> TryBulkBuildSortedInt64Index(
+    Pager& pager, PageNumber root_page, BtreePageGeometry geometry,
+    std::span<const BulkIndexInt64Pair> sorted_pairs);
 
 }  // namespace modern_sqlite::btree_internal
 

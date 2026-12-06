@@ -264,6 +264,37 @@ Result<std::optional<PageCache::Pin>> PageCache::LookupExclusive(PageNumber page
   return std::optional<Pin>{Acquire(*entry, true)};
 }
 
+MutableByteView PageCache::TryBorrowUnpinnedDirtyBytes(
+    PageNumber page_number, UnpinnedDirtyBorrowOptions options) noexcept {
+  const std::uint32_t pg = page_number.value();
+  if (pg == 0U) {
+    return {};
+  }
+  Entry* entry = nullptr;
+  if (pg < direct_pages_.size()) {
+    entry = direct_pages_[pg];
+  } else {
+    const std::size_t bucket_count = buckets_.size();
+    if (bucket_count == 0U) {
+      return {};
+    }
+    entry = buckets_[static_cast<std::size_t>(pg) & (bucket_count - 1U)];
+    while (entry != nullptr && entry->frame.page_number_ != page_number) {
+      entry = entry->hash_next;
+    }
+  }
+  if (entry == nullptr || entry->pin_count != 0U || entry->exclusively_pinned ||
+      !entry->frame.dirty_ || entry->dont_write ||
+      (options.require_needs_sync && !entry->needs_sync)) {
+    return {};
+  }
+  entry->frame.ClearPivotHint();
+  if (!options.preserve_header_hint) {
+    entry->frame.ClearHeaderHint();
+  }
+  return entry->frame.bytes_.mutable_view();
+}
+
 std::optional<PageCache::Pin> PageCache::TryLookupFast(PageNumber page_number) noexcept {
   const std::uint32_t pg = page_number.value();
   if (pg == 0U) {

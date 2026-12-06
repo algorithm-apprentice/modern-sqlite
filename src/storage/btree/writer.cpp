@@ -454,6 +454,32 @@ class BtreeWriterCore final {
     }
   }
 
+  [[nodiscard]] bool HasCursorsOnRoot(PageNumber root_page) const noexcept {
+    return database_ != nullptr && database_->HasCursors(root_page);
+  }
+
+  [[nodiscard]] Result<bool> TryBulkBuildInt64Index(
+      PageNumber root_page, std::span<const BulkIndexInt64Pair> sorted_pairs) {
+    auto active = CheckActive();
+    if (!active.has_value()) {
+      return std::unexpected(std::move(active.error()));
+    }
+    if (!geometry_.has_value() || database_->HasCursors(root_page) ||
+        record_options_.schema_format != RecordSchemaFormat::kFour) {
+      return false;
+    }
+    const DatabaseHeader* const hdr = pager_->header();
+    if (hdr == nullptr || hdr->largest_root_page().value() != 0U) {
+      return false;
+    }
+    auto built =
+        btree_internal::TryBulkBuildSortedInt64Index(*pager_, root_page, *geometry_, sorted_pairs);
+    if (!built.has_value()) {
+      return std::unexpected(std::move(built.error()));
+    }
+    return *built;
+  }
+
   [[nodiscard]] bool TryFastRightmostTableInsertBorrowOnly(PageNumber root_page, std::int64_t rowid,
                                                            ByteView payload) noexcept {
     const auto geom_opt = geometry_;
@@ -483,11 +509,11 @@ class BtreeWriterCore final {
     const std::size_t cell_size = unpadded < 4U ? 4U : unpadded;
 
     const PageNumber leaf_page = entry.rightmost_leaf;
-    std::optional<ReadPagePin> rpin = pager_->TryReadCachedPage(leaf_page);
-    if (!rpin.has_value()) {
+    const PageFrame* const peek_frame = pager_->TryPeekCachedFrame(leaf_page);
+    if (peek_frame == nullptr || !peek_frame->dirty()) {
       return false;
     }
-    const ByteView ro = rpin->frame().bytes();
+    const ByteView ro = peek_frame->bytes();
     const std::size_t hdr = leaf_page == PageNumber{1} ? 100U : 0U;
     const std::size_t usable_size = geom.usable_size().value();
     if (ro.size() < usable_size || hdr + 8U > usable_size ||
@@ -542,7 +568,7 @@ class BtreeWriterCore final {
       return false;
     }
 
-    const MutableByteView writable = pager_->TryBorrowAlreadyWritableBytes(*rpin);
+    const MutableByteView writable = pager_->TryBorrowUnpinnedWritableBytes(leaf_page);
     if (writable.empty()) {
       return false;
     }
@@ -1514,6 +1540,33 @@ bool BtreeWriteSession::TryOpenTableBtreeFast(PageNumber root_page,
   }
   out.emplace(TableBtreeWriter{core_, root_page, incarnation, core_->statement_epoch()});
   return true;
+}
+
+bool BtreeWriteSession::TryInsertTableRightmostFast(PageNumber root_page, std::int64_t rowid,
+                                                    ByteView payload) noexcept {
+  if (core_ == nullptr) {
+    return false;
+  }
+  std::uint64_t incarnation = 0U;
+  return core_->TryOpenRootFast(root_page, true, incarnation) &&
+         core_->TryFastRightmostTableInsertBorrowOnly(root_page, rowid, payload);
+}
+
+bool BtreeWriteSession::TryValidateTableWriteRootFast(PageNumber root_page) noexcept {
+  if (core_ == nullptr) {
+    return false;
+  }
+  std::uint64_t incarnation = 0U;
+  return core_->TryOpenRootFast(root_page, true, incarnation) &&
+         !core_->HasCursorsOnRoot(root_page);
+}
+
+Result<bool> BtreeWriteSession::TryBulkBuildInt64Index(
+    PageNumber root_page, std::span<const BulkIndexInt64Pair> sorted_pairs) {
+  if (core_ == nullptr) {
+    return std::unexpected(Misuse("B-tree write session is moved from"));
+  }
+  return core_->TryBulkBuildInt64Index(root_page, sorted_pairs);
 }
 
 Result<IndexBtreeWriter> BtreeWriteSession::OpenIndexBtree(PageNumber root_page,

@@ -2790,5 +2790,113 @@ TEST(WriteSession, ZeroPinRangeAndJoinAggregatesHandleDuplicatesNullsAndFallback
   EXPECT_DOUBLE_EQ(324.5, *join_rows[0][1].real_value());
 }
 
+TEST(WriteSession, FastPointInsertUpdateAndBulkIndexBuildMaintainExactSemantics) {
+  // Use 512-byte pages so 1,500 rows exercise height-3 bulk index construction and multi-page
+  // rightmost inserts + in-place updates + savepoint rollback.
+  WriteSession session = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(session, "PRAGMA page_size = 512");
+  ExecuteDone(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT NOT NULL, pad TEXT)");
+  ExecuteDone(session, "BEGIN");
+  auto ins = PrepareOne(session, "INSERT INTO t VALUES (?1, ?2, ?3, 'pad_payload_text')");
+  constexpr std::int64_t kRows = 1500;
+  for (std::int64_t i = 1; i <= kRows; ++i) {
+    ASSERT_TRUE(ins.TryBindInt64Fast(1, i));
+    const std::int64_t k = (i % 9 == 0) ? 0 : ((i % 13 == 0) ? 1 : ((i * 7919) % 500) - 250);
+    const std::int64_t v = (i % 5 == 0) ? 127 : ((i % 11 == 0) ? 0 : i * 2);
+    ASSERT_TRUE(ins.TryBindInt64Fast(2, k));
+    ASSERT_TRUE(ins.TryBindInt64Fast(3, v));
+    WriteStep step = WriteStep::kDone;
+    if (!ins.TryStepFast(step)) {
+      step = TakeValue(ins.Step());
+    }
+    ASSERT_EQ(WriteStep::kDone, step);
+    if (!ins.TryResetFast()) {
+      RequireStatus(ins.Reset());
+    }
+  }
+  // NOT NULL constraint violation on fast-insert-eligible statement must fall back and error.
+  ASSERT_TRUE(ins.TryBindInt64Fast(1, kRows + 1));
+  ASSERT_TRUE(ins.TryBindInt64Fast(2, 42));
+  RequireStatus(ins.Bind(3, SqlValue{}));
+  const auto nn_err = ins.Step();
+  ASSERT_FALSE(nn_err.has_value());
+  EXPECT_EQ(ErrorCode::kConstraint, nn_err.error().code());
+  const auto nn_reset = ins.Reset();
+  ASSERT_FALSE(nn_reset.has_value());
+  EXPECT_EQ(ErrorCode::kConstraint, nn_reset.error().code());
+  ExecuteDone(session, "COMMIT");
+
+  // Build both ASC and DESC indexes via bottom-up bulk builder (height-3 on 512-byte pages!).
+  ExecuteDone(session, "CREATE INDEX idx_k_asc ON t(k)");
+  ExecuteDone(session, "CREATE INDEX idx_k_desc ON t(k DESC)");
+
+  // Verify UNIQUE violation detection in bulk index builder.
+  auto dup_idx = PrepareOne(session, "CREATE UNIQUE INDEX idx_k_uniq ON t(k)");
+  const auto uniq_err = dup_idx.Step();
+  ASSERT_FALSE(uniq_err.has_value());
+  EXPECT_EQ(ErrorCode::kConstraint, uniq_err.error().code());
+
+  // Verify fast in-place UPDATE across clean->dirty transition, 0->1 / 127->128 width transitions,
+  // missing rowid, NULL rowid, and savepoint rollback.
+  ExecuteDone(session, "BEGIN");
+  auto upd = PrepareOne(session, "UPDATE t SET v = v + 1 WHERE id = ?1");
+  for (std::int64_t i = 1; i <= kRows; i += 2) {
+    ASSERT_TRUE(upd.TryBindInt64Fast(1, i));
+    WriteStep step = WriteStep::kDone;
+    if (!upd.TryStepFast(step)) {
+      step = TakeValue(upd.Step());
+    }
+    ASSERT_EQ(WriteStep::kDone, step);
+    if (!upd.TryResetFast()) {
+      RequireStatus(upd.Reset());
+    }
+  }
+  // Missing rowid and NULL rowid must be no-ops.
+  ASSERT_TRUE(upd.TryBindInt64Fast(1, kRows + 999));
+  WriteStep miss_step = WriteStep::kDone;
+  if (!upd.TryStepFast(miss_step)) {
+    miss_step = TakeValue(upd.Step());
+  }
+  ASSERT_EQ(WriteStep::kDone, miss_step);
+  EXPECT_EQ(0U, session.changes());
+  RequireStatus(upd.Reset());
+  RequireStatus(upd.Bind(1, SqlValue{}));
+  ASSERT_EQ(WriteStep::kDone, TakeValue(upd.Step()));
+  EXPECT_EQ(0U, session.changes());
+  RequireStatus(upd.Reset());
+
+  // Savepoint rollback after dirty-page updates must restore pre-savepoint bytes.
+  ExecuteDone(session, "SAVEPOINT sp_fast");
+  for (std::int64_t i = 2; i <= kRows; i += 4) {
+    ASSERT_TRUE(upd.TryBindInt64Fast(1, i));
+    WriteStep step = WriteStep::kDone;
+    if (!upd.TryStepFast(step)) {
+      step = TakeValue(upd.Step());
+    }
+    ASSERT_EQ(WriteStep::kDone, step);
+    RequireStatus(upd.Reset());
+  }
+  ExecuteDone(session, "ROLLBACK TO sp_fast");
+  ExecuteDone(session, "RELEASE sp_fast");
+  ExecuteDone(session, "COMMIT");
+
+  std::int64_t expected_sum = 0;
+  for (std::int64_t i = 1; i <= kRows; ++i) {
+    std::int64_t v = (i % 5 == 0) ? 127 : ((i % 11 == 0) ? 0 : i * 2);
+    if (i % 2 == 1) {
+      ++v;
+    }
+    expected_sum += v;
+  }
+  const auto check = QueryRows(session, "SELECT count(*), sum(v) FROM t");
+  ASSERT_EQ(1U, check.size());
+  EXPECT_EQ(kRows, check[0][0].integer_value());
+  EXPECT_EQ(expected_sum, check[0][1].integer_value());
+
+  const auto ic = QueryRows(session, "PRAGMA integrity_check");
+  ASSERT_EQ(1U, ic.size());
+  EXPECT_EQ("ok", ic[0][0].text_value()->bytes());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

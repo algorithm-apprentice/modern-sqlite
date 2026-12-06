@@ -49,6 +49,11 @@ struct TableBtreeMutationRow {
   ByteView payload;
 };
 
+struct BulkIndexInt64Pair {
+  std::int64_t key = 0;
+  std::int64_t rowid = 0;
+};
+
 class BtreeWriteSession final {
  public:
   [[nodiscard]] static Result<BtreeWriteSession> Open(BtreeDatabase& database);
@@ -67,6 +72,11 @@ class BtreeWriteSession final {
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(PageNumber root_page);
   [[nodiscard]] bool TryOpenTableBtreeFast(PageNumber root_page,
                                            std::optional<TableBtreeWriter>& out) noexcept;
+  [[nodiscard]] bool TryInsertTableRightmostFast(PageNumber root_page, std::int64_t rowid,
+                                                 ByteView payload) noexcept;
+  [[nodiscard]] bool TryValidateTableWriteRootFast(PageNumber root_page) noexcept;
+  [[nodiscard]] Result<bool> TryBulkBuildInt64Index(
+      PageNumber root_page, std::span<const BulkIndexInt64Pair> sorted_pairs);
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);
   [[nodiscard]] Status DropBtree(PageNumber root_page);
