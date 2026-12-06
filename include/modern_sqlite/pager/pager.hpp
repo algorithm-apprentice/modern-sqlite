@@ -251,6 +251,9 @@ class Pager final {
     }
     return false;
   }
+  // Non-Result steady-state fast path for unchanged WAL read snapshots.
+  [[nodiscard]] bool TryBeginFastWalRead() noexcept;
+  [[nodiscard]] bool TryEndFastWalRead() noexcept;
   [[nodiscard]] Status CleanupReadState();
   [[nodiscard]] Status BeginWrite();
   [[nodiscard]] Status AcquireExclusiveLock(std::uint32_t initial_busy_attempts = 0);
@@ -303,8 +306,8 @@ class Pager final {
     if (pg != 0U && pg <= current_page_count_ && pg != cached_locking_page_ &&
         cached_locking_page_ != 0U && cache_ != nullptr &&
         (state_ == PagerState::kReader ||
-         (state_ == PagerState::kWriterCacheModified && !write_attempt_sealed_ && !final_image_ &&
-          !write_failure_code().has_value() &&
+         ((state_ == PagerState::kWriterLocked || state_ == PagerState::kWriterCacheModified) &&
+          !write_attempt_sealed_ && !final_image_ && !write_failure_code().has_value() &&
           (memory_ephemeral() || cache_->page_count() <= cache_->capacity_pages())))) {
       return cache_->TryPeekCachedFrameFast(page_number);
     }
@@ -328,6 +331,9 @@ class Pager final {
     }
     if (exclusive_snapshot_valid_ && exclusive_cached_header_.has_value()) {
       return &*exclusive_cached_header_;
+    }
+    if (wal_snapshot_valid_ && wal_cached_header_.has_value()) {
+      return &*wal_cached_header_;
     }
     return nullptr;
   }
@@ -440,7 +446,23 @@ class Pager final {
   void SyncDatabaseLock() noexcept;
   [[nodiscard]] Status AcquireLockWithBusy(DatabaseLock target,
                                            std::uint32_t initial_busy_attempts = 0);
-  [[nodiscard]] Result<PageCache::Pin> AcquirePage(PageNumber page_number, bool exclusive);
+  [[nodiscard]] Result<PageCache::Pin> AcquirePage(PageNumber page_number, bool exclusive,
+                                                   bool skip_cache_lookup = false);
+  [[nodiscard]] std::optional<SyncMode> WalCommitSyncMode() const noexcept {
+    const SynchronousMode mode = synchronous_mode();
+    return (mode == SynchronousMode::kFull || mode == SynchronousMode::kExtra)
+               ? std::optional<SyncMode>{SyncMode::kNormal}
+               : std::nullopt;
+  }
+  [[nodiscard]] std::optional<SyncMode> WalCheckpointSyncMode() const noexcept {
+    return synchronous_mode() == SynchronousMode::kOff ? std::nullopt
+                                                       : std::optional<SyncMode>{SyncMode::kNormal};
+  }
+  void InvalidateWalSnapshotCache() noexcept {
+    wal_snapshot_valid_ = false;
+    wal_cached_header_.reset();
+    wal_cached_page_count_ = 0U;
+  }
   [[nodiscard]] Status MaintainCachePressure();
   [[nodiscard]] Status EnsureJournalTransaction();
   [[nodiscard]] Status PreparePageWrite(PageNumber page_number, PageCache::Pin& target,
@@ -486,10 +508,12 @@ class Pager final {
   std::optional<std::array<std::byte, 16>> last_change_token_;
   std::optional<DatabaseHeader> current_header_;
   std::optional<DatabaseHeader> exclusive_cached_header_;
+  std::optional<DatabaseHeader> wal_cached_header_;
   std::optional<DatabaseHeader> transaction_start_header_;
   std::optional<std::array<std::byte, 16>> transaction_start_change_token_;
   std::uint32_t current_page_count_ = 0;
   std::uint32_t exclusive_cached_page_count_ = 0;
+  std::uint32_t wal_cached_page_count_ = 0;
   std::uint32_t cached_locking_page_ = 0;
   std::uint32_t transaction_start_page_count_ = 0;
   // Native write-attempt extent estimate; a failed write may overestimate.
@@ -515,6 +539,8 @@ class Pager final {
   bool write_coordinator_claimed_ = false;
   bool write_attempt_sealed_ = false;
   bool exclusive_snapshot_valid_ = false;
+  bool wal_snapshot_valid_ = false;
+  bool wal_main_db_nonempty_ = false;
 };
 
 }  // namespace modern_sqlite

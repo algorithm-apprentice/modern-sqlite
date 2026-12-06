@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <utility>
@@ -265,6 +266,9 @@ void Wal::SetPageSizeIfEmpty(ByteCount page_size) noexcept {
   if (IsValidWalPageSize(page_size) && hdr_.max_frame == 0U && !write_lock_) {
     page_size_ = page_size;
     hdr_.encoded_page_size = EncodeWalIndexPageSize(page_size);
+    if (has_valid_header_) {
+      CacheHeaderWords();
+    }
   }
 }
 
@@ -409,6 +413,29 @@ WalIndexHeader Wal::LoadLiveHeader(std::size_t copy_index) const noexcept {
   return AtomicLoadHeader(shm_regions_[0], copy_index);
 }
 
+void Wal::CacheHeaderWords() noexcept {
+  std::array<std::byte, kWalIndexHdrSize> encoded{};
+  EncodeWalIndexHeader(hdr_, encoded);
+  for (std::size_t i = 0U; i < cached_hdr_words_.size(); ++i) {
+    cached_hdr_words_[i] =
+        LoadNativeUint32(std::span<const std::byte, kWalIndexHdrSize>{encoded}
+                             .subspan(i * sizeof(std::uint32_t), sizeof(std::uint32_t))
+                             .first<4U>());
+  }
+}
+
+bool Wal::LiveHeaderMatchesCached(std::size_t copy_index) const noexcept {
+  const std::size_t base = copy_index * kWalIndexHdrSize;
+  const MutableByteView region0 = shm_regions_[0];
+  for (std::size_t i = 0U; i < cached_hdr_words_.size(); ++i) {
+    if (AtomicLoadU32(region0, ByteOffset{base + (i * sizeof(std::uint32_t))},
+                      std::memory_order_acquire) != cached_hdr_words_[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 Status Wal::WriteIndexHeader() {
   auto region0 = MapRegion(0U, true);
   if (!region0.has_value()) {
@@ -416,6 +443,12 @@ Status Wal::WriteIndexHeader() {
   }
   std::array<std::byte, kWalIndexHdrSize> encoded{};
   EncodeWalIndexHeader(hdr_, encoded);
+  for (std::size_t i = 0U; i < cached_hdr_words_.size(); ++i) {
+    cached_hdr_words_[i] =
+        LoadNativeUint32(std::span<const std::byte, kWalIndexHdrSize>{encoded}
+                             .subspan(i * sizeof(std::uint32_t), sizeof(std::uint32_t))
+                             .first<4U>());
+  }
   AtomicStoreHeaderBytes(*region0, 1U, encoded);
   db_file_.SharedMemoryBarrier();
   AtomicStoreHeaderBytes(*region0, 0U, encoded);
@@ -432,11 +465,22 @@ Result<bool> Wal::TryReadIndexHeader(bool& snapshot_changed) {
     return false;
   }
 
+  if (has_valid_header_ && LiveHeaderMatchesCached(0U)) {
+    db_file_.SharedMemoryBarrier();
+    if (LiveHeaderMatchesCached(1U)) {
+      return true;
+    }
+  }
+
   const WalIndexHeader first = LoadLiveHeader(0U);
   db_file_.SharedMemoryBarrier();
   const WalIndexHeader second = LoadLiveHeader(1U);
   if (first != second) {
     return false;
+  }
+  if (has_valid_header_ && hdr_ == first) {
+    CacheHeaderWords();
+    return true;
   }
   if (first.is_init != 0U && first.version != kWalFormatVersion) {
     return std::unexpected(CannotOpen("unsupported WAL-index format version"));
@@ -444,15 +488,14 @@ Result<bool> Wal::TryReadIndexHeader(bool& snapshot_changed) {
   if (!ValidateWalIndexHeader(first)) {
     return false;
   }
-  if (!has_valid_header_ || hdr_ != first) {
-    snapshot_changed = true;
-    hdr_ = first;
-    has_valid_header_ = true;
-    if (hdr_.encoded_page_size != 0U) {
-      const ByteCount decoded = DecodeWalIndexPageSize(hdr_.encoded_page_size);
-      if (IsValidWalPageSize(decoded)) {
-        page_size_ = decoded;
-      }
+  snapshot_changed = true;
+  hdr_ = first;
+  has_valid_header_ = true;
+  CacheHeaderWords();
+  if (hdr_.encoded_page_size != 0U) {
+    const ByteCount decoded = DecodeWalIndexPageSize(hdr_.encoded_page_size);
+    if (IsValidWalPageSize(decoded)) {
+      page_size_ = decoded;
     }
   }
   return true;
@@ -794,6 +837,53 @@ Status Wal::BeginReadTransaction(bool& snapshot_changed, bool use_wal,
   return std::unexpected(Error::OutOfMemory());
 }
 
+bool Wal::TryBeginReadTransactionUnchangedFast() noexcept {
+  if (read_lock_ >= 0 || !has_valid_header_ || shm_regions_.empty() ||
+      shm_regions_[0].size() < kWalIndexTotalHdrSize) {
+    return false;
+  }
+  if (!LiveHeaderMatchesCached(0U)) {
+    return false;
+  }
+  db_file_.SharedMemoryBarrier();
+  if (!LiveHeaderMatchesCached(1U)) {
+    return false;
+  }
+
+  const std::uint32_t mx_frame = hdr_.max_frame;
+  const std::uint32_t backfill = LoadBackfill();
+  std::uint32_t target_slot = 0U;
+  const bool use_read_lock_zero = (backfill == mx_frame);
+  if (!use_read_lock_zero) {
+    for (std::uint32_t i = 1U; i < kWalReadMarkCount; ++i) {
+      if (LoadReadMark(i) == mx_frame) {
+        target_slot = i;
+        break;
+      }
+    }
+    if (target_slot == 0U) {
+      return false;
+    }
+  }
+
+  try {
+    const auto locked = LockSlots(WalReadLockSlot(target_slot), 1U, SharedMemoryLockMode::kShared);
+    if (!locked.has_value()) {
+      return false;
+    }
+  } catch (...) {
+    return false;
+  }
+  db_file_.SharedMemoryBarrier();
+  if (!LiveHeaderMatchesCached(0U) ||
+      (!use_read_lock_zero && LoadReadMark(target_slot) != mx_frame)) {
+    UnlockSlotsNoThrow(WalReadLockSlot(target_slot), 1U, SharedMemoryLockMode::kShared);
+    return false;
+  }
+  read_lock_ = static_cast<int>(target_slot);
+  return true;
+}
+
 Status Wal::EndReadTransaction() {
   if (write_lock_) {
     auto ended_write = EndWriteTransaction();
@@ -809,6 +899,25 @@ Status Wal::EndReadTransaction() {
   return db_file_.LockSharedMemory(SharedMemoryLockRange{.offset = slot, .count = 1U},
                                    SharedMemoryLockOperation::kUnlock,
                                    SharedMemoryLockMode::kShared);
+}
+
+bool Wal::TryEndReadTransactionFast() noexcept {
+  if (write_lock_ || read_lock_ < 0) {
+    return false;
+  }
+  const auto slot = WalReadLockSlot(static_cast<std::uint32_t>(read_lock_));
+  try {
+    const auto unlocked = db_file_.LockSharedMemory(
+        SharedMemoryLockRange{.offset = slot, .count = 1U}, SharedMemoryLockOperation::kUnlock,
+        SharedMemoryLockMode::kShared);
+    if (!unlocked.has_value()) {
+      return false;
+    }
+  } catch (...) {
+    return false;
+  }
+  read_lock_ = -1;
+  return true;
 }
 
 Result<std::optional<std::uint32_t>> Wal::FindFrame(PageNumber page_number) {
@@ -982,6 +1091,9 @@ Status Wal::Undo() {
     }
   } else {
     hdr_ = write_start_hdr_;
+  }
+  if (has_valid_header_) {
+    CacheHeaderWords();
   }
   if (previous_max != hdr_.max_frame) {
     return CleanupHash();
@@ -1181,35 +1293,71 @@ Status Wal::AppendFrames(std::span<const WalFrameWrite> frames, std::uint32_t db
   const WalChecksumByteOrder order = hdr_.big_endian_checksum != 0U
                                          ? WalChecksumByteOrder::kBigEndian
                                          : WalChecksumByteOrder::kLittleEndian;
-  ByteBuffer frame_buf{ByteCount{kWalFrameHeaderSize + page_size_.value()}};
-
-  for (std::size_t i = 0; i < frames.size(); ++i) {
-    const WalFrameWrite& frame = frames[i];
-    if (frame.bytes.size() != page_size_.value()) {
-      return std::unexpected(Misuse("WAL frame payload size does not match page size"));
+  const std::size_t frame_size = kWalFrameHeaderSize + page_size_.value();
+  constexpr std::size_t kMaxBatchFrames = 16U;
+  const std::size_t target_batch_frames = std::min(frames.size(), kMaxBatchFrames);
+  const std::size_t desired_bytes = target_batch_frames * frame_size;
+  std::size_t max_batch_frames = 1U;
+  if (frame_write_scratch_.size().value() < desired_bytes) {
+    try {
+      frame_write_scratch_ = ByteBuffer{ByteCount{desired_bytes}};
+      max_batch_frames = target_batch_frames;
+    } catch (const std::bad_alloc&) {
+      if (frame_write_scratch_.size().value() < frame_size) {
+        frame_write_scratch_ = ByteBuffer{ByteCount{frame_size}};
+      }
+      max_batch_frames = 1U;
     }
-    const std::uint32_t frame_no = hdr_.max_frame + 1U;
-    const std::uint32_t db_size = (i + 1U == frames.size()) ? db_size_on_commit : 0U;
-
-    auto encoded = EncodeWalFrameHeader(
-        frame.page_number, db_size, hdr_.salt, order, hdr_.frame_checksum, frame.bytes,
-        frame_buf.mutable_view().subspan(0U, kWalFrameHeaderSize).first<24U>());
-    if (!encoded.has_value()) {
-      return encoded;
+  } else {
+    max_batch_frames =
+        std::min(target_batch_frames, frame_write_scratch_.size().value() / frame_size);
+    if (max_batch_frames == 0U) {
+      max_batch_frames = 1U;
     }
-    std::ranges::copy(frame.bytes, frame_buf.mutable_view().subspan(kWalFrameHeaderSize).begin());
+  }
 
-    const std::uint64_t offset = WalFrameOffset(frame_no, page_size_);
-    auto written = wal_file_->WriteAt(frame_buf.view(), FileOffset{offset});
+  std::array<WalChecksum, kMaxBatchFrames> batch_cksums{};
+  std::size_t i = 0U;
+  while (i < frames.size()) {
+    const std::size_t batch_count = std::min(max_batch_frames, frames.size() - i);
+    const std::uint32_t first_frame_no = hdr_.max_frame + 1U;
+    WalChecksum running_cksum = hdr_.frame_checksum;
+    const MutableByteView scratch = frame_write_scratch_.mutable_view();
+    for (std::size_t b = 0U; b < batch_count; ++b) {
+      const WalFrameWrite& frame = frames[i + b];
+      if (frame.bytes.size() != page_size_.value()) {
+        return std::unexpected(Misuse("WAL frame payload size does not match page size"));
+      }
+      const std::uint32_t db_size = (i + b + 1U == frames.size()) ? db_size_on_commit : 0U;
+      const std::size_t slot_offset = b * frame_size;
+      auto encoded = EncodeWalFrameHeader(
+          frame.page_number, db_size, hdr_.salt, order, running_cksum, frame.bytes,
+          scratch.subspan(slot_offset, kWalFrameHeaderSize).first<24U>());
+      if (!encoded.has_value()) {
+        return encoded;
+      }
+      std::memcpy(scratch.data() + slot_offset + kWalFrameHeaderSize, frame.bytes.data(),
+                  frame.bytes.size());
+      batch_cksums[b] = running_cksum;
+    }
+
+    const std::uint64_t offset = WalFrameOffset(first_frame_no, page_size_);
+    auto written = wal_file_->WriteAt(frame_write_scratch_.view().first(batch_count * frame_size),
+                                      FileOffset{offset});
     if (!written.has_value()) {
       return written;
     }
 
-    auto indexed = AppendToIndex(frame_no, frame.page_number);
-    if (!indexed.has_value()) {
-      return indexed;
+    for (std::size_t b = 0U; b < batch_count; ++b) {
+      const std::uint32_t frame_no = first_frame_no + static_cast<std::uint32_t>(b);
+      auto indexed = AppendToIndex(frame_no, frames[i + b].page_number);
+      if (!indexed.has_value()) {
+        return indexed;
+      }
+      hdr_.max_frame = frame_no;
+      hdr_.frame_checksum = batch_cksums[b];
     }
-    hdr_.max_frame = frame_no;
+    i += batch_count;
   }
 
   if (db_size_on_commit != 0U) {
@@ -1458,26 +1606,81 @@ Result<WalCheckpointResult> Wal::Checkpoint(WalCheckpointMode mode, const BusyHa
             }
           }
 
-          ByteBuffer page_buf{page_size_};
-          for (const auto& [pgno, frame_no] : entries) {
+          const std::size_t ps = page_size_.value();
+          const std::size_t frame_size = kWalFrameHeaderSize + ps;
+          constexpr std::size_t kMaxCheckpointRun = 16U;
+          std::size_t max_run = 1U;
+          const std::size_t desired_run = std::min(entries.size(), kMaxCheckpointRun);
+          const std::size_t desired_buf = desired_run * frame_size;
+          if (frame_write_scratch_.size().value() < desired_buf) {
+            try {
+              frame_write_scratch_ = ByteBuffer{ByteCount{desired_buf}};
+              max_run = desired_run;
+            } catch (const std::bad_alloc&) {
+              if (frame_write_scratch_.size().value() < frame_size) {
+                frame_write_scratch_ = ByteBuffer{ByteCount{frame_size}};
+              }
+              max_run = 1U;
+            }
+          } else {
+            max_run = std::min(desired_run, frame_write_scratch_.size().value() / frame_size);
+            if (max_run == 0U) {
+              max_run = 1U;
+            }
+          }
+
+          const MutableByteView scratch = frame_write_scratch_.mutable_view();
+          std::size_t idx = 0U;
+          while (idx < entries.size()) {
             if (IsFlagInterrupted(interrupt_flag)) {
               return std::unexpected(Interrupted("WAL checkpoint was interrupted"));
             }
-            const std::uint64_t wal_offset =
-                WalFrameOffset(frame_no, page_size_) + kWalFrameHeaderSize;
-            auto read = wal_file_->ReadAt(page_buf.mutable_view(), FileOffset{wal_offset});
-            if (!read.has_value()) {
-              return std::unexpected(std::move(read.error()));
+            const std::uint32_t start_pgno = entries[idx].first;
+            const std::uint32_t start_frame = entries[idx].second;
+            std::size_t run = 1U;
+            bool frames_sequential = true;
+            while (run < max_run && idx + run < entries.size() &&
+                   entries[idx + run].first == start_pgno + static_cast<std::uint32_t>(run)) {
+              if (entries[idx + run].second != start_frame + static_cast<std::uint32_t>(run)) {
+                frames_sequential = false;
+              }
+              ++run;
             }
-            if (read->bytes_read().value() < page_size_.value()) {
-              return std::unexpected(Io("short read while checkpointing WAL frame"));
+            if (run > 1U && frames_sequential) {
+              const std::uint64_t wal_offset = WalFrameOffset(start_frame, page_size_);
+              const std::size_t total_read = run * frame_size;
+              auto read = wal_file_->ReadAt(scratch.first(total_read), FileOffset{wal_offset});
+              if (!read.has_value()) {
+                return std::unexpected(std::move(read.error()));
+              }
+              if (read->bytes_read().value() < total_read) {
+                return std::unexpected(Io("short read while checkpointing WAL frame"));
+              }
+              // Pack page payloads contiguously at the front of scratch (dst <= src always).
+              for (std::size_t k = 0U; k < run; ++k) {
+                std::memmove(scratch.data() + (k * ps),
+                             scratch.data() + (k * frame_size) + kWalFrameHeaderSize, ps);
+              }
+            } else {
+              for (std::size_t k = 0U; k < run; ++k) {
+                const std::uint64_t wal_offset =
+                    WalFrameOffset(entries[idx + k].second, page_size_) + kWalFrameHeaderSize;
+                auto read = wal_file_->ReadAt(scratch.subspan(k * ps, ps), FileOffset{wal_offset});
+                if (!read.has_value()) {
+                  return std::unexpected(std::move(read.error()));
+                }
+                if (read->bytes_read().value() < ps) {
+                  return std::unexpected(Io("short read while checkpointing WAL frame"));
+                }
+              }
             }
-            const std::uint64_t db_offset =
-                static_cast<std::uint64_t>(pgno - 1U) * page_size_.value();
-            auto written = db_file_.WriteAt(page_buf.view(), FileOffset{db_offset});
+            const std::uint64_t db_offset = static_cast<std::uint64_t>(start_pgno - 1U) * ps;
+            auto written = db_file_.WriteAt(frame_write_scratch_.view().first(run * ps),
+                                            FileOffset{db_offset});
             if (!written.has_value()) {
               return std::unexpected(std::move(written.error()));
             }
+            idx += run;
           }
 
           if (mx_safe_frame == LoadLiveHeader(0U).max_frame) {

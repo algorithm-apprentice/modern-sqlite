@@ -62,6 +62,8 @@ Status Pager::AttachWal(ByteCount page_size) {
     return std::unexpected(std::move(opened.error()));
   }
   wal_ = std::move(*opened);
+  InvalidateWalSnapshotCache();
+  wal_main_db_nonempty_ = false;
   return {};
 }
 
@@ -70,6 +72,9 @@ Result<Pager::Snapshot> Pager::ReadWalSnapshot() {
   auto db_size = file_->Size();
   if (!db_size.has_value()) {
     return std::unexpected(std::move(db_size.error()));
+  }
+  if (db_size->value() != 0U) {
+    wal_main_db_nonempty_ = true;
   }
 
   auto page1_frame = wal_->FindFrame(PageNumber{1});
@@ -140,6 +145,12 @@ Result<Pager::Snapshot> Pager::ReadWalSnapshot() {
 
 Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
   assert(wal_ != nullptr);
+  if (wal_snapshot_valid_ && wal_cached_header_.has_value() && cache_ != nullptr &&
+      wal_->TryBeginReadTransactionUnchangedFast()) {
+    current_page_count_ = wal_cached_page_count_;
+    state_ = PagerState::kReader;
+    return {};
+  }
   bool snapshot_changed = false;
   while (true) {
     auto begun = wal_->BeginReadTransaction(snapshot_changed, false, interrupt_flag_);
@@ -161,6 +172,14 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
     return begun;
   }
 
+  if (!snapshot_changed && wal_snapshot_valid_ && wal_cached_header_.has_value() &&
+      cache_ != nullptr) {
+    current_page_count_ = wal_cached_page_count_;
+    state_ = PagerState::kReader;
+    return {};
+  }
+
+  InvalidateWalSnapshotCache();
   auto snapshot = [&]() -> Result<Snapshot> {
     try {
       return ReadWalSnapshot();
@@ -198,11 +217,45 @@ Status Pager::BeginWalRead(std::uint32_t& busy_attempts) try {
   last_change_token_ = snapshot->change_token;
   current_header_ = snapshot->header;
   current_page_count_ = snapshot->page_count;
+  if (current_header_.has_value()) {
+    wal_cached_header_ = current_header_;
+    wal_cached_page_count_ = current_page_count_;
+    wal_snapshot_valid_ = true;
+  }
   state_ = PagerState::kReader;
   return {};
 } catch (const std::bad_alloc&) {
   [[maybe_unused]] const auto ended = wal_->EndReadTransaction();
   return std::unexpected(Error::OutOfMemory());
+}
+
+bool Pager::TryBeginFastWalRead() noexcept {
+  if (state_ != PagerState::kOpen || wal_ == nullptr || !wal_snapshot_valid_ ||
+      !wal_cached_header_.has_value() || cache_ == nullptr || IsInterrupted()) {
+    return false;
+  }
+  if (!wal_->TryBeginReadTransactionUnchangedFast()) {
+    return false;
+  }
+  current_page_count_ = wal_cached_page_count_;
+  state_ = PagerState::kReader;
+  return true;
+}
+
+bool Pager::TryEndFastWalRead() noexcept {
+  if (state_ != PagerState::kReader || wal_ == nullptr || wal_needs_auto_checkpoint_ ||
+      (cache_ != nullptr && cache_->pin_count() != 0U)) {
+    return false;
+  }
+  if (!wal_->TryEndReadTransactionFast()) {
+    return false;
+  }
+  state_ = PagerState::kOpen;
+  current_page_count_ = 0U;
+  if (!wal_snapshot_valid_) {
+    current_header_.reset();
+  }
+  return true;
 }
 
 Status Pager::SpillWalPage(PageNumber page_number, PageCache::Pin& pin) {
@@ -321,66 +374,131 @@ Status Pager::CommitWal() try {
     if (!ended.has_value()) {
       return EnterError(std::move(ended.error()));
     }
+    if (current_header_.has_value()) {
+      wal_cached_header_ = current_header_;
+      wal_cached_page_count_ = current_page_count_;
+      wal_snapshot_valid_ = true;
+    }
     ResetWriteState();
     state_ = PagerState::kReader;
     return {};
   }
 
-  auto counter = UpdateChangeCounter();
-  if (!counter.has_value()) {
-    return counter;
+  const bool need_page1_update =
+      !current_header_.has_value() || current_header_->write_version() != 2U ||
+      current_header_->read_version() != 2U ||
+      current_header_->header_page_count() != current_page_count_ || image_size_changed_ ||
+      cache_->dirty_page_count() == 0U || cache_->IsPageDirtyForPager(PageNumber{1});
+  if (need_page1_update) {
+    auto counter = UpdateChangeCounter();
+    if (!counter.has_value()) {
+      return counter;
+    }
   }
 
-  std::vector<PageCache::Pin> dirty_pins;
+  const std::optional<SyncMode> commit_sync = WalCommitSyncMode();
+  constexpr std::size_t kSmallCommitPages = 16U;
+  std::array<std::optional<PageCache::Pin>, kSmallCommitPages> small_pins{};
+  std::size_t small_count = 0U;
+  std::vector<PageCache::Pin> large_pins;
+
   while (const auto candidate = cache_->writeback_candidate()) {
-    auto pin = cache_->LookupExclusive(candidate->page_number);
-    if (!pin.has_value()) {
-      return std::unexpected(std::move(pin.error()));
+    std::optional<PageCache::Pin> fast_pin = cache_->TryLookupExclusiveFast(candidate->page_number);
+    if (!fast_pin.has_value()) {
+      auto pin = cache_->LookupExclusive(candidate->page_number);
+      if (!pin.has_value()) {
+        return std::unexpected(std::move(pin.error()));
+      }
+      if (!pin->has_value()) {
+        return std::unexpected(Internal("dirty WAL commit page is absent from cache"));
+      }
+      fast_pin = std::move(*pin);
     }
-    if (!pin->has_value()) {
-      return std::unexpected(Internal("dirty WAL commit page is absent from cache"));
+    if (large_pins.empty() && small_count < kSmallCommitPages) {
+      small_pins[small_count++].emplace(std::move(*fast_pin));
+    } else {
+      if (large_pins.empty()) {
+        large_pins.reserve(std::max<std::size_t>(cache_->dirty_page_count(), kSmallCommitPages));
+        for (std::size_t i = 0U; i < small_count; ++i) {
+          large_pins.push_back(std::move(*small_pins[i]));
+          small_pins[i].reset();
+        }
+        small_count = 0U;
+      }
+      large_pins.push_back(std::move(*fast_pin));
     }
-    dirty_pins.push_back(std::move(**pin));
   }
-  if (cache_->dirty_page_count() > dirty_pins.size()) {
+
+  const std::size_t collected = large_pins.empty() ? small_count : large_pins.size();
+  if (cache_->dirty_page_count() > collected) {
     return std::unexpected(Busy("dirty pages remain pinned during WAL commit"));
   }
 
-  if (dirty_pins.empty()) {
+  if (collected == 0U) {
     auto page1 = AcquirePage(PageNumber{1}, true);
     if (!page1.has_value()) {
       return std::unexpected(std::move(page1.error()));
     }
-    dirty_pins.push_back(std::move(*page1));
+    small_pins[0].emplace(std::move(*page1));
+    small_count = 1U;
   }
 
-  std::ranges::sort(dirty_pins, [](const PageCache::Pin& lhs, const PageCache::Pin& rhs) {
-    return lhs->page_number() < rhs->page_number();
-  });
-
-  std::vector<WalFrameWrite> frames;
-  frames.reserve(dirty_pins.size());
-  for (const PageCache::Pin& pin : dirty_pins) {
-    frames.push_back(WalFrameWrite{
-        .page_number = pin->page_number(),
-        .bytes = pin->bytes(),
+  if (large_pins.empty()) {
+    std::array<WalFrameWrite, kSmallCommitPages> small_frames{};
+    for (std::size_t i = 0U; i < small_count; ++i) {
+      small_frames[i] = WalFrameWrite{
+          .page_number = (*small_pins[i])->page_number(),
+          .bytes = (*small_pins[i])->bytes(),
+      };
+    }
+    if (small_count > 1U) {
+      std::sort(small_frames.begin(),
+                small_frames.begin() + static_cast<std::ptrdiff_t>(small_count),
+                [](const WalFrameWrite& lhs, const WalFrameWrite& rhs) noexcept {
+                  return lhs.page_number < rhs.page_number;
+                });
+    }
+    auto appended =
+        wal_->AppendFrames(std::span<const WalFrameWrite>{small_frames.data(), small_count},
+                           current_page_count_, commit_sync);
+    if (!appended.has_value()) {
+      return appended;
+    }
+    for (std::size_t i = 0U; i < small_count; ++i) {
+      if ((*small_pins[i])->dirty()) {
+        auto clean = small_pins[i]->MarkClean();
+        if (!clean.has_value()) {
+          return EnterError(std::move(clean.error()));
+        }
+      }
+      small_pins[i].reset();
+    }
+  } else {
+    std::ranges::sort(large_pins, [](const PageCache::Pin& lhs, const PageCache::Pin& rhs) {
+      return lhs->page_number() < rhs->page_number();
     });
-  }
-
-  auto appended = wal_->AppendFrames(frames, current_page_count_, SyncMode::kNormal);
-  if (!appended.has_value()) {
-    return appended;
-  }
-
-  for (PageCache::Pin& pin : dirty_pins) {
-    if (pin->dirty()) {
-      auto clean = pin.MarkClean();
-      if (!clean.has_value()) {
-        return EnterError(std::move(clean.error()));
+    std::vector<WalFrameWrite> frames;
+    frames.reserve(large_pins.size());
+    for (const PageCache::Pin& pin : large_pins) {
+      frames.push_back(WalFrameWrite{
+          .page_number = pin->page_number(),
+          .bytes = pin->bytes(),
+      });
+    }
+    auto appended = wal_->AppendFrames(frames, current_page_count_, commit_sync);
+    if (!appended.has_value()) {
+      return appended;
+    }
+    for (PageCache::Pin& pin : large_pins) {
+      if (pin->dirty()) {
+        auto clean = pin.MarkClean();
+        if (!clean.has_value()) {
+          return EnterError(std::move(clean.error()));
+        }
       }
     }
+    large_pins.clear();
   }
-  dirty_pins.clear();
 
   wal_savepoints_.clear();
   if (current_header_.has_value()) {
@@ -388,18 +506,27 @@ Status Pager::CommitWal() try {
   }
   if (wal_auto_checkpoint_frames_ > 0U && wal_->max_frame() >= wal_auto_checkpoint_frames_) {
     wal_needs_auto_checkpoint_ = true;
-  } else {
+  } else if (!wal_main_db_nonempty_) {
     const auto db_size = file_->Size();
-    if (db_size.has_value() && db_size->value() == 0U) {
-      // SQLite requires a non-empty main database file (with version 2/2 header)
-      // so other WAL connections do not treat the -wal sidecar as orphaned.
-      wal_needs_auto_checkpoint_ = true;
+    if (db_size.has_value()) {
+      if (db_size->value() == 0U) {
+        // SQLite requires a non-empty main database file (with version 2/2 header)
+        // so other WAL connections do not treat the -wal sidecar as orphaned.
+        wal_needs_auto_checkpoint_ = true;
+      } else {
+        wal_main_db_nonempty_ = true;
+      }
     }
   }
 
   auto ended = wal_->EndWriteTransaction();
   if (!ended.has_value()) {
     return EnterError(std::move(ended.error()));
+  }
+  if (current_header_.has_value()) {
+    wal_cached_header_ = current_header_;
+    wal_cached_page_count_ = current_page_count_;
+    wal_snapshot_valid_ = true;
   }
   ResetWriteState();
   state_ = PagerState::kReader;
@@ -410,6 +537,7 @@ Status Pager::CommitWal() try {
 
 Status Pager::RollbackWal() {
   assert(wal_ != nullptr);
+  InvalidateWalSnapshotCache();
   write_attempt_sealed_ = true;
   AdvanceWriteTransactionGeneration();
   wal_savepoints_.clear();
@@ -556,8 +684,9 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
     return std::unexpected(std::move(exclusive.error()));
   }
 
-  auto ckpt = wal_->Checkpoint(WalCheckpointMode::kTruncate, &busy_handler_, interrupt_flag_,
-                               SyncMode::kNormal);
+  const std::optional<SyncMode> ckpt_sync = WalCheckpointSyncMode();
+  auto ckpt =
+      wal_->Checkpoint(WalCheckpointMode::kTruncate, &busy_handler_, interrupt_flag_, ckpt_sync);
   if (!ckpt.has_value() || ckpt->busy) {
     [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::kShared);
     SyncDatabaseLock();
@@ -607,18 +736,22 @@ Result<JournalMode> Pager::SetJournalMode(JournalMode mode) try {
       SyncDatabaseLock();
       return std::unexpected(std::move(written.error()));
     }
-    auto synced = file_->Sync(SyncOptions{.mode = SyncMode::kNormal, .data_only = false});
-    if (!synced.has_value()) {
-      [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::kShared);
-      SyncDatabaseLock();
-      return std::unexpected(std::move(synced.error()));
+    if (ckpt_sync.has_value()) {
+      auto synced = file_->Sync(SyncOptions{.mode = *ckpt_sync, .data_only = false});
+      if (!synced.has_value()) {
+        [[maybe_unused]] const auto downgraded = file_->Unlock(DatabaseLock::kShared);
+        SyncDatabaseLock();
+        return std::unexpected(std::move(synced.error()));
+      }
     }
   }
 
-  auto closed = wal_->Close(true);
+  auto closed = wal_->Close(ckpt_sync.has_value());
   wal_.reset();
   wal_savepoints_.clear();
   wal_needs_auto_checkpoint_ = false;
+  InvalidateWalSnapshotCache();
+  wal_main_db_nonempty_ = false;
   if (cache_ != nullptr) {
     [[maybe_unused]] const auto cleared = cache_->Clear();
   }
@@ -659,7 +792,8 @@ Result<WalCheckpointResult> Pager::CheckpointWal(WalCheckpointMode mode) try {
       return WalCheckpointResult{};
     }
   }
-  return wal_->Checkpoint(mode, &busy_handler_, interrupt_flag_, SyncMode::kNormal);
+  InvalidateWalSnapshotCache();
+  return wal_->Checkpoint(mode, &busy_handler_, interrupt_flag_, WalCheckpointSyncMode());
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
 }

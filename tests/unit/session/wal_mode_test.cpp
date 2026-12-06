@@ -909,5 +909,290 @@ TEST(WalModeTest, CheckpointFullFallsBackToPassiveWhenWriteLockIsHeld) {
   EXPECT_EQ(0U, full.log_frames);
 }
 
+class SyncCountingFile final : public File {
+ public:
+  SyncCountingFile(std::unique_ptr<File> inner, std::atomic<std::size_t>* sync_counter) noexcept
+      : inner_(std::move(inner)), sync_counter_(sync_counter) {}
+
+ protected:
+  [[nodiscard]] Result<ByteCount> DoReadAt(MutableByteView destination,
+                                           FileOffset offset) override {
+    auto res = inner_->ReadAt(destination, offset);
+    if (!res.has_value()) {
+      return std::unexpected(std::move(res.error()));
+    }
+    return res->bytes_read();
+  }
+  [[nodiscard]] Status DoWriteAt(ByteView source, FileOffset offset) override {
+    return inner_->WriteAt(source, offset);
+  }
+  [[nodiscard]] Status DoTruncate(FileSize size) override { return inner_->Truncate(size); }
+  [[nodiscard]] Status DoSync(SyncOptions options) override {
+    if (sync_counter_ != nullptr) {
+      sync_counter_->fetch_add(1U, std::memory_order_relaxed);
+    }
+    return inner_->Sync(options);
+  }
+  [[nodiscard]] Result<FileSize> DoSize() override { return inner_->Size(); }
+  [[nodiscard]] Status DoLock(DatabaseLock lock) override { return inner_->Lock(lock); }
+  [[nodiscard]] Status DoUnlock(DatabaseLock lock) override { return inner_->Unlock(lock); }
+  [[nodiscard]] Result<bool> DoHasReservedLock() override { return inner_->HasReservedLock(); }
+  [[nodiscard]] std::optional<DatabaseLock> DoCurrentLock() const noexcept override {
+    return inner_->current_lock();
+  }
+  [[nodiscard]] FileProperties DoProperties() const noexcept override {
+    auto props = inner_->Properties();
+    return props.has_value() ? *props : FileProperties{};
+  }
+  [[nodiscard]] Result<std::optional<MutableByteView>> DoMapSharedMemory(
+      SharedMemoryRegionIndex region, ByteCount region_size, SharedMemoryMapMode mode) override {
+    return inner_->MapSharedMemory(region, region_size, mode);
+  }
+  [[nodiscard]] Status DoLockSharedMemory(SharedMemoryLockRange range,
+                                          SharedMemoryLockOperation operation,
+                                          SharedMemoryLockMode mode) override {
+    return inner_->LockSharedMemory(range, operation, mode);
+  }
+  void DoSharedMemoryBarrier() noexcept override { inner_->SharedMemoryBarrier(); }
+  [[nodiscard]] Status DoUnmapSharedMemory(SharedMemoryUnmapMode mode) override {
+    return inner_->UnmapSharedMemory(mode);
+  }
+
+ private:
+  std::unique_ptr<File> inner_;
+  std::atomic<std::size_t>* sync_counter_ = nullptr;
+};
+
+class SyncCountingVfs final : public Vfs {
+ public:
+  std::atomic<std::size_t> db_syncs{0};
+  std::atomic<std::size_t> wal_syncs{0};
+
+ protected:
+  [[nodiscard]] Result<OpenedFile> DoOpen(std::optional<std::string_view> path,
+                                          FileOpenOptions options) override {
+    auto opened = inner_.Open(path, options);
+    if (!opened.has_value()) {
+      return opened;
+    }
+    std::atomic<std::size_t>* counter = nullptr;
+    if (options.kind == FileKind::kMainDatabase) {
+      counter = &db_syncs;
+    } else if (options.kind == FileKind::kWriteAheadLog) {
+      counter = &wal_syncs;
+    }
+    opened->file = std::make_unique<SyncCountingFile>(std::move(opened->file), counter);
+    return opened;
+  }
+  [[nodiscard]] Status DoDelete(std::string_view path, DirectorySync directory_sync) override {
+    return inner_.Delete(path, directory_sync);
+  }
+  [[nodiscard]] Result<bool> DoAccess(std::string_view path, FileAccessQuery query) override {
+    return inner_.Access(path, query);
+  }
+  [[nodiscard]] Result<std::string> DoFullPath(std::string_view path) override {
+    return inner_.FullPath(path);
+  }
+  [[nodiscard]] Result<ByteCount> DoRandomBytes(MutableByteView output) override {
+    auto res = inner_.RandomBytes(output);
+    if (!res.has_value()) {
+      return std::unexpected(std::move(res.error()));
+    }
+    return ByteCount{output.size()};
+  }
+  [[nodiscard]] Result<std::chrono::microseconds> DoSleepFor(
+      std::chrono::microseconds duration) override {
+    return inner_.SleepFor(duration);
+  }
+  [[nodiscard]] Result<WallClockTime> DoCurrentTime() override { return inner_.CurrentTime(); }
+  [[nodiscard]] ByteCount DoMaximumPathLength() const noexcept override {
+    return inner_.MaximumPathLength();
+  }
+
+ private:
+  NativeVfs inner_;
+};
+
+TEST(WalModeTest, SynchronousModesControlCommitAndCheckpointSyncsAndSkipUnmodifiedPage1) {
+  const TempWalDatabase db{"wal-sync-modes"};
+  {
+    WriteSession setup = Must(WriteSession::Open(db.path_string()));
+    EXPECT_TRUE(Must(setup.SetWalMode(true)));
+    Exec(setup, "CREATE TABLE T(id INTEGER PRIMARY KEY, pad BLOB)");
+    Exec(setup, "INSERT INTO T VALUES(1, zeroblob(100))");
+    (void)Must(setup.CheckpointWal(WriteSession::CheckpointMode::kTruncate));
+  }
+
+  SyncCountingVfs vfs;
+  auto pager = Must(Pager::OpenWritable(vfs, db.path_string()));
+  pager->SetWalAutoCheckpoint(0U);
+
+  const auto mutate_page2_and_commit = [&](std::byte tag) {
+    ASSERT_TRUE(pager->BeginRead().has_value());
+    EXPECT_EQ(JournalMode::kWal, pager->journal_mode());
+    ASSERT_TRUE(pager->BeginWrite().has_value());
+    {
+      auto pin = Must(pager->WritePage(PageNumber{2}));
+      const auto bytes = Must(pin.mutable_bytes());
+      bytes[4095] = tag;
+    }
+    ASSERT_TRUE(pager->Commit().has_value());
+    ASSERT_TRUE(pager->EndRead().has_value());
+  };
+
+  // FULL: commits sync the -wal file; checkpoint syncs both -wal and main .db.
+  pager->SetSynchronousMode(SynchronousMode::kFull);
+  vfs.db_syncs.store(0U);
+  vfs.wal_syncs.store(0U);
+  mutate_page2_and_commit(std::byte{0x11});
+  EXPECT_EQ(1U, vfs.wal_syncs.load());
+  EXPECT_EQ(0U, vfs.db_syncs.load());
+  const auto full_ckpt = Must(pager->CheckpointWal(WalCheckpointMode::kPassive));
+  // Only page 2 was modified (page 1 was not touched), so only 1 WAL frame was written!
+  EXPECT_EQ(1U, full_ckpt.log_frames);
+  EXPECT_EQ(1U, full_ckpt.checkpointed_frames);
+  EXPECT_GE(vfs.wal_syncs.load(), 2U);
+  EXPECT_GE(vfs.db_syncs.load(), 1U);
+  (void)Must(pager->CheckpointWal(WalCheckpointMode::kTruncate));
+
+  // NORMAL: commits do NOT sync -wal or .db; checkpoint syncs both -wal and main .db.
+  pager->SetSynchronousMode(SynchronousMode::kNormal);
+  vfs.db_syncs.store(0U);
+  vfs.wal_syncs.store(0U);
+  mutate_page2_and_commit(std::byte{0x22});
+  mutate_page2_and_commit(std::byte{0x23});
+  EXPECT_EQ(0U, vfs.wal_syncs.load());
+  EXPECT_EQ(0U, vfs.db_syncs.load());
+  const auto normal_ckpt = Must(pager->CheckpointWal(WalCheckpointMode::kPassive));
+  EXPECT_EQ(2U, normal_ckpt.log_frames);
+  EXPECT_EQ(2U, normal_ckpt.checkpointed_frames);
+  EXPECT_GE(vfs.wal_syncs.load(), 1U);
+  EXPECT_GE(vfs.db_syncs.load(), 1U);
+  (void)Must(pager->CheckpointWal(WalCheckpointMode::kTruncate));
+
+  // OFF: neither commit nor checkpoint syncs either file.
+  pager->SetSynchronousMode(SynchronousMode::kOff);
+  vfs.db_syncs.store(0U);
+  vfs.wal_syncs.store(0U);
+  mutate_page2_and_commit(std::byte{0x33});
+  const auto off_ckpt = Must(pager->CheckpointWal(WalCheckpointMode::kPassive));
+  EXPECT_EQ(1U, off_ckpt.log_frames);
+  EXPECT_EQ(1U, off_ckpt.checkpointed_frames);
+  (void)Must(pager->CheckpointWal(WalCheckpointMode::kTruncate));
+  EXPECT_EQ(0U, vfs.wal_syncs.load());
+  EXPECT_EQ(0U, vfs.db_syncs.load());
+
+  // Verify the last committed byte survived across checkpoints.
+  ASSERT_TRUE(pager->BeginRead().has_value());
+  {
+    const auto page2 = Must(pager->ReadPage(PageNumber{2}));
+    EXPECT_EQ(std::byte{0x33}, page2->bytes()[4095]);
+  }
+  ASSERT_TRUE(pager->EndRead().has_value());
+}
+
+TEST(WalModeTest, FastWalReadsPointUpdatesSavepointsAndColdCacheLookups) {
+  const TempWalDatabase db{"wal-fast-paths"};
+  WriteSession conn_a = Must(WriteSession::Open(db.path_string()));
+  WriteSession conn_b = Must(WriteSession::Open(db.path_string()));
+  EXPECT_TRUE(Must(conn_a.SetWalMode(true)));
+  Exec(conn_a, "PRAGMA synchronous = NORMAL");
+  Exec(conn_b, "PRAGMA synchronous = NORMAL");
+  Exec(conn_a, "CREATE TABLE T(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, pad TEXT)");
+  Exec(conn_a, "CREATE INDEX idx_t_k ON T(k)");
+
+  const auto prepare_stmt = [](WriteSession& session, std::string_view sql) -> WriteStatement {
+    auto prepared = Must(session.Prepare(Utf8View{sql}));
+    if (!prepared.statement.has_value()) {
+      throw std::runtime_error("expected non-empty statement");
+    }
+    return std::move(*prepared.statement);
+  };
+
+  // Bulk insert > 3000 rows so the table & index span > 40 pages (coalesced WAL commit +
+  // batched multi-run checkpoint).
+  Exec(conn_a, "BEGIN");
+  {
+    WriteStatement ins =
+        prepare_stmt(conn_a, "INSERT INTO T VALUES(?1, ?2, ?3, 'wal_fast_payload_0123456789')");
+    for (std::int64_t i = 1; i <= 3000; ++i) {
+      ASSERT_TRUE(ins.BindInt64(1, i).has_value());
+      ASSERT_TRUE(ins.BindInt64(2, i * 13).has_value());
+      ASSERT_TRUE(ins.BindInt64(3, i * 100).has_value());
+      EXPECT_EQ(WriteStep::kDone, Must(ins.Step()));
+      ASSERT_TRUE(ins.Reset().has_value());
+    }
+  }
+  Exec(conn_a, "COMMIT");
+
+  WriteStatement sel_id = prepare_stmt(conn_a, "SELECT v FROM T WHERE id = ?1");
+  WriteStatement sel_k = prepare_stmt(conn_a, "SELECT v FROM T WHERE k = ?1");
+  const auto query_one = [](WriteStatement& st, std::int64_t param) -> std::int64_t {
+    EXPECT_TRUE(st.BindInt64(1, param).has_value());
+    WriteStep step = WriteStep::kDone;
+    if (!st.TryStepFast(step)) {
+      step = Must(st.Step());
+    }
+    EXPECT_EQ(WriteStep::kRow, step);
+    const std::optional<std::int64_t> maybe_value = st.row()[0].integer_value();
+    EXPECT_TRUE(maybe_value.has_value());
+    const std::int64_t value = maybe_value.value_or(0);
+    if (!st.TryStepFast(step)) {
+      step = Must(st.Step());
+    }
+    EXPECT_EQ(WriteStep::kDone, step);
+    EXPECT_TRUE(st.Reset().has_value());
+    return value;
+  };
+
+  // Repeated steady-state autocommit WAL reads hit TryBeginFastWalRead / TryEndFastWalRead.
+  for (std::int64_t id : {1, 500, 1500, 3000, 1500}) {
+    EXPECT_EQ(id * 100, query_one(sel_id, id));
+    EXPECT_EQ(id * 100, query_one(sel_k, id * 13));
+  }
+
+  // Autocommit single-row point updates from conn_b hit clean-page WAL borrow + page-1 skip;
+  // conn_a must immediately observe the updated values (WAL snapshot invalidation).
+  WriteStatement upd_b = prepare_stmt(conn_b, "UPDATE T SET v = v + 7 WHERE id = ?1");
+  for (std::int64_t id : {10, 1500, 2999}) {
+    ASSERT_TRUE(upd_b.BindInt64(1, id).has_value());
+    EXPECT_EQ(WriteStep::kDone, Must(upd_b.Step()));
+    ASSERT_TRUE(upd_b.Reset().has_value());
+    EXPECT_EQ((id * 100) + 7, query_one(sel_id, id));
+    EXPECT_EQ((id * 100) + 7, query_one(sel_k, id * 13));
+  }
+
+  // Savepoint rollback in WAL mode after fast point update must discard rolled-back mutation.
+  Exec(conn_b, "BEGIN");
+  Exec(conn_b, "UPDATE T SET v = v + 1 WHERE id = 10");
+  Exec(conn_b, "SAVEPOINT sp1");
+  Exec(conn_b, "UPDATE T SET v = v + 1000 WHERE id = 10");
+  Exec(conn_b, "ROLLBACK TO sp1");
+  Exec(conn_b, "RELEASE sp1");
+  Exec(conn_b, "COMMIT");
+  EXPECT_EQ(1008, query_one(sel_id, 10));
+
+  // Checkpoint both sequential and scattered WAL frames and verify cold-cache tiny-buffer reads.
+  const auto ckpt = Must(conn_a.CheckpointWal(WriteSession::CheckpointMode::kTruncate));
+  EXPECT_FALSE(ckpt.busy);
+  EXPECT_EQ(0U, ckpt.log_frames);
+
+  WriteSession cold = Must(WriteSession::Open(db.path_string()));
+  Exec(cold, "PRAGMA cache_size = -64");
+  WriteStatement cold_id = prepare_stmt(cold, "SELECT v FROM T WHERE id = ?1");
+  WriteStatement cold_k = prepare_stmt(cold, "SELECT v FROM T WHERE k = ?1");
+  for (int i = 0; i < 64; ++i) {
+    const std::int64_t id = ((i * 197) % 3000) + 1;
+    std::int64_t expected = id * 100;
+    if (id == 10) {
+      expected += 8;
+    } else if (id == 1500 || id == 2999) {
+      expected += 7;
+    }
+    EXPECT_EQ(expected, query_one(cold_id, id));
+    EXPECT_EQ(expected, query_one(cold_k, id * 13));
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

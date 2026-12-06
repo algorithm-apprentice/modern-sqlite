@@ -257,7 +257,7 @@ class CoordinatorState final {
     }
     const bool implicit = transaction_state_ == TransactionState::kAutocommit;
     if (pager_->state() == PagerState::kOpen) {
-      if (!pager_->TryBeginExclusiveMemoryRead()) {
+      if (!pager_->TryBeginExclusiveMemoryRead() && !pager_->TryBeginFastWalRead()) {
         return false;
       }
       ++counters_.pager_read_begins;
@@ -315,7 +315,7 @@ class CoordinatorState final {
         active_.reset();
         return true;
       }
-      if (!pager_->TryEndExclusiveMemoryRead()) {
+      if (!pager_->TryEndExclusiveMemoryRead() && !pager_->TryEndFastWalRead()) {
         return false;
       }
       active_.reset();
