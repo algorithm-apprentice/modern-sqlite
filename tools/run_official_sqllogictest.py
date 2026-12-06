@@ -28,9 +28,6 @@ KNOWN_EXCLUSIONS: dict[str, str] = {
         "from sqlite3_step() and truncating %.3f to 15 significant digits; Modern SQLite "
         "matches live SQLite 3.54.1 identically."
     ),
-    "evidence/slt_lang_createview.test": (
-        "Requires CREATE TEMP/TEMPORARY VIEW (tracked as P1 deferred TEMP schema)."
-    ),
 }
 
 STATS_RE = re.compile(r"statements=(\d+)/(\d+) queries=(\d+)/(\d+)")

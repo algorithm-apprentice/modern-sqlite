@@ -22,6 +22,12 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 [[nodiscard]] Error TriggerError(ErrorCode code, std::string message);
 [[nodiscard]] std::string QuoteIdent(std::string_view name);
 [[nodiscard]] std::string QualifiedTargetSql(const CatalogSnapshot& catalog, std::string_view name);
+[[nodiscard]] inline std::string QualifiedViewSql(const CatalogSnapshot& catalog,
+                                                  const CatalogView& view) {
+  return QuoteIdent(view.scope == SchemaScope::kTemp ? std::string_view{"temp"}
+                                                     : catalog.schema_name()) +
+         "." + QuoteIdent(view.name);
+}
 [[nodiscard]] std::string_view SliceSpan(const SyntaxTree& tree, SourceSpan span) noexcept;
 [[nodiscard]] Result<std::string> DequoteIdent(const SyntaxTree& tree, SourceSpan span);
 [[nodiscard]] bool IsRowIdAliasName(std::string_view name) noexcept;
@@ -34,12 +40,19 @@ inline constexpr std::size_t kMaxTriggerDepth = 1000U;
 [[nodiscard]] bool TableHasAnyTriggerFor(const CatalogSnapshot& catalog,
                                          std::string_view target_name, TriggerEvent event,
                                          bool check_instead_of,
-                                         std::span<const std::string> updated_columns = {});
+                                         std::span<const std::string> updated_columns = {},
+                                         SchemaScope target_scope = SchemaScope::kMain);
 [[nodiscard]] bool TableHasForeignKeyInvolvement(const CatalogSnapshot& catalog,
                                                  const CatalogTable& table) noexcept;
 [[nodiscard]] std::vector<TriggerId> CollectMatchingTriggersLifo(
     const CatalogSnapshot& catalog, std::string_view target_name, TriggerTiming timing,
-    TriggerEvent event, std::span<const std::string> updated_columns = {});
+    TriggerEvent event, std::span<const std::string> updated_columns = {},
+    SchemaScope target_scope = SchemaScope::kMain);
+
+struct ResolvedDmlTarget {
+  std::optional<SchemaScope> schema{};
+  std::string name{};
+};
 [[nodiscard]] std::string RewriteSpanWithIndexedParams(
     std::string_view full_sql, std::span<const TriggeredParameterOccurrence> occurrences,
     SourceSpan slice);
@@ -236,6 +249,7 @@ struct TableDeleteFrame {
 
 struct ViewDmlFrame {
   std::string view_name{};
+  SchemaScope view_scope = SchemaScope::kMain;
   TriggerEvent event = TriggerEvent::kInsert;
   ConflictAction effective_conflict = ConflictAction::kDefault;
   std::vector<std::string> updated_cols{};
@@ -329,7 +343,7 @@ class TriggerExecutor final {
   [[nodiscard]] std::expected<std::vector<std::string>, TriggeredExecutionFailure> ProbeViewColumns(
       const CatalogView& view);
 
-  [[nodiscard]] std::expected<std::string, TriggeredExecutionFailure> ResolveTargetName(
+  [[nodiscard]] std::expected<ResolvedDmlTarget, TriggeredExecutionFailure> ResolveTargetName(
       const SyntaxTree& tree, const QualifiedName& qname, bool inside_trigger) const;
 
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PushDmlFrame(
@@ -379,7 +393,8 @@ class TriggerExecutor final {
   void PushFireTriggers(std::string_view target_name, TriggerTiming timing, TriggerEvent event,
                         std::optional<TriggerRowValues> old_row,
                         std::optional<TriggerRowValues> new_row, ConflictAction outer_conflict,
-                        std::span<const std::string> updated_columns = {});
+                        std::span<const std::string> updated_columns = {},
+                        SchemaScope target_scope = SchemaScope::kMain);
 
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> RunFrameLoop();
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> StepFireTriggers(

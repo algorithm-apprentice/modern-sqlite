@@ -419,7 +419,7 @@ Status AstValidator::ValidateCreateTrigger(const CreateTriggerStatement& trigger
     }
     previous_end = column.end();
   }
-  const Status target_status = ValidateName(trigger.target, trigger.span, 1U);
+  const Status target_status = ValidateName(trigger.target, trigger.span, 2U);
   if (!target_status.has_value()) {
     return target_status;
   }

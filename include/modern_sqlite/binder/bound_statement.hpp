@@ -380,6 +380,8 @@ struct BoundSchemaDdl {
   CatalogSnapshotPtr catalog{};
   CatalogVersion required_catalog_version{};
   BoundSchemaDdlKind kind = BoundSchemaDdlKind::kCreateView;
+  SchemaScope scope = SchemaScope::kMain;
+  SchemaScope target_scope = SchemaScope::kMain;
   std::string object_type{};
   std::string object_name{};
   std::string target_name{};
@@ -424,6 +426,7 @@ struct BoundPragma {
   std::optional<std::int64_t> int_value{};
   std::optional<std::string> text_value{};
   std::optional<std::string> target_name{};
+  std::optional<SchemaScope> schema_scope{};
   bool has_argument = false;
   bool schema_qualified = false;
 };

@@ -131,9 +131,9 @@ using trigger_internal::SliceSpan;
 }
 
 [[nodiscard]] Result<std::vector<BoundResultColumn>> BindViewColumns(
-    const CatalogSnapshotPtr& catalog, std::string_view view_name,
+    const CatalogSnapshotPtr& catalog, const CatalogView& view,
     const SessionRegistrationSnapshot* registrations) {
-  const std::string sql = "SELECT * FROM " + QualifiedTargetSql(*catalog, view_name);
+  const std::string sql = "SELECT * FROM " + trigger_internal::QualifiedViewSql(*catalog, view);
   auto parsed = ParseOne(Utf8View{sql});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
     return std::unexpected(
@@ -1220,9 +1220,34 @@ class LiveIntegrityRunner final {
 
 [[nodiscard]] Result<std::vector<std::vector<SqlValue>>> BuildTableInfoRows(
     const CatalogSnapshotPtr& catalog, std::string_view target_name, bool xinfo,
-    const SessionRegistrationSnapshot* registrations) {
+    const SessionRegistrationSnapshot* registrations,
+    std::optional<SchemaScope> schema_scope = std::nullopt) {
   std::vector<std::vector<SqlValue>> rows;
-  if (IsSchemaTableName(target_name)) {
+  const auto emit_view_rows = [&](ViewId vid) -> Result<std::vector<std::vector<SqlValue>>> {
+    std::vector<std::vector<SqlValue>> out;
+    const CatalogView& view = catalog->view(vid);
+    auto bound_cols = BindViewColumns(catalog, view, registrations);
+    if (!bound_cols.has_value()) {
+      return std::unexpected(std::move(bound_cols.error()));
+    }
+    for (std::size_t i = 0U; i < bound_cols->size(); ++i) {
+      std::vector<SqlValue> row;
+      row.reserve(xinfo ? 7U : 6U);
+      row.push_back(SqlValue::Integer(static_cast<std::int64_t>(i)));
+      row.push_back(SqlValue::Text((*bound_cols)[i].name));
+      row.push_back(SqlValue::Text(ViewColumnTypeText((*bound_cols)[i])));
+      row.push_back(SqlValue::Integer(0));
+      row.emplace_back();
+      row.push_back(SqlValue::Integer(0));
+      if (xinfo) {
+        row.push_back(SqlValue::Integer(0));
+      }
+      out.push_back(std::move(row));
+    }
+    return out;
+  };
+  const auto emit_schema_table_rows = [&]() -> std::vector<std::vector<SqlValue>> {
+    std::vector<std::vector<SqlValue>> out;
     struct SchemaColDef {
       std::string_view name;
       std::string_view type;
@@ -1246,9 +1271,31 @@ class LiveIntegrityRunner final {
       if (xinfo) {
         row.push_back(SqlValue::Integer(0));
       }
-      rows.push_back(std::move(row));
+      out.push_back(std::move(row));
+    }
+    return out;
+  };
+  if (schema_scope == SchemaScope::kTemp) {
+    if (IsSchemaTableName(target_name) || CatalogNamesEqual(target_name, "sqlite_temp_schema") ||
+        CatalogNamesEqual(target_name, "sqlite_temp_master")) {
+      return emit_schema_table_rows();
+    }
+    if (const auto vid = catalog->FindView(target_name, SchemaScope::kTemp); vid.has_value()) {
+      return emit_view_rows(*vid);
     }
     return rows;
+  }
+  if (!schema_scope.has_value()) {
+    if (CatalogNamesEqual(target_name, "sqlite_temp_schema") ||
+        CatalogNamesEqual(target_name, "sqlite_temp_master")) {
+      return emit_schema_table_rows();
+    }
+    if (const auto vid = catalog->FindView(target_name, SchemaScope::kTemp); vid.has_value()) {
+      return emit_view_rows(*vid);
+    }
+  }
+  if (IsSchemaTableName(target_name)) {
+    return emit_schema_table_rows();
   }
 
   if (const auto tid = catalog->FindTable(target_name); tid.has_value()) {
@@ -1293,27 +1340,8 @@ class LiveIntegrityRunner final {
     return rows;
   }
 
-  if (const auto vid = catalog->FindView(target_name); vid.has_value()) {
-    const CatalogView& view = catalog->view(*vid);
-    auto bound_cols = BindViewColumns(catalog, view.name, registrations);
-    if (!bound_cols.has_value()) {
-      return std::unexpected(std::move(bound_cols.error()));
-    }
-    for (std::size_t i = 0U; i < bound_cols->size(); ++i) {
-      std::vector<SqlValue> row;
-      row.reserve(xinfo ? 7U : 6U);
-      row.push_back(SqlValue::Integer(static_cast<std::int64_t>(i)));
-      row.push_back(SqlValue::Text((*bound_cols)[i].name));
-      row.push_back(SqlValue::Text(ViewColumnTypeText((*bound_cols)[i])));
-      row.push_back(SqlValue::Integer(0));
-      row.emplace_back();
-      row.push_back(SqlValue::Integer(0));
-      if (xinfo) {
-        row.push_back(SqlValue::Integer(0));
-      }
-      rows.push_back(std::move(row));
-    }
-    return rows;
+  if (const auto vid = catalog->FindView(target_name, SchemaScope::kMain); vid.has_value()) {
+    return emit_view_rows(*vid);
   }
 
   const VirtualTableRegistry* vreg = registrations != nullptr
@@ -1467,81 +1495,123 @@ class LiveIntegrityRunner final {
 
 [[nodiscard]] Result<std::vector<std::vector<SqlValue>>> BuildTableListRows(
     const CatalogSnapshotPtr& catalog, const std::optional<std::string>& filter,
-    const SessionRegistrationSnapshot* registrations) {
+    const SessionRegistrationSnapshot* registrations, bool temp_schema_active,
+    std::optional<SchemaScope> schema_scope = std::nullopt) {
   std::vector<std::vector<SqlValue>> rows;
   const auto matches = [&](std::string_view name) {
     return !filter.has_value() || CatalogNamesEqual(name, *filter);
   };
-  for (const CatalogTable& tbl : catalog->tables()) {
-    if (!matches(tbl.name)) {
-      continue;
-    }
-    std::vector<SqlValue> row;
-    row.reserve(6U);
-    row.push_back(SqlValue::Text("main"));
-    row.push_back(SqlValue::Text(tbl.name));
-    row.push_back(SqlValue::Text("table"));
-    row.push_back(SqlValue::Integer(static_cast<std::int64_t>(tbl.columns.size())));
-    row.push_back(SqlValue::Integer(tbl.without_rowid ? 1 : 0));
-    row.push_back(SqlValue::Integer(tbl.strict ? 1 : 0));
-    rows.push_back(std::move(row));
-  }
-  for (const CatalogView& view : catalog->views()) {
-    if (!matches(view.name)) {
-      continue;
-    }
-    std::int64_t ncol = 0;
-    if (auto cols = BindViewColumns(catalog, view.name, registrations); cols.has_value()) {
-      ncol = static_cast<std::int64_t>(cols->size());
-    }
-    std::vector<SqlValue> row;
-    row.reserve(6U);
-    row.push_back(SqlValue::Text("main"));
-    row.push_back(SqlValue::Text(view.name));
-    row.push_back(SqlValue::Text("view"));
-    row.push_back(SqlValue::Integer(ncol));
-    row.push_back(SqlValue::Integer(0));
-    row.push_back(SqlValue::Integer(0));
-    rows.push_back(std::move(row));
-  }
-  const VirtualTableRegistry* vreg = registrations != nullptr
-                                         ? registrations->virtual_table_registry()
-                                         : &CoreVirtualTableRegistry();
-  for (const CatalogVirtualTable& cvtab : catalog->virtual_tables()) {
-    if (!matches(cvtab.name)) {
-      continue;
-    }
-    std::int64_t ncol = 0;
-    std::int64_t wr = 0;
-    if (const auto inst = vreg->FindConnectedTable(cvtab.name); inst != nullptr) {
-      for (const VirtualTableColumnSpec& col : inst->schema().columns) {
-        if (!col.hidden) {
-          ++ncol;
-        }
+  const bool include_main = !schema_scope.has_value() || *schema_scope == SchemaScope::kMain;
+  const bool include_temp =
+      (!schema_scope.has_value() && (temp_schema_active || catalog->has_temp_objects())) ||
+      schema_scope == SchemaScope::kTemp;
+  if (include_main) {
+    for (const CatalogTable& tbl : catalog->tables()) {
+      if (!matches(tbl.name)) {
+        continue;
       }
-      wr = inst->schema().without_rowid ? 1 : 0;
+      std::vector<SqlValue> row;
+      row.reserve(6U);
+      row.push_back(SqlValue::Text("main"));
+      row.push_back(SqlValue::Text(tbl.name));
+      row.push_back(SqlValue::Text("table"));
+      row.push_back(SqlValue::Integer(static_cast<std::int64_t>(tbl.columns.size())));
+      row.push_back(SqlValue::Integer(tbl.without_rowid ? 1 : 0));
+      row.push_back(SqlValue::Integer(tbl.strict ? 1 : 0));
+      rows.push_back(std::move(row));
     }
-    std::vector<SqlValue> row;
-    row.reserve(6U);
-    row.push_back(SqlValue::Text("main"));
-    row.push_back(SqlValue::Text(cvtab.name));
-    row.push_back(SqlValue::Text("virtual"));
-    row.push_back(SqlValue::Integer(ncol));
-    row.push_back(SqlValue::Integer(wr));
-    row.push_back(SqlValue::Integer(0));
-    rows.push_back(std::move(row));
+    for (const CatalogView& view : catalog->views()) {
+      if (view.scope != SchemaScope::kMain || !matches(view.name)) {
+        continue;
+      }
+      std::int64_t ncol = 0;
+      if (auto cols = BindViewColumns(catalog, view, registrations); cols.has_value()) {
+        ncol = static_cast<std::int64_t>(cols->size());
+      }
+      std::vector<SqlValue> row;
+      row.reserve(6U);
+      row.push_back(SqlValue::Text("main"));
+      row.push_back(SqlValue::Text(view.name));
+      row.push_back(SqlValue::Text("view"));
+      row.push_back(SqlValue::Integer(ncol));
+      row.push_back(SqlValue::Integer(0));
+      row.push_back(SqlValue::Integer(0));
+      rows.push_back(std::move(row));
+    }
+    const VirtualTableRegistry* vreg = registrations != nullptr
+                                           ? registrations->virtual_table_registry()
+                                           : &CoreVirtualTableRegistry();
+    for (const CatalogVirtualTable& cvtab : catalog->virtual_tables()) {
+      if (!matches(cvtab.name)) {
+        continue;
+      }
+      std::int64_t ncol = 0;
+      std::int64_t wr = 0;
+      if (const auto inst = vreg->FindConnectedTable(cvtab.name); inst != nullptr) {
+        for (const VirtualTableColumnSpec& col : inst->schema().columns) {
+          if (!col.hidden) {
+            ++ncol;
+          }
+        }
+        wr = inst->schema().without_rowid ? 1 : 0;
+      }
+      std::vector<SqlValue> row;
+      row.reserve(6U);
+      row.push_back(SqlValue::Text("main"));
+      row.push_back(SqlValue::Text(cvtab.name));
+      row.push_back(SqlValue::Text("virtual"));
+      row.push_back(SqlValue::Integer(ncol));
+      row.push_back(SqlValue::Integer(wr));
+      row.push_back(SqlValue::Integer(0));
+      rows.push_back(std::move(row));
+    }
+    if (matches("sqlite_schema") ||
+        (filter.has_value() && CatalogNamesEqual(*filter, "sqlite_master"))) {
+      std::vector<SqlValue> row;
+      row.reserve(6U);
+      row.push_back(SqlValue::Text("main"));
+      row.push_back(SqlValue::Text("sqlite_schema"));
+      row.push_back(SqlValue::Text("table"));
+      row.push_back(SqlValue::Integer(5));
+      row.push_back(SqlValue::Integer(0));
+      row.push_back(SqlValue::Integer(0));
+      rows.push_back(std::move(row));
+    }
   }
-  if (matches("sqlite_schema") ||
-      (filter.has_value() && CatalogNamesEqual(*filter, "sqlite_master"))) {
-    std::vector<SqlValue> row;
-    row.reserve(6U);
-    row.push_back(SqlValue::Text("main"));
-    row.push_back(SqlValue::Text("sqlite_schema"));
-    row.push_back(SqlValue::Text("table"));
-    row.push_back(SqlValue::Integer(5));
-    row.push_back(SqlValue::Integer(0));
-    row.push_back(SqlValue::Integer(0));
-    rows.push_back(std::move(row));
+  if (include_temp) {
+    for (const CatalogView& view : catalog->views()) {
+      if (view.scope != SchemaScope::kTemp || !matches(view.name)) {
+        continue;
+      }
+      std::int64_t ncol = 0;
+      if (auto cols = BindViewColumns(catalog, view, registrations); cols.has_value()) {
+        ncol = static_cast<std::int64_t>(cols->size());
+      }
+      std::vector<SqlValue> row;
+      row.reserve(6U);
+      row.push_back(SqlValue::Text("temp"));
+      row.push_back(SqlValue::Text(view.name));
+      row.push_back(SqlValue::Text("view"));
+      row.push_back(SqlValue::Integer(ncol));
+      row.push_back(SqlValue::Integer(0));
+      row.push_back(SqlValue::Integer(0));
+      rows.push_back(std::move(row));
+    }
+    if (matches("sqlite_temp_schema") ||
+        (filter.has_value() &&
+         (CatalogNamesEqual(*filter, "sqlite_temp_master") ||
+          (schema_scope == SchemaScope::kTemp && (CatalogNamesEqual(*filter, "sqlite_schema") ||
+                                                  CatalogNamesEqual(*filter, "sqlite_master")))))) {
+      std::vector<SqlValue> row;
+      row.reserve(6U);
+      row.push_back(SqlValue::Text("temp"));
+      row.push_back(SqlValue::Text("sqlite_temp_schema"));
+      row.push_back(SqlValue::Text("table"));
+      row.push_back(SqlValue::Integer(5));
+      row.push_back(SqlValue::Integer(0));
+      row.push_back(SqlValue::Integer(0));
+      rows.push_back(std::move(row));
+    }
   }
   return rows;
 }
@@ -1715,7 +1785,7 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       return std::unexpected(std::move(read_stmt.error()));
     }
     auto refreshed = RefreshCatalogSnapshot(*ctx.database, *ctx.catalog, *ctx.catalog_initialized,
-                                            *ctx.catalog_generation);
+                                            *ctx.catalog_generation, ctx.temp_schema_entries);
     if (!refreshed.has_value()) {
       auto rolled = read_stmt->Rollback(refreshed.error().code());
       return std::unexpected(!rolled.has_value() ? CombineErrors(refreshed.error(), rolled.error(),
@@ -1802,7 +1872,8 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       }
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
         return BuildTableInfoRows(*ctx.catalog, *pragma.target_name,
-                                  pragma.kind == BoundPragmaKind::kTableXInfo, ctx.registrations);
+                                  pragma.kind == BoundPragmaKind::kTableXInfo, ctx.registrations,
+                                  pragma.schema_scope);
       });
 
     case BoundPragmaKind::kIndexList:
@@ -1833,7 +1904,8 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
 
     case BoundPragmaKind::kTableList:
       return with_read_snapshot([&]() -> Result<std::vector<std::vector<SqlValue>>> {
-        return BuildTableListRows(*ctx.catalog, pragma.target_name, ctx.registrations);
+        return BuildTableListRows(*ctx.catalog, pragma.target_name, ctx.registrations,
+                                  ctx.temp_schema_active, pragma.schema_scope);
       });
 
     case BoundPragmaKind::kDatabaseList: {
@@ -1844,6 +1916,14 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       row.push_back(SqlValue::Text("main"));
       row.push_back(SqlValue::Text(std::string{ctx.display_path}));
       rows.push_back(std::move(row));
+      if (ctx.temp_schema_active || !ctx.temp_schema_entries.empty()) {
+        std::vector<SqlValue> temp_row;
+        temp_row.reserve(3U);
+        temp_row.push_back(SqlValue::Integer(1));
+        temp_row.push_back(SqlValue::Text("temp"));
+        temp_row.push_back(SqlValue::Text(""));
+        rows.push_back(std::move(temp_row));
+      }
       return rows;
     }
 

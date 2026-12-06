@@ -584,7 +584,8 @@ BindExpected<BoundCreateTable> StatementBinder::RunCreateTable() {
   output->catalog = catalog_;
   output->table_name = std::string{table_name};
   output->if_not_exists = table.if_not_exists;
-  if (catalog_->FindTable(table_name).has_value() || catalog_->FindView(table_name).has_value() ||
+  if (catalog_->FindTable(table_name).has_value() ||
+      catalog_->FindView(table_name, SchemaScope::kMain).has_value() ||
       catalog_->FindVirtualTable(table_name).has_value()) {
     if (!table.if_not_exists) {
       return std::unexpected(
@@ -1233,7 +1234,8 @@ BindExpected<BoundCreateIndex> StatementBinder::RunCreateIndex() {
         BinderError(BindErrorCode::kObjectNameReserved, index.name.span,
                     "object name reserved for internal use: " + std::string{index_name}));
   }
-  if (catalog_->FindTable(index_name).has_value() || catalog_->FindView(index_name).has_value() ||
+  if (catalog_->FindTable(index_name).has_value() ||
+      catalog_->FindView(index_name, SchemaScope::kMain).has_value() ||
       catalog_->FindVirtualTable(index_name).has_value()) {
     return std::unexpected(
         BinderError(BindErrorCode::kTableAlreadyExists, index.name.span,
@@ -1620,19 +1622,40 @@ BindExpected<BoundMutationTarget> StatementBinder::ResolveMutationTarget(
   if (!parts.has_value()) {
     return std::unexpected(std::move(parts.error()));
   }
-  if (parts->empty() || parts->size() > 2U ||
-      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
+  if (parts->empty() || parts->size() > 2U) {
+    return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
+                                             "no such table: " + std::string{SpanText(name.span)}));
+  }
+  const bool explicit_temp = parts->size() == 2U && IsTempSchemaName(parts->front());
+  const bool explicit_main =
+      parts->size() == 2U && NamesEqual(parts->front(), catalog_->schema_name());
+  if (parts->size() == 2U && !explicit_temp && !explicit_main) {
     return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
                                              "no such table: " + std::string{SpanText(name.span)}));
   }
   const std::string_view requested_name = parts->back();
-  if (IsSchemaTableName(requested_name)) {
+  if (IsSchemaTableName(requested_name) ||
+      (!explicit_main && IsTempSchemaTableName(requested_name))) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, name.span,
                                        "sqlite_schema mutation is not supported"));
   }
+  if (explicit_temp) {
+    if (catalog_->FindView(requested_name, SchemaScope::kTemp).has_value()) {
+      return std::unexpected(
+          BinderError(BindErrorCode::kUnsupportedFeature, name.span,
+                      "cannot modify " + std::string{requested_name} + " because it is a view"));
+    }
+    return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, name.span,
+                                             "no such table: temp." + std::string{requested_name}));
+  }
+  if (!explicit_main && catalog_->FindView(requested_name, SchemaScope::kTemp).has_value()) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kUnsupportedFeature, name.span,
+                    "cannot modify " + std::string{requested_name} + " because it is a view"));
+  }
   const std::optional<TableId> table_id = catalog_->FindTable(requested_name);
   if (!table_id.has_value()) {
-    if (catalog_->FindView(requested_name).has_value()) {
+    if (catalog_->FindView(requested_name, SchemaScope::kMain).has_value()) {
       return std::unexpected(
           BinderError(BindErrorCode::kUnsupportedFeature, name.span,
                       "cannot modify " + std::string{requested_name} + " because it is a view"));

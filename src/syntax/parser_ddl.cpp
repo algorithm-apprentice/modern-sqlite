@@ -104,7 +104,7 @@ StatementResult Parser::ParseCreateTrigger(Token create_keyword, bool temporary)
   if (!on_keyword.has_value()) {
     return std::unexpected(on_keyword.error());
   }
-  auto target = ParseQualifiedName(1U, NameClass::kNm);
+  auto target = ParseQualifiedName(2U, NameClass::kNm);
   if (!target.has_value()) {
     return std::unexpected(target.error());
   }

@@ -1299,6 +1299,9 @@ BindExpected<BoundQueryId> StatementBinder::BindRecursiveCteQuery(CteRef cte_ref
 
 BindExpected<BoundQueryId> StatementBinder::BindSourceSubquery(
     const TableSourceDefinition& definition, const TableSource& source) {
+  if (definition.temp_schema_table) {
+    return BindTempSchemaSubquery(source.span);
+  }
   if (definition.view.has_value()) {
     return BindViewSubquery(*definition.view, source.span);
   }

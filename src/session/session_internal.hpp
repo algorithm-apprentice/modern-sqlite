@@ -149,9 +149,9 @@ class PrepareReadScope final {
   bool owned_ = false;
 };
 
-[[nodiscard]] inline Status RefreshCatalogSnapshot(BtreeDatabase& database,
-                                                   CatalogSnapshotPtr& catalog, bool& initialized,
-                                                   std::uint64_t& generation) {
+[[nodiscard]] inline Status RefreshCatalogSnapshot(
+    BtreeDatabase& database, CatalogSnapshotPtr& catalog, bool& initialized,
+    std::uint64_t& generation, std::span<const TempSchemaEntry> temp_entries = {}) {
   Pager& pager = database.pager();
   if (!pager.in_read_transaction()) {
     return std::unexpected(
@@ -173,7 +173,10 @@ class PrepareReadScope final {
   if (!next.has_value()) {
     return std::unexpected(Error::Create(ErrorCode::kTooLarge, "catalog generation is exhausted"));
   }
-  auto loaded = LoadCatalog(database, CatalogLoadOptions{.generation = *next});
+  auto loaded = LoadCatalog(database, CatalogLoadOptions{
+                                          .generation = *next,
+                                          .temp_entries = temp_entries,
+                                      });
   if (!loaded.has_value()) {
     return std::unexpected(std::move(loaded.error()));
   }
