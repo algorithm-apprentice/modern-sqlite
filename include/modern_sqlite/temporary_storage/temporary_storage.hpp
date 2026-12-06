@@ -223,6 +223,9 @@ class EphemeralRelation final {
   // Borrows input only until return; retained records own their bytes.
   [[nodiscard]] Result<EphemeralInsertResult> InsertEncoded(ByteView record,
                                                             EphemeralInsertMode mode);
+  // Hashes and probes directly from SqlValue registers, encoding only when inserted/replaced.
+  [[nodiscard]] Result<EphemeralInsertResult> InsertValues(std::span<const SqlValue> values,
+                                                           EphemeralInsertMode mode);
   [[nodiscard]] Status AppendRow(std::span<const SqlValue> values);
   [[nodiscard]] Status EnqueueRow(std::span<const SqlValue> values);
   [[nodiscard]] Result<bool> PopFirst(std::span<SqlValue> output);

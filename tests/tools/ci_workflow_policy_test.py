@@ -1001,7 +1001,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
             cmake, re.DOTALL,
         )
         self.assertIsNotNone(properties)
-        for required in ("LABELS unit", "TIMEOUT 10", "PROCESSORS 2"):
+        for required in ("LABELS unit", "TIMEOUT ${_modern_sqlite_unit_timeout}", "PROCESSORS 2"):
             self.assertIn(required, properties.group(1))
         self.assertRegex(
             cmake,

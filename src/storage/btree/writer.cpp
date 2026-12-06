@@ -1089,17 +1089,17 @@ class BtreeWriterCore final {
         return FastReplaceResult::kReplaced;
       }
     }
-    Result<WritePagePin> wpin = std::unexpected(Misuse("write page pin not acquired"));
-    if (database_->HasCursors(root_page)) {
-      leaf_pin.reset();
-      auto saved = database_->SaveCursors(root_page, nullptr);
-      if (!saved.has_value()) {
-        return std::unexpected(std::move(saved.error()));
+    auto wpin = [&]() -> Result<WritePagePin> {
+      if (database_->HasCursors(root_page)) {
+        leaf_pin.reset();
+        auto saved = database_->SaveCursors(root_page, nullptr);
+        if (!saved.has_value()) {
+          return std::unexpected(std::move(saved.error()));
+        }
+        return pager_->WritePage(cur_page);
       }
-      wpin = pager_->WritePage(cur_page);
-    } else {
-      wpin = pager_->WritePage(std::move(*leaf_pin));
-    }
+      return pager_->WritePage(std::move(*leaf_pin));
+    }();
     if (!wpin.has_value()) {
       return std::unexpected(std::move(wpin.error()));
     }

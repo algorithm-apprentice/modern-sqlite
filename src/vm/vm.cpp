@@ -141,12 +141,9 @@ Status Vm::Impl::Initialize() {
       const WindowInvocationDescriptor& inv_desc = win_desc.invocations[inv_idx];
       auto& runtime_inv = runtime_win.invocations[inv_idx];
       if (inv_desc.kind == BytecodeWindowFunctionKind::kAggregate) {
-        if (!inv_desc.aggregate_function.has_value()) {
-          return std::unexpected(
-              VmError(ErrorCode::kInternal, "aggregate window invocation has no function symbol"));
-        }
-        auto function = functions_->ResolveAggregate(program_->symbol(*inv_desc.aggregate_function),
-                                                     inv_desc.argument_fields.size());
+        auto function = functions_->ResolveAggregate(
+            program_->symbol(vm_detail::VerifiedOpen(inv_desc.aggregate_function)),
+            inv_desc.argument_fields.size());
         if (!function.has_value()) {
           return std::unexpected(std::move(function.error()));
         }
@@ -1211,166 +1208,156 @@ Result<VmStep> Vm::Impl::Step() {
       case InstructionKind::kStepAggregate: {
         const auto& op = std::get<StepAggregateInstruction>(instruction);
         RuntimeAggregate& rt = aggregates_[op.aggregate.value()];
-        if (rt.function != nullptr && rt.state.has_value()) {
-          const AggregateDescriptor& desc = program_->aggregate(op.aggregate);
-          const std::span<const SqlValue> args =
-              desc.argument_count == 0U
-                  ? std::span<const SqlValue>{}
-                  : std::span<const SqlValue>{regs + op.first_argument.value(),
-                                              desc.argument_count};
-          AggregateStepEffect effect = AggregateStepEffect::kNoRepresentativePreference;
-          if (rt.function->TryStepFast(*rt.state, args, effect)) {
-            MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Step);
-            if (op.effect_output.has_value()) {
-              BytecodeAggregateStepEffect out =
-                  BytecodeAggregateStepEffect::kNoRepresentativePreference;
-              if (effect == AggregateStepEffect::kKeepRepresentative) {
-                out = BytecodeAggregateStepEffect::kKeepRepresentative;
-              } else if (effect == AggregateStepEffect::kReplaceRepresentative) {
-                out = BytecodeAggregateStepEffect::kReplaceRepresentative;
-              }
-              SqlValueAccess::SetInteger(regs[op.effect_output->value()],
-                                         static_cast<std::int64_t>(out));
+        assert(rt.function != nullptr);
+        AggregateState& state = vm_detail::VerifiedOpen(rt.state);
+        const AggregateDescriptor& desc = program_->aggregate(op.aggregate);
+        const std::span<const SqlValue> args =
+            desc.argument_count == 0U
+                ? std::span<const SqlValue>{}
+                : std::span<const SqlValue>{regs + op.first_argument.value(), desc.argument_count};
+        AggregateStepEffect effect = AggregateStepEffect::kNoRepresentativePreference;
+        if (rt.function->TryStepFast(state, args, effect)) {
+          MODERN_SQLITE_RECORD_AGGREGATE_OPERATION(instrumentation::AggregateWorkMetric::Step);
+          if (op.effect_output.has_value()) {
+            BytecodeAggregateStepEffect out =
+                BytecodeAggregateStepEffect::kNoRepresentativePreference;
+            if (effect == AggregateStepEffect::kKeepRepresentative) {
+              out = BytecodeAggregateStepEffect::kKeepRepresentative;
+            } else if (effect == AggregateStepEffect::kReplaceRepresentative) {
+              out = BytecodeAggregateStepEffect::kReplaceRepresentative;
             }
-            continue;
+            SqlValueAccess::SetInteger(regs[op.effect_output->value()],
+                                       static_cast<std::int64_t>(out));
           }
+          continue;
         }
         break;
       }
       case InstructionKind::kCheckTopN: {
         const auto& op = std::get<CheckTopNInstruction>(instruction);
-        std::optional<BoundedTopN>& rt = top_ns_[op.top_n.value()];
-        if (rt.has_value()) {
-          const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
-          auto checked = rt->CheckCandidateValues(key);
-          if (!checked.has_value()) {
-            return Fail(std::move(checked.error()));
-          }
-          if (*checked == TopNCheckResult::kRejected) {
-            program_counter_ = op.rejected_target.value();
-          }
-          continue;
+        BoundedTopN& rt = vm_detail::VerifiedOpen(top_ns_[op.top_n.value()]);
+        const std::span<const SqlValue> key{regs + op.first_key.value(), op.key_count};
+        auto checked = rt.CheckCandidateValues(key);
+        if (!checked.has_value()) {
+          return Fail(std::move(checked.error()));
         }
-        break;
+        if (*checked == TopNCheckResult::kRejected) {
+          program_counter_ = op.rejected_target.value();
+        }
+        continue;
       }
       case InstructionKind::kInsertSorter: {
         const auto& op = std::get<InsertSorterInstruction>(instruction);
-        std::optional<RecordSorter>& rt = sorters_[op.sorter.value()];
-        if (rt.has_value()) {
-          const std::span<const SqlValue> vals{regs + op.first_value.value(), op.value_count};
-          auto inserted = rt->Insert(vals);
-          if (!inserted.has_value()) {
-            return Fail(std::move(inserted.error()));
-          }
-          continue;
+        RecordSorter& rt = vm_detail::VerifiedOpen(sorters_[op.sorter.value()]);
+        const std::span<const SqlValue> vals{regs + op.first_value.value(), op.value_count};
+        auto inserted = rt.Insert(vals);
+        if (!inserted.has_value()) {
+          return Fail(std::move(inserted.error()));
         }
-        break;
+        continue;
       }
       case InstructionKind::kReadSorterField: {
         const auto& op = std::get<ReadSorterFieldInstruction>(instruction);
-        std::optional<RecordSorter>& rt = sorters_[op.sorter.value()];
-        if (rt.has_value()) {
-          ByteView raw_bytes{};
-          if (rt->TryBorrowCurrentBytes(raw_bytes)) {
-            const FastRecordScalar col =
-                TryReadInlineRecordField(raw_bytes, op.field, allow_format4_ints);
-            if (col.kind == FastRecordScalarKind::kInteger) {
-              SqlValueAccess::SetInteger(regs[op.output.value()], col.integer_value);
-              continue;
-            }
-            if (col.kind == FastRecordScalarKind::kNull) {
-              SqlValueAccess::SetNull(regs[op.output.value()]);
-              continue;
-            }
-            if (col.kind == FastRecordScalarKind::kReal) {
-              SqlValueAccess::SetReal(regs[op.output.value()], col.real_value);
-              continue;
-            }
-            if (col.kind == FastRecordScalarKind::kText) {
-              if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
-                const Utf8View text{AsStringView(col.bytes_value)};
-                auto copied = SqlValueAccess::CopyText(regs[op.output.value()], text);
-                if (!copied.has_value()) {
-                  return Fail(std::move(copied.error()));
-                }
-                continue;
-              }
-            }
-            if (col.kind == FastRecordScalarKind::kBlob) {
-              if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
-                auto copied = SqlValueAccess::CopyBlob(regs[op.output.value()], col.bytes_value);
-                if (!copied.has_value()) {
-                  return Fail(std::move(copied.error()));
-                }
-                continue;
-              }
-            }
-          }
-          auto rec = rt->current_record();
-          if (!rec.has_value()) {
-            return Fail(std::move(rec.error()));
-          }
-          auto field = rec->field(op.field);
-          if (!field.has_value()) {
-            return Fail(std::move(field.error()));
-          }
-          const SqlValueType ft = field->type();
-          if (ft == SqlValueType::kInteger) {
-            SqlValueAccess::SetInteger(regs[op.output.value()], field->integer_value().value_or(0));
+        const RecordSorter& rt = vm_detail::VerifiedOpen(sorters_[op.sorter.value()]);
+        ByteView raw_bytes{};
+        if (rt.TryBorrowCurrentBytes(raw_bytes)) {
+          const FastRecordScalar col =
+              TryReadInlineRecordField(raw_bytes, op.field, allow_format4_ints);
+          if (col.kind == FastRecordScalarKind::kInteger) {
+            SqlValueAccess::SetInteger(regs[op.output.value()], col.integer_value);
             continue;
           }
-          if (ft == SqlValueType::kNull) {
+          if (col.kind == FastRecordScalarKind::kNull) {
             SqlValueAccess::SetNull(regs[op.output.value()]);
             continue;
           }
-          if (ft == SqlValueType::kReal) {
-            SqlValueAccess::SetReal(regs[op.output.value()], field->real_value().value_or(0.0));
+          if (col.kind == FastRecordScalarKind::kReal) {
+            SqlValueAccess::SetReal(regs[op.output.value()], col.real_value);
             continue;
           }
-          if (ft == SqlValueType::kText) {
-            if (const auto tv = field->text_value();
-                tv.has_value() && tv->bytes().size() <= limits_.maximum_value_bytes) {
-              auto copied = SqlValueAccess::CopyText(regs[op.output.value()], *tv);
+          if (col.kind == FastRecordScalarKind::kText) {
+            if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
+              const Utf8View text{AsStringView(col.bytes_value)};
+              auto copied = SqlValueAccess::CopyText(regs[op.output.value()], text);
               if (!copied.has_value()) {
                 return Fail(std::move(copied.error()));
               }
               continue;
             }
           }
-          if (ft == SqlValueType::kBlob) {
-            if (const auto bv = field->blob_value();
-                bv.has_value() && bv->size() <= limits_.maximum_value_bytes) {
-              auto copied = SqlValueAccess::CopyBlob(regs[op.output.value()], *bv);
+          if (col.kind == FastRecordScalarKind::kBlob) {
+            if (col.bytes_value.size() <= limits_.maximum_value_bytes) {
+              auto copied = SqlValueAccess::CopyBlob(regs[op.output.value()], col.bytes_value);
               if (!copied.has_value()) {
                 return Fail(std::move(copied.error()));
               }
               continue;
             }
+          }
+        }
+        auto rec = rt.current_record();
+        if (!rec.has_value()) {
+          return Fail(std::move(rec.error()));
+        }
+        auto field = rec->field(op.field);
+        if (!field.has_value()) {
+          return Fail(std::move(field.error()));
+        }
+        const SqlValueType ft = field->type();
+        if (ft == SqlValueType::kInteger) {
+          SqlValueAccess::SetInteger(regs[op.output.value()],
+                                     vm_detail::VerifiedOpen(field->integer_value()));
+          continue;
+        }
+        if (ft == SqlValueType::kNull) {
+          SqlValueAccess::SetNull(regs[op.output.value()]);
+          continue;
+        }
+        if (ft == SqlValueType::kReal) {
+          SqlValueAccess::SetReal(regs[op.output.value()],
+                                  vm_detail::VerifiedOpen(field->real_value()));
+          continue;
+        }
+        if (ft == SqlValueType::kText) {
+          const Utf8View tv = vm_detail::VerifiedOpen(field->text_value());
+          if (tv.bytes().size() <= limits_.maximum_value_bytes) {
+            auto copied = SqlValueAccess::CopyText(regs[op.output.value()], tv);
+            if (!copied.has_value()) {
+              return Fail(std::move(copied.error()));
+            }
+            continue;
+          }
+        }
+        if (ft == SqlValueType::kBlob) {
+          const ByteView bv = vm_detail::VerifiedOpen(field->blob_value());
+          if (bv.size() <= limits_.maximum_value_bytes) {
+            auto copied = SqlValueAccess::CopyBlob(regs[op.output.value()], bv);
+            if (!copied.has_value()) {
+              return Fail(std::move(copied.error()));
+            }
+            continue;
           }
         }
         break;
       }
       case InstructionKind::kNextSorter: {
         const auto& op = std::get<NextSorterInstruction>(instruction);
-        std::optional<RecordSorter>& rt = sorters_[op.sorter.value()];
-        if (rt.has_value()) {
-          bool advanced_fast = false;
-          if (rt->TryNextInMemory(advanced_fast)) {
-            if (advanced_fast) {
-              program_counter_ = op.next_target.value();
-            }
-            continue;
-          }
-          auto advanced = rt->Next();
-          if (!advanced.has_value()) {
-            return Fail(std::move(advanced.error()));
-          }
-          if (*advanced) {
+        RecordSorter& rt = vm_detail::VerifiedOpen(sorters_[op.sorter.value()]);
+        bool advanced_fast = false;
+        if (rt.TryNextInMemory(advanced_fast)) {
+          if (advanced_fast) {
             program_counter_ = op.next_target.value();
           }
           continue;
         }
-        break;
+        auto advanced = rt.Next();
+        if (!advanced.has_value()) {
+          return Fail(std::move(advanced.error()));
+        }
+        if (*advanced) {
+          program_counter_ = op.next_target.value();
+        }
+        continue;
       }
       case InstructionKind::kCompareRecords: {
         const auto& op = std::get<CompareRecordsInstruction>(instruction);
@@ -2002,7 +1989,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UnaryInstruction& operatio
                          static_cast<std::int64_t>(truth == SqlTruthValue::kFalse));
     }
   }
-  return std::unexpected(VmError(ErrorCode::kInternal, "unknown unary operation"));
+  assert(false && "BytecodeProgram::Build validates UnaryOperation");
+  std::unreachable();
 }
 DispatchResult Vm::Impl::ExecuteArithmetic(const BinaryInstruction& operation) {
   const SqlValue& original_left = Register(operation.left);
@@ -2035,13 +2023,17 @@ DispatchResult Vm::Impl::ExecuteArithmetic(const BinaryInstruction& operation) {
   }
 
   if (left_integer.has_value() && right_integer.has_value()) {
-    CodingResult<std::int64_t> checked = std::unexpected(CodingError::kOverflow);
     switch (operation.operation) {
       case BinaryOperation::kAdd:
-        checked = CheckedAdd(*left_integer, *right_integer);
+        if (const auto checked = CheckedAdd(*left_integer, *right_integer); checked.has_value()) {
+          return SetRegister(operation.output, *checked);
+        }
         break;
       case BinaryOperation::kMultiply:
-        checked = CheckedMultiply(*left_integer, *right_integer);
+        if (const auto checked = CheckedMultiply(*left_integer, *right_integer);
+            checked.has_value()) {
+          return SetRegister(operation.output, *checked);
+        }
         break;
       case BinaryOperation::kDivide:
         if (*right_integer == 0) {
@@ -2060,10 +2052,8 @@ DispatchResult Vm::Impl::ExecuteArithmetic(const BinaryInstruction& operation) {
       case BinaryOperation::kShiftRight:
       case BinaryOperation::kLogicalAnd:
       case BinaryOperation::kLogicalOr:
-        return std::unexpected(VmError(ErrorCode::kInternal, "unknown arithmetic operation"));
-    }
-    if (checked.has_value()) {
-      return SetRegister(operation.output, *checked);
+        assert(false && "ExecuteArithmetic called for non-arithmetic operation");
+        std::unreachable();
     }
   }
 
@@ -2088,9 +2078,11 @@ DispatchResult Vm::Impl::ExecuteArithmetic(const BinaryInstruction& operation) {
     case BinaryOperation::kShiftRight:
     case BinaryOperation::kLogicalAnd:
     case BinaryOperation::kLogicalOr:
-      return std::unexpected(VmError(ErrorCode::kInternal, "unknown arithmetic operation"));
+      assert(false && "ExecuteArithmetic called for non-arithmetic operation");
+      std::unreachable();
   }
-  return std::unexpected(VmError(ErrorCode::kInternal, "unknown arithmetic operation"));
+  assert(false && "BytecodeProgram::Build validates BinaryOperation");
+  std::unreachable();
 }
 DispatchResult Vm::Impl::ExecuteConcatenate(const BinaryInstruction& operation) {
   const SqlValue& left = Register(operation.left);
@@ -2144,9 +2136,11 @@ DispatchResult Vm::Impl::ExecuteBitwise(const BinaryInstruction& operation) {
     case BinaryOperation::kConcatenate:
     case BinaryOperation::kLogicalAnd:
     case BinaryOperation::kLogicalOr:
-      return std::unexpected(VmError(ErrorCode::kInternal, "unknown bitwise operation"));
+      assert(false && "ExecuteBitwise called for non-bitwise operation");
+      std::unreachable();
   }
-  return std::unexpected(VmError(ErrorCode::kInternal, "unknown bitwise operation"));
+  assert(false && "BytecodeProgram::Build validates BinaryOperation");
+  std::unreachable();
 }
 DispatchResult Vm::Impl::ExecuteLogical(const BinaryInstruction& operation) {
   return SetRegister(
@@ -2176,7 +2170,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BinaryInstruction& operati
     case BinaryOperation::kLogicalOr:
       return ExecuteLogical(operation);
   }
-  return std::unexpected(VmError(ErrorCode::kInternal, "unknown binary operation"));
+  assert(false && "BytecodeProgram::Build validates BinaryOperation");
+  std::unreachable();
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ApplyAffinityInstruction& operation) {
   SqlValue output =

@@ -1461,6 +1461,12 @@ struct WriteStatement::Impl final {
     }
 
     auto stepped = execution->vm.Step();
+    return FinishSteppedExecution(std::move(stepped));
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(FailForOutOfMemory(true));
+  }
+
+  [[nodiscard]] Result<WriteStep> FinishSteppedExecution(Result<VmStep> stepped) try {
     if (!stepped.has_value()) {
       if (const auto event = execution->vm.last_insert_rowid_event(); event.has_value()) {
         state->last_insert_rowid = *event;
@@ -2014,6 +2020,25 @@ Result<WriteStep> WriteStatement::Step() {
   try {
     if (impl_ == nullptr) {
       return std::unexpected(Misuse("cannot step a moved-from writable statement"));
+    }
+    if (impl_->valid() && impl_->lifecycle == StatementState::kRow && impl_->execution != nullptr &&
+        !impl_->pragma.has_value() && impl_->triggered == nullptr && !impl_->alter.has_value() &&
+        !impl_->create_vtab.has_value() && impl_->vtab_mutation == nullptr &&
+        !impl_->drop_object.has_value() && !impl_->reindex.has_value() &&
+        !impl_->ctas.has_value()) {
+      auto stepped = impl_->execution->vm.Step();
+      if (stepped.has_value() && *stepped == VmStep::kRow) {
+        return WriteStep::kRow;
+      }
+      auto finished = impl_->FinishSteppedExecution(std::move(stepped));
+      if (!finished.has_value() && finished.error().code() == ErrorCode::kSchemaChanged) {
+        auto prepared = impl_->ReprepareAfterSchemaError(finished.error());
+        if (!prepared.has_value()) {
+          return impl_->Fail(std::move(prepared.error()));
+        }
+        return session_detail::StepDataStatement(*impl_, true);
+      }
+      return finished;
     }
     return impl_->Step();
   } catch (const std::bad_alloc&) {
