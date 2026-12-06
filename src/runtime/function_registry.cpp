@@ -18,6 +18,7 @@
 #include <variant>
 #include <vector>
 
+#include "datetime_internal.hpp"
 #include "json1_internal.hpp"
 #include "like_match.hpp"
 #include "modern_sqlite/base/bytes.hpp"
@@ -26,6 +27,7 @@
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/text/text.hpp"
+#include "printf_internal.hpp"
 #include "sql_value_access.hpp"
 #include "sqlite_float.hpp"
 
@@ -1268,6 +1270,24 @@ constexpr std::array kCoreFunctions{
                    FunctionCollationUse::kNone, json1::JsonRemoveFunction},
     ScalarFunction{"json_patch", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
                    FunctionCollationUse::kNone, json1::JsonPatchFunction},
+    ScalarFunction{"printf", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, printf_fn::PrintfFunction},
+    ScalarFunction{"format", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, printf_fn::PrintfFunction},
+    ScalarFunction{"date", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, datetime::DateFunction},
+    ScalarFunction{"time", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, datetime::TimeFunction},
+    ScalarFunction{"datetime", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, datetime::DateTimeFunction},
+    ScalarFunction{"julianday", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, datetime::JulianDayFunction},
+    ScalarFunction{"unixepoch", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, datetime::UnixEpochFunction},
+    ScalarFunction{"strftime", FunctionArity::AtLeast(1), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, datetime::StrftimeFunction},
+    ScalarFunction{"timediff", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, datetime::TimeDiffFunction},
 #if MODERN_SQLITE_ENABLE_PERFORMANCE_PROBE
     ScalarFunction{"modern_sqlite_probe", FunctionArity::Exact(2),
                    FunctionDeterminism::kNonDeterministic, FunctionCollationUse::kNone,

@@ -180,7 +180,9 @@ set(
     src/runtime/collation.cpp
     src/runtime/function_registry.cpp
     src/runtime/json1_core.cpp
+    src/runtime/datetime_functions.cpp
     src/runtime/json1_functions.cpp
+    src/runtime/printf_functions.cpp
     src/runtime/json1_vtab.cpp
     src/runtime/sqlite_float.cpp
     src/runtime/sql_value.cpp
@@ -1040,7 +1042,9 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/runtime/collation.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/function_registry.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_core.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/datetime_functions.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_functions.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/printf_functions.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_vtab.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/like_match.hpp"

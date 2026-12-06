@@ -39,9 +39,11 @@ All **52/52** roadmap DAG nodes are complete.
     `PRIMARY KEY`, `FOREIGN KEY` (`CASCADE`/`SET NULL`/`SET DEFAULT`/
     `RESTRICT`/`DEFERRABLE`), `ON CONFLICT` clauses, `UPSERT`, `RETURNING`,
     `AUTOINCREMENT`, `STRICT` tables, `VIRTUAL`/`STORED` generated columns.
-  - Built-in extensions: Virtual tables & TVFs (`generate_series`, writable
-    `xUpdate`, C API `sqlite3_create_module_v2`) and JSON1/JSON5 (`->`/`->>`,
-    20 functions, `json_each`/`json_tree`).
+  - Built-in functions & extensions: full core scalar & aggregate library
+    (including `printf`/`format`, Date/Time functions `date`/`time`/`datetime`/
+    `julianday`/`unixepoch`/`strftime`/`timediff`), virtual tables & TVFs
+    (`generate_series`, writable `xUpdate`, C API `sqlite3_create_module_v2`),
+    and JSON1/JSON5 (`->`/`->>`, 20 functions, `json_each`/`json_tree`).
 - **Dual APIs:**
   - Native C++23 `ReadSession` / `WriteSession` API with explicit ownership and
     `std::expected`-based `Result<T>` / `Status`.
@@ -62,8 +64,9 @@ tracked list of deferred long-tail features (such as `CREATE TEMP TABLE`,
 | Official 622-file SQLite `sqllogictest` corpus | **621 / 622 files passed** (`210,786 / 210,786` statements `100%`, `5,729,089 / 5,729,093` queries, 0 unexpected failures; only 1 documented 2008 harness quirk) |
 | Live SQLite 3.54.1 differential fuzzing (`tools/differential_sql_fuzz.py`) | **0 divergences** across randomized windows, mixed-type expressions, and stateful DML/savepoint/trigger suites |
 | Formal & model proofs (`tests/formal/`) | **19 formal proofs** (`31 / 31` tests) covering B-tree balancing, WAL/rollback crash recovery, VM static proofs, algebraic lowering, and temp/main schema transactions |
-| Core unit & C API tests | **2,384+ unit tests**, C++ & C11 C API tests, ASan/UBSan sanitizer runs, libFuzzer harnesses, and cross-platform CI (Linux, macOS, Native Windows MSVC) |
-| Performance vs native SQLite 3.54.1 (MSVC `/O2`, 14 workloads) | **14 / 14 workloads `< 2.0x`** (`1.30x–1.92x` across point lookups, scans, indexes, joins, `DISTINCT`, `UNION`, top-N, `GROUP BY`, batch `INSERT`, `CREATE INDEX`, and `UPDATE`) |
+| Core unit & C API tests | **2,400+ unit tests**, C++ & C11 C API tests, ASan/UBSan sanitizer runs, libFuzzer harnesses, and cross-platform CI (Linux, macOS, Native Windows MSVC) |
+| Core `:memory:` benchmarks vs native SQLite 3.54.1 (14 workloads) | **MSVC `/O2`: 14 / 14 wins (`0.65x` geomean)** · **GCC 16 `-O3`: `0.64x` geomean** across point lookups, scans, indexes, joins, `DISTINCT`, `UNION`, top-N, `GROUP BY`, batch `INSERT`, `CREATE INDEX`, and `UPDATE` |
+| Real-world benchmarks vs native SQLite 3.54.1 (17 workloads) | **GCC 16 `-O3`: 17 / 17 wins (`0.64x` geomean)** · **MSVC `/O2`: 16 / 17 wins (`0.65x` geomean)** across `sqlite3_prepare_v2`, ad-hoc queries, TEXT point/index/`GROUP BY`, `LIKE`, filtered scans, unindexed hash joins, composite indexes, window functions, WAL commits/checkpoints, and cold disk reads |
 
 ## Quick Start
 
