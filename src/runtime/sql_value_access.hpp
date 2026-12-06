@@ -110,10 +110,10 @@ class SqlValueAccess {
     }
   }
   static void Release(SqlValue& value) noexcept {
-    if (value.storage_kind_ > SqlValue::StorageKind::kInlineText) {
+    if (value.storage_kind_ != SqlValue::StorageKind::kNone) {
       value.DestroyStorage();
+      value.storage_kind_ = SqlValue::StorageKind::kNone;
     }
-    value.storage_kind_ = SqlValue::StorageKind::kNone;
     value.type_ = SqlValueType::kNull;
     value.flags_ = 0U;
   }
@@ -127,9 +127,7 @@ class SqlValueAccess {
         value.storage_.bytes.size().value() <= max_retained_bytes) {
       return;
     }
-    if (value.storage_kind_ > SqlValue::StorageKind::kInlineText) {
-      value.DestroyStorage();
-    }
+    value.DestroyStorage();
     value.storage_kind_ = SqlValue::StorageKind::kNone;
   }
   [[nodiscard]] static Status CopyText(SqlValue& value, Utf8View source) noexcept;

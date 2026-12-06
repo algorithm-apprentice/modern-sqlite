@@ -184,7 +184,7 @@ Status SqlValueAccess::CopyByteValue(SqlValue& value, ByteView source, SqlValueT
     return std::unexpected(std::move(copied.error()));
   }
   if (!is_retained) {
-    if (value.storage_kind_ > SqlValue::StorageKind::kInlineText) {
+    if (value.storage_kind_ != SqlValue::StorageKind::kNone) {
       value.DestroyStorage();
     }
     std::construct_at(&value.storage_.bytes, std::move(replacement));
@@ -564,10 +564,9 @@ std::strong_ordering CompareSqlReals(double left, double right) noexcept {
 void SqlValue::DestroyStorage() noexcept {
   switch (storage_kind_) {
     case StorageKind::kNone:
-    case StorageKind::kInlineText:
       break;
-    case StorageKind::kHeapString:
-      std::destroy_at(&storage_.heap_string);
+    case StorageKind::kString:
+      std::destroy_at(&storage_.text);
       break;
     case StorageKind::kByteBuffer:
     case StorageKind::kRetained:
@@ -580,25 +579,21 @@ void SqlValue::DestroyStorage() noexcept {
 }
 
 void SqlValue::ReleaseNonRetainedStorage() noexcept {
-  if (storage_kind_ > StorageKind::kInlineText) {
+  if (storage_kind_ != StorageKind::kNone) {
     DestroyStorage();
+    storage_kind_ = StorageKind::kNone;
   }
-  storage_kind_ = StorageKind::kNone;
 }
 
 void SqlValue::MoveStorageFrom(SqlValue& other) noexcept {
   switch (other.storage_kind_) {
     case StorageKind::kNone:
       break;
-    case StorageKind::kInlineText:
-      std::construct_at(&storage_.inline_text, other.storage_.inline_text);
-      if (type_ == SqlValueType::kText && (flags_ & kFlagStaticBorrow) == 0U) {
-        data_.text = storage_.inline_text.data();
-      }
-      break;
-    case StorageKind::kHeapString:
-      std::construct_at(&storage_.heap_string, std::move(other.storage_.heap_string));
-      std::destroy_at(&other.storage_.heap_string);
+    case StorageKind::kString:
+      std::construct_at(&storage_.text, std::move(other.storage_.text));
+      std::destroy_at(&other.storage_.text);
+      data_.text = storage_.text.data();
+      size_ = storage_.text.size();
       break;
     case StorageKind::kByteBuffer:
     case StorageKind::kRetained:
@@ -617,26 +612,12 @@ void SqlValue::MoveStorageFrom(SqlValue& other) noexcept {
 
 SqlValue SqlValue::Text(std::string value) {
   SqlValue result;
-  if (value.size() <= kInlineTextCapacity && value.capacity() <= kInlineTextCapacity) {
-    std::construct_at(&result.storage_.inline_text);
-    if (!value.empty()) {
-      std::memcpy(result.storage_.inline_text.data(), value.data(), value.size());
-    }
-    result.storage_.inline_text[value.size()] = '\0';
-    result.data_.text = result.storage_.inline_text.data();
-    result.size_ = value.size();
-    result.type_ = SqlValueType::kText;
-    result.flags_ = kFlagNeedsRelease;
-    result.storage_kind_ = StorageKind::kInlineText;
-    return result;
-  }
-  auto heap = std::make_unique<std::string>(std::move(value));
-  result.data_.text = heap->data();
-  result.size_ = heap->size();
-  std::construct_at(&result.storage_.heap_string, std::move(heap));
+  std::construct_at(&result.storage_.text, std::move(value));
+  result.data_.text = result.storage_.text.data();
+  result.size_ = result.storage_.text.size();
   result.type_ = SqlValueType::kText;
   result.flags_ = kFlagNeedsRelease;
-  result.storage_kind_ = StorageKind::kHeapString;
+  result.storage_kind_ = StorageKind::kString;
   return result;
 }
 
@@ -680,10 +661,8 @@ std::size_t SqlValue::owned_capacity_bytes() const noexcept {
   switch (storage_kind_) {
     case StorageKind::kNone:
       return 0U;
-    case StorageKind::kInlineText:
-      return kInlineTextCapacity;
-    case StorageKind::kHeapString:
-      return storage_.heap_string->capacity();
+    case StorageKind::kString:
+      return storage_.text.capacity();
     case StorageKind::kByteBuffer:
     case StorageKind::kRetained:
       return storage_.bytes.capacity().value();

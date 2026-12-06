@@ -83,7 +83,7 @@ class SqlValue {
   }
   SqlValue& operator=(SqlValue&& other) noexcept {
     if (this != &other) {
-      if (storage_kind_ > StorageKind::kInlineText) {
+      if (storage_kind_ != StorageKind::kNone) {
         DestroyStorage();
       }
       data_ = other.data_;
@@ -101,7 +101,7 @@ class SqlValue {
     return *this;
   }
   ~SqlValue() {
-    if (storage_kind_ > StorageKind::kInlineText) {
+    if (storage_kind_ != StorageKind::kNone) {
       DestroyStorage();
     }
   }
@@ -177,15 +177,13 @@ class SqlValue {
   static constexpr std::uint8_t kFlagStaticBorrow = 0x01U;
   static constexpr std::uint8_t kFlagJsonSubtype = 0x02U;
   static constexpr std::uint8_t kFlagNeedsRelease = 0x04U;
-  static constexpr std::size_t kInlineTextCapacity = 23U;
 
   enum class StorageKind : std::uint8_t {
     kNone = 0,
-    kInlineText = 1,
-    kHeapString = 2,
-    kByteBuffer = 3,
-    kRetained = 4,
-    kShared = 5,
+    kString = 1,
+    kByteBuffer = 2,
+    kRetained = 3,
+    kShared = 4,
   };
 
   union Payload {
@@ -202,8 +200,7 @@ class SqlValue {
     StorageUnion& operator=(const StorageUnion&) = delete;
 
     std::monostate empty;
-    std::array<char, kInlineTextCapacity + 1U> inline_text;
-    std::unique_ptr<std::string> heap_string;
+    std::string text;
     ByteBuffer bytes;
     std::shared_ptr<const ByteBuffer> shared;
   };
