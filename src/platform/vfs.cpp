@@ -266,7 +266,9 @@ Result<FileReadResult> File::ReadAt(MutableByteView destination, FileOffset offs
     return std::unexpected(Internal("the file backend over-reported a read result"));
   }
 
-  std::ranges::fill(destination.subspan(bytes_read->value()), std::byte{0});
+  if (bytes_read->value() < destination.size()) [[unlikely]] {
+    std::ranges::fill(destination.subspan(bytes_read->value()), std::byte{0});
+  }
   return FileReadResult{*bytes_read, bytes_read->value() == destination.size()};
 }
 

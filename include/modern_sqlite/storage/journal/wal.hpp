@@ -1,6 +1,7 @@
 #ifndef MODERN_SQLITE_STORAGE_JOURNAL_WAL_HPP_
 #define MODERN_SQLITE_STORAGE_JOURNAL_WAL_HPP_
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -51,7 +52,10 @@ class Wal final {
 
   [[nodiscard]] Status BeginReadTransaction(bool& snapshot_changed, bool use_wal = false,
                                             const std::atomic<bool>* interrupt_flag = nullptr);
+  // Zero-Result steady-state fast path when the WAL-index header is unchanged and uncontended.
+  [[nodiscard]] bool TryBeginReadTransactionUnchangedFast() noexcept;
   [[nodiscard]] Status EndReadTransaction();
+  [[nodiscard]] bool TryEndReadTransactionFast() noexcept;
 
   [[nodiscard]] Result<std::optional<std::uint32_t>> FindFrame(PageNumber page_number);
   [[nodiscard]] Status ReadFrame(std::uint32_t frame_number, MutableByteView output);
@@ -78,6 +82,9 @@ class Wal final {
 
   [[nodiscard]] bool in_read_transaction() const noexcept { return read_lock_ >= 0; }
   [[nodiscard]] bool in_write_transaction() const noexcept { return write_lock_; }
+  [[nodiscard]] bool has_readable_frames() const noexcept {
+    return read_lock_ > 0 && hdr_.max_frame != 0U;
+  }
   [[nodiscard]] std::uint32_t max_frame() const noexcept { return hdr_.max_frame; }
   [[nodiscard]] std::uint32_t page_count() const noexcept { return hdr_.page_count; }
   [[nodiscard]] ByteCount page_size() const noexcept { return page_size_; }
@@ -147,6 +154,8 @@ class Wal final {
   [[nodiscard]] std::uint32_t LoadReadMark(std::size_t index) const noexcept;
   void StoreReadMark(ReadMarkSlot slot, std::uint32_t value) noexcept;
   [[nodiscard]] WalIndexHeader LoadLiveHeader(std::size_t copy_index) const noexcept;
+  void CacheHeaderWords() noexcept;
+  [[nodiscard]] bool LiveHeaderMatchesCached(std::size_t copy_index) const noexcept;
 
   Vfs& vfs_;
   File& db_file_;
@@ -161,7 +170,9 @@ class Wal final {
   std::uint32_t checkpoint_sequence_ = 0;
   WalIndexHeader hdr_{};
   WalIndexHeader write_start_hdr_{};
+  std::array<std::uint32_t, kWalIndexHdrSize / sizeof(std::uint32_t)> cached_hdr_words_{};
   std::vector<MutableByteView> shm_regions_;
+  ByteBuffer frame_write_scratch_;
 };
 
 }  // namespace modern_sqlite

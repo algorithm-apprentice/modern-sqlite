@@ -283,7 +283,7 @@ Pager::Pager(ConstructionKey, Vfs& vfs, std::string path, std::unique_ptr<File> 
 
 Pager::~Pager() {
   if (wal_ != nullptr) {
-    [[maybe_unused]] const auto closed = wal_->Close(true);
+    [[maybe_unused]] const auto closed = wal_->Close(synchronous_mode() != SynchronousMode::kOff);
     wal_.reset();
   }
   lifetime_token_->pager = nullptr;
@@ -570,12 +570,16 @@ Status Pager::CleanupReadState() {
       return ended;
     }
     state_ = PagerState::kOpen;
-    current_header_.reset();
     current_page_count_ = 0;
+    if (!wal_snapshot_valid_) {
+      current_header_.reset();
+    }
     if (wal_needs_auto_checkpoint_) {
       wal_needs_auto_checkpoint_ = false;
+      InvalidateWalSnapshotCache();
+      current_header_.reset();
       [[maybe_unused]] const auto ckpt = wal_->Checkpoint(WalCheckpointMode::kPassive, nullptr,
-                                                          interrupt_flag_, SyncMode::kNormal);
+                                                          interrupt_flag_, WalCheckpointSyncMode());
     }
     return {};
   }
@@ -657,7 +661,8 @@ Result<ReadPagePin> Pager::ReadPage(PageNumber page_number) {
     if (auto hit = cache_->TryLookupFast(page_number); hit.has_value()) {
       return ReadPagePin{std::move(*hit)};
     }
-    auto pin = AcquirePage(page_number, false);
+    auto pin = AcquirePage(page_number, false,
+                           /*skip_cache_lookup=*/cache_->exclusive_pin_count() == 0U);
     if (!pin.has_value()) {
       return std::unexpected(std::move(pin.error()));
     }
@@ -908,6 +913,7 @@ Status Pager::CheckWal() {
 
 Status Pager::SetPageSize(ByteCount page_size) try {
   exclusive_snapshot_valid_ = false;
+  InvalidateWalSnapshotCache();
   assert(IsValidPageSize(page_size));
   if (cache_ != nullptr && cache_->page_size() == page_size) {
     return {};
@@ -1040,14 +1046,17 @@ Status Pager::ReleaseRetainedLock() {
   return CleanupReadState();
 }
 
-Result<PageCache::Pin> Pager::AcquirePage(PageNumber page_number, bool exclusive) try {
+Result<PageCache::Pin> Pager::AcquirePage(PageNumber page_number, bool exclusive,
+                                          bool skip_cache_lookup) try {
   assert(cache_ != nullptr);
-  auto found = exclusive ? cache_->LookupExclusive(page_number) : cache_->Lookup(page_number);
-  if (!found.has_value()) {
-    return std::unexpected(std::move(found.error()));
-  }
-  if (found->has_value()) {
-    return std::move(found->value());
+  if (!skip_cache_lookup) {
+    auto found = exclusive ? cache_->LookupExclusive(page_number) : cache_->Lookup(page_number);
+    if (!found.has_value()) {
+      return std::unexpected(std::move(found.error()));
+    }
+    if (found->has_value()) {
+      return std::move(found->value());
+    }
   }
   if (memory_ephemeral()) {
     return std::unexpected(Internal("in-memory ephemeral page is absent from the cache"));
@@ -1064,7 +1073,7 @@ Result<PageCache::Pin> Pager::AcquirePage(PageNumber page_number, bool exclusive
     return std::unexpected(std::move(fill.error()));
   }
   MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kPagesRead, 1U);
-  if (wal_ != nullptr) {
+  if (wal_ != nullptr && wal_->has_readable_frames()) {
     auto frame = wal_->FindFrame(page_number);
     if (!frame.has_value()) {
       return std::unexpected(std::move(frame.error()));

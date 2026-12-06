@@ -284,15 +284,33 @@ MutableByteView PageCache::TryBorrowUnpinnedDirtyBytes(
     }
   }
   if (entry == nullptr || entry->pin_count != 0U || entry->exclusively_pinned ||
-      !entry->frame.dirty_ || entry->dont_write ||
-      (options.require_needs_sync && !entry->needs_sync)) {
+      entry->dont_write || (options.require_needs_sync && !entry->needs_sync)) {
     return {};
+  }
+  if (!entry->frame.dirty_) {
+    if (!options.allow_clean_to_dirty) {
+      return {};
+    }
+    if (entry->in_clean_list) {
+      RemoveClean(*entry);
+    }
+    entry->frame.dirty_ = true;
+    if (!entry->needs_sync) {
+      ++synced_dirty_count_;
+    }
+    AppendDirtyNewest(*entry);
+    ++dirty_page_count_;
   }
   entry->frame.ClearPivotHint();
   if (!options.preserve_header_hint) {
     entry->frame.ClearHeaderHint();
   }
   return entry->frame.bytes_.mutable_view();
+}
+
+bool PageCache::IsPageDirtyForPager(PageNumber page_number) const noexcept {
+  const Entry* const entry = Find(page_number);
+  return entry != nullptr && entry->frame.dirty_;
 }
 
 std::optional<PageCache::Pin> PageCache::TryLookupFast(PageNumber page_number) noexcept {

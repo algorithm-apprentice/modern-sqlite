@@ -252,6 +252,26 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   return true;
 }
 
+[[nodiscard]] inline bool TryViewFromFrame(const PageFrame& frame, PageNumber page_number,
+                                           BtreePageGeometry geometry, BtreePageView& out,
+                                           const PageFrame** frame_out = nullptr) noexcept {
+  const ByteView bytes = frame.bytes();
+  if (bytes.size() != geometry.page_size().value() || frame.page_number() != page_number)
+      [[unlikely]] {
+    return false;
+  }
+  if (frame_out != nullptr) {
+    *frame_out = &frame;
+  }
+  const std::uint64_t key = BtreePageView::HeaderHintKey(page_number, geometry);
+  const PageFrame::HeaderHint& hint = frame.header_hint();
+  if (hint.key == key) [[likely]] {
+    out = BtreePageView::FromCachedHeader(bytes, page_number, geometry, hint.word0, hint.word1);
+    return true;
+  }
+  return TryPeekPageViewCold(frame, page_number, geometry, key, out);
+}
+
 [[nodiscard]] inline bool TryPeekPageView(const Pager& pager, PageNumber page_number,
                                           BtreePageGeometry geometry, BtreePageView& out,
                                           const PageFrame** frame_out = nullptr) noexcept {
@@ -259,21 +279,35 @@ constexpr std::size_t kMaxTrackedJoinRegs = 64U;
   if (frame == nullptr) [[unlikely]] {
     return false;
   }
-  const ByteView bytes = frame->bytes();
-  if (bytes.size() != geometry.page_size().value() || frame->page_number() != page_number)
-      [[unlikely]] {
+  return TryViewFromFrame(*frame, page_number, geometry, out, frame_out);
+}
+
+[[nodiscard]] bool TryLoadPageViewCold(Pager& pager, PageNumber page_number,
+                                       BtreePageGeometry geometry, BtreePageView& out,
+                                       std::optional<ReadPagePin>& miss_pin,
+                                       const PageFrame** frame_out = nullptr) noexcept {
+  miss_pin.reset();
+  try {
+    auto loaded = pager.ReadPage(page_number);
+    if (!loaded.has_value()) {
+      return false;
+    }
+    miss_pin.emplace(std::move(*loaded));
+    return TryViewFromFrame(miss_pin->frame(), page_number, geometry, out, frame_out);
+  } catch (...) {
     return false;
   }
-  if (frame_out != nullptr) {
-    *frame_out = frame;
+}
+
+[[nodiscard]] inline bool TryPeekOrLoadPageView(Pager& pager, PageNumber page_number,
+                                                BtreePageGeometry geometry, BtreePageView& out,
+                                                std::optional<ReadPagePin>& miss_pin,
+                                                const PageFrame** frame_out = nullptr) noexcept {
+  const PageFrame* const frame = pager.TryPeekCachedFrame(page_number);
+  if (frame != nullptr) [[likely]] {
+    return TryViewFromFrame(*frame, page_number, geometry, out, frame_out);
   }
-  const std::uint64_t key = BtreePageView::HeaderHintKey(page_number, geometry);
-  const PageFrame::HeaderHint& hint = frame->header_hint();
-  if (hint.key == key) [[likely]] {
-    out = BtreePageView::FromCachedHeader(bytes, page_number, geometry, hint.word0, hint.word1);
-    return true;
-  }
-  return TryPeekPageViewCold(*frame, page_number, geometry, key, out);
+  return TryLoadPageViewCold(pager, page_number, geometry, out, miss_pin, frame_out);
 }
 
 [[nodiscard]] bool TryBuildAndSearchIndexPivotsCold(const PageFrame& frame,
@@ -373,8 +407,9 @@ struct LastTableLeafCache {
 [[nodiscard]] PeekTableSeekStatus PeekTableSeekRowidFromRoot(
     const Pager& pager, BtreePageGeometry geometry, const BtreePageView& root_page,
     std::int64_t target, ByteView& local_payload_out,
-    std::optional<BtreePageView>* leaf_out = nullptr,
-    std::size_t* cell_index_out = nullptr) noexcept {
+    std::optional<BtreePageView>* leaf_out = nullptr, std::size_t* cell_index_out = nullptr,
+    Pager* mutable_pager_for_miss = nullptr,
+    std::optional<ReadPagePin>* miss_pin = nullptr) noexcept {
   if (!root_page.is_table()) {
     return PeekTableSeekStatus::kFallback;
   }
@@ -412,7 +447,11 @@ struct LastTableLeafCache {
       return PeekTableSeekStatus::kFallback;
     }
     BtreePageView next_page = cur;
-    if (!TryPeekPageView(pager, child, geometry, next_page) || !next_page.is_table()) {
+    const bool loaded =
+        (mutable_pager_for_miss != nullptr && miss_pin != nullptr)
+            ? TryPeekOrLoadPageView(*mutable_pager_for_miss, child, geometry, next_page, *miss_pin)
+            : TryPeekPageView(pager, child, geometry, next_page);
+    if (!loaded || !next_page.is_table()) {
       return PeekTableSeekStatus::kFallback;
     }
     cur = next_page;
@@ -1360,9 +1399,9 @@ enum class IndexPointMatchStatus : std::uint8_t {
 }
 
 [[nodiscard]] IndexPointMatchStatus TrySeekIndexPointDirect(
-    const Pager& pager, BtreePageGeometry geom, const BtreePageView& idx_root,
+    Pager& pager, BtreePageGeometry geom, const BtreePageView& idx_root,
     const PageFrame* idx_root_frame, std::int64_t target, bool descending, bool allow_format4,
-    ByteView& idx_payload_out) noexcept {
+    ByteView& idx_payload_out, std::optional<ReadPagePin>* miss_pin = nullptr) noexcept {
   const IndexInt64ProbeOptions probe{
       .target = target,
       .prefix_bias = 1,
@@ -1380,6 +1419,9 @@ enum class IndexPointMatchStatus : std::uint8_t {
     if (cur.is_leaf()) {
       const std::size_t leaf_idx = search.insertion_index;
       if (leaf_idx >= cur.cell_count()) [[unlikely]] {
+        if (miss_pin != nullptr && miss_pin->has_value()) {
+          return IndexPointMatchStatus::kFallback;
+        }
         return TrySeekIndexPointBoundary(pager, geom, idx_root, target, descending, allow_format4,
                                          idx_payload_out);
       }
@@ -1404,6 +1446,9 @@ enum class IndexPointMatchStatus : std::uint8_t {
         }
         return IndexPointMatchStatus::kFoundUnique;
       }
+      if (miss_pin != nullptr && miss_pin->has_value()) {
+        return IndexPointMatchStatus::kFallback;
+      }
       return TrySeekIndexPointBoundary(pager, geom, idx_root, target, descending, allow_format4,
                                        idx_payload_out);
     }
@@ -1417,8 +1462,11 @@ enum class IndexPointMatchStatus : std::uint8_t {
     }
     BtreePageView child_view = cur;
     const PageFrame* child_frame = nullptr;
-    if (!TryPeekPageView(pager, child, geom, child_view, &child_frame) || child_view.is_table() ||
-        child_view.cell_count() == 0U) {
+    const bool loaded =
+        (miss_pin != nullptr)
+            ? TryPeekOrLoadPageView(pager, child, geom, child_view, *miss_pin, &child_frame)
+            : TryPeekPageView(pager, child, geom, child_view, &child_frame);
+    if (!loaded || child_view.is_table() || child_view.cell_count() == 0U) {
       return IndexPointMatchStatus::kFallback;
     }
     cur = child_view;
@@ -1480,13 +1528,14 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
     const PageNumber root_pg{program_->cursor(plan.cursor).root_page.value()};
     BtreePageView root_view = BtreePageView::FromCachedHeader(
         {}, root_pg, geom, static_cast<std::uint64_t>(BtreePageType::kLeafTable), 0U);
-    if (!TryPeekPageView(*pager_, root_pg, geom, root_view)) {
+    std::optional<ReadPagePin> miss_pin;
+    if (!TryPeekOrLoadPageView(*pager_, root_pg, geom, root_view, miss_pin)) {
       return false;
     }
     const std::int64_t rowid = SqlValueAccess::Integer(param);
     ByteView payload{};
-    const PeekTableSeekStatus seek_status =
-        PeekTableSeekRowidFromRoot(*pager_, geom, root_view, rowid, payload);
+    const PeekTableSeekStatus seek_status = PeekTableSeekRowidFromRoot(
+        *pager_, geom, root_view, rowid, payload, nullptr, nullptr, pager_, &miss_pin);
     if (seek_status == PeekTableSeekStatus::kFallback) {
       return false;
     }
@@ -1541,7 +1590,9 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
     BtreePageView idx_root = BtreePageView::FromCachedHeader(
         {}, idx_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::kLeafIndex), 0U);
     const PageFrame* idx_root_frame = nullptr;
-    if (!TryPeekPageView(*pager_, idx_root_pg, geom, idx_root, &idx_root_frame) ||
+    std::optional<ReadPagePin> idx_miss_pin;
+    if (!TryPeekOrLoadPageView(*pager_, idx_root_pg, geom, idx_root, idx_miss_pin,
+                               &idx_root_frame) ||
         idx_root.is_table()) {
       return false;
     }
@@ -1560,7 +1611,7 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
     ByteView idx_payload{};
     const IndexPointMatchStatus match_st =
         TrySeekIndexPointDirect(*pager_, geom, idx_root, idx_root_frame, target,
-                                plan.index_descending, allow_format4, idx_payload);
+                                plan.index_descending, allow_format4, idx_payload, &idx_miss_pin);
     if (match_st == IndexPointMatchStatus::kFallback) {
       return false;
     }
@@ -1573,8 +1624,20 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
       return true;
     }
 
+    std::array<FastRecordScalar, kMaxFastReadCols> decoded{};
+    for (std::uint8_t i = 0U; i < plan.output_count; ++i) {
+      if (plan.output_from_index[i]) {
+        decoded[i] = ReadFastColumn(idx_payload, 0, false, plan.output_cols[i], allow_format4);
+        if (decoded[i].kind != FastRecordScalarKind::kNull &&
+            decoded[i].kind != FastRecordScalarKind::kInteger &&
+            decoded[i].kind != FastRecordScalarKind::kReal) {
+          return false;
+        }
+      }
+    }
+
     std::int64_t rowid = 0;
-    ByteView tbl_payload{};
+    std::optional<ReadPagePin> tbl_miss_pin;
     if (plan.has_table_cursor) {
       const FastRecordScalar rid =
           TryReadInlineRecordField(idx_payload, plan.index_rowid_field, allow_format4);
@@ -1582,28 +1645,27 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
         return false;
       }
       rowid = rid.integer_value;
+      idx_miss_pin.reset();
       const PageNumber tbl_root_pg{program_->cursor(plan.table_cursor).root_page.value()};
       BtreePageView tbl_root = BtreePageView::FromCachedHeader(
           {}, tbl_root_pg, geom, static_cast<std::uint64_t>(BtreePageType::kLeafTable), 0U);
-      if (!TryPeekPageView(*pager_, tbl_root_pg, geom, tbl_root)) {
+      if (!TryPeekOrLoadPageView(*pager_, tbl_root_pg, geom, tbl_root, tbl_miss_pin)) {
         return false;
       }
-      if (PeekTableSeekRowidFromRoot(*pager_, geom, tbl_root, rowid, tbl_payload) !=
-          PeekTableSeekStatus::kFound) {
+      ByteView tbl_payload{};
+      if (PeekTableSeekRowidFromRoot(*pager_, geom, tbl_root, rowid, tbl_payload, nullptr, nullptr,
+                                     pager_, &tbl_miss_pin) != PeekTableSeekStatus::kFound) {
         return false;
       }
-    }
-    std::array<FastRecordScalar, kMaxFastReadCols> decoded{};
-    for (std::uint8_t i = 0U; i < plan.output_count; ++i) {
-      if (plan.output_from_index[i]) {
-        decoded[i] = ReadFastColumn(idx_payload, 0, false, plan.output_cols[i], allow_format4);
-      } else {
-        decoded[i] = ReadFastColumn(tbl_payload, rowid, true, plan.output_cols[i], allow_format4);
-      }
-      if (decoded[i].kind != FastRecordScalarKind::kNull &&
-          decoded[i].kind != FastRecordScalarKind::kInteger &&
-          decoded[i].kind != FastRecordScalarKind::kReal) {
-        return false;
+      for (std::uint8_t i = 0U; i < plan.output_count; ++i) {
+        if (!plan.output_from_index[i]) {
+          decoded[i] = ReadFastColumn(tbl_payload, rowid, true, plan.output_cols[i], allow_format4);
+          if (decoded[i].kind != FastRecordScalarKind::kNull &&
+              decoded[i].kind != FastRecordScalarKind::kInteger &&
+              decoded[i].kind != FastRecordScalarKind::kReal) {
+            return false;
+          }
+        }
       }
     }
     const std::uint32_t first = plan.result_first.value();
