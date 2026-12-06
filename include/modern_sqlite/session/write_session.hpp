@@ -39,7 +39,9 @@ class WriteStatement final {
 
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] Utf8View sql() const noexcept;
+  [[nodiscard]] Result<std::string> ExpandedSql(std::span<const SqlValue> bound_values) const;
   [[nodiscard]] bool read_only() const noexcept;
+  [[nodiscard]] int explain_mode() const noexcept;
   [[nodiscard]] bool busy() const noexcept;
 
   [[nodiscard]] std::size_t parameter_count() const noexcept;
@@ -108,6 +110,10 @@ class WriteSession final {
 
     constexpr bool operator==(const CheckpointResult&) const noexcept = default;
   };
+
+  [[nodiscard]] static std::size_t SqlKeywordCount() noexcept;
+  [[nodiscard]] static std::optional<std::string_view> SqlKeywordName(std::size_t index) noexcept;
+  [[nodiscard]] static bool IsSqlKeyword(std::string_view text) noexcept;
 
   [[nodiscard]] static Result<WriteSession> Open(std::string_view path,
                                                  WriteSessionOptions options = {});

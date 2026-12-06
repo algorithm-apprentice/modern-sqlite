@@ -20,7 +20,7 @@
 #include "modern_sqlite/api/sqlite3.h"
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
-#include "modern_sqlite/syntax/lexer.hpp"
+#include "modern_sqlite/session/write_session.hpp"
 #include "sqlite3_c_api_internal.hpp"
 
 namespace modern_sqlite::c_api_detail {
@@ -1254,13 +1254,13 @@ int sqlite3_compileoption_used(const char* zOptName) {
   return 0;
 }
 
-int sqlite3_keyword_count(void) { return static_cast<int>(SqliteKeywordCount()); }
+int sqlite3_keyword_count(void) { return static_cast<int>(WriteSession::SqlKeywordCount()); }
 
 int sqlite3_keyword_name(int index, const char** pzName, int* pnName) {
   if (index < 0) {
     return SQLITE_ERROR;
   }
-  const auto kw = SqliteKeywordName(static_cast<std::size_t>(index));
+  const auto kw = WriteSession::SqlKeywordName(static_cast<std::size_t>(index));
   if (!kw.has_value()) {
     return SQLITE_ERROR;
   }
@@ -1277,7 +1277,8 @@ int sqlite3_keyword_check(const char* zName, int nName) {
   if (zName == nullptr || nName <= 0) {
     return 0;
   }
-  return IsSqliteKeyword(std::string_view{zName, static_cast<std::size_t>(nName)}) ? 1 : 0;
+  return WriteSession::IsSqlKeyword(std::string_view{zName, static_cast<std::size_t>(nName)}) ? 1
+                                                                                              : 0;
 }
 
 int sqlite3_stricmp(const char* left, const char* right) {

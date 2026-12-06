@@ -1,14 +1,20 @@
 #ifndef MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_DDL_STEPS_HPP_
 #define MODERN_SQLITE_SRC_SESSION_WRITE_SESSION_DDL_STEPS_HPP_
 
+#include <array>
 #include <atomic>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/session/write_session.hpp"
+#include "modern_sqlite/syntax/lexer.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "session_internal.hpp"
 #include "write_session_alter.hpp"
@@ -17,6 +23,143 @@
 #include "write_session_vtab.hpp"
 
 namespace modern_sqlite::session_detail {
+
+inline void AppendExpandedSqlLiteral(const SqlValue& value, std::string& out) {
+  switch (value.type()) {
+    case SqlValueType::kNull:
+      out.append("NULL");
+      return;
+    case SqlValueType::kInteger:
+      out.append(std::to_string(value.integer_value().value_or(0)));
+      return;
+    case SqlValueType::kReal: {
+      const double d = value.real_value().value_or(0.0);
+      if (std::isnan(d)) {
+        out.append("NULL");
+        return;
+      }
+      if (std::isinf(d)) {
+        out.append(d < 0.0 ? "-9.0e999" : "9.0e999");
+        return;
+      }
+      std::array<char, 64> buf{};
+      const int n = std::snprintf(buf.data(), buf.size(), "%.17g", d);
+      if (n <= 0) {
+        out.append("0.0");
+        return;
+      }
+      const std::string_view text{buf.data(), static_cast<std::size_t>(n)};
+      out.append(text);
+      if (text.find('.') == std::string_view::npos && text.find('e') == std::string_view::npos &&
+          text.find('E') == std::string_view::npos) {
+        out.append(".0");
+      }
+      return;
+    }
+    case SqlValueType::kText: {
+      out.push_back('\'');
+      const std::string_view sv = value.text_value().value_or(Utf8View{}).bytes();
+      for (const char ch : sv) {
+        if (ch == '\'') {
+          out.push_back('\'');
+        }
+        out.push_back(ch);
+      }
+      out.push_back('\'');
+      return;
+    }
+    case SqlValueType::kBlob: {
+      static constexpr std::string_view kHex = "0123456789ABCDEF";
+      out.append("X'");
+      const ByteView bv = value.blob_value().value_or(ByteView{});
+      for (const std::byte b : bv) {
+        const auto byte = std::to_integer<unsigned int>(b);
+        out.push_back(kHex[(byte >> 4U) & 0xFU]);
+        out.push_back(kHex[byte & 0xFU]);
+      }
+      out.push_back('\'');
+      return;
+    }
+  }
+}
+
+[[nodiscard]] inline Result<std::string> ExpandStatementSql(
+    std::string_view sql, std::span<const std::optional<std::string>> param_names,
+    std::span<const SqlValue> bound_values) {
+  try {
+    std::string out;
+    out.reserve(sql.size() + 32U);
+    Lexer lexer(Utf8View{sql});
+    std::size_t next_index = 1U;
+    std::size_t cursor = 0U;
+    while (true) {
+      const Token tok = lexer.Next();
+      if (tok.kind == TokenKind::kEndOfInput) {
+        break;
+      }
+      if (tok.kind != TokenKind::kVariable) {
+        continue;
+      }
+      const std::size_t begin = tok.span.begin().value();
+      const std::size_t end = tok.span.end().value();
+      if (begin > cursor) {
+        out.append(sql.substr(cursor, begin - cursor));
+      }
+      const std::string_view text = sql.substr(begin, end - begin);
+      std::size_t param_idx = 0U;
+      if (text == "?") {
+        param_idx = next_index++;
+      } else if (text.size() > 1U && text.front() == '?') {
+        std::size_t parsed = 0U;
+        const auto [ptr, ec] = std::from_chars(text.data() + 1U, text.data() + text.size(), parsed);
+        if (ec == std::errc{} && ptr == text.data() + text.size() && parsed >= 1U) {
+          param_idx = parsed;
+          if (parsed >= next_index) {
+            next_index = parsed + 1U;
+          }
+        }
+      } else {
+        for (std::size_t i = 0U; i < param_names.size(); ++i) {
+          if (const auto& pname = param_names[i]; pname.has_value() && *pname == text) {
+            param_idx = i + 1U;
+            break;
+          }
+        }
+      }
+      if (param_idx >= 1U && param_idx <= bound_values.size()) {
+        AppendExpandedSqlLiteral(bound_values[param_idx - 1U], out);
+      } else {
+        out.append("NULL");
+      }
+      cursor = end;
+    }
+    if (cursor < sql.size()) {
+      out.append(sql.substr(cursor));
+    }
+    return out;
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+[[nodiscard]] inline int DetectExplainMode(std::string_view sql) noexcept {
+  Lexer lexer(Utf8View{sql});
+  const auto next_significant = [&]() -> TokenKind {
+    while (true) {
+      const Token tok = lexer.Next();
+      if (!IsTrivia(tok.kind)) {
+        return tok.kind;
+      }
+    }
+  };
+  if (next_significant() != TokenKind::kExplain) {
+    return 0;
+  }
+  if (next_significant() == TokenKind::kQuery && next_significant() == TokenKind::kPlan) {
+    return 2;
+  }
+  return 1;
+}
 
 [[nodiscard]] inline Error DdlStepError(ErrorCode code, std::string message) {
   return Error::Create(code, std::move(message));

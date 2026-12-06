@@ -1674,6 +1674,17 @@ Utf8View WriteStatement::sql() const noexcept {
   return valid() ? Utf8View{impl_->sql} : Utf8View{};
 }
 
+Result<std::string> WriteStatement::ExpandedSql(std::span<const SqlValue> bound_values) const {
+  if (!valid()) {
+    return std::unexpected(Misuse("cannot expand SQL for a finalized writable statement"));
+  }
+  return session_detail::ExpandStatementSql(impl_->sql, impl_->parameter_names, bound_values);
+}
+
+int WriteStatement::explain_mode() const noexcept {
+  return valid() ? session_detail::DetectExplainMode(impl_->sql) : 0;
+}
+
 bool WriteStatement::read_only() const noexcept {
   if (!valid()) {
     return true;
@@ -2043,6 +2054,14 @@ WriteSession::WriteSession(std::shared_ptr<State> state) noexcept : state_(std::
 WriteSession::WriteSession(WriteSession&&) noexcept = default;
 WriteSession& WriteSession::operator=(WriteSession&&) noexcept = default;
 WriteSession::~WriteSession() = default;
+
+std::size_t WriteSession::SqlKeywordCount() noexcept { return SqliteKeywordCount(); }
+
+std::optional<std::string_view> WriteSession::SqlKeywordName(std::size_t index) noexcept {
+  return SqliteKeywordName(index);
+}
+
+bool WriteSession::IsSqlKeyword(std::string_view text) noexcept { return IsSqliteKeyword(text); }
 
 bool WriteSession::valid() const noexcept { return state_ != nullptr; }
 
