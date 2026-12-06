@@ -678,6 +678,64 @@ struct EphemeralRelation::Impl final : public TemporaryStorageSpillTarget {
     if (btree.has_value()) {
       btree->cursor.reset();
     }
+    if (memory.has_value()) {
+      memory->lookup_cursor = kEmptyBucket;
+    }
+  }
+
+  [[nodiscard]] Result<bool> EnsureMemoryLookupIndex(MemoryBackend& mem, std::size_t prefix_width) {
+    if (mem.lookup_prefix_width == prefix_width && !mem.lookup_heads.empty()) {
+      return true;
+    }
+    std::size_t cap = 64U;
+    while (cap < count * 2U && cap <= (std::numeric_limits<std::size_t>::max() >> 1U)) {
+      cap <<= 1U;
+    }
+    const std::size_t old_bytes =
+        (mem.lookup_heads.capacity() + mem.lookup_next.capacity()) * sizeof(std::uint32_t);
+    const std::size_t new_bytes = (cap + mem.entries.size()) * sizeof(std::uint32_t);
+    if (new_bytes > old_bytes) {
+      auto reserved = ReserveMemoryDelta(mem, new_bytes - old_bytes);
+      if (!reserved.has_value()) {
+        if (reserved.error().code() == ErrorCode::kTooLarge) {
+          return false;
+        }
+        return std::unexpected(std::move(reserved.error()));
+      }
+    }
+    auto populated = ephemeral_detail::PopulateMemoryLookupBuckets(
+        mem, cap, prefix_width, hash_collations, descriptor.key_columns, descriptor.record_options);
+    if (!populated.has_value()) {
+      return std::unexpected(std::move(populated.error()));
+    }
+    return true;
+  }
+
+  [[nodiscard]] Result<bool> MatchMemoryLookupPrefix(ByteView entry_bytes,
+                                                     std::span<const SqlValue> key) const {
+    if (key.size() == 1U) {
+      if (key[0].type() == SqlValueType::kInteger) {
+        const FastRecordScalar fast = TryReadInlineRecordField(entry_bytes, 0U, true);
+        if (fast.kind == FastRecordScalarKind::kInteger) {
+          return fast.integer_value == SqlValueAccess::Integer(key[0]);
+        }
+      } else if (key[0].type() == SqlValueType::kText && !hash_collations.empty() &&
+                 hash_collations[0] == BuiltinHashCollation::kBinary) {
+        const FastRecordScalar fast = TryReadInlineRecordField(entry_bytes, 0U, true);
+        if (fast.kind == FastRecordScalarKind::kText) {
+          return AsStringView(fast.bytes_value) == SqlValueAccess::Text(key[0]).bytes();
+        }
+      }
+    }
+    auto parsed = RecordView::Parse(entry_bytes, descriptor.record_options);
+    if (!parsed.has_value()) {
+      return std::unexpected(std::move(parsed.error()));
+    }
+    auto cmp = CompareIndexRecord(*parsed, key, descriptor.key_columns);
+    if (!cmp.has_value()) {
+      return std::unexpected(std::move(cmp.error()));
+    }
+    return cmp->ordering == std::weak_ordering::equivalent;
   }
 
   [[nodiscard]] Result<void> LoadBtreeCurrent() {
@@ -919,7 +977,8 @@ Result<EphemeralRelation> EphemeralRelation::Create(const EphemeralRelationDescr
       if (descriptor.purpose == EphemeralRelationPurpose::kMaterialized) {
         impl->memory_eligible = true;
       } else if (descriptor.purpose == EphemeralRelationPurpose::kMembership ||
-                 descriptor.purpose == EphemeralRelationPurpose::ReusableMembership) {
+                 descriptor.purpose == EphemeralRelationPurpose::ReusableMembership ||
+                 descriptor.purpose == EphemeralRelationPurpose::kLookup) {
         bool all_builtin = true;
         impl->hash_collations.reserve(descriptor.key_columns.size());
         for (const IndexColumnOrder& column : descriptor.key_columns) {
@@ -1721,6 +1780,52 @@ Result<bool> EphemeralRelation::SeekPrefix(std::span<const SqlValue> key) {
     return std::unexpected(Misuse("ephemeral prefix key has an invalid width"));
   }
   try {
+    if (impl_->has_memory()) {
+      if (impl_->count == 0U) {
+        return false;
+      }
+      Impl::MemoryBackend& mem = impl_->Memory();
+      auto built = impl_->EnsureMemoryLookupIndex(mem, key.size());
+      if (!built.has_value()) {
+        Error error = std::move(built.error());
+        Close();
+        return std::unexpected(std::move(error));
+      }
+      if (*built) {
+        const auto prefix_colls =
+            std::span<const BuiltinHashCollation>{impl_->hash_collations}.first(
+                std::min(key.size(), impl_->hash_collations.size()));
+        const std::uint64_t hash = HashValueKeyPrefix(key, prefix_colls);
+        const std::size_t mask = mem.lookup_heads.size() - 1U;
+        for (std::uint32_t idx = mem.lookup_heads[static_cast<std::size_t>(hash) & mask];
+             idx != Impl::kEmptyBucket; idx = mem.lookup_next[idx]) {
+          auto matched = impl_->MatchMemoryLookupPrefix(mem.entries[idx].bytes, key);
+          if (!matched.has_value()) {
+            Error error = std::move(matched.error());
+            Close();
+            return std::unexpected(std::move(error));
+          }
+          if (*matched) {
+            auto loaded = impl_->LoadMemoryCurrent(mem.entries[idx].bytes);
+            if (!loaded.has_value()) {
+              Error error = std::move(loaded.error());
+              Close();
+              return std::unexpected(std::move(error));
+            }
+            mem.lookup_cursor = idx;
+            impl_->state = EphemeralRelationState::kLookupPositioned;
+            return true;
+          }
+        }
+        return false;
+      }
+      auto spilled = impl_->SpillMemoryToBtree();
+      if (!spilled.has_value()) {
+        Error error = std::move(spilled.error());
+        Close();
+        return std::unexpected(std::move(error));
+      }
+    }
     auto contained = impl_->SeekBtreeKey(key);
     if (!contained.has_value()) {
       impl_->MarkBtreeFailure();
@@ -1769,6 +1874,37 @@ Result<bool> EphemeralRelation::NextPrefix(std::span<const SqlValue> key) {
     return std::unexpected(Misuse("ephemeral prefix key has an invalid width"));
   }
   try {
+    if (impl_->has_memory()) {
+      Impl::MemoryBackend& mem = impl_->Memory();
+      impl_->current_view.reset();
+      if (mem.lookup_cursor == Impl::kEmptyBucket || mem.lookup_prefix_width != key.size()) {
+        impl_->ClearPosition();
+        impl_->state = EphemeralRelationState::kLookupReady;
+        return false;
+      }
+      for (std::uint32_t idx = mem.lookup_next[mem.lookup_cursor]; idx != Impl::kEmptyBucket;
+           idx = mem.lookup_next[idx]) {
+        auto matched = impl_->MatchMemoryLookupPrefix(mem.entries[idx].bytes, key);
+        if (!matched.has_value()) {
+          Error error = std::move(matched.error());
+          Close();
+          return std::unexpected(std::move(error));
+        }
+        if (*matched) {
+          auto loaded = impl_->LoadMemoryCurrent(mem.entries[idx].bytes);
+          if (!loaded.has_value()) {
+            Error error = std::move(loaded.error());
+            Close();
+            return std::unexpected(std::move(error));
+          }
+          mem.lookup_cursor = idx;
+          return true;
+        }
+      }
+      impl_->ClearPosition();
+      impl_->state = EphemeralRelationState::kLookupReady;
+      return false;
+    }
     auto advanced = impl_->AdvancePosition();
     if (!advanced.has_value()) {
       impl_->MarkBtreeFailure();

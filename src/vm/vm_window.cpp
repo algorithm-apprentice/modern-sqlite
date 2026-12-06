@@ -262,12 +262,19 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
     const WindowDescriptor& win_desc = program_->window(operation.window);
     const RuntimeWindow& runtime_win = windows_[operation.window.value()];
 
-    // 1. Read all input rows from sealed kMaterialized input relation.
-    std::vector<std::vector<SqlValue>> rows;
+    // 1. Read all input rows from sealed kMaterialized input relation into flat 1D storage.
+    const std::size_t input_cols = win_desc.input_field_count;
+    std::vector<SqlValue> flat_rows;
+    const std::size_t estimated_rows = input.record_count();
+    if (estimated_rows > 0U && input_cols > 0U &&
+        estimated_rows <= std::numeric_limits<std::size_t>::max() / input_cols) {
+      flat_rows.reserve(estimated_rows * input_cols);
+    }
     auto has_row = input.First();
     if (!has_row.has_value()) {
       return std::unexpected(std::move(has_row.error()));
     }
+    std::size_t row_count = 0U;
     std::size_t read_counter = 0U;
     while (*has_row) {
       if ((++read_counter & 0xffU) == 0U && interrupt_flag_ != nullptr &&
@@ -278,30 +285,43 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
       if (!record.has_value()) {
         return std::unexpected(std::move(record.error()));
       }
-      std::vector<SqlValue> row;
-      row.reserve(win_desc.input_field_count);
-      for (std::uint32_t col = 0; col < win_desc.input_field_count; ++col) {
-        auto field = record->field(col + 1U);
+      RecordCursor cursor = record->cursor();
+      // Skip hidden sequence column at field 0.
+      if (!cursor.Next().has_value()) {
+        return std::unexpected(
+            VmError(ErrorCode::kCorruption, "window input record is missing sequence field"));
+      }
+      for (std::size_t col = 0U; col < input_cols; ++col) {
+        const std::optional<RecordFieldView> field = cursor.Next();
         if (!field.has_value()) {
-          return std::unexpected(std::move(field.error()));
+          return std::unexpected(
+              VmError(ErrorCode::kCorruption, "window input record field count is truncated"));
         }
         auto value = DecodeRecordFieldValue(*field, limits_.maximum_value_bytes);
         if (!value.has_value()) {
           return std::unexpected(std::move(value.error()));
         }
-        row.push_back(std::move(*value));
+        flat_rows.push_back(std::move(*value));
       }
-      rows.push_back(std::move(row));
+      ++row_count;
       has_row = input.Advance();
       if (!has_row.has_value()) {
         return std::unexpected(std::move(has_row.error()));
       }
     }
+    // Release input relation slabs back to TemporaryMemoryAccount before writing output.
+    input.Close();
 
-    const std::size_t row_count = rows.size();
     if (row_count == 0U) {
       return std::nullopt;
     }
+
+    const auto row_ptr = [&](std::size_t row_idx) noexcept -> const SqlValue* {
+      return flat_rows.data() + (row_idx * input_cols);
+    };
+    const auto mut_row_ptr = [&](std::size_t row_idx) noexcept -> SqlValue* {
+      return flat_rows.data() + (row_idx * input_cols);
+    };
 
     const std::size_t inv_count = win_desc.invocations.size();
 
@@ -368,10 +388,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
       }
     }
 
-    std::vector<std::vector<SqlValue>> results(row_count);
-    for (auto& row_results : results) {
-      row_results.resize(inv_count);
-    }
+    std::vector<SqlValue> flat_results(row_count * inv_count);
 
     std::vector<std::size_t> output_order(row_count);
     std::ranges::iota(output_order, std::size_t{0});
@@ -386,6 +403,10 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
     };
     std::size_t work_ticks = 0U;
 
+    std::vector<std::size_t> peer_starts;
+    std::vector<std::size_t> peer_ends;
+    std::vector<std::size_t> row_to_peer;
+
     // 4. Evaluate each sort group across its partitions.
     for (const SortGroup& group : groups) {
       const WindowInvocationDescriptor& leader_desc = win_desc.invocations[group.leader];
@@ -395,9 +416,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
       std::ranges::iota(order, std::size_t{0});
 
       const auto compare_partition = [&](std::size_t a, std::size_t b) noexcept -> int {
+        const SqlValue* const ra = row_ptr(a);
+        const SqlValue* const rb = row_ptr(b);
         for (std::size_t k = 0; k < leader_desc.partition_by.size(); ++k) {
           const WindowColumnKeyDescriptor& key = leader_desc.partition_by[k];
-          const int c = CompareOrderedValue(rows[a][key.field_index], rows[b][key.field_index],
+          const int c = CompareOrderedValue(ra[key.field_index], rb[key.field_index],
                                             *leader_rt.partition_collations[k], key.order,
                                             key.null_placement);
           if (c != 0) {
@@ -407,10 +430,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
         return 0;
       };
       const auto compare_order = [&](std::size_t a, std::size_t b) noexcept -> int {
+        const SqlValue* const ra = row_ptr(a);
+        const SqlValue* const rb = row_ptr(b);
         for (std::size_t k = 0; k < leader_desc.order_by.size(); ++k) {
           const WindowColumnKeyDescriptor& key = leader_desc.order_by[k];
           const int c =
-              CompareOrderedValue(rows[a][key.field_index], rows[b][key.field_index],
+              CompareOrderedValue(ra[key.field_index], rb[key.field_index],
                                   *leader_rt.order_collations[k], key.order, key.null_placement);
           if (c != 0) {
             return c;
@@ -420,13 +445,136 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
       };
 
       if (!leader_desc.partition_by.empty() || !leader_desc.order_by.empty()) {
-        std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) noexcept {
-          const int p = compare_partition(a, b);
-          if (p != 0) {
-            return p < 0;
+        bool sorted_fast = false;
+        if (leader_desc.partition_by.size() == 1U && leader_desc.order_by.size() == 1U &&
+            leader_rt.partition_collations[0]->name() == "BINARY" &&
+            leader_rt.order_collations[0]->name() == "BINARY") {
+          const auto p_col = leader_desc.partition_by[0].field_index;
+          const auto o_col = leader_desc.order_by[0].field_index;
+          const bool p_desc = leader_desc.partition_by[0].order == BytecodeSortOrder::kDescending;
+          const bool o_desc = leader_desc.order_by[0].order == BytecodeSortOrder::kDescending;
+          bool all_text_int = true;
+          bool all_int_int = true;
+          for (std::size_t i = 0U; i < row_count; ++i) {
+            const SqlValue* const r = row_ptr(i);
+            const SqlValueType pt = r[p_col].type();
+            const SqlValueType ot = r[o_col].type();
+            if (ot != SqlValueType::kInteger) {
+              all_text_int = false;
+              all_int_int = false;
+              break;
+            }
+            if (pt != SqlValueType::kText) {
+              all_text_int = false;
+            }
+            if (pt != SqlValueType::kInteger) {
+              all_int_int = false;
+            }
+            if (!all_text_int && !all_int_int) {
+              break;
+            }
           }
-          return compare_order(a, b) < 0;
-        });
+          if (all_text_int) {
+            struct TextIntKey {
+              std::string_view p;
+              std::int64_t o;
+              std::size_t idx;
+            };
+            std::vector<TextIntKey> keys(row_count);
+            for (std::size_t i = 0U; i < row_count; ++i) {
+              const SqlValue* const r = row_ptr(i);
+              keys[i] = TextIntKey{
+                  .p = SqlValueAccess::Text(r[p_col]).bytes(),
+                  .o = SqlValueAccess::Integer(r[o_col]),
+                  .idx = i,
+              };
+            }
+            std::ranges::stable_sort(
+                keys, [p_desc, o_desc](const TextIntKey& a, const TextIntKey& b) noexcept {
+                  if (a.p != b.p) {
+                    return p_desc ? (a.p > b.p) : (a.p < b.p);
+                  }
+                  return o_desc ? (a.o > b.o) : (a.o < b.o);
+                });
+            for (std::size_t i = 0U; i < row_count; ++i) {
+              order[i] = keys[i].idx;
+            }
+            sorted_fast = true;
+          } else if (all_int_int) {
+            struct IntIntKey {
+              std::int64_t p;
+              std::int64_t o;
+              std::size_t idx;
+            };
+            std::vector<IntIntKey> keys(row_count);
+            for (std::size_t i = 0U; i < row_count; ++i) {
+              const SqlValue* const r = row_ptr(i);
+              keys[i] = IntIntKey{
+                  .p = SqlValueAccess::Integer(r[p_col]),
+                  .o = SqlValueAccess::Integer(r[o_col]),
+                  .idx = i,
+              };
+            }
+            std::ranges::stable_sort(
+                keys, [p_desc, o_desc](const IntIntKey& a, const IntIntKey& b) noexcept {
+                  if (a.p != b.p) {
+                    return p_desc ? (a.p > b.p) : (a.p < b.p);
+                  }
+                  return o_desc ? (a.o > b.o) : (a.o < b.o);
+                });
+            for (std::size_t i = 0U; i < row_count; ++i) {
+              order[i] = keys[i].idx;
+            }
+            sorted_fast = true;
+          }
+        } else if (leader_desc.partition_by.empty() && leader_desc.order_by.size() == 1U &&
+                   leader_rt.order_collations[0]->name() == "BINARY") {
+          const auto o_col = leader_desc.order_by[0].field_index;
+          const bool o_desc = leader_desc.order_by[0].order == BytecodeSortOrder::kDescending;
+          bool all_int = true;
+          bool already_sorted = true;
+          std::int64_t prev = 0;
+          for (std::size_t i = 0U; i < row_count; ++i) {
+            const SqlValue& v = row_ptr(i)[o_col];
+            if (v.type() != SqlValueType::kInteger) {
+              all_int = false;
+              break;
+            }
+            const std::int64_t cur = SqlValueAccess::Integer(v);
+            if (i > 0U && (o_desc ? (cur > prev) : (cur < prev))) {
+              already_sorted = false;
+            }
+            prev = cur;
+          }
+          if (all_int) {
+            if (!already_sorted) {
+              struct IntKey {
+                std::int64_t o;
+                std::size_t idx;
+              };
+              std::vector<IntKey> keys(row_count);
+              for (std::size_t i = 0U; i < row_count; ++i) {
+                keys[i] = IntKey{.o = SqlValueAccess::Integer(row_ptr(i)[o_col]), .idx = i};
+              }
+              std::ranges::stable_sort(keys, [o_desc](const IntKey& a, const IntKey& b) noexcept {
+                return o_desc ? (a.o > b.o) : (a.o < b.o);
+              });
+              for (std::size_t i = 0U; i < row_count; ++i) {
+                order[i] = keys[i].idx;
+              }
+            }
+            sorted_fast = true;
+          }
+        }
+        if (!sorted_fast) {
+          std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) noexcept {
+            const int p = compare_partition(a, b);
+            if (p != 0) {
+              return p < 0;
+            }
+            return compare_order(a, b) < 0;
+          });
+        }
         if (!output_order_set) {
           output_order = order;
           output_order_set = true;
@@ -446,10 +594,10 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
         }
         const std::size_t part_size = p_end - p_begin;
 
-        // Precompute peer groups within this partition.
-        std::vector<std::size_t> peer_starts;
-        std::vector<std::size_t> peer_ends;
-        std::vector<std::size_t> row_to_peer(part_size, 0U);
+        // Precompute peer groups within this partition (reusing scratch buffers).
+        peer_starts.clear();
+        peer_ends.clear();
+        row_to_peer.assign(part_size, 0U);
         if (leader_desc.order_by.empty()) {
           peer_starts.push_back(0U);
           peer_ends.push_back(part_size);
@@ -480,11 +628,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
           const RuntimeWindowInvocation& inv_rt = runtime_win.invocations[inv_idx];
           const EvaluatedFrameOffsets& off = offsets[inv_idx];
 
-          const auto row_at = [&](std::size_t r) -> const std::vector<SqlValue>& {
-            return rows[order[p_begin + r]];
+          const auto row_at = [&](std::size_t r) noexcept -> const SqlValue* {
+            return row_ptr(order[p_begin + r]);
           };
-          const auto set_result = [&](std::size_t r, SqlValue val) {
-            results[order[p_begin + r]][inv_idx] = std::move(val);
+          const auto set_result = [&](std::size_t r, SqlValue val) noexcept {
+            flat_results[(order[p_begin + r] * inv_count) + inv_idx] = std::move(val);
           };
 
           // A. Non-frame-dependent ranking & navigation functions.
@@ -794,6 +942,85 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
           if (inv.kind == BytecodeWindowFunctionKind::kAggregate &&
               inv.start_kind == BytecodeWindowFrameBoundKind::kUnboundedPreceding &&
               inv.exclude == BytecodeWindowFrameExclude::kNoOthers) {
+            const BuiltinAggregateKind bkind = inv_rt.aggregate_function->builtin_kind();
+            bool ran_fast_builtin = false;
+            if (!inv.filter_field.has_value() && inv.argument_fields.size() <= 1U &&
+                (bkind == BuiltinAggregateKind::kSum || bkind == BuiltinAggregateKind::kTotal ||
+                 bkind == BuiltinAggregateKind::kCount)) {
+              const bool has_arg = inv.argument_fields.size() == 1U;
+              const std::uint32_t arg_col = has_arg ? inv.argument_fields[0] : 0U;
+              bool numeric_compatible = true;
+              if (has_arg && bkind != BuiltinAggregateKind::kCount) {
+                for (std::size_t i = 0U; i < part_size; ++i) {
+                  const SqlValueType t = row_at(i)[arg_col].type();
+                  if (t != SqlValueType::kInteger && t != SqlValueType::kReal &&
+                      t != SqlValueType::kNull) {
+                    numeric_compatible = false;
+                    break;
+                  }
+                }
+              }
+              if (numeric_compatible) {
+                std::int64_t int_acc = 0;
+                double real_acc = 0.0;
+                bool is_real = (bkind == BuiltinAggregateKind::kTotal);
+                bool has_non_null = false;
+                std::size_t stepped_until = 0U;
+                for (std::size_t r = 0U; r < part_size; ++r) {
+                  if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+                    return std::unexpected(std::move(ok.error()));
+                  }
+                  const auto [f_start, f_end] = compute_bounds(r);
+                  static_cast<void>(f_start);
+                  while (stepped_until < f_end) {
+                    if (bkind == BuiltinAggregateKind::kCount) {
+                      if (!has_arg ||
+                          row_at(stepped_until)[arg_col].type() != SqlValueType::kNull) {
+                        ++int_acc;
+                      }
+                    } else {
+                      const SqlValue& v = row_at(stepped_until)[arg_col];
+                      const SqlValueType t = v.type();
+                      if (t == SqlValueType::kInteger) {
+                        const std::int64_t iv = SqlValueAccess::Integer(v);
+                        has_non_null = true;
+                        if (is_real) {
+                          real_acc += static_cast<double>(iv);
+                        } else {
+                          if ((iv > 0 && int_acc > std::numeric_limits<std::int64_t>::max() - iv) ||
+                              (iv < 0 && int_acc < std::numeric_limits<std::int64_t>::min() - iv)) {
+                            return std::unexpected(
+                                Error::Create(ErrorCode::kGeneric, "integer overflow"));
+                          }
+                          int_acc += iv;
+                        }
+                      } else if (t == SqlValueType::kReal) {
+                        const double rv = SqlValueAccess::Real(v);
+                        has_non_null = true;
+                        if (!is_real) {
+                          real_acc = static_cast<double>(int_acc);
+                          is_real = true;
+                        }
+                        real_acc += rv;
+                      }
+                    }
+                    ++stepped_until;
+                  }
+                  if (bkind == BuiltinAggregateKind::kTotal ||
+                      (bkind != BuiltinAggregateKind::kCount && has_non_null && is_real)) {
+                    set_result(r, SqlValue::Real(real_acc));
+                  } else if (bkind != BuiltinAggregateKind::kCount && !has_non_null) {
+                    set_result(r, SqlValue{});
+                  } else {
+                    set_result(r, SqlValue::Integer(int_acc));
+                  }
+                }
+                ran_fast_builtin = true;
+              }
+            }
+            if (ran_fast_builtin) {
+              continue;
+            }
             AggregateState state = inv_rt.aggregate_function->CreateState();
             const AggregateFunctionContext agg_ctx(*inv_rt.aggregate_collation,
                                                    ByteCount{limits_.maximum_value_bytes});
@@ -940,11 +1167,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
       if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
         return std::unexpected(std::move(ok.error()));
       }
+      SqlValue* const src_row = mut_row_ptr(row_idx);
       for (std::uint32_t p = 0; p < win_desc.passthrough_count; ++p) {
-        out_row[p] = std::move(rows[row_idx][p]);
+        out_row[p] = std::move(src_row[p]);
       }
+      SqlValue* const src_res = flat_results.data() + (row_idx * inv_count);
       for (std::size_t j = 0; j < inv_count; ++j) {
-        out_row[win_desc.passthrough_count + j] = std::move(results[row_idx][j]);
+        out_row[win_desc.passthrough_count + j] = std::move(src_res[j]);
       }
       auto appended = output.AppendRow(out_row);
       if (!appended.has_value()) {

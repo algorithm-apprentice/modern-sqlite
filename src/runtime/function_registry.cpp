@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "json1_internal.hpp"
+#include "like_match.hpp"
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/instrumentation/counters.hpp"
@@ -1062,161 +1063,6 @@ struct SubstrSliceArgs {
 
 constexpr std::size_t kMaximumPatternBytes = 50'000U;
 
-[[nodiscard]] std::vector<std::uint32_t> DecodeUtf8Codepoints(std::string_view text) {
-  std::vector<std::uint32_t> out;
-  out.reserve(text.size());
-  std::size_t offset = 0;
-  while (offset < text.size()) {
-    const DecodedUtf8Codepoint decoded = DecodeNextUtf8(text, offset);
-    if (decoded.valid) {
-      out.push_back(decoded.codepoint);
-      offset += decoded.byte_length;
-    } else {
-      out.push_back(0x110000U + decoded.codepoint);
-      ++offset;
-    }
-  }
-  return out;
-}
-
-[[nodiscard]] std::uint32_t FoldAsciiCodepoint(std::uint32_t cp) noexcept {
-  if (cp >= 'A' && cp <= 'Z') {
-    return cp + ('a' - 'A');
-  }
-  return cp;
-}
-
-[[nodiscard]] bool MatchLikePattern(std::span<const std::uint32_t> pattern,
-                                    std::span<const std::uint32_t> text,
-                                    std::optional<std::uint32_t> escape) noexcept {
-  constexpr std::size_t kNoStar = std::numeric_limits<std::size_t>::max();
-  std::size_t pi = 0;
-  std::size_t ti = 0;
-  std::size_t star_pi = kNoStar;
-  std::size_t star_ti = 0;
-
-  while (ti < text.size()) {
-    if (pi < pattern.size()) {
-      const std::uint32_t pc = pattern[pi];
-      if (escape.has_value() && pc == *escape) {
-        if (pi + 1U < pattern.size() &&
-            FoldAsciiCodepoint(pattern[pi + 1U]) == FoldAsciiCodepoint(text[ti])) {
-          pi += 2U;
-          ++ti;
-          continue;
-        }
-      } else if (pc == '%') {
-        star_pi = ++pi;
-        star_ti = ti;
-        continue;
-      } else if (pc == '_' || FoldAsciiCodepoint(pc) == FoldAsciiCodepoint(text[ti])) {
-        ++pi;
-        ++ti;
-        continue;
-      }
-    }
-    if (star_pi != kNoStar) {
-      pi = star_pi;
-      ti = ++star_ti;
-      continue;
-    }
-    return false;
-  }
-
-  while (pi < pattern.size() && (!escape.has_value() || pattern[pi] != *escape) &&
-         pattern[pi] == '%') {
-    ++pi;
-  }
-  return pi == pattern.size();
-}
-
-[[nodiscard]] bool MatchGlobClass(std::span<const std::uint32_t> pattern, std::size_t& pi,
-                                  std::uint32_t ch) noexcept {
-  std::size_t index = pi + 1U;
-  if (index >= pattern.size()) {
-    return false;
-  }
-  bool invert = false;
-  if (pattern[index] == '^') {
-    invert = true;
-    ++index;
-  }
-  bool matched = false;
-  std::uint32_t prev = 0;
-  bool has_prev = false;
-  bool first = true;
-  while (index < pattern.size()) {
-    const std::uint32_t current = pattern[index++];
-    if (current == ']' && !first) {
-      pi = index;
-      return invert ? !matched : matched;
-    }
-    if (current == '-' && has_prev && index < pattern.size() && pattern[index] != ']') {
-      const std::uint32_t end = pattern[index++];
-      if (ch >= prev && ch <= end) {
-        matched = true;
-      }
-      has_prev = false;
-    } else {
-      if (ch == current) {
-        matched = true;
-      }
-      if (first && current == ']') {
-        has_prev = false;
-      } else {
-        prev = current;
-        has_prev = true;
-      }
-    }
-    first = false;
-  }
-  return false;
-}
-
-[[nodiscard]] bool MatchGlobPattern(std::span<const std::uint32_t> pattern,
-                                    std::span<const std::uint32_t> text) noexcept {
-  constexpr std::size_t kNoStar = std::numeric_limits<std::size_t>::max();
-  std::size_t pi = 0;
-  std::size_t ti = 0;
-  std::size_t star_pi = kNoStar;
-  std::size_t star_ti = 0;
-
-  while (ti < text.size()) {
-    if (pi < pattern.size()) {
-      const std::uint32_t pc = pattern[pi];
-      if (pc == '*') {
-        star_pi = ++pi;
-        star_ti = ti;
-        continue;
-      }
-      if (pc == '?' || (pc != '[' && pc == text[ti])) {
-        ++pi;
-        ++ti;
-        continue;
-      }
-      if (pc == '[') {
-        std::size_t next_pi = pi;
-        if (MatchGlobClass(pattern, next_pi, text[ti])) {
-          pi = next_pi;
-          ++ti;
-          continue;
-        }
-      }
-    }
-    if (star_pi != kNoStar) {
-      pi = star_pi;
-      ti = ++star_ti;
-      continue;
-    }
-    return false;
-  }
-
-  while (pi < pattern.size() && pattern[pi] == '*') {
-    ++pi;
-  }
-  return pi == pattern.size();
-}
-
 [[nodiscard]] Result<SqlValue> LikeFunction(const ScalarFunctionContext&,
                                             std::span<const SqlValue> arguments) {
   for (const SqlValue& argument : arguments) {
@@ -1224,27 +1070,49 @@ constexpr std::size_t kMaximumPatternBytes = 50'000U;
       return SqlValue{};
     }
   }
-  const std::string owned_pattern = TextRepresentation(arguments[0]);
-  const std::string_view pattern_text = TruncateAtNul(owned_pattern);
+  std::string owned_pattern;
+  std::string_view pattern_text;
+  if (arguments[0].type() == SqlValueType::kText) [[likely]] {
+    pattern_text = TruncateAtNul(SqlValueAccess::Text(arguments[0]).bytes());
+  } else {
+    owned_pattern = TextRepresentation(arguments[0]);
+    pattern_text = TruncateAtNul(owned_pattern);
+  }
   if (pattern_text.size() > kMaximumPatternBytes) {
     return std::unexpected(Error::Create(ErrorCode::kGeneric, "LIKE or GLOB pattern too complex"));
   }
   std::optional<std::uint32_t> escape;
   if (arguments.size() == 3U) {
-    const std::string owned_escape = TextRepresentation(arguments[2]);
-    const std::string_view escape_text = TruncateAtNul(owned_escape);
-    const std::vector<std::uint32_t> escape_cps = DecodeUtf8Codepoints(escape_text);
-    if (escape_cps.size() != 1U) {
+    std::string owned_escape;
+    std::string_view escape_text;
+    if (arguments[2].type() == SqlValueType::kText) {
+      escape_text = TruncateAtNul(SqlValueAccess::Text(arguments[2]).bytes());
+    } else {
+      owned_escape = TextRepresentation(arguments[2]);
+      escape_text = TruncateAtNul(owned_escape);
+    }
+    std::size_t esc_off = 0U;
+    if (escape_text.empty()) {
       return std::unexpected(
           Error::Create(ErrorCode::kGeneric, "ESCAPE expression must be a single character"));
     }
-    escape = escape_cps.front();
+    const std::uint32_t esc_cp = runtime_detail::NextPatternCodepoint(escape_text, esc_off);
+    if (esc_off != escape_text.size()) {
+      return std::unexpected(
+          Error::Create(ErrorCode::kGeneric, "ESCAPE expression must be a single character"));
+    }
+    escape = esc_cp;
   }
-  const std::string owned_target = TextRepresentation(arguments[1]);
-  const std::string_view target_text = TruncateAtNul(owned_target);
-  const std::vector<std::uint32_t> pattern_cps = DecodeUtf8Codepoints(pattern_text);
-  const std::vector<std::uint32_t> target_cps = DecodeUtf8Codepoints(target_text);
-  return SqlValue::Integer(MatchLikePattern(pattern_cps, target_cps, escape) ? 1 : 0);
+  std::string owned_target;
+  std::string_view target_text;
+  if (arguments[1].type() == SqlValueType::kText) [[likely]] {
+    target_text = TruncateAtNul(SqlValueAccess::Text(arguments[1]).bytes());
+  } else {
+    owned_target = TextRepresentation(arguments[1]);
+    target_text = TruncateAtNul(owned_target);
+  }
+  return SqlValue::Integer(runtime_detail::MatchLikeUtf8(pattern_text, target_text, escape) ? 1
+                                                                                            : 0);
 }
 
 [[nodiscard]] Result<SqlValue> GlobFunction(const ScalarFunctionContext&,
@@ -1252,16 +1120,26 @@ constexpr std::size_t kMaximumPatternBytes = 50'000U;
   if (arguments[0].type() == SqlValueType::kNull || arguments[1].type() == SqlValueType::kNull) {
     return SqlValue{};
   }
-  const std::string owned_pattern = TextRepresentation(arguments[0]);
-  const std::string_view pattern_text = TruncateAtNul(owned_pattern);
+  std::string owned_pattern;
+  std::string_view pattern_text;
+  if (arguments[0].type() == SqlValueType::kText) [[likely]] {
+    pattern_text = TruncateAtNul(SqlValueAccess::Text(arguments[0]).bytes());
+  } else {
+    owned_pattern = TextRepresentation(arguments[0]);
+    pattern_text = TruncateAtNul(owned_pattern);
+  }
   if (pattern_text.size() > kMaximumPatternBytes) {
     return std::unexpected(Error::Create(ErrorCode::kGeneric, "LIKE or GLOB pattern too complex"));
   }
-  const std::string owned_target = TextRepresentation(arguments[1]);
-  const std::string_view target_text = TruncateAtNul(owned_target);
-  const std::vector<std::uint32_t> pattern_cps = DecodeUtf8Codepoints(pattern_text);
-  const std::vector<std::uint32_t> target_cps = DecodeUtf8Codepoints(target_text);
-  return SqlValue::Integer(MatchGlobPattern(pattern_cps, target_cps) ? 1 : 0);
+  std::string owned_target;
+  std::string_view target_text;
+  if (arguments[1].type() == SqlValueType::kText) [[likely]] {
+    target_text = TruncateAtNul(SqlValueAccess::Text(arguments[1]).bytes());
+  } else {
+    owned_target = TextRepresentation(arguments[1]);
+    target_text = TruncateAtNul(owned_target);
+  }
+  return SqlValue::Integer(runtime_detail::MatchGlobUtf8(pattern_text, target_text) ? 1 : 0);
 }
 
 #if MODERN_SQLITE_ENABLE_PERFORMANCE_PROBE

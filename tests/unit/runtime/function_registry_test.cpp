@@ -1086,5 +1086,66 @@ TEST(CoreFunctionTest, ReviewRegressionsRoundNulUtf8InstrGlobAndLike) {
   ASSERT_FALSE(huge_like.has_value());
 }
 
+TEST(CoreFunctionTest, LikeAndGlobZeroAllocPrefixWildcardsUtf8AndNulEdges) {
+  // ASCII prefix + '_' wildcard matching both ASCII and multi-byte UTF-8 codepoints.
+  ExpectInteger(InvokeCore("like", std::array{TextValue("user_01%"), TextValue("user_01000@x")}),
+                1);
+  ExpectInteger(InvokeCore("like", std::array{TextValue("USER_01%"), TextValue("userX01tail")}), 1);
+  ExpectInteger(InvokeCore("like", std::array{TextValue("user_01%"), TextValue("user_00000@x")}),
+                0);
+  // Multi-byte UTF-8 codepoint (U+00E9, 2 bytes) consumed by '_' wildcard.
+  ExpectInteger(InvokeCore("like", std::array{TextValue("user_01%"), TextValue("user\xC3\xA9"
+                                                                               "01@x")}),
+                1);
+  // Multi-byte UTF-8 3-byte CJK codepoint (U+4E2D) consumed by '_'.
+  ExpectInteger(InvokeCore("like", std::array{TextValue("a_b%"), TextValue("a\xE4\xB8\xAD"
+                                                                           "bxyz")}),
+                1);
+  // Non-ASCII case remains case-sensitive in SQLite LIKE ('É' U+00C9 vs 'é' U+00E9).
+  ExpectInteger(InvokeCore("like", std::array{TextValue("\xC3\x89%"), TextValue("\xC3\xA9"
+                                                                                "tail")}),
+                0);
+  ExpectInteger(InvokeCore("like", std::array{TextValue("\xC3\xA9%"), TextValue("\xC3\xA9"
+                                                                                "tail")}),
+                1);
+
+  // Trailing repeated '%' and match-all '%'.
+  ExpectInteger(InvokeCore("like", std::array{TextValue("abc%%%"), TextValue("ABCDEF")}), 1);
+  ExpectInteger(InvokeCore("like", std::array{TextValue("%%%"), TextValue("")}), 1);
+
+  // Embedded NUL terminates pattern and subject per SQLite LIKE semantics.
+  ExpectInteger(InvokeCore("like", std::array{TextValue("user_01%"), TextValue(std::string{"user\0"
+                                                                                           "01@x",
+                                                                                           10})}),
+                0);
+  ExpectInteger(InvokeCore("like", std::array{TextValue("user_01%"),
+                                              TextValue(std::string{"user_01\0tail", 12})}),
+                1);
+  ExpectInteger(
+      InvokeCore("like", std::array{TextValue(std::string{"ab\0cd", 5}), TextValue("AB")}), 1);
+
+  // ESCAPE handling disables literal-prefix shortcut properly.
+  ExpectInteger(InvokeCore("like", std::array{TextValue("user\\_01%"), TextValue("user_01@x"),
+                                              TextValue("\\")}),
+                1);
+  ExpectInteger(InvokeCore("like", std::array{TextValue("user\\_01%"), TextValue("userX01@x"),
+                                              TextValue("\\")}),
+                0);
+  ExpectInteger(
+      InvokeCore("like", std::array{TextValue("100\\%"), TextValue("100%"), TextValue("\\")}), 1);
+  ExpectInteger(
+      InvokeCore("like", std::array{TextValue("100\\%"), TextValue("1000"), TextValue("\\")}), 0);
+
+  // GLOB with UTF-8 single-char '?', '*', and character classes.
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("a?b*"), TextValue("a\xC3\xA9"
+                                                                           "b123")}),
+                1);
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("a?b*"), TextValue("a\xC3\xA9"
+                                                                           "c123")}),
+                0);
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("[A-Z]*[0-9]"), TextValue("Hello9")}), 1);
+  ExpectInteger(InvokeCore("glob", std::array{TextValue("[A-Z]*[0-9]"), TextValue("hello9")}), 0);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

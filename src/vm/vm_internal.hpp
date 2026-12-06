@@ -1169,6 +1169,7 @@ struct Vm::Impl {
   void AnalyzeFastKernels() noexcept;
   [[nodiscard]] bool TryAnalyzePointAndJoinKernels() noexcept;
   [[nodiscard]] bool TryAnalyzeWriteKernels() noexcept;
+  [[nodiscard]] bool TryAnalyzeJoinFilterWindowKernels() noexcept;
   [[nodiscard]] bool TryRunZeroPinPointLookupFast(VmStep& step_out) noexcept;
   [[nodiscard]] bool TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept;
   [[nodiscard]] Result<std::optional<VmStep>> TryStepFastStream();
@@ -1176,6 +1177,8 @@ struct Vm::Impl {
   [[nodiscard]] Result<FastKernelOutcome> TryRunPointAndJoinKernel(
       std::uint64_t& step_instruction_count);
   [[nodiscard]] Result<FastKernelOutcome> TryRunBulkIntIndexBuild(
+      std::uint64_t& step_instruction_count);
+  [[nodiscard]] Result<FastKernelOutcome> TryRunJoinFilterWindowKernel(
       std::uint64_t& step_instruction_count);
 
   const BytecodeProgram* program_;
