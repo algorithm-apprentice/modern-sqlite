@@ -1057,6 +1057,8 @@ Result<PageCache::Pin> Pager::AcquirePage(PageNumber page_number, bool exclusive
     if (found->has_value()) {
       return std::move(found->value());
     }
+  } else {
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kCacheMisses, 1U);
   }
   if (memory_ephemeral()) {
     return std::unexpected(Internal("in-memory ephemeral page is absent from the cache"));

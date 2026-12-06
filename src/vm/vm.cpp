@@ -273,10 +273,14 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
   }
   if (first_step &&
       limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
-    if ((fast_kernels_.kind == vm_detail::FastKernelKind::kPeekTablePointLookup ||
-         fast_kernels_.kind == vm_detail::FastKernelKind::kPeekIndexPointLookup) &&
-        TryRunZeroPinPointLookupFast(step_out)) {
-      return true;
+    if (fast_kernels_.kind == vm_detail::FastKernelKind::kPeekTablePointLookup ||
+        fast_kernels_.kind == vm_detail::FastKernelKind::kPeekIndexPointLookup) {
+      if (TryRunZeroPinPointLookupFast(step_out)) {
+        return true;
+      }
+      if (pending_fast_error_.has_value()) {
+        return false;
+      }
     }
     if ((fast_kernels_.kind == vm_detail::FastKernelKind::kFastTablePointInsert ||
          fast_kernels_.kind == vm_detail::FastKernelKind::kFastTablePointUpdate) &&
