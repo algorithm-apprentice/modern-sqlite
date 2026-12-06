@@ -24,36 +24,38 @@ class SqlValueAccess {
     Function,
   };
 
-  static constexpr std::size_t kOwnedStorageBytes = sizeof(SqlValue::ByteStorage);
+  static constexpr std::size_t kOwnedStorageBytes = sizeof(SqlValue::StorageUnion);
   static constexpr ByteCount kSharedColumnTerminatorBytes{3};
 
   [[nodiscard]] static std::int64_t Integer(const SqlValue& value) noexcept {
-    const auto* result = std::get_if<std::int64_t>(&value.value_);
-    if (result == nullptr) {
+    if (value.type_ != SqlValueType::kInteger) {
       std::terminate();
     }
-    return *result;
+    return value.data_.integer;
   }
   [[nodiscard]] static double Real(const SqlValue& value) noexcept {
-    const auto* result = std::get_if<double>(&value.value_);
-    if (result == nullptr) {
+    if (value.type_ != SqlValueType::kReal) {
       std::terminate();
     }
-    return *result;
+    return value.data_.real;
   }
   [[nodiscard]] static Utf8View Text(const SqlValue& value) noexcept {
-    const auto result = value.text_value();
-    if (!result.has_value()) {
+    if (value.type_ != SqlValueType::kText) {
       std::terminate();
     }
-    return *result;
+    if (value.size_ == 0U && value.data_.text == nullptr) {
+      return Utf8View{};
+    }
+    return Utf8View{std::string_view{value.data_.text, value.size_}};
   }
   [[nodiscard]] static ByteView Blob(const SqlValue& value) noexcept {
-    const auto result = value.blob_value();
-    if (!result.has_value()) {
+    if (value.type_ != SqlValueType::kBlob) {
       std::terminate();
     }
-    return *result;
+    if (value.size_ == 0U && value.data_.blob == nullptr) {
+      return ByteView{};
+    }
+    return ByteView{value.data_.blob, value.size_};
   }
   [[nodiscard]] static double RealNumber(const SqlValue& value) noexcept;
   // Borrows the input or conversion scratch until either is changed or destroyed.
@@ -81,51 +83,58 @@ class SqlValueAccess {
   static void Subtract(SqlValue& output, const SqlValue& left, const SqlValue& right);
 
   static void SetNull(SqlValue& value) noexcept {
-    value.value_ = std::monostate{};
-    if (!std::holds_alternative<std::monostate>(value.storage_) &&
-        !std::holds_alternative<SqlValue::RetainedBytes>(value.storage_)) {
-      value.storage_ = std::monostate{};
+    if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+      value.ReleaseNonRetainedStorage();
     }
+    value.type_ = SqlValueType::kNull;
+    value.flags_ = 0U;
   }
   static void SetInteger(SqlValue& value, std::int64_t integer) noexcept {
-    if (!std::holds_alternative<std::monostate>(value.storage_) &&
-        !std::holds_alternative<SqlValue::RetainedBytes>(value.storage_)) {
-      value.storage_ = std::monostate{};
+    if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+      value.ReleaseNonRetainedStorage();
     }
-    value.value_ = integer;
+    value.data_.integer = integer;
+    value.type_ = SqlValueType::kInteger;
+    value.flags_ = 0U;
   }
   static void SetReal(SqlValue& value, double real) noexcept {
-    if (!std::holds_alternative<std::monostate>(value.storage_) &&
-        !std::holds_alternative<SqlValue::RetainedBytes>(value.storage_)) {
-      value.storage_ = std::monostate{};
+    if ((value.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+      value.ReleaseNonRetainedStorage();
     }
+    value.flags_ = 0U;
     if (!std::isnan(real)) {
-      value.value_ = real;
+      value.data_.real = real;
+      value.type_ = SqlValueType::kReal;
     } else {
-      value.value_ = std::monostate{};
+      value.type_ = SqlValueType::kNull;
     }
   }
   static void Release(SqlValue& value) noexcept {
-    value.value_ = std::monostate{};
-    value.storage_ = std::monostate{};
+    if (value.storage_kind_ != SqlValue::StorageKind::kNone) {
+      value.DestroyStorage();
+      value.storage_kind_ = SqlValue::StorageKind::kNone;
+    }
+    value.type_ = SqlValueType::kNull;
+    value.flags_ = 0U;
   }
   static void ClearForReuse(SqlValue& value, std::size_t max_retained_bytes = 256U) noexcept {
-    value.value_ = std::monostate{};
-    if (const auto* retained = std::get_if<SqlValue::RetainedBytes>(&value.storage_);
-        retained != nullptr && retained->buffer.size().value() <= max_retained_bytes) {
+    value.type_ = SqlValueType::kNull;
+    value.flags_ = 0U;
+    if (value.storage_kind_ == SqlValue::StorageKind::kNone) {
       return;
     }
-    if (!std::holds_alternative<std::monostate>(value.storage_)) {
-      value.storage_ = std::monostate{};
+    if (value.storage_kind_ == SqlValue::StorageKind::kRetained &&
+        value.storage_.bytes.size().value() <= max_retained_bytes) {
+      return;
     }
+    value.DestroyStorage();
+    value.storage_kind_ = SqlValue::StorageKind::kNone;
   }
   [[nodiscard]] static Status CopyText(SqlValue& value, Utf8View source) noexcept;
   [[nodiscard]] static Status CopyBlob(SqlValue& value, ByteView source) noexcept;
   [[nodiscard]] static Status Copy(SqlValue& destination, const SqlValue& source) noexcept;
   [[nodiscard]] static bool IsStaticBorrow(const SqlValue& value) noexcept {
-    return std::holds_alternative<SqlValue::BorrowedText>(value.value_) ||
-           std::holds_alternative<SqlValue::BorrowedJsonText>(value.value_) ||
-           std::holds_alternative<SqlValue::BorrowedBlob>(value.value_);
+    return (value.flags_ & SqlValue::kFlagStaticBorrow) != 0U;
   }
   [[nodiscard]] static Result<MutableByteView> PrepareBytes(SqlValue& value,
                                                             ByteCount size) noexcept;
@@ -138,29 +147,39 @@ class SqlValueAccess {
     if (&destination == &source) {
       return;
     }
-    switch (source.type()) {
+    switch (source.type_) {
       case SqlValueType::kNull:
         SetNull(destination);
         return;
       case SqlValueType::kInteger:
-        SetInteger(destination, Integer(source));
+        SetInteger(destination, source.data_.integer);
         return;
       case SqlValueType::kReal:
-        SetReal(destination, Real(source));
+        SetReal(destination, source.data_.real);
         return;
       case SqlValueType::kText: {
-        const Utf8View text = Text(source);
-        const std::uint8_t st = source.subtype();
-        SetNull(destination);
-        if (st == kJsonSqlValueSubtype) {
-          destination.value_ = SqlValue::BorrowedJsonText{.view = text};
-        } else {
-          destination.value_ = SqlValue::BorrowedText{.view = text};
+        const char* const text_ptr = source.data_.text;
+        const std::size_t text_size = source.size_;
+        const auto json_bit = static_cast<std::uint8_t>(source.flags_ & SqlValue::kFlagJsonSubtype);
+        if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+          destination.ReleaseNonRetainedStorage();
         }
+        destination.data_.text = text_ptr;
+        destination.size_ = text_size;
+        destination.type_ = SqlValueType::kText;
+        destination.flags_ = static_cast<std::uint8_t>(SqlValue::kFlagStaticBorrow | json_bit);
         return;
       }
       case SqlValueType::kBlob: {
-        BorrowStableBlob(destination, Blob(source));
+        const std::byte* const blob_ptr = source.data_.blob;
+        const std::size_t blob_size = source.size_;
+        if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+          destination.ReleaseNonRetainedStorage();
+        }
+        destination.data_.blob = blob_ptr;
+        destination.size_ = blob_size;
+        destination.type_ = SqlValueType::kBlob;
+        destination.flags_ = SqlValue::kFlagStaticBorrow;
         return;
       }
     }
@@ -170,8 +189,13 @@ class SqlValueAccess {
   static void BorrowStable(SqlValue& destination, const SqlValue&& source) = delete;
   // An independent owner must keep the source bytes immutable until the borrow ends.
   static void BorrowStableBlob(SqlValue& destination, ByteView source) noexcept {
-    SetNull(destination);
-    destination.value_ = SqlValue::BorrowedBlob{.view = source};
+    if ((destination.flags_ & SqlValue::kFlagNeedsRelease) != 0U) {
+      destination.ReleaseNonRetainedStorage();
+    }
+    destination.data_.blob = source.data();
+    destination.size_ = source.size();
+    destination.type_ = SqlValueType::kBlob;
+    destination.flags_ = SqlValue::kFlagStaticBorrow;
   }
 
   [[nodiscard]] static Result<ByteView> RetainBytes(ByteBuffer& storage, ByteView source,

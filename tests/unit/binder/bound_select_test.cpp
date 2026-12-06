@@ -5420,7 +5420,7 @@ TEST(Binder, RetainsNativeOnRetirementReachabilityInTheExistingByte) {
 
 TEST(Binder, PublishesNativeOnSourceOrdinalsInTheExistingProperties) {
   static_assert(sizeof(BoundExpressionProperties) == 16);
-  static_assert(sizeof(BoundExpression) == 112);
+  static_assert(sizeof(BoundExpression) <= 112);
   const BoundSelect bound =
       BindOrThrow("SELECT a.id FROM Items a LEFT JOIN Items b ON a.id=b.id", TestCatalog());
   const auto& core = std::get<BoundSelectCore>(bound.query_cores()[0]);

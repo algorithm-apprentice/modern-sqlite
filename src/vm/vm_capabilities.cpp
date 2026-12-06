@@ -1369,6 +1369,169 @@ Status Vm::AttachExecutionContext(VmExecutionContext context) {
   }
 }
 
+Status Vm::Impl::Initialize() {
+  if (functions_ == nullptr) {
+    return std::unexpected(VmError(ErrorCode::kMisuse, "VM environment is incomplete"));
+  }
+  subroutine_continuations_.reserve(program_->verification_metrics().maximum_subroutine_depth);
+  for (const Collation* collation : available_collations_) {
+    if (collation == nullptr) {
+      return std::unexpected(
+          VmError(ErrorCode::kMisuse, "VM environment contains a null collation"));
+    }
+  }
+  for (const SqlValue& constant : program_->constants()) {
+    if (ValueByteSize(constant) > limits_.maximum_value_bytes) {
+      return std::unexpected(
+          VmError(ErrorCode::kTooLarge, "bytecode constant exceeds the VM value limit"));
+    }
+  }
+
+  for (const ReadCursorDescriptor& descriptor : program_->cursors()) {
+    if (descriptor.storage != CursorStorageKind::kIndex) {
+      continue;
+    }
+    for (const IndexColumnMetadata& column : descriptor.index_columns) {
+      auto collation = ResolveCollation(column.collation);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+    }
+  }
+  for (const WriteCursorDescriptor& descriptor : program_->write_cursors()) {
+    if (descriptor.storage != WriteCursorStorageKind::kIndex) {
+      continue;
+    }
+    for (const IndexColumnMetadata& column : descriptor.index_columns) {
+      auto collation = ResolveCollation(column.collation);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+    }
+  }
+  const auto resolve_ordering_collations = [&](const auto& descriptors) -> Status {
+    for (const auto& descriptor : descriptors) {
+      for (const OrderingColumnMetadata& column : descriptor.key_columns) {
+        auto collation = ResolveCollation(column.collation);
+        if (!collation.has_value()) {
+          return std::unexpected(std::move(collation.error()));
+        }
+      }
+    }
+    return {};
+  };
+  if (auto resolved = resolve_ordering_collations(program_->sorters()); !resolved.has_value()) {
+    return resolved;
+  }
+  if (auto resolved = resolve_ordering_collations(program_->top_ns()); !resolved.has_value()) {
+    return resolved;
+  }
+  if (auto resolved = resolve_ordering_collations(program_->relations()); !resolved.has_value()) {
+    return resolved;
+  }
+  for (std::size_t index = 0; index < program_->record_comparisons().size(); ++index) {
+    const auto& metadata = program_->record_comparisons()[index].key_columns;
+    auto& columns = record_comparison_columns_[index];
+    columns.reserve(metadata.size());
+    for (const RecordComparisonColumnMetadata& key : metadata) {
+      if (auto resolved = ResolveCollation(key.ordering.collation); !resolved.has_value()) {
+        return std::unexpected(std::move(resolved.error()));
+      }
+      columns.push_back(RecordValueComparisonKey{.field_index = key.field_index,
+                                                 .ordering = RuntimeOrderingColumn(key.ordering)});
+    }
+  }
+  for (std::size_t index = 0; index < program_->aggregates().size(); ++index) {
+    const AggregateDescriptor& descriptor = program_->aggregates()[index];
+    auto function = functions_->ResolveAggregate(program_->symbol(descriptor.function),
+                                                 descriptor.argument_count);
+    if (!function.has_value()) {
+      return std::unexpected(std::move(function.error()));
+    }
+    auto collation = ResolveCollation(descriptor.collation);
+    if (!collation.has_value()) {
+      return std::unexpected(std::move(collation.error()));
+    }
+    aggregates_[index].function = *function;
+    aggregates_[index].collation = *collation;
+  }
+  for (std::size_t index = 0; index < program_->windows().size(); ++index) {
+    const WindowDescriptor& win_desc = program_->windows()[index];
+    auto& runtime_win = windows_[index];
+    runtime_win.invocations.resize(win_desc.invocations.size());
+    for (std::size_t inv_idx = 0; inv_idx < win_desc.invocations.size(); ++inv_idx) {
+      const WindowInvocationDescriptor& inv_desc = win_desc.invocations[inv_idx];
+      auto& runtime_inv = runtime_win.invocations[inv_idx];
+      if (inv_desc.kind == BytecodeWindowFunctionKind::kAggregate) {
+        auto function = functions_->ResolveAggregate(
+            program_->symbol(vm_detail::VerifiedOpen(inv_desc.aggregate_function)),
+            inv_desc.argument_fields.size());
+        if (!function.has_value()) {
+          return std::unexpected(std::move(function.error()));
+        }
+        runtime_inv.aggregate_function = *function;
+      }
+      auto agg_coll = ResolveCollation(inv_desc.aggregate_collation);
+      if (!agg_coll.has_value()) {
+        return std::unexpected(std::move(agg_coll.error()));
+      }
+      runtime_inv.aggregate_collation = *agg_coll;
+      runtime_inv.partition_collations.reserve(inv_desc.partition_by.size());
+      for (const WindowColumnKeyDescriptor& key : inv_desc.partition_by) {
+        auto coll = ResolveCollation(key.collation);
+        if (!coll.has_value()) {
+          return std::unexpected(std::move(coll.error()));
+        }
+        runtime_inv.partition_collations.push_back(*coll);
+      }
+      runtime_inv.order_collations.reserve(inv_desc.order_by.size());
+      for (const WindowColumnKeyDescriptor& key : inv_desc.order_by) {
+        auto coll = ResolveCollation(key.collation);
+        if (!coll.has_value()) {
+          return std::unexpected(std::move(coll.error()));
+        }
+        runtime_inv.order_collations.push_back(*coll);
+      }
+    }
+  }
+
+  const std::span<const Instruction> instructions = program_->instructions();
+  for (std::size_t index = 0; index < instructions.size(); ++index) {
+    const Instruction& instruction = instructions[index];
+    if (const auto* compare = std::get_if<CompareInstruction>(&instruction); compare != nullptr) {
+      auto collation = ResolveCollation(compare->collation);
+      if (!collation.has_value()) {
+        return std::unexpected(std::move(collation.error()));
+      }
+      continue;
+    }
+    const auto* call = std::get_if<CallScalarInstruction>(&instruction);
+    const auto* column = std::get_if<CallColumnScalarInstruction>(&instruction);
+    if (call == nullptr && column == nullptr) {
+      continue;
+    }
+    const SymbolId function_symbol = call != nullptr ? call->function : column->function;
+    const std::size_t argument_count = call != nullptr ? call->argument_count : 1U;
+    auto function = functions_->Resolve(program_->symbol(function_symbol), argument_count);
+    if (!function.has_value()) {
+      return std::unexpected(std::move(function.error()));
+    }
+    auto collation = call != nullptr ? ResolveCollation(call->collation)
+                                     : RegisteredCollation(BinaryCollation().name());
+    if (!collation.has_value()) {
+      return std::unexpected(std::move(collation.error()));
+    }
+    resolved_calls_.push_back(vm_detail::ResolvedCall{
+        .address = static_cast<std::uint32_t>(index),
+        .function = *function,
+        .collation = *collation,
+    });
+  }
+  functions_ = nullptr;
+  available_collations_ = {};
+  return {};
+}
+
 Status Vm::DetachExecutionContext() {
   try {
     if (impl_ == nullptr) {

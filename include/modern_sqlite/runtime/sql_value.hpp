@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 
 #include "modern_sqlite/base/bytes.hpp"
@@ -67,19 +68,55 @@ class SqlValue {
 
   SqlValue(const SqlValue&) = delete;
   SqlValue& operator=(const SqlValue&) = delete;
-  SqlValue(SqlValue&& other) noexcept;
-  SqlValue& operator=(SqlValue&& other) noexcept;
-  ~SqlValue() = default;
+  SqlValue(SqlValue&& other) noexcept
+      : data_(other.data_),
+        size_(other.size_),
+        type_(other.type_),
+        flags_(other.flags_),
+        storage_kind_(other.storage_kind_) {
+    if (other.storage_kind_ != StorageKind::kNone) {
+      MoveStorageFrom(other);
+    } else {
+      other.type_ = SqlValueType::kNull;
+      other.flags_ = 0U;
+    }
+  }
+  SqlValue& operator=(SqlValue&& other) noexcept {
+    if (this != &other) {
+      if (storage_kind_ != StorageKind::kNone) {
+        DestroyStorage();
+      }
+      data_ = other.data_;
+      size_ = other.size_;
+      type_ = other.type_;
+      flags_ = other.flags_;
+      storage_kind_ = other.storage_kind_;
+      if (other.storage_kind_ != StorageKind::kNone) {
+        MoveStorageFrom(other);
+      } else {
+        other.type_ = SqlValueType::kNull;
+        other.flags_ = 0U;
+      }
+    }
+    return *this;
+  }
+  ~SqlValue() {
+    if (storage_kind_ != StorageKind::kNone) {
+      DestroyStorage();
+    }
+  }
 
   [[nodiscard]] static SqlValue Integer(std::int64_t value) noexcept {
     SqlValue result;
-    result.value_ = value;
+    result.data_.integer = value;
+    result.type_ = SqlValueType::kInteger;
     return result;
   }
   [[nodiscard]] static SqlValue Real(double value) noexcept {
     SqlValue result;
     if (!std::isnan(value)) {
-      result.value_ = value;
+      result.data_.real = value;
+      result.type_ = SqlValueType::kReal;
     }
     return result;
   }
@@ -88,92 +125,96 @@ class SqlValue {
 
   [[nodiscard]] SqlValue Clone() const;
 
-  [[nodiscard]] SqlValueType type() const noexcept {
-    static constexpr std::array kLogicalTypes{
-        SqlValueType::kNull, SqlValueType::kInteger, SqlValueType::kReal,
-        SqlValueType::kText, SqlValueType::kBlob,    SqlValueType::kText,
-        SqlValueType::kBlob, SqlValueType::kText,    SqlValueType::kText,
-    };
-    static_assert(kLogicalTypes.size() == std::variant_size_v<LogicalValue>);
-    return kLogicalTypes[value_.index()];
-  }
+  [[nodiscard]] SqlValueType type() const noexcept { return type_; }
   [[nodiscard]] std::optional<std::int64_t> integer_value() const noexcept {
-    if (const auto* value = std::get_if<std::int64_t>(&value_); value != nullptr) {
-      return *value;
+    if (type_ == SqlValueType::kInteger) {
+      return data_.integer;
     }
     return std::nullopt;
   }
   [[nodiscard]] std::optional<double> real_value() const noexcept {
-    if (const auto* value = std::get_if<double>(&value_); value != nullptr) {
-      return *value;
+    if (type_ == SqlValueType::kReal) {
+      return data_.real;
     }
     return std::nullopt;
   }
   [[nodiscard]] std::optional<Utf8View> text_value() const noexcept {
-    if (const auto* value = std::get_if<Utf8View>(&value_); value != nullptr) {
-      return *value;
-    }
-    if (const auto* value = std::get_if<BorrowedText>(&value_); value != nullptr) {
-      return value->view;
-    }
-    if (const auto* value = std::get_if<JsonText>(&value_); value != nullptr) {
-      return value->view;
-    }
-    if (const auto* value = std::get_if<BorrowedJsonText>(&value_); value != nullptr) {
-      return value->view;
+    if (type_ == SqlValueType::kText) {
+      if (size_ == 0U && data_.text == nullptr) {
+        return Utf8View{};
+      }
+      return Utf8View{std::string_view{data_.text, size_}};
     }
     return std::nullopt;
   }
   [[nodiscard]] std::optional<ByteView> blob_value() const noexcept {
-    if (const auto* value = std::get_if<ByteView>(&value_); value != nullptr) {
-      return *value;
-    }
-    if (const auto* value = std::get_if<BorrowedBlob>(&value_); value != nullptr) {
-      return value->view;
+    if (type_ == SqlValueType::kBlob) {
+      if (size_ == 0U && data_.blob == nullptr) {
+        return ByteView{};
+      }
+      return ByteView{data_.blob, size_};
     }
     return std::nullopt;
   }
   [[nodiscard]] std::size_t owned_capacity_bytes() const noexcept;
   [[nodiscard]] std::uint8_t subtype() const noexcept {
-    if (std::holds_alternative<JsonText>(value_) ||
-        std::holds_alternative<BorrowedJsonText>(value_)) {
-      return kJsonSqlValueSubtype;
-    }
-    return 0U;
+    return (flags_ & kFlagJsonSubtype) != 0U ? kJsonSqlValueSubtype : 0U;
   }
-  void set_subtype(std::uint8_t subtype) noexcept;
+  void set_subtype(std::uint8_t subtype) noexcept {
+    if (type_ != SqlValueType::kText) {
+      return;
+    }
+    if (subtype == kJsonSqlValueSubtype) {
+      flags_ = static_cast<std::uint8_t>(flags_ | kFlagJsonSubtype);
+    } else {
+      flags_ = static_cast<std::uint8_t>(flags_ & ~kFlagJsonSubtype);
+    }
+  }
 
  private:
   friend class SqlValueAccess;
 
-  struct RetainedBytes {
-    ByteBuffer buffer;
-  };
-  struct BorrowedText {
-    Utf8View view;
-  };
-  struct BorrowedBlob {
-    ByteView view;
-  };
-  struct JsonText {
-    Utf8View view;
-  };
-  struct BorrowedJsonText {
-    Utf8View view;
-  };
-  struct SharedBytes {
-    std::shared_ptr<const ByteBuffer> buffer;
+  static constexpr std::uint8_t kFlagStaticBorrow = 0x01U;
+  static constexpr std::uint8_t kFlagJsonSubtype = 0x02U;
+  static constexpr std::uint8_t kFlagNeedsRelease = 0x04U;
+
+  enum class StorageKind : std::uint8_t {
+    kNone = 0,
+    kString = 1,
+    kByteBuffer = 2,
+    kRetained = 3,
+    kShared = 4,
   };
 
-  using ByteStorage =
-      std::variant<std::monostate, std::string, ByteBuffer, RetainedBytes, SharedBytes>;
-  using LogicalValue = std::variant<std::monostate, std::int64_t, double, Utf8View, ByteView,
-                                    BorrowedText, BorrowedBlob, JsonText, BorrowedJsonText>;
+  union Payload {
+    std::int64_t integer;
+    double real;
+    const char* text;
+    const std::byte* blob;
+  };
 
-  void RebindOwnedText() noexcept;
+  union StorageUnion {
+    constexpr StorageUnion() noexcept : empty{} {}
+    ~StorageUnion() {}
+    StorageUnion(const StorageUnion&) = delete;
+    StorageUnion& operator=(const StorageUnion&) = delete;
 
-  ByteStorage storage_;
-  LogicalValue value_;
+    std::monostate empty;
+    std::string text;
+    ByteBuffer bytes;
+    std::shared_ptr<const ByteBuffer> shared;
+  };
+
+  void DestroyStorage() noexcept;
+  void ReleaseNonRetainedStorage() noexcept;
+  void MoveStorageFrom(SqlValue& other) noexcept;
+
+  Payload data_{.integer = 0};
+  std::size_t size_ = 0;
+  SqlValueType type_ = SqlValueType::kNull;
+  std::uint8_t flags_ = 0;
+  StorageKind storage_kind_ = StorageKind::kNone;
+  StorageUnion storage_{};
 };
 
 [[nodiscard]] SqlValue ApplyAffinity(SqlValue value, TypeAffinity affinity);
