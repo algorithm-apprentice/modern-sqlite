@@ -449,15 +449,50 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       BoundExpressionId expression, RegisterId destination,
       SelectOutputMode mode = SelectOutputMode::Streaming);
 
+  struct OrderedOutputSink {
+    const LogicalCoreOrderLayout* layout;
+    std::optional<SorterId> sorter{};
+    std::optional<TopNId> top_n{};
+    RegisterId record_first{0};
+  };
+
+  struct StreamingOutputSink {};
+
+  using SelectOutputSink = std::variant<StreamingOutputSink, OrderedOutputSink>;
+
   struct SelectOutputContext {
-    SelectOutputMode mode = SelectOutputMode::Streaming;
+    SelectOutputSink sink = StreamingOutputSink{};
     const StreamingCorePlan* core = nullptr;
     std::optional<Label> final_completion{};
-    const LogicalCoreOrderLayout* ordered_layout = nullptr;
-    std::optional<SorterId> ordered_sorter{};
-    std::optional<TopNId> ordered_top_n{};
-    std::optional<RegisterId> ordered_record_first{};
     std::optional<CoroutineId> coroutine{};
+
+    [[nodiscard]] SelectOutputMode mode() const noexcept {
+      return std::holds_alternative<OrderedOutputSink>(sink) ? SelectOutputMode::Ordered
+                                                             : SelectOutputMode::Streaming;
+    }
+
+    [[nodiscard]] bool is_ordered() const noexcept {
+      return std::holds_alternative<OrderedOutputSink>(sink);
+    }
+  };
+
+  struct ActiveAggregateOutput {
+    SelectOutputContext output;
+    Label stopped;
+    Label completion;
+  };
+
+  struct OrderBlockRegisters {
+    RegisterId prefix_previous_first{0};
+    RegisterId prefix_present{0};
+    RegisterId prefix_comparison{0};
+    RegisterId encoded_record{0};
+  };
+
+  struct StreamingDistinctRegisters {
+    RegisterId previous_first{0};
+    RegisterId has_previous{0};
+    RegisterId comparison{0};
   };
 
   enum class OrderingRuntime : std::uint8_t {
@@ -480,8 +515,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::uint32_t index_key_capacity = 0;
     std::optional<RegisterId> index_null_pass;
     std::optional<RegisterId> index_rowid_register;
-    std::optional<RegisterId> rowid_range_rowid_register;
-    std::optional<RegisterId> rowid_range_comparison_register;
+    std::optional<lowering_internal::RowIdRangeEndRegisters> rowid_range_end;
     std::optional<RegisterId> sorter_record_first;
     std::optional<RegisterId> top_n_bound_register;
     std::optional<RegisterId> maximum_integer_register;
@@ -518,21 +552,14 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<SorterId> sorter;
     std::optional<SorterId> grouped_sorter;
     std::optional<TopNId> top_n;
-    std::optional<RegisterId> order_prefix_previous_first;
-    std::optional<RegisterId> order_prefix_present;
-    std::optional<RegisterId> order_prefix_comparison_register;
-    std::optional<RegisterId> encoded_order_record;
+    std::optional<OrderBlockRegisters> order_block_registers;
     std::optional<RecordComparisonId> order_prefix_comparison;
     std::optional<RelationId> distinct_relation;
-    std::optional<RegisterId> distinct_previous_first;
-    std::optional<RegisterId> distinct_has_previous;
-    std::optional<RegisterId> distinct_comparison_register;
+    std::optional<StreamingDistinctRegisters> distinct_stream_registers;
     std::optional<RecordComparisonId> distinct_comparison;
     std::optional<RecordComparisonId> ordered_comparison;
     std::optional<RecordComparisonId> ordered_full_comparison;
-    std::optional<SelectOutputContext> active_aggregate_output{};
-    std::optional<Label> aggregate_core_stopped_label{};
-    std::optional<Label> aggregate_core_completion_label{};
+    std::optional<ActiveAggregateOutput> active_aggregate_output{};
     OrderingRuntime ordering_runtime = OrderingRuntime::kNone;
     lowering_internal::AggregateExpressionSource aggregate_expression_source =
         lowering_internal::AggregateExpressionSource::AccessRow;
@@ -1319,6 +1346,13 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> EmitOffset(Label skipped, bool ordered_drain = false);
 
+  struct LimitCountdownTargets {
+    Label continue_target;
+    Label exhausted_target;
+  };
+
+  [[nodiscard]] LoweringResult<void> EmitLimitCountdown(LimitCountdownTargets targets);
+
   [[nodiscard]] LoweringResult<void> InitializeOrderBlock();
 
   [[nodiscard]] LoweringResult<void> EmitOrderBlockDrain();
@@ -1973,9 +2007,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         return std::unexpected(std::move(resolved.error()));
       }
       range_traversal = *resolved;
-      if (range_traversal->end != nullptr &&
-          (!read_registers_->rowid_range_rowid_register.has_value() ||
-           !read_registers_->rowid_range_comparison_register.has_value())) {
+      if (range_traversal->end != nullptr && !read_registers_->rowid_range_end.has_value()) {
         return std::unexpected(
             InternalFailure("streaming rowid range end registers are incomplete"));
       }
@@ -2076,11 +2108,11 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       if (!binary.has_value()) {
         return std::unexpected(std::move(binary.error()));
       }
+      const lowering_internal::RowIdRangeEndRegisters& range_end =
+          AssumeValue(read_registers_->rowid_range_end);
       if (auto checked = EmitRowIdTraversalEndCheck(
               AssumeValue(builder_), AssumeValue(range_traversal), cursor, AssumeValue(end_key),
-              AssumeValue(read_registers_->rowid_range_rowid_register),
-              AssumeValue(read_registers_->rowid_range_comparison_register), *binary,
-              *positioned_end);
+              range_end.rowid, range_end.comparison, *binary, *positioned_end);
           !checked.has_value()) {
         return checked;
       }

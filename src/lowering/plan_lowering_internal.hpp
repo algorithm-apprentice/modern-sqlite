@@ -26,6 +26,11 @@ enum class AggregateExpressionSource : std::uint8_t {
   Representative,
 };
 
+struct RowIdRangeEndRegisters {
+  RegisterId rowid{0};
+  RegisterId comparison{0};
+};
+
 template <typename T>
 using LoweringResult = std::expected<T, PlanLoweringError>;
 

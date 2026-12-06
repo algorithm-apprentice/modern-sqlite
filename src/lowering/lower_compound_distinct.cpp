@@ -654,16 +654,18 @@ LoweringResult<void> PlanLowerer::EmitNativeWrapperInput() {
     return std::unexpected(std::move(completed.error()));
   }
   read_registers_->row_destination = SelectOutputContext{
-      .mode = SelectOutputMode::Ordered,
-      .final_completion = *completed,
-      .ordered_layout = wrapper_order_layout_,
-      .ordered_sorter = read_registers_->ordering_runtime == OrderingRuntime::kSorter
+      .sink =
+          OrderedOutputSink{
+              .layout = wrapper_order_layout_,
+              .sorter = read_registers_->ordering_runtime == OrderingRuntime::kSorter
                             ? read_registers_->sorter
                             : std::nullopt,
-      .ordered_top_n = read_registers_->ordering_runtime == OrderingRuntime::kTopN
+              .top_n = read_registers_->ordering_runtime == OrderingRuntime::kTopN
                            ? read_registers_->top_n
                            : std::nullopt,
-      .ordered_record_first = read_registers_->sorter_record_first,
+              .record_first = *read_registers_->sorter_record_first,
+          },
+      .final_completion = *completed,
   };
   auto input = EmitNativeProducerBody(0);
   read_registers_->row_destination.reset();
@@ -852,12 +854,14 @@ LoweringResult<void> PlanLowerer::EmitOrderedSelectCore(const StreamingCorePlan&
   if (core.join != nullptr) {
     return EmitJoinedCore(core, select,
                           SelectOutputContext{
-                              .mode = SelectOutputMode::Ordered,
+                              .sink =
+                                  OrderedOutputSink{
+                                      .layout = &layout,
+                                      .sorter = sorter,
+                                      .top_n = top_n,
+                                      .record_first = record_first,
+                                  },
                               .core = &core,
-                              .ordered_layout = &layout,
-                              .ordered_sorter = sorter,
-                              .ordered_top_n = top_n,
-                              .ordered_record_first = record_first,
                           });
   }
   SetStreamingCoreContext(core);
@@ -1010,12 +1014,14 @@ LoweringResult<void> PlanLowerer::EmitOrderedCoreRows(const StreamingCorePlan& c
   const LogicalCoreOrderLayout& layout = read_plan_->core_order_plans()[core.core_index].layout;
   if (core.aggregate != nullptr) {
     return EmitAggregateCore(core, SelectOutputContext{
-                                       .mode = SelectOutputMode::Ordered,
+                                       .sink =
+                                           OrderedOutputSink{
+                                               .layout = &layout,
+                                               .sorter = sorter,
+                                               .top_n = top_n,
+                                               .record_first = *record_first,
+                                           },
                                        .core = &core,
-                                       .ordered_layout = &layout,
-                                       .ordered_sorter = sorter,
-                                       .ordered_top_n = top_n,
-                                       .ordered_record_first = record_first,
                                    });
   }
   if (const auto* values = std::get_if<BoundValuesCore>(core.bound); values != nullptr) {
@@ -1057,31 +1063,28 @@ LoweringResult<void> PlanLowerer::EmitDistinctProjection() {
 LoweringResult<void> PlanLowerer::EmitDistinctMembership(Label duplicate) {
   if (distinct_ != nullptr && distinct_->strategy == PhysicalDistinctStrategy::kOrderedStream) {
     if (!read_registers_->distinct_comparison.has_value() ||
-        !read_registers_->distinct_previous_first.has_value() ||
-        !read_registers_->distinct_has_previous.has_value() ||
-        !read_registers_->distinct_comparison_register.has_value()) {
+        !read_registers_->distinct_stream_registers.has_value()) {
       return std::unexpected(InternalFailure("DISTINCT ordered stream state is incomplete"));
     }
+    const StreamingDistinctRegisters& stream_regs = *read_registers_->distinct_stream_registers;
     auto unique = CreateLabel();
     if (!unique.has_value()) {
       return std::unexpected(std::move(unique.error()));
     }
-    if (auto first =
-            EmitJumpIf(*read_registers_->distinct_has_previous, JumpCondition::kIfFalse, *unique);
+    if (auto first = EmitJumpIf(stream_regs.has_previous, JumpCondition::kIfFalse, *unique);
         !first.has_value()) {
       return first;
     }
     if (auto compared = Append(CompareRecordsInstruction{
             .comparison = *read_registers_->distinct_comparison,
-            .left_first = *read_registers_->distinct_previous_first,
+            .left_first = stream_regs.previous_first,
             .right_first = read_registers_->result_block_first,
-            .output = *read_registers_->distinct_comparison_register,
+            .output = stream_regs.comparison,
         });
         !compared.has_value()) {
       return compared;
     }
-    if (auto dup = EmitJumpIf(*read_registers_->distinct_comparison_register,
-                              JumpCondition::kIfFalse, duplicate);
+    if (auto dup = EmitJumpIf(stream_regs.comparison, JumpCondition::kIfFalse, duplicate);
         !dup.has_value()) {
       return dup;
     }
@@ -1092,7 +1095,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctMembership(Label duplicate) {
       if (auto copied = Append(CopyInstruction{
               .input = RegisterId{read_registers_->result_block_first.value() +
                                   static_cast<std::uint32_t>(field)},
-              .output = RegisterId{read_registers_->distinct_previous_first->value() +
+              .output = RegisterId{stream_regs.previous_first.value() +
                                    static_cast<std::uint32_t>(field)},
           });
           !copied.has_value()) {
@@ -1105,7 +1108,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctMembership(Label duplicate) {
     }
     return Append(LoadConstantInstruction{
         .constant = *one,
-        .output = *read_registers_->distinct_has_previous,
+        .output = stream_regs.has_previous,
     });
   }
   if (!read_registers_->distinct_relation.has_value()) {
@@ -1378,9 +1381,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctTableScan() {
   if (!IsCursorAccess() || !read_registers_->cursor.has_value() ||
       (!ordered_stream && !read_registers_->distinct_relation.has_value()) ||
       (ordered_stream && (!read_registers_->distinct_comparison.has_value() ||
-                          !read_registers_->distinct_previous_first.has_value() ||
-                          !read_registers_->distinct_has_previous.has_value() ||
-                          !read_registers_->distinct_comparison_register.has_value()))) {
+                          !read_registers_->distinct_stream_registers.has_value()))) {
     return std::unexpected(InternalFailure("DISTINCT cursor resources are incomplete"));
   }
   std::optional<Label> closed_completion;
@@ -1406,10 +1407,12 @@ LoweringResult<void> PlanLowerer::EmitDistinctTableScan() {
     if (!null.has_value()) {
       return std::unexpected(std::move(null.error()));
     }
+    const StreamingDistinctRegisters& stream_regs =
+        AssumeValue(read_registers_->distinct_stream_registers);
     for (std::size_t field = 0; field < bound_select_->result_columns().size(); ++field) {
       if (auto initialized = Append(LoadConstantInstruction{
               .constant = *null,
-              .output = RegisterId{read_registers_->distinct_previous_first->value() +
+              .output = RegisterId{stream_regs.previous_first.value() +
                                    static_cast<std::uint32_t>(field)},
           });
           !initialized.has_value()) {
@@ -1418,7 +1421,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctTableScan() {
     }
     if (auto initialized = Append(LoadConstantInstruction{
             .constant = *zero,
-            .output = AssumeValue(read_registers_->distinct_has_previous),
+            .output = stream_regs.has_previous,
         });
         !initialized.has_value()) {
       return initialized;
@@ -1876,8 +1879,7 @@ LoweringResult<void> PlanLowerer::EmitGlobalAggregatePlan() {
           .index_key_first = read_registers_->index_key_first,
           .index_key_capacity = read_registers_->index_key_capacity,
           .index_rowid_register = read_registers_->index_rowid_register,
-          .rowid_range_rowid_register = read_registers_->rowid_range_rowid_register,
-          .rowid_range_comparison_register = read_registers_->rowid_range_comparison_register,
+          .rowid_range_end = read_registers_->rowid_range_end,
           .indexed_min_max_null_constant = indexed_min_max_null_constant_,
       },
       *this);
@@ -1999,8 +2001,7 @@ lowering_internal::GroupedAggregateInput PlanLowerer::MakeGroupedAggregateInput(
       .one_constant = AssumeValue(one_constant_),
       .may_stop_early =
           read_registers_->active_aggregate_output.has_value()
-              ? read_registers_->active_aggregate_output->mode == SelectOutputMode::Streaming &&
-                    HasLimit()
+              ? !read_registers_->active_aggregate_output->output.is_ordered() && HasLimit()
               : HasLimit() && !HasOrdering(),
       .stops_after_output = false,
   };

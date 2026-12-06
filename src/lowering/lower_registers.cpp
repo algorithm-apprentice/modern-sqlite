@@ -302,8 +302,10 @@ LoweringResult<void> PlanLowerer::AllocateRowIdRangeRegisters(
   if (!comparison.has_value()) {
     return std::unexpected(std::move(comparison.error()));
   }
-  read_registers_->rowid_range_rowid_register = *rowid;
-  read_registers_->rowid_range_comparison_register = *comparison;
+  read_registers_->rowid_range_end = lowering_internal::RowIdRangeEndRegisters{
+      .rowid = *rowid,
+      .comparison = *comparison,
+  };
   return {};
 }
 
@@ -520,7 +522,7 @@ bool PlanLowerer::HasOrdering() const noexcept {
   }
   if (wrapper_order_layout_ != nullptr && read_registers_ == &pooled_read_registers_ &&
       (!read_registers_->row_destination.has_value() ||
-       read_registers_->row_destination->mode != SelectOutputMode::Ordered)) {
+       !read_registers_->row_destination->is_ordered())) {
     return true;
   }
   return sort_ != nullptr && !sort_->input_order_satisfied();
@@ -529,7 +531,7 @@ bool PlanLowerer::HasOrdering() const noexcept {
 bool PlanLowerer::HasLimit() const noexcept {
   return read_registers_->limit_register.has_value() &&
          (!read_registers_->row_destination.has_value() ||
-          read_registers_->row_destination->mode != SelectOutputMode::Ordered);
+          !read_registers_->row_destination->is_ordered());
 }
 
 std::span<const BoundOrderingTerm> PlanLowerer::RequestedOrderTerms() const noexcept {
@@ -596,10 +598,12 @@ LoweringResult<void> PlanLowerer::AllocateOrderBlockRegisters() {
   if (!record.has_value()) {
     return std::unexpected(std::move(record.error()));
   }
-  read_registers_->order_prefix_previous_first = *previous;
-  read_registers_->order_prefix_present = *present;
-  read_registers_->order_prefix_comparison_register = *comparison;
-  read_registers_->encoded_order_record = *record;
+  read_registers_->order_block_registers = OrderBlockRegisters{
+      .prefix_previous_first = *previous,
+      .prefix_present = *present,
+      .prefix_comparison = *comparison,
+      .encoded_record = *record,
+  };
   return {};
 }
 
@@ -960,9 +964,11 @@ LoweringResult<void> PlanLowerer::BuildDistinctRegisterLayout() {
     if (!comparison_register.has_value()) {
       return std::unexpected(std::move(comparison_register.error()));
     }
-    read_registers_->distinct_previous_first = *previous_block;
-    read_registers_->distinct_has_previous = *has_previous;
-    read_registers_->distinct_comparison_register = *comparison_register;
+    read_registers_->distinct_stream_registers = StreamingDistinctRegisters{
+        .previous_first = *previous_block,
+        .has_previous = *has_previous,
+        .comparison = *comparison_register,
+    };
   }
 
   if (advanced_order_ != nullptr) {
