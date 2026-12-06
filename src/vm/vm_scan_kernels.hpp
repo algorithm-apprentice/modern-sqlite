@@ -33,6 +33,9 @@ enum class FastKernelKind : std::uint8_t {
   kFastTablePointInsert = 10,
   kFastTablePointUpdate = 11,
   kFastBulkIntIndexBuild = 12,
+  kFastFilteredScanAgg = 13,
+  kFastHashJoinAgg = 14,
+  kFastWindowQuery = 15,
 };
 
 enum class FastReadSourceKind : std::uint8_t {
@@ -242,6 +245,80 @@ struct FastBulkIntIndexBuildPlan {
   bool unique = false;
 };
 
+inline constexpr std::size_t kMaxFastFilterPreds = 4U;
+
+struct FastFilterPred {
+  enum class Kind : std::uint8_t {
+    kIntCompare = 0,
+    kTextLike = 1,
+  };
+  Kind kind = Kind::kIntCompare;
+  std::uint8_t read_col_slot = 0;
+  SqlComparison comparison = SqlComparison::kEqual;
+  std::int64_t int_const = 0;
+  ConstantId pattern_const{0};
+};
+
+struct FastFilteredScanAggPlan {
+  CursorId cursor{0};
+  std::uint32_t loop_pc = 0;
+  std::uint32_t next_pc = 0;
+  std::uint8_t read_col_count = 0;
+  std::array<FastReadColumn, kMaxFastReadCols> read_cols{};
+  std::uint8_t pred_count = 0;
+  std::array<FastFilterPred, kMaxFastFilterPreds> preds{};
+  std::uint8_t agg_count = 0;
+  std::array<FastGlobalAggOp, kMaxFastAggregates> aggs{};
+};
+
+struct FastHashJoinAggPlan {
+  CursorId outer_cursor{0};
+  CursorId build_cursor{0};
+  CursorId view_cursor{0};
+  RelationId relation{0};
+  std::uint32_t check_pc = 0;
+  std::uint32_t outer_next_pc = 0;
+  FastReadColumn build_key_col{};
+  bool has_build_payload_col = false;
+  FastReadColumn build_payload_col{};
+  std::uint32_t build_payload_view_field = 0;
+  FastReadColumn outer_key_col{};
+  TypeAffinity key_affinity = TypeAffinity::kNone;
+  std::uint8_t agg_count = 0;
+  std::array<JoinAggTerm, kMaxFastAggregates> aggs{};
+};
+
+struct FastWindowQueryPlan {
+  CursorId table_cursor{0};
+  RelationId input_relation{0};
+  RelationId output_relation{0};
+  WindowId window{0};
+  std::uint32_t open_tbl_pc = 0;
+  std::uint32_t halt_pc = 0;
+  std::uint32_t result_first = 0;
+  std::uint8_t output_count = 0;
+  std::uint8_t input_col_count = 0;
+  std::array<FastReadColumn, kMaxFastReadCols> input_cols{};
+  std::uint8_t passthrough_count = 0;
+  // Output mapping: output slot i reads field out_src_fields[i] from [passthrough..., win_res].
+  std::array<std::uint8_t, 3> out_src_fields{};
+  bool has_partition = false;
+  std::uint8_t partition_input_col = 0;
+  bool partition_desc = false;
+  std::uint8_t order_input_col = 0;
+  bool order_desc = false;
+  BytecodeWindowFunctionKind win_kind = BytecodeWindowFunctionKind::kAggregate;
+  BuiltinAggregateKind agg_kind = BuiltinAggregateKind::kOther;
+  bool has_agg_arg = false;
+  std::uint8_t agg_arg_input_col = 0;
+  BytecodeWindowFrameUnits frame_units = BytecodeWindowFrameUnits::kRange;
+  BytecodeWindowFrameBoundKind end_kind = BytecodeWindowFrameBoundKind::kCurrentRow;
+  bool has_limit = false;
+  RegisterId limit_reg{0};
+  RegisterId limit_one_reg{0};
+  RegisterId unlimited_reg{0};
+};
+
 struct VmFastKernelPlan {
   FastKernelKind kind = FastKernelKind::kNone;
   std::uint32_t entry_pc = kNoFastPc;
@@ -257,6 +334,9 @@ struct VmFastKernelPlan {
   FastTablePointInsertPlan fast_table_insert{};
   FastTablePointUpdatePlan fast_table_update{};
   FastBulkIntIndexBuildPlan bulk_int_index{};
+  FastFilteredScanAggPlan filtered_scan_agg{};
+  FastHashJoinAggPlan hash_join_agg{};
+  FastWindowQueryPlan window_query{};
 };
 
 enum class FastStreamKind : std::uint8_t {
@@ -289,6 +369,8 @@ struct VmFastStreamState {
   bool has_last_distinct = false;
   std::uint32_t single_row_first = 0;
   std::uint8_t single_row_count = 0;
+  std::uint32_t group_result_first = 0;
+  std::uint8_t group_output_count = 0;
   std::vector<std::int64_t> int_rows;
   std::vector<std::int64_t> radix_scratch;
   std::vector<FastGroupRow> group_rows;
@@ -300,6 +382,8 @@ struct VmFastStreamState {
     has_last_distinct = false;
     single_row_first = 0;
     single_row_count = 0;
+    group_result_first = 0;
+    group_output_count = 0;
     int_rows.clear();
     group_rows.clear();
   }

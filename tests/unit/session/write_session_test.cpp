@@ -2898,5 +2898,256 @@ TEST(WriteSession, FastPointInsertUpdateAndBulkIndexBuildMaintainExactSemantics)
   EXPECT_EQ("ok", ic[0][0].text_value()->bytes());
 }
 
+TEST(WriteSession, FastFilteredScanAndLikeAggregatesHandleEdgeCasesAndFallback) {
+  auto session = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT, pad TEXT)");
+  ExecuteDone(session, "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT, v INT)");
+  ExecuteDone(session, "BEGIN");
+  for (int i = 1; i <= 100; ++i) {
+    ExecuteDone(session, "INSERT INTO t VALUES(" + std::to_string(i) + "," +
+                             std::to_string(i * 10) + "," + std::to_string(i * 100) + ",'p')");
+    const std::string email = (i <= 20) ? ("user_01" + std::to_string(i) + "@x")
+                                        : ((i == 21) ? std::string{"user\xC3\xA9"
+                                                                   "01@x"}
+                                                     : ("user_02" + std::to_string(i) + "@x"));
+    ExecuteDone(session, "INSERT INTO users VALUES(" + std::to_string(i) + ",'" + email + "'," +
+                             std::to_string(i) + ")");
+  }
+  ExecuteDone(session, "INSERT INTO t VALUES(101, NULL, 99999, 'null_k')");
+  ExecuteDone(session, "INSERT INTO t VALUES(102, 50, NULL, 'null_v')");
+  ExecuteDone(session, "INSERT INTO users VALUES(101, NULL, 10)");
+  ExecuteDone(session, "COMMIT");
+  ExecuteDone(session, "CREATE INDEX idx_users_email ON users(email)");
+
+  // Multi-predicate integer filtered scan aggregate (skips NULLs).
+  {
+    const auto rows = QueryRows(
+        session, "SELECT count(*), sum(v), min(v), max(v) FROM t WHERE v > 2000 AND k < 600");
+    ASSERT_EQ(1U, rows.size());
+    // i in [21..59] => 39 rows; sum(i*100) = 100 * (21+59)*39/2 = 156000.
+    EXPECT_EQ(39, rows[0][0].integer_value());
+    EXPECT_EQ(156000, rows[0][1].integer_value());
+    EXPECT_EQ(2100, rows[0][2].integer_value());
+    EXPECT_EQ(5900, rows[0][3].integer_value());
+  }
+
+  // Covering-index LIKE aggregate with '_' wildcard matching both ASCII (20) and UTF-8 'é' (1).
+  {
+    const auto rows = QueryRows(session, "SELECT count(*) FROM users WHERE email LIKE 'user_01%'");
+    ASSERT_EQ(1U, rows.size());
+    EXPECT_EQ(21, rows[0][0].integer_value());
+  }
+  // Match-all '%' skips NULL rows (100 non-NULL rows).
+  {
+    const auto rows = QueryRows(session, "SELECT count(*) FROM users WHERE email LIKE '%'");
+    ASSERT_EQ(1U, rows.size());
+    EXPECT_EQ(100, rows[0][0].integer_value());
+  }
+
+  // ALTER TABLE ADD COLUMN introduces trailing missing fields (treated as NULL).
+  ExecuteDone(session, "ALTER TABLE t ADD COLUMN extra INT");
+  ExecuteDone(session, "INSERT INTO t VALUES(103, 100, 3000, 'new', 77)");
+  {
+    const auto rows = QueryRows(
+        session, "SELECT count(*), count(extra), sum(extra) FROM t WHERE v >= 3000 AND k < 600");
+    ASSERT_EQ(1U, rows.size());
+    // i in [30..59] (30 rows) + row 103 (1 row) = 31 rows; only row 103 has non-NULL extra=77.
+    EXPECT_EQ(31, rows[0][0].integer_value());
+    EXPECT_EQ(1, rows[0][1].integer_value());
+    EXPECT_EQ(77, rows[0][2].integer_value());
+  }
+
+  // Mixed-type values trigger seamless mid-scan fallback with exact SQLite semantics.
+  ExecuteDone(session, "INSERT INTO t VALUES(104, 100, 3500.5, 'real_v', 10)");
+  ExecuteDone(session, "INSERT INTO users VALUES(102, 12345, 5)");
+  {
+    const auto rows =
+        QueryRows(session, "SELECT count(*), sum(v) FROM t WHERE v > 2000 AND k < 600");
+    ASSERT_EQ(1U, rows.size());
+    // 39 original + row 103 (3000) + row 104 (3500.5) = 41 rows; sum = 162500.5.
+    EXPECT_EQ(41, rows[0][0].integer_value());
+    ASSERT_TRUE(rows[0][1].real_value().has_value());
+    EXPECT_DOUBLE_EQ(162500.5, *rows[0][1].real_value());
+  }
+  {
+    const auto rows = QueryRows(session, "SELECT count(*) FROM users WHERE email LIKE '123%'");
+    ASSERT_EQ(1U, rows.size());
+    EXPECT_EQ(1, rows[0][0].integer_value());
+  }
+}
+
+TEST(WriteSession, FastHashJoinAggregatesHandleNullsDuplicatesOverflowAndFallback) {
+  auto session = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(session, "CREATE TABLE a(id INTEGER PRIMARY KEY, k INT, v INT)");
+  ExecuteDone(session, "CREATE TABLE b(id INTEGER PRIMARY KEY, k INT, w INT)");
+  ExecuteDone(session, "BEGIN");
+  for (int i = 1; i <= 50; ++i) {
+    ExecuteDone(session, "INSERT INTO a VALUES(" + std::to_string(i) + "," +
+                             std::to_string(i % 10) + "," + std::to_string(i * 2) + ")");
+  }
+  ExecuteDone(session, "INSERT INTO a VALUES(51, NULL, 1000)");
+  for (int j = 1; j <= 10; ++j) {
+    // Duplicate key 3 in build table + NULL key + NULL payload.
+    const std::string k_sql = (j == 10) ? "NULL" : std::to_string(j == 9 ? 3 : j % 5);
+    const std::string w_sql = (j == 8) ? "NULL" : std::to_string(j * 10);
+    ExecuteDone(session,
+                "INSERT INTO b VALUES(" + std::to_string(j) + "," + k_sql + "," + w_sql + ")");
+  }
+  ExecuteDone(session, "COMMIT");
+
+  // Compute exact expected join result via nested loop in C++.
+  struct RowA {
+    std::optional<std::int64_t> k;
+    std::int64_t v = 0;
+  };
+  struct RowB {
+    std::optional<std::int64_t> k;
+    std::optional<std::int64_t> w;
+  };
+  std::vector<RowA> va;
+  for (int i = 1; i <= 50; ++i) {
+    va.push_back(RowA{.k = i % 10, .v = i * 2});
+  }
+  va.push_back(RowA{.k = std::nullopt, .v = 1000});
+  std::vector<RowB> vb;
+  for (int j = 1; j <= 10; ++j) {
+    vb.push_back(RowB{
+        .k = (j == 10) ? std::nullopt : std::optional<std::int64_t>{j == 9 ? 3 : j % 5},
+        .w = (j == 8) ? std::nullopt : std::optional<std::int64_t>{j * 10},
+    });
+  }
+  std::int64_t exp_cnt = 0;
+  std::int64_t exp_sum = 0;
+  for (const auto& ra : va) {
+    if (!ra.k.has_value()) {
+      continue;
+    }
+    for (const auto& rb : vb) {
+      if (rb.k.has_value() && *ra.k == *rb.k) {
+        ++exp_cnt;
+        if (rb.w.has_value()) {
+          exp_sum += ra.v + *rb.w;
+        }
+      }
+    }
+  }
+
+  const auto rows =
+      QueryRows(session, "SELECT count(*), sum(a.v + b.w) FROM a JOIN b ON a.k = b.k");
+  ASSERT_EQ(1U, rows.size());
+  EXPECT_EQ(exp_cnt, rows[0][0].integer_value());
+  EXPECT_EQ(exp_sum, rows[0][1].integer_value());
+
+  // Empty build table yields count=0, sum=NULL.
+  ExecuteDone(session, "CREATE TABLE empty_b(id INTEGER PRIMARY KEY, k INT, w INT)");
+  const auto empty_rows = QueryRows(
+      session, "SELECT count(*), sum(a.v + empty_b.w) FROM a JOIN empty_b ON a.k = empty_b.k");
+  ASSERT_EQ(1U, empty_rows.size());
+  EXPECT_EQ(0, empty_rows[0][0].integer_value());
+  EXPECT_EQ(SqlValueType::kNull, empty_rows[0][1].type());
+
+  // Arithmetic overflow promotes to REAL via seamless fallback.
+  ExecuteDone(session, "INSERT INTO a VALUES(52, 777, 9223372036854775800)");
+  ExecuteDone(session, "INSERT INTO b VALUES(11, 777, 100)");
+  const auto ovf_rows =
+      QueryRows(session, "SELECT count(*), sum(a.v + b.w) FROM a JOIN b ON a.k = b.k");
+  ASSERT_EQ(1U, ovf_rows.size());
+  EXPECT_EQ(exp_cnt + 1, ovf_rows[0][0].integer_value());
+  EXPECT_EQ(SqlValueType::kReal, ovf_rows[0][1].type());
+}
+
+TEST(WriteSession, FastWindowQueriesHandlePartitionsOrderingLimitPeerTiesAndOverflow) {
+  auto session = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(session, "CREATE TABLE w(id INTEGER PRIMARY KEY, tag TEXT, grp INT, ord INT, v INT)");
+  ExecuteDone(session, "BEGIN");
+  // Insert rows out-of-order on `ord` with duplicate peer keys and NULL values.
+  ExecuteDone(session, "INSERT INTO w VALUES(1, 'b', 2, 20, 10)");
+  ExecuteDone(session, "INSERT INTO w VALUES(2, 'a', 1, 30, 100)");
+  ExecuteDone(session, "INSERT INTO w VALUES(3, 'a', 1, 10, 5)");
+  ExecuteDone(session, "INSERT INTO w VALUES(4, 'a', 1, 10, 15)");
+  ExecuteDone(session, "INSERT INTO w VALUES(5, 'b', 2, 10, NULL)");
+  ExecuteDone(session, "INSERT INTO w VALUES(6, 'b', 2, 10, 7)");
+  ExecuteDone(session, "COMMIT");
+
+  // 1. Default RANGE frame (peer ties share cumulative sum) with TEXT partition + LIMIT
+  // mid-partition.
+  {
+    const auto rows =
+        QueryRows(session, "SELECT id, sum(v) OVER (PARTITION BY tag ORDER BY ord) FROM w LIMIT 4");
+    ASSERT_EQ(4U, rows.size());
+    // Partition 'a': ord=10 (id=3, v=5; id=4, v=15 -> peer sum 20), ord=30 (id=2, v=100 -> 120)
+    // Partition 'b': ord=10 (id=5, NULL; id=6, 7 -> peer sum 7), LIMIT 4 stops at id=5!
+    EXPECT_EQ(3, rows[0][0].integer_value());
+    EXPECT_EQ(20, rows[0][1].integer_value());
+    EXPECT_EQ(4, rows[1][0].integer_value());
+    EXPECT_EQ(20, rows[1][1].integer_value());
+    EXPECT_EQ(2, rows[2][0].integer_value());
+    EXPECT_EQ(120, rows[2][1].integer_value());
+    EXPECT_EQ(5, rows[3][0].integer_value());
+    EXPECT_EQ(7, rows[3][1].integer_value());
+  }
+
+  // 2. ROWS frame (row-by-row running sum, no peer grouping) with INTEGER partition DESC.
+  {
+    const auto rows = QueryRows(
+        session,
+        "SELECT id, sum(v) OVER (PARTITION BY grp ORDER BY ord ROWS BETWEEN UNBOUNDED PRECEDING "
+        "AND CURRENT ROW) FROM w");
+    ASSERT_EQ(6U, rows.size());
+    // grp=1: id=3 (5), id=4 (20), id=2 (120); grp=2: id=5 (NULL), id=6 (7), id=1 (17).
+    EXPECT_EQ(3, rows[0][0].integer_value());
+    EXPECT_EQ(5, rows[0][1].integer_value());
+    EXPECT_EQ(4, rows[1][0].integer_value());
+    EXPECT_EQ(20, rows[1][1].integer_value());
+    EXPECT_EQ(2, rows[2][0].integer_value());
+    EXPECT_EQ(120, rows[2][1].integer_value());
+    EXPECT_EQ(5, rows[3][0].integer_value());
+    EXPECT_EQ(SqlValueType::kNull, rows[3][1].type());
+    EXPECT_EQ(6, rows[4][0].integer_value());
+    EXPECT_EQ(7, rows[4][1].integer_value());
+    EXPECT_EQ(1, rows[5][0].integer_value());
+    EXPECT_EQ(17, rows[5][1].integer_value());
+  }
+
+  // 3. RANK(), DENSE_RANK(), ROW_NUMBER(), and LIMIT 0.
+  {
+    const auto rk =
+        QueryRows(session, "SELECT id, rank() OVER (PARTITION BY tag ORDER BY ord) FROM w");
+    ASSERT_EQ(6U, rk.size());
+    EXPECT_EQ(1, rk[0][1].integer_value());
+    EXPECT_EQ(1, rk[1][1].integer_value());
+    EXPECT_EQ(3, rk[2][1].integer_value());
+    const auto drk =
+        QueryRows(session, "SELECT id, dense_rank() OVER (PARTITION BY tag ORDER BY ord) FROM w");
+    ASSERT_EQ(6U, drk.size());
+    EXPECT_EQ(1, drk[0][1].integer_value());
+    EXPECT_EQ(1, drk[1][1].integer_value());
+    EXPECT_EQ(2, drk[2][1].integer_value());
+    const auto lim0 = QueryRows(
+        session, "SELECT id, row_number() OVER (PARTITION BY tag ORDER BY ord) FROM w LIMIT 0");
+    EXPECT_TRUE(lim0.empty());
+  }
+
+  // 4. NULL partition fallback and integer overflow error.
+  ExecuteDone(session, "INSERT INTO w VALUES(7, NULL, NULL, 1, 50)");
+  {
+    const auto rows =
+        QueryRows(session, "SELECT id, sum(v) OVER (PARTITION BY tag ORDER BY ord) FROM w");
+    ASSERT_EQ(7U, rows.size());
+    EXPECT_EQ(7, rows[0][0].integer_value());
+    EXPECT_EQ(50, rows[0][1].integer_value());
+  }
+  ExecuteDone(session, "CREATE TABLE ovf(id INTEGER PRIMARY KEY, tag TEXT, v INT)");
+  ExecuteDone(session, "INSERT INTO ovf VALUES(1, 'a', 9223372036854775807)");
+  ExecuteDone(session, "INSERT INTO ovf VALUES(2, 'a', 1)");
+  {
+    auto prepared =
+        PrepareOne(session, "SELECT id, sum(v) OVER (PARTITION BY tag ORDER BY id) FROM ovf");
+    const auto first = prepared.Step();
+    ASSERT_FALSE(first.has_value());
+    EXPECT_NE(std::string::npos, first.error().message().find("integer overflow"));
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite

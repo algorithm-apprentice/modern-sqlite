@@ -1076,7 +1076,10 @@ void Vm::Impl::AnalyzeFastKernels() noexcept {
   if (TryAnalyzeScanTopNReject(*program_, fast_kernels_)) {
     return;
   }
-  (void)TryAnalyzeGlobalScanAggregate(*program_, aggregates_, fast_kernels_);
+  if (TryAnalyzeGlobalScanAggregate(*program_, aggregates_, fast_kernels_)) {
+    return;
+  }
+  (void)TryAnalyzeJoinFilterWindowKernels();
 }
 
 Result<std::optional<VmStep>> Vm::Impl::TryStepFastStream() {
@@ -1105,10 +1108,14 @@ Result<std::optional<VmStep>> Vm::Impl::TryStepFastStream() {
         state_ = VmState::kDone;
         return std::optional<VmStep>{VmStep::kDone};
       }
-      const HashGroupByPlan& plan = fast_kernels_.hash_group;
       const FastGroupRow& row = fast_stream_.group_rows[fast_stream_.index++];
-      const std::uint32_t first = plan.result_first.value();
-      for (std::uint8_t i = 0U; i < plan.output_count; ++i) {
+      const std::uint32_t first = fast_stream_.group_output_count != 0U
+                                      ? fast_stream_.group_result_first
+                                      : fast_kernels_.hash_group.result_first.value();
+      const std::uint8_t out_cnt = fast_stream_.group_output_count != 0U
+                                       ? fast_stream_.group_output_count
+                                       : fast_kernels_.hash_group.output_count;
+      for (std::uint8_t i = 0U; i < out_cnt; ++i) {
         const FastGroupValue& v = row.values[i];
         if (v.kind == FastGroupValue::Kind::kInteger) {
           SqlValueAccess::SetInteger(registers_[first + i], v.integer);
@@ -1119,7 +1126,7 @@ Result<std::optional<VmStep>> Vm::Impl::TryStepFastStream() {
         }
       }
       row_first_ = first;
-      row_count_ = plan.output_count;
+      row_count_ = out_cnt;
       state_ = VmState::kRow;
       return std::optional<VmStep>{VmStep::kRow};
     }
@@ -2242,6 +2249,10 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
       return TryRunPointAndJoinKernel(step_instruction_count);
     case FastKernelKind::kFastBulkIntIndexBuild:
       return TryRunBulkIntIndexBuild(step_instruction_count);
+    case FastKernelKind::kFastFilteredScanAgg:
+    case FastKernelKind::kFastHashJoinAgg:
+    case FastKernelKind::kFastWindowQuery:
+      return TryRunJoinFilterWindowKernel(step_instruction_count);
     case FastKernelKind::kFastTablePointInsert:
     case FastKernelKind::kFastTablePointUpdate:
       return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};

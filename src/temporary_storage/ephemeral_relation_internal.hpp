@@ -1,11 +1,13 @@
 #ifndef MODERN_SQLITE_SRC_TEMPORARY_STORAGE_EPHEMERAL_RELATION_INTERNAL_HPP_
 #define MODERN_SQLITE_SRC_TEMPORARY_STORAGE_EPHEMERAL_RELATION_INTERNAL_HPP_
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -323,10 +325,105 @@ struct EphemeralMemoryBackend {
   std::vector<EphemeralMemoryEntry> entries;
   std::vector<std::uint32_t> buckets;
   std::vector<std::uint32_t> sorted_order;
+  std::vector<std::uint32_t> lookup_heads;
+  std::vector<std::uint32_t> lookup_next;
+  std::size_t lookup_prefix_width = 0;
+  std::uint32_t lookup_cursor = std::numeric_limits<std::uint32_t>::max();
   std::size_t occupied_slots = 0;
   std::size_t scan_pos = 0;
   std::size_t accounted_bytes = 0;
 };
+
+[[nodiscard]] inline Result<void> PopulateMemoryLookupBuckets(
+    EphemeralMemoryBackend& mem, std::size_t cap, std::size_t prefix_width,
+    std::span<const BuiltinHashCollation> hash_collations,
+    std::span<const IndexColumnOrder> key_columns, RecordCodecOptions record_options) {
+  constexpr std::uint32_t kEmpty = std::numeric_limits<std::uint32_t>::max();
+  mem.lookup_heads.assign(cap, kEmpty);
+  mem.lookup_next.assign(mem.entries.size(), kEmpty);
+  const std::size_t mask = cap - 1U;
+  const auto prefix_colls = hash_collations.first(std::min(prefix_width, hash_collations.size()));
+  const bool single_col = prefix_width == 1U && !prefix_colls.empty();
+  for (std::size_t i = mem.entries.size(); i-- > 0U;) {
+    const EphemeralMemoryEntry& entry = mem.entries[i];
+    if (!entry.live) {
+      continue;
+    }
+    std::uint64_t hash = 0U;
+    bool hashed = false;
+    if (single_col) {
+      const FastRecordScalar fast = TryReadInlineRecordField(entry.bytes, 0U, true);
+      if (fast.kind == FastRecordScalarKind::kInteger) {
+        hash = 0x517cc1b727220a95ULL;
+        HashCombine(hash, 2ULL);
+        HashCombine(hash, std::bit_cast<std::uint64_t>(fast.integer_value));
+        hashed = true;
+      } else if (fast.kind == FastRecordScalarKind::kText) {
+        hash = 0x517cc1b727220a95ULL;
+        HashCombine(hash, 4ULL);
+        HashText(hash,
+                 std::string_view{reinterpret_cast<const char*>(fast.bytes_value.data()),
+                                  fast.bytes_value.size()},
+                 prefix_colls[0]);
+        hashed = true;
+      }
+    }
+    if (!hashed) {
+      auto parsed = RecordView::Parse(entry.bytes, record_options);
+      if (!parsed.has_value()) {
+        return std::unexpected(std::move(parsed.error()));
+      }
+      hash = HashRecordKeyPrefix(*parsed, prefix_colls);
+    }
+    const std::size_t bucket = static_cast<std::size_t>(hash) & mask;
+    mem.lookup_next[i] = mem.lookup_heads[bucket];
+    mem.lookup_heads[bucket] = static_cast<std::uint32_t>(i);
+  }
+  // Preserve exact key_columns ordering within buckets that contain > 1 entry.
+  std::vector<std::uint32_t> chain;
+  std::optional<Error> sort_error;
+  for (std::size_t b = 0U; b < cap; ++b) {
+    const std::uint32_t head = mem.lookup_heads[b];
+    if (head == kEmpty || mem.lookup_next[head] == kEmpty) {
+      continue;
+    }
+    chain.clear();
+    for (std::uint32_t cur = head; cur != kEmpty; cur = mem.lookup_next[cur]) {
+      chain.push_back(cur);
+    }
+    std::ranges::stable_sort(chain, [&](std::uint32_t lhs_idx, std::uint32_t rhs_idx) -> bool {
+      if (sort_error.has_value()) {
+        return false;
+      }
+      auto lhs = RecordView::Parse(mem.entries[lhs_idx].bytes, record_options);
+      if (!lhs.has_value()) {
+        sort_error = std::move(lhs.error());
+        return false;
+      }
+      auto rhs = RecordView::Parse(mem.entries[rhs_idx].bytes, record_options);
+      if (!rhs.has_value()) {
+        sort_error = std::move(rhs.error());
+        return false;
+      }
+      auto cmp = CompareRecordPrefixes(*lhs, *rhs, key_columns);
+      if (!cmp.has_value()) {
+        sort_error = std::move(cmp.error());
+        return false;
+      }
+      return *cmp == std::weak_ordering::less;
+    });
+    if (sort_error.has_value()) {
+      return std::unexpected(std::move(*sort_error));
+    }
+    mem.lookup_heads[b] = chain.front();
+    for (std::size_t k = 0U; k + 1U < chain.size(); ++k) {
+      mem.lookup_next[chain[k]] = chain[k + 1U];
+    }
+    mem.lookup_next[chain.back()] = kEmpty;
+  }
+  mem.lookup_prefix_width = prefix_width;
+  return {};
+}
 
 }  // namespace modern_sqlite::ephemeral_detail
 

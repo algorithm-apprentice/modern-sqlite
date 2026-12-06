@@ -1756,7 +1756,9 @@ EphemeralRelationDescriptor Vm::Impl::RuntimeRelationDescriptor(
       .prefer_in_memory_hash = descriptor.relation_purpose == RelationPurpose::kMembership ||
                                descriptor.relation_purpose == RelationPurpose::ReusableMembership ||
                                descriptor.relation_purpose == RelationPurpose::ScopedMembership ||
-                               descriptor.relation_purpose == RelationPurpose::kMaterialized,
+                               descriptor.relation_purpose == RelationPurpose::kMaterialized ||
+                               (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0 &&
+                                descriptor.relation_purpose == RelationPurpose::kLookup),
   };
   runtime.key_columns = RuntimeOrderingColumns(descriptor.key_columns);
   runtime.record_options = record_options_;

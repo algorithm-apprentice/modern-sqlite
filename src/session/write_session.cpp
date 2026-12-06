@@ -379,11 +379,11 @@ struct WriteSession::State final {
       return std::unexpected(LogicalFailure(logical.error()));
     }
     auto physical = OptimizeLogicalStatementPlan(
-        std::move(*logical),
-        OptimizerOptions{
-            .allow_file_backed_automatic_indexes = temporary_storage.file_spill_enabled(),
-            .virtual_tables = reg_snap->virtual_table_registry(),
-        });
+        std::move(*logical), OptimizerOptions{
+                                 .allow_file_backed_automatic_indexes =
+                                     temporary_storage.file_spill_enabled() || in_memory,
+                                 .virtual_tables = reg_snap->virtual_table_registry(),
+                             });
     if (!physical.has_value()) {
       return std::unexpected(OptimizerFailure(physical.error()));
     }

@@ -227,6 +227,7 @@ set(
     src/vm/vm.cpp
     src/vm/vm_capabilities.cpp
     src/vm/vm_cursor_mutation.cpp
+    src/vm/vm_join_filter_kernels.cpp
     src/vm/vm_point_kernels.cpp
     src/vm/vm_scan_kernels.cpp
     src/vm/vm_window.cpp
@@ -1041,6 +1042,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_functions.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_vtab.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/like_match.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sqlite_float.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sqlite_float.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/sql_value.cpp"
@@ -1107,6 +1109,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/vm/vm.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_capabilities.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_cursor_mutation.cpp"
+  "${PROJECT_SOURCE_DIR}/src/vm/vm_join_filter_kernels.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_window.cpp"
   "${PROJECT_SOURCE_DIR}/src/vm/vm_internal.hpp"
   "${PROJECT_SOURCE_DIR}/benchmarks/read_performance.cpp"

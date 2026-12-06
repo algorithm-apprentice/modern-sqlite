@@ -1482,5 +1482,93 @@ TEST(EphemeralRelation, QueueSupportsFifoAndPriorityOrderingWithPurposeGuards) {
   }
 }
 
+TEST(EphemeralRelation, LookupHashPreservesCollationOrderingAndSpillsUnderBudget) {
+  EphemeralRelationDescriptor desc{
+      .field_count = 3,
+      .key_field_count = 3,
+      .key_columns =
+          {
+              IndexColumnOrder{NoCaseCollation()},
+              IndexColumnOrder{BinaryCollation(), IndexSortDirection::kDescending},
+              IndexColumnOrder{BinaryCollation()},
+          },
+      .purpose = EphemeralRelationPurpose::kLookup,
+      .prefer_in_memory_hash = true,
+  };
+
+  auto make_row = [](SqlValue k0, std::int64_t k1, std::int64_t k2) {
+    return TakeValue(EncodeRecord(
+        std::array<SqlValue, 3>{std::move(k0), SqlValue::Integer(k1), SqlValue::Integer(k2)}));
+  };
+
+  // 1. In-memory hash lookup preserves exact multi-column sorted order within duplicate buckets
+  // and handles NOCASE, NULL probes, missing keys, and repeated re-probes.
+  {
+    RelationEnvironment environment{TemporaryStoreMode::kMemory};
+    EphemeralRelation rel = TakeValue(environment.storage().CreateEphemeralRelation(desc));
+    // Insert out of sorted order for NOCASE key "a"/"A" and DESC tie-breaker k1.
+    EXPECT_EQ(EphemeralInsertResult::kInserted,
+              TakeValue(rel.Insert(make_row(SqlValue::Text("a"), 10, 1),
+                                   EphemeralInsertMode::kKeepExisting)));
+    EXPECT_EQ(EphemeralInsertResult::kInserted,
+              TakeValue(rel.Insert(make_row(SqlValue::Text("A"), 30, 2),
+                                   EphemeralInsertMode::kKeepExisting)));
+    EXPECT_EQ(EphemeralInsertResult::kInserted,
+              TakeValue(rel.Insert(make_row(SqlValue::Text("a"), 20, 3),
+                                   EphemeralInsertMode::kKeepExisting)));
+    EXPECT_EQ(EphemeralInsertResult::kInserted,
+              TakeValue(rel.Insert(make_row(SqlValue::Text("b"), 5, 4),
+                                   EphemeralInsertMode::kKeepExisting)));
+    EXPECT_EQ(
+        EphemeralInsertResult::kInserted,
+        TakeValue(rel.Insert(make_row(SqlValue{}, 99, 5), EphemeralInsertMode::kKeepExisting)));
+    RequireStatus(rel.SealForLookup());
+
+    for (int round = 0; round < 2; ++round) {
+      std::vector<std::int64_t> seen_k1;
+      const std::array probe_a{SqlValue::Text("A")};
+      ASSERT_TRUE(TakeValue(rel.SeekPrefix(probe_a)));
+      do {
+        const auto view = TakeValue(rel.current_record());
+        const auto f1 = view.field(1);
+        ASSERT_TRUE(f1.has_value() && f1->integer_value().has_value());
+        seen_k1.push_back(*f1->integer_value());
+      } while (TakeValue(rel.NextPrefix(probe_a)));
+      EXPECT_EQ((std::vector<std::int64_t>{30, 20, 10}), seen_k1);
+
+      const std::array probe_missing{SqlValue::Text("zzz")};
+      EXPECT_FALSE(TakeValue(rel.SeekPrefix(probe_missing)));
+
+      const std::array probe_null{SqlValue{}};
+      ASSERT_TRUE(TakeValue(rel.SeekPrefix(probe_null)));
+      const auto null_view = TakeValue(rel.current_record());
+      EXPECT_EQ(99, null_view.field(1)->integer_value());
+      EXPECT_FALSE(TakeValue(rel.NextPrefix(probe_null)));
+    }
+  }
+
+  // 2. Under tight file-mode memory budget, spilling to B-tree yields identical results.
+  {
+    RelationEnvironment environment{TemporaryStoreMode::kFile, ByteCount{4096U}};
+    EphemeralRelation rel = TakeValue(environment.storage().CreateEphemeralRelation(desc));
+    for (std::int64_t i = 0; i < 60; ++i) {
+      const std::string key = (i % 3 == 0) ? "dup" : ("k" + std::to_string(i));
+      EXPECT_EQ(EphemeralInsertResult::kInserted,
+                TakeValue(rel.Insert(make_row(SqlValue::Text(key), i, i * 2),
+                                     EphemeralInsertMode::kKeepExisting)));
+    }
+    RequireStatus(rel.SealForLookup());
+    std::vector<std::int64_t> seen;
+    const std::array probe_dup{SqlValue::Text("DUP")};
+    ASSERT_TRUE(TakeValue(rel.SeekPrefix(probe_dup)));
+    do {
+      seen.push_back(*TakeValue(rel.current_record()).field(1)->integer_value());
+    } while (TakeValue(rel.NextPrefix(probe_dup)));
+    ASSERT_EQ(20U, seen.size());
+    EXPECT_EQ(57, seen.front());
+    EXPECT_EQ(0, seen.back());
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite
