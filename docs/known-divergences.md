@@ -23,8 +23,8 @@ safety defects must be fixed directly rather than parked here.
 ## P1 — Deferred Improvements (Post-Feature / Hardening Pass)
 
 - **Remaining performance optimization headroom (post-V1.0):**
-  - Phase 5.3 (`harden-engine`) closed the major high-cardinality `DISTINCT` gap (~14x faster via canonical-hash spillable in-memory `EphemeralRelation`), halved batched `INSERT` and bounded top-N latency (2x faster), and accelerated B-tree scans/lookups and materialized `INSERT ... SELECT` (3.8x faster).
-  - Remaining interpreter/planner opportunities for post-V1.0 tuning include ordered-index `DISTINCT` elimination (avoiding ephemeral relations when an index already provides the `DISTINCT` order), direct bytecode dispatch (replacing `std::variant` visitation in `Vm::Impl::Dispatch`), and retained write-statement B-tree cursor reuse across explicit batch `INSERT`s.
+  - The V1.0 performance sprint (PRs A–O) implemented direct hot-opcode dispatch in `Vm::Impl::Step`, ordered-index streaming `DISTINCT`, zero-`std::expected` B-tree seeks and frame reuse, branchless index integer search, inline record decoding, `FastStatementToken` statement lifecycle, in-memory rollback journaling for `:memory:` databases, rightmost `INSERT` / in-place `UPDATE` fast paths, and `EphemeralRelation::InsertValues` direct register probing — bringing all 14 core read, index, join, sort/group, and write benchmarks to `1.3x–2.0x` native SQLite 3.54.1.
+  - Remaining post-V1.0 tuning opportunities include SIMD/vectorized record comparison, JIT/threaded-code VM dispatch, and cross-statement retained B-tree write cursors.
 - **Deferred SQLite quirks & long-tail features**:
   - `TEMP` / `TEMPORARY` schema objects (`CREATE TEMP TABLE`, `CREATE TEMP VIEW`, `CREATE TEMP TRIGGER`) and `ATTACH DATABASE`.
   - Multi-arm `WITH RECURSIVE` CTEs (SQLite 3.44+ extension with more than one recursive `UNION`/`UNION ALL` step).
