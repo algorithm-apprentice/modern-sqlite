@@ -740,7 +740,7 @@ bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
   // In-order B-tree range scan across leaves & interior separators with zero cursor allocations.
   while (true) {
     if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
-      return FailFast(vm_detail::VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+      return false;
     }
     const std::size_t cell_cnt = cur.cell_count();
     for (; cur_idx < cell_cnt; ++cur_idx) {
