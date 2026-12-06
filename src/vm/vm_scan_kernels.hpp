@@ -26,6 +26,10 @@ enum class FastKernelKind : std::uint8_t {
   kHashGroupBy = 3,
   kSortedIntDistinct = 4,
   kIntUnion = 5,
+  kPeekTablePointLookup = 6,
+  kPeekIndexPointLookup = 7,
+  kPeekIndexRangeTableAgg = 8,
+  kPeekIndexNestedLoopJoinAgg = 9,
 };
 
 enum class FastReadSourceKind : std::uint8_t {
@@ -129,6 +133,72 @@ struct IntUnionPlan {
   UnionBranchScan right{};
 };
 
+struct PeekTablePointLookupPlan {
+  CursorId cursor{0};
+  ParameterId param{0};
+  RegisterId result_first{0};
+  std::uint8_t output_count = 0;
+  std::array<FastReadColumn, kMaxFastReadCols> output_cols{};
+};
+
+struct PeekIndexPointLookupPlan {
+  CursorId index_cursor{0};
+  bool has_table_cursor = false;
+  CursorId table_cursor{0};
+  ParameterId param{0};
+  TypeAffinity affinity = TypeAffinity::kNone;
+  bool index_descending = false;
+  std::uint32_t index_rowid_field = 0;
+  RegisterId result_first{0};
+  std::uint8_t output_count = 0;
+  std::array<FastReadColumn, kMaxFastReadCols> output_cols{};
+  std::array<bool, kMaxFastReadCols> output_from_index{};
+};
+
+struct PeekIndexRangeTableAggPlan {
+  CursorId index_cursor{0};
+  CursorId table_cursor{0};
+  std::uint32_t loop_pc = 0;
+  std::uint32_t next_pc = 0;
+  IndexRangeEndMode range_mode = IndexRangeEndMode::kInclusive;
+  RegisterId range_key_reg{0};
+  std::uint32_t range_exit_pc = 0;
+  bool index_descending = false;
+  std::uint32_t index_rowid_field = 0;
+  std::uint8_t read_col_count = 0;
+  std::array<FastReadColumn, kMaxFastReadCols> read_cols{};
+  std::uint8_t agg_count = 0;
+  std::array<FastGlobalAggOp, kMaxFastAggregates> aggs{};
+};
+
+struct JoinAggTerm {
+  std::uint32_t aggregate_index = 0;
+  BuiltinAggregateKind kind = BuiltinAggregateKind::kOther;
+  bool has_argument = false;
+  bool is_binary = false;
+  BinaryOperation binary_op = BinaryOperation::kAdd;
+  // When !is_binary: source_is_outer selects outer vs inner col.
+  // When is_binary: lhs_is_outer & rhs_is_outer select outer vs inner col.
+  bool lhs_is_outer = false;
+  bool rhs_is_outer = false;
+  FastReadColumn lhs_col{};
+  FastReadColumn rhs_col{};
+};
+
+struct PeekIndexNestedLoopJoinAggPlan {
+  CursorId outer_cursor{0};
+  CursorId index_cursor{0};
+  CursorId table_cursor{0};
+  std::uint32_t loop_pc = 0;
+  std::uint32_t outer_next_pc = 0;
+  FastReadColumn outer_key_col{};
+  TypeAffinity key_affinity = TypeAffinity::kNone;
+  bool index_descending = false;
+  std::uint32_t index_rowid_field = 0;
+  std::uint8_t agg_count = 0;
+  std::array<JoinAggTerm, kMaxFastAggregates> aggs{};
+};
+
 struct VmFastKernelPlan {
   FastKernelKind kind = FastKernelKind::kNone;
   std::uint32_t entry_pc = kNoFastPc;
@@ -137,6 +207,10 @@ struct VmFastKernelPlan {
   HashGroupByPlan hash_group{};
   SortedIntDistinctPlan distinct{};
   IntUnionPlan int_union{};
+  PeekTablePointLookupPlan peek_table_point{};
+  PeekIndexPointLookupPlan peek_index_point{};
+  PeekIndexRangeTableAggPlan peek_range_table_agg{};
+  PeekIndexNestedLoopJoinAggPlan peek_join_agg{};
 };
 
 enum class FastStreamKind : std::uint8_t {
@@ -144,6 +218,7 @@ enum class FastStreamKind : std::uint8_t {
   kSortedIntDistinct = 1,
   kIntVector = 2,
   kGroupRows = 3,
+  kSingleRowDone = 4,
 };
 
 struct FastGroupValue {
@@ -166,6 +241,8 @@ struct VmFastStreamState {
   std::size_t index = 0;
   std::int64_t last_distinct_val = 0;
   bool has_last_distinct = false;
+  std::uint32_t single_row_first = 0;
+  std::uint8_t single_row_count = 0;
   std::vector<std::int64_t> int_rows;
   std::vector<std::int64_t> radix_scratch;
   std::vector<FastGroupRow> group_rows;
@@ -175,6 +252,8 @@ struct VmFastStreamState {
     index = 0;
     last_distinct_val = 0;
     has_last_distinct = false;
+    single_row_first = 0;
+    single_row_count = 0;
     int_rows.clear();
     group_rows.clear();
   }

@@ -274,69 +274,248 @@ struct RowidSearchContext {
   std::size_t cell_content_offset = 0;
 };
 
+struct RowidCellDecodeParams {
+  const std::byte* page_data = nullptr;
+  const std::byte* ptr_base = nullptr;
+  std::size_t cell_content_offset = 0;
+  std::size_t usable_size = 0;
+  std::size_t max_offset = 0;
+  std::uint32_t locking_page = 0;
+};
+
 template <bool kLeaf>
-[[nodiscard]] inline bool TrySearchRowidFast(const RowidSearchContext& ctx, std::int64_t rowid,
-                                             BtreePageSearchResult& out) noexcept {
+[[nodiscard]] inline bool DecodeRowidCellKey(const RowidCellDecodeParams& p, std::size_t idx,
+                                             std::int64_t& key_out) noexcept {
+  std::uint16_t raw_off = 0U;
+  std::memcpy(&raw_off, p.ptr_base + (idx * 2U), sizeof(raw_off));
+  const std::size_t offset =
+      std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+  if (offset < p.cell_content_offset || offset > p.max_offset) [[unlikely]] {
+    return false;
+  }
+  const std::byte* const cell_ptr = p.page_data + offset;
+  const std::size_t cell_avail = p.usable_size - offset;
+  std::size_t cursor = 0U;
+  if constexpr (!kLeaf) {
+    std::uint32_t raw_child = 0U;
+    std::memcpy(&raw_child, cell_ptr, sizeof(raw_child));
+    const std::uint32_t child =
+        std::endian::native == std::endian::little ? std::byteswap(raw_child) : raw_child;
+    if (child == 0U || child > kMaximumPageNumber || child == p.locking_page) [[unlikely]] {
+      return false;
+    }
+    cursor = 4U;
+  } else {
+    const auto p0 = std::to_integer<std::uint8_t>(cell_ptr[0]);
+    if (p0 < 0x80U) [[likely]] {
+      cursor = 1U;
+    } else if (cell_avail >= 2U && std::to_integer<std::uint8_t>(cell_ptr[1]) < 0x80U) {
+      cursor = 2U;
+    } else {
+      return false;
+    }
+  }
+  if (cursor >= cell_avail) [[unlikely]] {
+    return false;
+  }
+  const std::byte* const rp = cell_ptr + cursor;
+  const std::size_t ravail = cell_avail - cursor;
+  const auto r0 = std::to_integer<std::uint8_t>(rp[0]);
+  if (r0 < 0x80U) {
+    key_out = static_cast<std::int64_t>(r0);
+    return true;
+  }
+  if (ravail >= 2U && std::to_integer<std::uint8_t>(rp[1]) < 0x80U) {
+    key_out =
+        static_cast<std::int64_t>((static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) |
+                                  static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[1])));
+    return true;
+  }
+  if (ravail >= 3U && std::to_integer<std::uint8_t>(rp[2]) < 0x80U) {
+    key_out = static_cast<std::int64_t>(
+        (static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
+        (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[1]) & 0x7FU) << 7U) |
+        static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[2])));
+    return true;
+  }
+  return false;
+}
+
+template <bool kLeaf>
+[[nodiscard]] bool TrySearchRowidFast(const RowidSearchContext& ctx, std::int64_t rowid,
+                                      BtreePageSearchResult& out) noexcept {
   const std::size_t usable_size = ctx.geometry.usable_size().value();
-  const PageNumber locking_page = ctx.geometry.locking_page();
-  const std::size_t max_offset = usable_size - (kLeaf ? 4U : 5U);
-  const std::byte* const page_data = ctx.page.data();
-  const std::byte* const ptr_base = page_data + ctx.ptr_array;
+  const RowidCellDecodeParams dp{
+      .page_data = ctx.page.data(),
+      .ptr_base = ctx.page.data() + ctx.ptr_array,
+      .cell_content_offset = ctx.cell_content_offset,
+      .usable_size = usable_size,
+      .max_offset = usable_size - (kLeaf ? 4U : 5U),
+      .locking_page = ctx.geometry.locking_page().value(),
+  };
+
+  if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
+    const std::size_t n = ctx.cell_count;
+    if (n >= 4U) [[likely]] {
+      std::array<std::int64_t, 2> bounds{};
+      const std::array<std::size_t, 2> bound_indices{0U, n - 1U};
+      for (std::size_t b = 0U; b < 2U; ++b) {
+        if (!DecodeRowidCellKey<kLeaf>(dp, bound_indices[b], bounds[b])) {
+          return false;
+        }
+      }
+      const std::int64_t k_first = bounds[0];
+      const std::int64_t k_last = bounds[1];
+      if (rowid <= k_first) {
+        out = BtreePageSearchResult{
+            .cell_index = 0U,
+            .insertion_index = 0U,
+            .comparison = (rowid == k_first) ? 0 : 1,
+        };
+        return true;
+      }
+      if (rowid >= k_last) {
+        out = BtreePageSearchResult{
+            .cell_index = n - 1U,
+            .insertion_index = (rowid == k_last) ? (n - 1U) : n,
+            .comparison = (rowid == k_last) ? 0 : -1,
+        };
+        return true;
+      }
+      if (k_last > k_first) [[likely]] {
+        const std::uint64_t span =
+            static_cast<std::uint64_t>(k_last) - static_cast<std::uint64_t>(k_first);
+        const std::uint64_t delta =
+            static_cast<std::uint64_t>(rowid) - static_cast<std::uint64_t>(k_first);
+        const std::size_t lo = 1U;
+        std::size_t hi = n - 1U;
+        std::size_t guess = 0U;
+        if constexpr (kLeaf) {
+          if (span == static_cast<std::uint64_t>(n - 1U)) [[likely]] {
+            guess = static_cast<std::size_t>(delta);
+          }
+        }
+        if (guess == 0U) {
+          std::size_t approx = 1U;
+          if (span <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+              [[likely]] {
+            const auto f_delta = static_cast<double>(static_cast<std::int64_t>(delta));
+            const auto f_span = static_cast<double>(static_cast<std::int64_t>(span));
+            const auto f_n = static_cast<double>(static_cast<std::int32_t>(n - 1U));
+            approx = static_cast<std::size_t>(static_cast<std::int32_t>((f_delta * f_n) / f_span));
+          } else {
+            approx = static_cast<std::size_t>(
+                (static_cast<double>(delta) * static_cast<double>(n - 1U)) /
+                static_cast<double>(span));
+          }
+          guess = std::clamp<std::size_t>(approx, 1U, n - 2U);
+        }
+
+        // Single-site interpolation + 1-step neighbor probe + branchless binary search.
+        std::size_t probe = guess;
+        std::int32_t phase = 0;  // 0 = guess, 1 = neighbor +1, -1 = neighbor -1, 2 = binsearch
+        std::size_t base = lo;
+        std::size_t len = hi - lo;
+        while (true) {
+          std::int64_t key = 0;
+          if (!DecodeRowidCellKey<kLeaf>(dp, probe, key)) {
+            return false;
+          }
+          if (phase == 0) {
+            if (key == rowid) [[likely]] {
+              out = BtreePageSearchResult{
+                  .cell_index = probe, .insertion_index = probe, .comparison = 0};
+              return true;
+            }
+            if (key < rowid) {
+              if (probe + 1U >= n - 1U) {
+                out = BtreePageSearchResult{
+                    .cell_index = n - 1U, .insertion_index = n - 1U, .comparison = 1};
+                return true;
+              }
+              phase = 1;
+              ++probe;
+            } else {
+              if (probe <= 1U) {
+                out =
+                    BtreePageSearchResult{.cell_index = 1U, .insertion_index = 1U, .comparison = 1};
+                return true;
+              }
+              phase = -1;
+              --probe;
+            }
+            continue;
+          }
+          if (phase == 1) {
+            if (key >= rowid) [[likely]] {
+              out = BtreePageSearchResult{
+                  .cell_index = probe,
+                  .insertion_index = probe,
+                  .comparison = (key == rowid) ? 0 : 1,
+              };
+              return true;
+            }
+            base = probe + 1U;
+            len = (n - 1U) - base;
+            if (len == 0U) {
+              out = BtreePageSearchResult{
+                  .cell_index = n - 1U, .insertion_index = n - 1U, .comparison = 1};
+              return true;
+            }
+            phase = 2;
+            probe = base + (len >> 1U);
+            continue;
+          }
+          if (phase == -1) {
+            if (key <= rowid) [[likely]] {
+              const std::size_t hit = (key == rowid) ? probe : (probe + 1U);
+              out = BtreePageSearchResult{
+                  .cell_index = hit,
+                  .insertion_index = hit,
+                  .comparison = (key == rowid) ? 0 : 1,
+              };
+              return true;
+            }
+            hi = probe;
+            base = 1U;
+            len = hi - 1U;
+            if (len == 0U) {
+              out = BtreePageSearchResult{.cell_index = hi, .insertion_index = hi, .comparison = 1};
+              return true;
+            }
+            phase = 2;
+            probe = base + (len >> 1U);
+            continue;
+          }
+          // Phase 2: tight branchless binary search on [base, base + len).
+          if (key == rowid) {
+            out = BtreePageSearchResult{
+                .cell_index = probe, .insertion_index = probe, .comparison = 0};
+            return true;
+          }
+          const std::size_t half = len >> 1U;
+          const bool lt = key < rowid;
+          base = lt ? (probe + 1U) : base;
+          len = lt ? (len - half - 1U) : half;
+          if (len == 0U) {
+            out =
+                BtreePageSearchResult{.cell_index = base, .insertion_index = base, .comparison = 1};
+            return true;
+          }
+          probe = base + (len >> 1U);
+        }
+      }
+    }
+  }
+
   std::int32_t lower = 0;
   std::int32_t upper = static_cast<std::int32_t>(ctx.cell_count) - 1;
   auto index = static_cast<std::int32_t>(static_cast<std::uint32_t>(upper) >> 1U);
   std::uint64_t probes = 0U;
   while (true) {
     const auto idx = static_cast<std::size_t>(index);
-    std::uint16_t raw_off = 0U;
-    std::memcpy(&raw_off, ptr_base + (idx * 2U), sizeof(raw_off));
-    const std::size_t offset =
-        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
-    if (offset < ctx.cell_content_offset || offset > max_offset) {
-      return false;
-    }
-    const std::byte* const cell_ptr = page_data + offset;
-    const std::size_t cell_avail = usable_size - offset;
-    std::size_t cursor = 0U;
-    if constexpr (!kLeaf) {
-      const std::uint32_t child =
-          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cell_ptr[0])) << 24U) |
-          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cell_ptr[1])) << 16U) |
-          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cell_ptr[2])) << 8U) |
-          static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cell_ptr[3]));
-      if (child == 0U || child > kMaximumPageNumber || child == locking_page.value()) {
-        return false;
-      }
-      cursor = 4U;
-    } else {
-      const auto p0 = std::to_integer<std::uint8_t>(cell_ptr[0]);
-      if (p0 < 0x80U) {
-        cursor = 1U;
-      } else if (cell_avail >= 2U && std::to_integer<std::uint8_t>(cell_ptr[1]) < 0x80U) {
-        cursor = 2U;
-      } else {
-        return false;
-      }
-    }
-    if (cursor >= cell_avail) {
-      return false;
-    }
-    const std::byte* const rp = cell_ptr + cursor;
-    const std::size_t ravail = cell_avail - cursor;
     std::int64_t key = 0;
-    const auto r0 = std::to_integer<std::uint8_t>(rp[0]);
-    if (r0 < 0x80U) {
-      key = static_cast<std::int64_t>(r0);
-    } else if (ravail >= 2U && std::to_integer<std::uint8_t>(rp[1]) < 0x80U) {
-      key = static_cast<std::int64_t>(
-          (static_cast<std::uint64_t>(r0 & 0x7FU) << 7U) |
-          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[1])));
-    } else if (ravail >= 3U && std::to_integer<std::uint8_t>(rp[2]) < 0x80U) {
-      key = static_cast<std::int64_t>(
-          (static_cast<std::uint64_t>(r0 & 0x7FU) << 14U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[1]) & 0x7FU) << 7U) |
-          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(rp[2])));
-    } else {
+    if (!DecodeRowidCellKey<kLeaf>(dp, idx, key)) {
       return false;
     }
     ++probes;
@@ -781,105 +960,152 @@ struct DecodedTwoInt64 {
   return true;
 }
 
-template <bool kLeaf, bool kDesc, bool kPositiveBias>
-[[nodiscard]] bool TrySearchIndexInt64Biased(const IndexCellDecodeContext& ctx, std::int64_t target,
-                                             BtreePageSearchResult& result) noexcept {
-  const std::byte* const page_data = ctx.page.data();
-  const std::byte* const ptr_base = page_data + ctx.ptr_array;
-  const auto content_off = static_cast<std::uint32_t>(ctx.cell_content_offset);
-  const auto max_off = static_cast<std::uint32_t>(ctx.max_offset);
-  const auto usable_size = static_cast<std::uint32_t>(ctx.usable_size);
-  const auto max_local = static_cast<std::uint32_t>(ctx.max_local);
-  const std::uint32_t locking_page = ctx.geometry.locking_page().value();
+struct IndexCellFastParams {
+  const std::byte* page_data = nullptr;
+  const std::byte* ptr_base = nullptr;
+  std::uint32_t content_off = 0;
+  std::uint32_t max_off = 0;
+  std::uint32_t usable_size = 0;
+  std::uint32_t max_local = 0;
+  std::uint32_t locking_page = 0;
+};
+
+struct IndexSearchRange {
+  std::uint32_t lo = 0;
+  std::uint32_t hi = 0;
+};
+
+template <bool kLeaf>
+[[nodiscard]] inline bool DecodeIndexInt64CellFast(const IndexCellDecodeContext& ctx,
+                                                   const IndexCellFastParams& p,
+                                                   std::uint32_t index,
+                                                   std::int64_t& lv_out) noexcept {
   constexpr std::uint32_t kPrefix = kLeaf ? 1U : 5U;
-  std::uint32_t lower = 0U;
-  auto upper = static_cast<std::uint32_t>(ctx.cell_count);
-  std::uint32_t last_index = 0U;
-  bool last_go_right = false;
-  std::uint32_t probes = 0U;
-  while (lower < upper) {
-    const std::uint32_t index = lower + ((upper - lower - 1U) >> 1U);
-    std::uint16_t raw_off = 0U;
-    std::memcpy(&raw_off, ptr_base + (static_cast<std::size_t>(index) * 2U), sizeof(raw_off));
-    const std::uint32_t offset =
-        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
-    if (offset < content_off || offset > max_off) [[unlikely]] {
+  std::uint16_t raw_off = 0U;
+  std::memcpy(&raw_off, p.ptr_base + (static_cast<std::size_t>(index) * 2U), sizeof(raw_off));
+  const std::uint32_t offset =
+      std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
+  if (offset < p.content_off || offset > p.max_off) [[unlikely]] {
+    return false;
+  }
+  const std::byte* const cell_ptr = p.page_data + offset;
+  if constexpr (!kLeaf) {
+    std::uint32_t raw_le = 0U;
+    std::memcpy(&raw_le, cell_ptr, sizeof(raw_le));
+    const std::uint32_t raw_child =
+        std::endian::native == std::endian::little ? std::byteswap(raw_le) : raw_le;
+    if (raw_child == 0U || raw_child > kMaximumPageNumber || raw_child == p.locking_page)
+        [[unlikely]] {
       return false;
     }
-    const std::byte* const cell_ptr = page_data + offset;
-    if constexpr (!kLeaf) {
-      std::uint32_t raw_le = 0U;
-      std::memcpy(&raw_le, cell_ptr, sizeof(raw_le));
-      const std::uint32_t raw_child =
-          std::endian::native == std::endian::little ? std::byteswap(raw_le) : raw_le;
-      if (raw_child == 0U || raw_child > kMaximumPageNumber || raw_child == locking_page)
-          [[unlikely]] {
+  }
+  const std::uint32_t payload_size = std::to_integer<std::uint8_t>(cell_ptr[kPrefix - 1U]);
+  const std::byte* const rec = cell_ptr + kPrefix;
+  const std::uint32_t body_offset = offset + kPrefix + 3U;
+  if (payload_size < 0x80U && payload_size >= 3U && payload_size <= p.max_local &&
+      payload_size <= p.usable_size - (offset + kPrefix) &&
+      std::to_integer<std::uint8_t>(rec[0]) == 3U && body_offset + 8U <= p.usable_size) [[likely]] {
+    const auto st0 = std::to_integer<std::uint8_t>(rec[1]);
+    const auto st1 = std::to_integer<std::uint8_t>(rec[2]);
+    if (static_cast<std::uint8_t>(st0 - 1U) <= 5U && static_cast<std::uint8_t>(st1 - 1U) <= 5U)
+        [[likely]] {
+      const std::uint32_t sz0 = st0 <= 4U ? st0 : static_cast<std::uint32_t>((st0 - 2U) << 1U);
+      const std::uint32_t sz1 = st1 <= 4U ? st1 : static_cast<std::uint32_t>((st1 - 2U) << 1U);
+      if (3U + sz0 + sz1 != payload_size) [[unlikely]] {
         return false;
       }
+      std::uint64_t raw = 0U;
+      std::memcpy(&raw, rec + 3U, sizeof(raw));
+      const std::uint64_t be =
+          std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+      const std::uint32_t shift = 64U - (sz0 << 3U);
+      const std::uint64_t m = std::uint64_t{0} - (be >> 63U);
+      lv_out = std::bit_cast<std::int64_t>(((be ^ m) >> shift) ^ m);
+      return true;
     }
-    const std::uint32_t payload_size = std::to_integer<std::uint8_t>(cell_ptr[kPrefix - 1U]);
-    const std::byte* const rec = cell_ptr + kPrefix;
-    std::int64_t lv = 0;
-    const std::uint32_t body_offset = offset + kPrefix + 3U;
-    if (payload_size < 0x80U && payload_size >= 3U && payload_size <= max_local &&
-        payload_size <= usable_size - (offset + kPrefix) &&
-        std::to_integer<std::uint8_t>(rec[0]) == 3U && body_offset + 8U <= usable_size) [[likely]] {
-      const auto st0 = std::to_integer<std::uint8_t>(rec[1]);
-      const auto st1 = std::to_integer<std::uint8_t>(rec[2]);
-      if (static_cast<std::uint8_t>(st0 - 1U) <= 5U && static_cast<std::uint8_t>(st1 - 1U) <= 5U)
-          [[likely]] {
-        const std::uint32_t sz0 = st0 <= 4U ? st0 : static_cast<std::uint32_t>((st0 - 2U) << 1U);
-        const std::uint32_t sz1 = st1 <= 4U ? st1 : static_cast<std::uint32_t>((st1 - 2U) << 1U);
-        if (3U + sz0 + sz1 != payload_size) [[unlikely]] {
-          return false;
-        }
-        std::uint64_t raw = 0U;
-        std::memcpy(&raw, rec + 3U, sizeof(raw));
-        const std::uint64_t be =
-            std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-        const std::uint32_t shift = 64U - (sz0 << 3U);
-        const std::uint64_t m = std::uint64_t{0} - (be >> 63U);
-        lv = std::bit_cast<std::int64_t>(((be ^ m) >> shift) ^ m);
-      } else {
-        std::int64_t slow_lv = 0;
-        if (!TryDecodeIndexCellInt64Slow(ctx, index, slow_lv)) {
-          return false;
-        }
-        lv = slow_lv;
-      }
-    } else {
-      std::int64_t slow_lv = 0;
-      if (!TryDecodeIndexCellInt64Slow(ctx, index, slow_lv)) {
-        return false;
-      }
-      lv = slow_lv;
-    }
-    ++probes;
-    bool go_right = false;
-    if constexpr (!kDesc && kPositiveBias) {
-      go_right = lv < target;
-    } else if constexpr (!kDesc && !kPositiveBias) {
-      go_right = lv <= target;
-    } else if constexpr (kDesc && kPositiveBias) {
-      go_right = lv > target;
-    } else {
-      go_right = lv >= target;
-    }
-    lower = go_right ? (index + 1U) : lower;
-    upper = go_right ? upper : index;
-    last_index = index;
-    last_go_right = go_right;
   }
-  MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
-  for (std::uint32_t p_i = 0U; p_i < probes; ++p_i) {
-    MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
-  }
-  result = BtreePageSearchResult{
-      .cell_index = last_index,
-      .insertion_index = lower,
-      .comparison = last_go_right ? -1 : 1,
+  return TryDecodeIndexCellInt64Slow(ctx, index, lv_out);
+}
+
+template <bool kLeaf, bool kDesc, bool kPositiveBias>
+[[nodiscard]] bool TrySearchIndexInt64Biased(const IndexCellDecodeContext& ctx, std::int64_t target,
+                                             IndexSearchRange range,
+                                             BtreePageSearchResult& result) noexcept {
+  const IndexCellFastParams fp{
+      .page_data = ctx.page.data(),
+      .ptr_base = ctx.page.data() + ctx.ptr_array,
+      .content_off = static_cast<std::uint32_t>(ctx.cell_content_offset),
+      .max_off = static_cast<std::uint32_t>(ctx.max_offset),
+      .usable_size = static_cast<std::uint32_t>(ctx.usable_size),
+      .max_local = static_cast<std::uint32_t>(ctx.max_local),
+      .locking_page = ctx.geometry.locking_page().value(),
   };
-  return true;
+  const auto n = static_cast<std::uint32_t>(ctx.cell_count);
+
+  const auto go_right_of = [target](std::int64_t lv) noexcept -> bool {
+    if constexpr (!kDesc && kPositiveBias) {
+      return lv < target;
+    } else if constexpr (!kDesc && !kPositiveBias) {
+      return lv <= target;
+    } else if constexpr (kDesc && kPositiveBias) {
+      return lv > target;
+    } else {
+      return lv >= target;
+    }
+  };
+
+  if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION == 0) {
+    // Tight 1-decode-site branchless Khuong-Morin lower-bound binary search on [range.lo,
+    // range.hi).
+    std::uint32_t base = range.lo;
+    std::uint32_t len = range.hi - range.lo;
+    while (len > 0U) {
+      const std::uint32_t half = len >> 1U;
+      const std::uint32_t mid = base + half;
+      std::int64_t lv = 0;
+      if (!DecodeIndexInt64CellFast<kLeaf>(ctx, fp, mid, lv)) {
+        return false;
+      }
+      const bool gr = go_right_of(lv);
+      base = gr ? (mid + 1U) : base;
+      len = gr ? (len - half - 1U) : half;
+    }
+    if (base < n) [[likely]] {
+      result = BtreePageSearchResult{.cell_index = base, .insertion_index = base, .comparison = 1};
+    } else {
+      result = BtreePageSearchResult{.cell_index = n - 1U, .insertion_index = n, .comparison = -1};
+    }
+    return true;
+  } else {
+    std::uint32_t lower = range.lo;
+    std::uint32_t upper = range.hi;
+    std::uint32_t last_index = 0U;
+    bool last_go_right = false;
+    std::uint32_t probes = 0U;
+    while (lower < upper) {
+      const std::uint32_t index = lower + ((upper - lower - 1U) >> 1U);
+      std::int64_t lv = 0;
+      if (!DecodeIndexInt64CellFast<kLeaf>(ctx, fp, index, lv)) {
+        return false;
+      }
+      ++probes;
+      const bool go_right = go_right_of(lv);
+      lower = go_right ? (index + 1U) : lower;
+      upper = go_right ? upper : index;
+      last_index = index;
+      last_go_right = go_right;
+    }
+    MODERN_SQLITE_RECORD_COUNTER(instrumentation::Counter::kBtreeComparisons, probes);
+    for (std::uint32_t p_i = 0U; p_i < probes; ++p_i) {
+      MODERN_SQLITE_RECORD_BTREE_READ_OPERATION(instrumentation::BtreeReadWorkMetric::CellDecode);
+    }
+    result = BtreePageSearchResult{
+        .cell_index = last_index,
+        .insertion_index = lower,
+        .comparison = last_go_right ? -1 : 1,
+    };
+    return true;
+  }
 }
 
 }  // namespace
@@ -979,21 +1205,7 @@ bool BtreePageView::TrySearchIndexInt64(IndexInt64ProbeOptions options,
   };
 
   if (options.prefix_bias != 0) {
-    const bool pos = options.prefix_bias > 0;
-    if (leaf) {
-      if (!options.descending) {
-        return pos ? TrySearchIndexInt64Biased<true, false, true>(ctx, options.target, result)
-                   : TrySearchIndexInt64Biased<true, false, false>(ctx, options.target, result);
-      }
-      return pos ? TrySearchIndexInt64Biased<true, true, true>(ctx, options.target, result)
-                 : TrySearchIndexInt64Biased<true, true, false>(ctx, options.target, result);
-    }
-    if (!options.descending) {
-      return pos ? TrySearchIndexInt64Biased<false, false, true>(ctx, options.target, result)
-                 : TrySearchIndexInt64Biased<false, false, false>(ctx, options.target, result);
-    }
-    return pos ? TrySearchIndexInt64Biased<false, true, true>(ctx, options.target, result)
-               : TrySearchIndexInt64Biased<false, true, false>(ctx, options.target, result);
+    return TrySearchIndexInt64Range(options, 0U, static_cast<std::uint32_t>(cell_count_), result);
   }
 
   std::size_t lower = 0U;
@@ -1038,6 +1250,101 @@ bool BtreePageView::TrySearchIndexInt64(IndexInt64ProbeOptions options,
   }
   result = BtreePageSearchResult{
       .cell_index = index, .insertion_index = lower, .comparison = comparison};
+  return true;
+}
+
+bool BtreePageView::TrySearchIndexInt64Range(IndexInt64ProbeOptions options, std::uint32_t lo,
+                                             std::uint32_t hi,
+                                             BtreePageSearchResult& result) const noexcept {
+  if (is_table() || options.prefix_bias == 0 || lo > hi || hi > cell_count_) {
+    return false;
+  }
+  if (cell_count_ == 0U) {
+    result = BtreePageSearchResult{.cell_index = 0U, .insertion_index = 0U, .comparison = -1};
+    return true;
+  }
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const IndexCellDecodeContext ctx{
+      .page = page_,
+      .geometry = geometry_,
+      .ptr_array = cell_pointer_array_offset_,
+      .cell_count = cell_count_,
+      .cell_content_offset = cell_content_offset_,
+      .max_offset = usable_size - (leaf ? 4U : 5U),
+      .usable_size = usable_size,
+      .max_local = geometry_.maximum_index_local_payload().value(),
+      .leaf = leaf,
+      .allow_const_ints = options.allow_const_ints,
+  };
+  const bool pos = options.prefix_bias > 0;
+  const IndexSearchRange range{.lo = lo, .hi = hi};
+  if (leaf) {
+    if (!options.descending) {
+      return pos ? TrySearchIndexInt64Biased<true, false, true>(ctx, options.target, range, result)
+                 : TrySearchIndexInt64Biased<true, false, false>(ctx, options.target, range,
+                                                                 result);
+    }
+    return pos ? TrySearchIndexInt64Biased<true, true, true>(ctx, options.target, range, result)
+               : TrySearchIndexInt64Biased<true, true, false>(ctx, options.target, range, result);
+  }
+  if (!options.descending) {
+    return pos ? TrySearchIndexInt64Biased<false, false, true>(ctx, options.target, range, result)
+               : TrySearchIndexInt64Biased<false, false, false>(ctx, options.target, range, result);
+  }
+  return pos ? TrySearchIndexInt64Biased<false, true, true>(ctx, options.target, range, result)
+             : TrySearchIndexInt64Biased<false, true, false>(ctx, options.target, range, result);
+}
+
+bool BtreePageView::TryBuildIndexInt64Pivots(
+    bool allow_const_ints, bool descending, std::span<std::int64_t, 15> pivots_out) const noexcept {
+  if (is_table() || cell_count_ < 16U) {
+    return false;
+  }
+  const std::size_t usable_size = geometry_.usable_size().value();
+  const bool leaf = type_ == BtreePageType::kLeafIndex;
+  const IndexCellDecodeContext ctx{
+      .page = page_,
+      .geometry = geometry_,
+      .ptr_array = cell_pointer_array_offset_,
+      .cell_count = cell_count_,
+      .cell_content_offset = cell_content_offset_,
+      .max_offset = usable_size - (leaf ? 4U : 5U),
+      .usable_size = usable_size,
+      .max_local = geometry_.maximum_index_local_payload().value(),
+      .leaf = leaf,
+      .allow_const_ints = allow_const_ints,
+  };
+  const IndexCellFastParams fp{
+      .page_data = ctx.page.data(),
+      .ptr_base = ctx.page.data() + ctx.ptr_array,
+      .content_off = static_cast<std::uint32_t>(ctx.cell_content_offset),
+      .max_off = static_cast<std::uint32_t>(ctx.max_offset),
+      .usable_size = static_cast<std::uint32_t>(ctx.usable_size),
+      .max_local = static_cast<std::uint32_t>(ctx.max_local),
+      .locking_page = ctx.geometry.locking_page().value(),
+  };
+  const auto n = static_cast<std::uint32_t>(cell_count_);
+
+  std::array<std::int64_t, 15> sorted{};
+  for (std::uint32_t s = 0U; s < 15U; ++s) {
+    const std::uint32_t idx = ((s + 1U) * n) >> 4U;
+    const bool ok = leaf ? DecodeIndexInt64CellFast<true>(ctx, fp, idx, sorted[s])
+                         : DecodeIndexInt64CellFast<false>(ctx, fp, idx, sorted[s]);
+    if (!ok) {
+      return false;
+    }
+  }
+  for (std::size_t s = 1U; s < 15U; ++s) {
+    if (!descending ? (sorted[s] < sorted[s - 1U]) : (sorted[s] > sorted[s - 1U])) {
+      return false;
+    }
+  }
+  static constexpr std::array<std::uint8_t, 15> kEytzingerOrder{7U, 3U, 11U, 1U, 5U,  9U,  13U, 0U,
+                                                                2U, 4U, 6U,  8U, 10U, 12U, 14U};
+  for (std::size_t j = 0U; j < 15U; ++j) {
+    pivots_out[j] = sorted[kEytzingerOrder[j]];
+  }
   return true;
 }
 

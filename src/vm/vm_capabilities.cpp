@@ -979,6 +979,15 @@ void Vm::Impl::CloseCapabilities(std::optional<CoroutineId> scope) noexcept {
 }
 void Vm::Impl::ClearExecution() noexcept {
   if (!execution_dirty_) {
+    if (fast_stream_.kind == vm_detail::FastStreamKind::kSingleRowDone) {
+      const std::uint32_t first = fast_stream_.single_row_first;
+      const std::uint8_t count = fast_stream_.single_row_count;
+      for (std::uint8_t i = 0U; i < count; ++i) {
+        SqlValueAccess::ClearForReuse(registers_[first + i]);
+      }
+      ClearRow();
+      execution_data_version_.reset();
+    }
     fast_stream_.Reset();
     return;
   }
@@ -1129,7 +1138,8 @@ bool Vm::Impl::TryBindInt64Fast(ParameterId parameter, std::int64_t value) noexc
 }
 
 bool Vm::Impl::TryResetFast() noexcept {
-  if (state_ != VmState::kDone || pager_ != nullptr || execution_dirty_ || !rowid_list_.empty()) {
+  if (state_ != VmState::kDone || pager_ != nullptr || execution_dirty_ || !rowid_list_.empty() ||
+      pending_fast_error_.has_value()) {
     return false;
   }
   program_counter_ = 0;

@@ -2659,5 +2659,136 @@ TEST(WriteSession, RollsBackAbandonedTransactionWhenTheFinalOwnerIsDestroyed) {
   EXPECT_TRUE(QueryRows(reopened, "SELECT id FROM Items").empty());
 }
 
+TEST(WriteSession, ZeroPinPointLookupsHandleEdgeCasesMutationsAndEarlyReset) {
+  WriteSession session = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT, pad TEXT)");
+  ExecuteDone(session, "CREATE INDEX idx_k ON t(k)");
+  ExecuteDone(session, "CREATE INDEX idx_k_desc ON t(k DESC)");
+  ExecuteDone(session, "BEGIN");
+  for (std::int64_t i = 1; i <= 400; ++i) {
+    auto ins = PrepareOne(session, "INSERT INTO t VALUES (?1, ?2, ?3, 'pad_text_value')");
+    ASSERT_TRUE(ins.TryBindInt64Fast(1, i));
+    ASSERT_TRUE(ins.TryBindInt64Fast(2, i * 10));
+    ASSERT_TRUE(ins.TryBindInt64Fast(3, i * 100));
+    WriteStep step = WriteStep::kDone;
+    if (!ins.TryStepFast(step)) {
+      step = TakeValue(ins.Step());
+    }
+    ASSERT_EQ(WriteStep::kDone, step);
+  }
+  // Insert duplicate key, REAL key, and NULL key to exercise fallback & mixed-type boundaries.
+  ExecuteDone(session, "INSERT INTO t VALUES (401, 2000, 99999, 'dup')");
+  ExecuteDone(session, "INSERT INTO t VALUES (402, NULL, 777, 'nullkey')");
+  ExecuteDone(session, "INSERT INTO t VALUES (403, 2500.5, 888, 'realkey')");
+  ExecuteDone(session, "COMMIT");
+
+  auto step_fast_or_slow = [](WriteStatement& st) -> WriteStep {
+    WriteStep out = WriteStep::kDone;
+    if (st.TryStepFast(out)) {
+      return out;
+    }
+    return TakeValue(st.Step());
+  };
+
+  // 1. Table rowid point lookup: hit, miss, NULL, REAL, early Reset() after kRow.
+  auto pt = PrepareOne(session, "SELECT v FROM t WHERE id = ?1");
+  ASSERT_TRUE(pt.TryBindInt64Fast(1, 200));
+  ASSERT_EQ(WriteStep::kRow, step_fast_or_slow(pt));
+  EXPECT_EQ(20000, pt.row()[0].integer_value());
+  // Early reset without stepping to kDone must clean up fast single-row stream state cleanly.
+  RequireStatus(pt.Reset());
+  ASSERT_TRUE(pt.TryBindInt64Fast(1, 999999));
+  EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(pt));
+  ASSERT_TRUE(pt.TryResetFast());
+  RequireStatus(pt.Bind(1, SqlValue{}));
+  EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(pt));
+  RequireStatus(pt.Reset());
+  RequireStatus(pt.Bind(1, SqlValue::Real(200.0)));
+  ASSERT_EQ(WriteStep::kRow, step_fast_or_slow(pt));
+  EXPECT_EQ(20000, pt.row()[0].integer_value());
+  EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(pt));
+  RequireStatus(pt.Reset());
+
+  // 2. Index covering & non-covering point lookup: warm PivotHint, check unique hit, dup fallback,
+  //    miss, NULL, and UPDATE invalidating PivotHint.
+  auto idx_pt = PrepareOne(session, "SELECT v FROM t WHERE k = ?1");
+  for (std::int64_t probe : {10, 100, 500, 1500, 3990, 4000}) {
+    ASSERT_TRUE(idx_pt.TryBindInt64Fast(1, probe));
+    ASSERT_EQ(WriteStep::kRow, step_fast_or_slow(idx_pt));
+    EXPECT_EQ(probe * 10, idx_pt.row()[0].integer_value());
+    EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(idx_pt));
+    ASSERT_TRUE(idx_pt.TryResetFast());
+  }
+  // Duplicate key k=2000 must fall back and return BOTH rows!
+  ASSERT_TRUE(idx_pt.TryBindInt64Fast(1, 2000));
+  std::vector<std::int64_t> dup_vals;
+  while (step_fast_or_slow(idx_pt) == WriteStep::kRow) {
+    dup_vals.push_back(*idx_pt.row()[0].integer_value());
+  }
+  ASSERT_EQ(2U, dup_vals.size());
+  EXPECT_EQ(20000, dup_vals[0]);
+  EXPECT_EQ(99999, dup_vals[1]);
+  RequireStatus(idx_pt.Reset());
+
+  // Mutate indexed key to verify PivotHint + HeaderHint invalidation!
+  ExecuteDone(session, "UPDATE t SET k = 1505, v = 54321 WHERE id = 150");
+  ASSERT_TRUE(idx_pt.TryBindInt64Fast(1, 1500));
+  EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(idx_pt));
+  RequireStatus(idx_pt.Reset());
+  ASSERT_TRUE(idx_pt.TryBindInt64Fast(1, 1505));
+  ASSERT_EQ(WriteStep::kRow, step_fast_or_slow(idx_pt));
+  EXPECT_EQ(54321, idx_pt.row()[0].integer_value());
+  EXPECT_EQ(WriteStep::kDone, step_fast_or_slow(idx_pt));
+}
+
+TEST(WriteSession, ZeroPinRangeAndJoinAggregatesHandleDuplicatesNullsAndFallbackAtomicity) {
+  WriteSession session = TakeValue(WriteSession::Open(":memory:"));
+  ExecuteDone(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT)");
+  ExecuteDone(session, "CREATE TABLE t2(id INTEGER PRIMARY KEY, k INT, w INT)");
+  ExecuteDone(session, "BEGIN");
+  std::int64_t expected_range_sum = 0;
+  for (std::int64_t i = 1; i <= 500; ++i) {
+    const std::int64_t k = (i * 37) % 1000;
+    const std::int64_t v = i * 3;
+    auto ins = PrepareOne(session, "INSERT INTO t VALUES (?1, ?2, ?3)");
+    ASSERT_TRUE(ins.TryBindInt64Fast(1, i));
+    ASSERT_TRUE(ins.TryBindInt64Fast(2, k));
+    ASSERT_TRUE(ins.TryBindInt64Fast(3, v));
+    ASSERT_EQ(WriteStep::kDone, TakeValue(ins.Step()));
+    if (k >= 200 && k <= 600) {
+      expected_range_sum += v;
+    }
+  }
+  ExecuteDone(session, "COMMIT");
+  ExecuteDone(session, "CREATE INDEX idx_k ON t(k)");
+
+  const auto range_rows = QueryRows(session, "SELECT sum(v) FROM t WHERE k BETWEEN 200 AND 600");
+  ASSERT_EQ(1U, range_rows.size());
+  EXPECT_EQ(expected_range_sum, range_rows[0][0].integer_value());
+
+  // Populate t2 with keys (> 1000 so disjoint from the initial 500 rows) that match 0, 1, and
+  // multiple rows in t, plus NULL key and a row whose second inner match triggers arithmetic
+  // fallback (REAL value in t.v) to verify zero double-count.
+  ExecuteDone(session, "INSERT INTO t VALUES (501, 7777, 10)");
+  ExecuteDone(session, "INSERT INTO t VALUES (502, 7777, 2.5)");
+  ExecuteDone(session, "INSERT INTO t VALUES (503, 8888, 100)");
+  ExecuteDone(session, "INSERT INTO t VALUES (504, 8888, 200)");
+  ExecuteDone(session, "INSERT INTO t2 VALUES (1, NULL, 50)");
+  ExecuteDone(session, "INSERT INTO t2 VALUES (2, 8888, 5)");
+  ExecuteDone(session, "INSERT INTO t2 VALUES (3, 7777, 1)");
+  ExecuteDone(session, "INSERT INTO t2 VALUES (4, 99999, 7)");
+
+  // Expected join rows:
+  //   k=8888 -> (100+5) + (200+5) = 310 (2 rows)
+  //   k=7777 -> (10+1)  + (2.5+1) = 14.5 (2 rows)
+  //   total count=4, sum=324.5
+  const auto join_rows =
+      QueryRows(session, "SELECT count(*), sum(t.v + t2.w) FROM t2 JOIN t ON t.k = t2.k");
+  ASSERT_EQ(1U, join_rows.size());
+  EXPECT_EQ(4, join_rows[0][0].integer_value());
+  ASSERT_TRUE(join_rows[0][1].real_value().has_value());
+  EXPECT_DOUBLE_EQ(324.5, *join_rows[0][1].real_value());
+}
+
 }  // namespace
 }  // namespace modern_sqlite

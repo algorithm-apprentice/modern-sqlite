@@ -1058,6 +1058,9 @@ void Vm::Impl::AnalyzeFastKernels() noexcept {
   if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION != 0) {
     return;
   }
+  if (TryAnalyzePointAndJoinKernels()) {
+    return;
+  }
   if (TryAnalyzeIntUnion(*program_, fast_kernels_)) {
     return;
   }
@@ -1076,6 +1079,7 @@ void Vm::Impl::AnalyzeFastKernels() noexcept {
 Result<std::optional<VmStep>> Vm::Impl::TryStepFastStream() {
   switch (fast_stream_.kind) {
     case FastStreamKind::kNone:
+    case FastStreamKind::kSingleRowDone:
       return std::optional<VmStep>{};
     case FastStreamKind::kIntVector: {
       if (fast_stream_.index >= fast_stream_.int_rows.size()) {
@@ -2165,6 +2169,11 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunFastKernel(
           .step = **first_row,
       };
     }
+    case FastKernelKind::kPeekTablePointLookup:
+    case FastKernelKind::kPeekIndexPointLookup:
+    case FastKernelKind::kPeekIndexRangeTableAgg:
+    case FastKernelKind::kPeekIndexNestedLoopJoinAgg:
+      return TryRunPointAndJoinKernel(step_instruction_count);
   }
   return FastKernelOutcome{.kind = FastKernelOutcome::Kind::kFallback};
 }

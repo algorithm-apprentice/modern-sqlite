@@ -116,6 +116,9 @@ class Vm final {
   [[nodiscard]] Status DetachExecutionContext();
   [[nodiscard]] bool TryDetachExecutionContextFast() noexcept;
   [[nodiscard]] Result<VmStep> Step();
+  [[nodiscard]] bool TryStepFast(VmStep& out) noexcept;
+  [[nodiscard]] bool has_pending_fast_error() const noexcept;
+  [[nodiscard]] Error TakePendingFastError() noexcept;
   [[nodiscard]] Status Reset();
   [[nodiscard]] bool TryResetFast() noexcept;
 

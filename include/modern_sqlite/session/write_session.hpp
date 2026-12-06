@@ -58,6 +58,7 @@ class WriteStatement final {
   [[nodiscard]] bool TryBindInt64Fast(std::size_t parameter_index, std::int64_t value) noexcept;
   [[nodiscard]] Status ClearBindings();
   [[nodiscard]] Result<WriteStep> Step();
+  [[nodiscard]] bool TryStepFast(WriteStep& out) noexcept;
   [[nodiscard]] Status Reset();
   [[nodiscard]] bool TryResetFast() noexcept;
   [[nodiscard]] Status Finalize();

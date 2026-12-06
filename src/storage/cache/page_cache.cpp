@@ -53,6 +53,7 @@ MutableByteView PageCache::Pin::MutableBytesForSoleDirtyPager(
       !entry_->frame.dirty_ || entry_->dont_write) {
     return {};
   }
+  entry_->frame.ClearPivotHint();
   if (!preserve_header_hint) {
     entry_->frame.ClearHeaderHint();
   }
@@ -260,13 +261,21 @@ Result<std::optional<PageCache::Pin>> PageCache::LookupExclusive(PageNumber page
 
 std::optional<PageCache::Pin> PageCache::TryLookupFast(PageNumber page_number) noexcept {
   const std::uint32_t pg = page_number.value();
-  const std::size_t bucket_count = buckets_.size();
-  if (pg == 0U || bucket_count == 0U) {
+  if (pg == 0U) {
     return std::nullopt;
   }
-  Entry* entry = buckets_[static_cast<std::size_t>(pg) & (bucket_count - 1U)];
-  while (entry != nullptr && entry->frame.page_number_ != page_number) {
-    entry = entry->hash_next;
+  Entry* entry = nullptr;
+  if (pg < direct_pages_.size()) {
+    entry = direct_pages_[pg];
+  } else {
+    const std::size_t bucket_count = buckets_.size();
+    if (bucket_count == 0U) {
+      return std::nullopt;
+    }
+    entry = buckets_[static_cast<std::size_t>(pg) & (bucket_count - 1U)];
+    while (entry != nullptr && entry->frame.page_number_ != page_number) {
+      entry = entry->hash_next;
+    }
   }
   if (entry == nullptr || entry->exclusively_pinned) {
     return std::nullopt;
@@ -332,6 +341,7 @@ Status PageCache::Clear() {
   }
   entries_.clear();
   std::ranges::fill(buckets_, nullptr);
+  std::ranges::fill(direct_pages_, nullptr);
   free_slots_ = nullptr;
   clean_oldest_ = nullptr;
   clean_newest_ = nullptr;
@@ -719,7 +729,14 @@ void PageCache::MarkDontWrite(Entry& entry) noexcept {
 }
 
 PageCache::Entry* PageCache::Find(PageNumber page_number) const noexcept {
-  if (page_number.value() == 0U || buckets_.empty()) {
+  const std::uint32_t pg = page_number.value();
+  if (pg == 0U) {
+    return nullptr;
+  }
+  if (pg < direct_pages_.size()) {
+    return direct_pages_[pg];
+  }
+  if (buckets_.empty()) {
     return nullptr;
   }
   for (Entry* entry = buckets_[HashIndex(page_number)]; entry != nullptr;
@@ -765,13 +782,45 @@ void PageCache::MaybeGrowHash() noexcept {
 void PageCache::LinkHash(Entry& entry) noexcept {
   assert(entry.active);
   assert(entry.frame.page_number_.value() != 0U);
+  const std::uint32_t pg = entry.frame.page_number_.value();
   const std::size_t bucket = HashIndex(entry.frame.page_number_);
   entry.hash_next = buckets_[bucket];
   buckets_[bucket] = &entry;
+  if (pg < direct_pages_.size()) {
+    direct_pages_[pg] = &entry;
+  } else if (pg < kMaximumDirectPages && active_page_count_ >= 8U) {
+    try {
+      std::size_t target = std::max<std::size_t>(256U, direct_pages_.size() * 2U);
+      while (target <= pg && target < kMaximumDirectPages) {
+        target *= 2U;
+      }
+      if (target > kMaximumDirectPages) {
+        target = kMaximumDirectPages;
+      }
+      direct_pages_.resize(target, nullptr);
+      for (const std::unique_ptr<Entry>& owned : entries_) {
+        if (owned->active) {
+          const std::uint32_t existing_pg = owned->frame.page_number_.value();
+          if (existing_pg != 0U && existing_pg < direct_pages_.size()) {
+            direct_pages_[existing_pg] = owned.get();
+          }
+        }
+      }
+      direct_pages_[pg] = &entry;
+    } catch (const std::bad_alloc&) {
+      return;
+    } catch (const std::length_error&) {
+      return;
+    }
+  }
 }
 
 void PageCache::UnlinkHash(Entry& entry) noexcept {
   assert(entry.active);
+  const std::uint32_t pg = entry.frame.page_number_.value();
+  if (pg < direct_pages_.size() && direct_pages_[pg] == &entry) {
+    direct_pages_[pg] = nullptr;
+  }
   Entry** link = &buckets_[HashIndex(entry.frame.page_number_)];
   while (*link != nullptr && *link != &entry) {
     link = &(*link)->hash_next;
