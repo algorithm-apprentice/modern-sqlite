@@ -1055,9 +1055,9 @@ template <typename CursorT>
 
 void Vm::Impl::AnalyzeFastKernels() noexcept {
   fast_kernels_ = {};
-#if MODERN_SQLITE_ENABLE_INSTRUMENTATION
-  return;
-#else
+  if constexpr (MODERN_SQLITE_ENABLE_INSTRUMENTATION != 0) {
+    return;
+  }
   if (TryAnalyzeIntUnion(*program_, fast_kernels_)) {
     return;
   }
@@ -1071,7 +1071,6 @@ void Vm::Impl::AnalyzeFastKernels() noexcept {
     return;
   }
   (void)TryAnalyzeGlobalScanAggregate(*program_, aggregates_, fast_kernels_);
-#endif
 }
 
 Result<std::optional<VmStep>> Vm::Impl::TryStepFastStream() {
