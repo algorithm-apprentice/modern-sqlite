@@ -166,6 +166,27 @@ int main(void) {
     sqlite3_finalize(gs);
   }
 
+  /* Verify everyday metadata & transaction C APIs in pure C11. */
+  {
+    int fk_out = -1;
+    if (sqlite3_txn_state(db, "main") != SQLITE_TXN_NONE || sqlite3_db_readonly(db, "temp") != 0 ||
+        !sqlite3_compileoption_used("ENABLE_FTS5") || sqlite3_keyword_count() <= 0 ||
+        !sqlite3_keyword_check("SELECT", 6) ||
+        check_rc(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, 1, &fk_out), SQLITE_OK,
+                 "sqlite3_db_config") ||
+        fk_out != 1) {
+      fprintf(stderr, "C11 metadata/txn/db_config smoke failure\n");
+      sqlite3_close(db);
+      return 1;
+    }
+    sqlite3_set_last_insert_rowid(db, 777);
+    if (sqlite3_last_insert_rowid(db) != 777) {
+      fprintf(stderr, "C11 set_last_insert_rowid failure\n");
+      sqlite3_close(db);
+      return 1;
+    }
+  }
+
   rc = sqlite3_close_v2(db);
   if (check_rc(rc, SQLITE_OK, "sqlite3_close_v2")) {
     return 1;

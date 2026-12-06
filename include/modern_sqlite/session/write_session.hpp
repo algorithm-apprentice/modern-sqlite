@@ -39,7 +39,9 @@ class WriteStatement final {
 
   [[nodiscard]] bool valid() const noexcept;
   [[nodiscard]] Utf8View sql() const noexcept;
+  [[nodiscard]] Result<std::string> ExpandedSql(std::span<const SqlValue> bound_values) const;
   [[nodiscard]] bool read_only() const noexcept;
+  [[nodiscard]] int explain_mode() const noexcept;
   [[nodiscard]] bool busy() const noexcept;
 
   [[nodiscard]] std::size_t parameter_count() const noexcept;
@@ -87,6 +89,12 @@ struct WriteSessionOptions {
 
 class WriteSession final {
  public:
+  enum class TransactionState : std::uint8_t {
+    kNone = 0,
+    kRead = 1,
+    kWrite = 2,
+  };
+
   enum class CheckpointMode : std::uint8_t {
     kPassive = 0,
     kFull = 1,
@@ -102,6 +110,10 @@ class WriteSession final {
 
     constexpr bool operator==(const CheckpointResult&) const noexcept = default;
   };
+
+  [[nodiscard]] static std::size_t SqlKeywordCount() noexcept;
+  [[nodiscard]] static std::optional<std::string_view> SqlKeywordName(std::size_t index) noexcept;
+  [[nodiscard]] static bool IsSqlKeyword(std::string_view text) noexcept;
 
   [[nodiscard]] static Result<WriteSession> Open(std::string_view path,
                                                  WriteSessionOptions options = {});
@@ -123,7 +135,11 @@ class WriteSession final {
   [[nodiscard]] std::uint64_t changes() const noexcept;
   [[nodiscard]] std::uint64_t total_changes() const noexcept;
   [[nodiscard]] std::int64_t last_insert_rowid() const noexcept;
+  void SetLastInsertRowId(std::int64_t rowid) noexcept;
   [[nodiscard]] bool autocommit() const noexcept;
+  [[nodiscard]] TransactionState transaction_state() const noexcept;
+  [[nodiscard]] bool foreign_keys() const noexcept;
+  [[nodiscard]] bool SetForeignKeys(bool enabled) noexcept;
   void SetBusyHandler(BusyHandler handler);
   void SetBusyTimeout(std::chrono::milliseconds timeout);
   void Interrupt() noexcept;

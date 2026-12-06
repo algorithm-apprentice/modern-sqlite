@@ -1213,156 +1213,8 @@ struct WriteStatement::Impl final {
     return session_detail::StepCreateTableAsSelectImpl(*this, already_recompiled);
   }
 
-  [[nodiscard]] Result<WriteStep> StepTriggered(bool already_recompiled = false) try {
-    if (!state->catalog_initialized || state->catalog == nullptr) {
-      auto refreshed = state->RefreshCatalog();
-      if (!refreshed.has_value()) {
-        return Fail(std::move(refreshed.error()));
-      }
-      if (triggered->required_catalog_version != state->catalog->version()) {
-        auto recompiled = Recompile();
-        if (!recompiled.has_value()) {
-          return Fail(std::move(recompiled.error()));
-        }
-        already_recompiled = true;
-        if (triggered == nullptr) {
-          return session_detail::StepDataStatement(*this, true);
-        }
-      }
-    }
-    auto statement = state->coordinator.BeginStatement(TransactionStatementOptions{
-        .access = StatementAccess::kWrite,
-        .rollback = StatementRollbackMode::kStatement,
-        .uses_statement_journal = true,
-        .read_only = false,
-    });
-    if (!statement.has_value()) {
-      if (statement.error().code() == ErrorCode::kInterrupted) {
-        state->interrupted.store(false, std::memory_order_release);
-        return Fail(std::move(statement.error()));
-      }
-      return statement.error().code() == ErrorCode::kBusy
-                 ? Fail(std::move(statement.error()))
-                 : FailAndRollback(std::move(statement.error()));
-    }
-    active_statement.emplace(std::move(*statement));
-    TransactionWriter* const writer = active_statement->writer();
-    if (writer == nullptr) {
-      return FailAndRollback(Internal("triggered write execution requires a transaction writer"));
-    }
-    // Check live schema cookie against catalog version; if stale, rollback & recompile at most
-    // once.
-    if (state->pager->header() != nullptr &&
-        state->pager->header()->schema_cookie() !=
-            triggered->required_catalog_version.schema_cookie) {
-      auto rolled = RollbackActiveStatement();
-      if (!rolled.has_value()) {
-        return Fail(std::move(rolled.error()));
-      }
-      state->catalog_initialized = false;
-      if (already_recompiled) {
-        return Fail(SessionError(ErrorCode::kSchemaChanged, "database schema has changed"));
-      }
-      auto recompiled = Recompile();
-      if (!recompiled.has_value()) {
-        return Fail(std::move(recompiled.error()));
-      }
-      if (triggered == nullptr) {
-        return session_detail::StepDataStatement(*this, true);
-      }
-      return StepTriggered(true);
-    }
-    const auto reg_snap = state->registrations.snapshot();
-    const session_detail::TriggeredExecutionContext exec_ctx{
-        .catalog = state->catalog,
-        .catalog_generation = state->catalog_generation,
-        .database = state->database,
-        .writer = writer,
-        .temporary_storage = &state->temporary_storage,
-        .interrupted = &state->interrupted,
-        .recursive_triggers = state->recursive_triggers,
-        .foreign_keys = state->foreign_keys,
-        .defer_foreign_keys = state->defer_foreign_keys,
-        .initial_deferred_fk = state->deferred_fk_violations,
-        .initial_deferred_imm_fk = state->deferred_imm_fk_violations,
-        .registrations = reg_snap.get(),
-    };
-    auto outcome =
-        session_detail::ExecuteTriggeredMutation(exec_ctx, *triggered, triggered_parameters);
-    if (!outcome.has_value()) {
-      const auto& fail = outcome.error();
-      if (fail.last_insert_rowid.has_value()) {
-        state->last_insert_rowid = *fail.last_insert_rowid;
-      }
-      if (fail.error.code() == ErrorCode::kConstraint) {
-        if (fail.action == VmFailureAction::kFail) {
-          const std::int64_t next_deferred = state->deferred_fk_violations + fail.delta_deferred_fk;
-          const std::int64_t next_deferred_imm =
-              state->deferred_imm_fk_violations + fail.delta_deferred_imm_fk;
-          if (state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
-            auto rolled = FailAndRollback(
-                SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
-            state->ResetTransactionForeignKeyState(true);
-            state->changes = 0;
-            return rolled;
-          }
-          pending_changes = fail.partial_changes;
-          success_pending = true;
-          auto completed = CompletePendingSuccess();
-          if (!completed.has_value()) {
-            return Fail(
-                CombineErrors(fail.error, completed.error(), "OR FAIL statement completion"));
-          }
-          if (!state->coordinator.autocommit()) {
-            state->deferred_fk_violations = next_deferred;
-            state->deferred_imm_fk_violations = next_deferred_imm;
-          }
-          return Fail(fail.error);
-        }
-        if (fail.action == VmFailureAction::kRollback) {
-          auto rolled = FailAndRollback(fail.error, StatementRollbackMode::kTransaction);
-          state->ResetTransactionForeignKeyState(true);
-          state->changes = 0;
-          return rolled;
-        }
-      }
-      auto rolled = FailAndRollback(fail.error);
-      state->changes = 0;
-      return rolled;
-    }
-    const std::int64_t next_deferred = state->deferred_fk_violations + outcome->delta_deferred_fk;
-    const std::int64_t next_deferred_imm =
-        state->deferred_imm_fk_violations + outcome->delta_deferred_imm_fk;
-    if (state->coordinator.autocommit() && (next_deferred + next_deferred_imm) != 0) {
-      auto rolled =
-          FailAndRollback(SessionError(ErrorCode::kConstraint, "FOREIGN KEY constraint failed"));
-      state->ResetTransactionForeignKeyState(true);
-      state->changes = 0;
-      return rolled;
-    }
-    if (outcome->last_insert_rowid.has_value()) {
-      state->last_insert_rowid = *outcome->last_insert_rowid;
-    }
-    pending_changes = outcome->top_level_changes;
-    if (!state->coordinator.autocommit()) {
-      pending_deferred_fk = next_deferred;
-      pending_deferred_imm_fk = next_deferred_imm;
-    }
-    success_pending = true;
-    if (!outcome->returning_rows.empty()) {
-      returning_rows = std::move(outcome->returning_rows);
-      returning_row_index = 0U;
-      lifecycle = StatementState::kRow;
-      return WriteStep::kRow;
-    }
-    auto completed = CompletePendingSuccess();
-    if (!completed.has_value()) {
-      return Fail(std::move(completed.error()));
-    }
-    lifecycle = StatementState::kDone;
-    return WriteStep::kDone;
-  } catch (const std::bad_alloc&) {
-    return std::unexpected(FailForOutOfMemory(true));
+  [[nodiscard]] Result<WriteStep> StepTriggered(bool already_recompiled = false) {
+    return session_detail::StepTriggeredImpl(*this, already_recompiled);
   }
 
   [[nodiscard]] Status ReprepareAfterSchemaError(const Error& primary) {
@@ -1822,6 +1674,17 @@ Utf8View WriteStatement::sql() const noexcept {
   return valid() ? Utf8View{impl_->sql} : Utf8View{};
 }
 
+Result<std::string> WriteStatement::ExpandedSql(std::span<const SqlValue> bound_values) const {
+  if (!valid()) {
+    return std::unexpected(Misuse("cannot expand SQL for a finalized writable statement"));
+  }
+  return session_detail::ExpandStatementSql(impl_->sql, impl_->parameter_names, bound_values);
+}
+
+int WriteStatement::explain_mode() const noexcept {
+  return valid() ? session_detail::DetectExplainMode(impl_->sql) : 0;
+}
+
 bool WriteStatement::read_only() const noexcept {
   if (!valid()) {
     return true;
@@ -2192,6 +2055,14 @@ WriteSession::WriteSession(WriteSession&&) noexcept = default;
 WriteSession& WriteSession::operator=(WriteSession&&) noexcept = default;
 WriteSession::~WriteSession() = default;
 
+std::size_t WriteSession::SqlKeywordCount() noexcept { return SqliteKeywordCount(); }
+
+std::optional<std::string_view> WriteSession::SqlKeywordName(std::size_t index) noexcept {
+  return SqliteKeywordName(index);
+}
+
+bool WriteSession::IsSqlKeyword(std::string_view text) noexcept { return IsSqliteKeyword(text); }
+
 bool WriteSession::valid() const noexcept { return state_ != nullptr; }
 
 bool WriteSession::read_only() const noexcept { return valid() && state_->read_only; }
@@ -2281,8 +2152,46 @@ std::int64_t WriteSession::last_insert_rowid() const noexcept {
   return valid() ? state_->last_insert_rowid : 0;
 }
 
+void WriteSession::SetLastInsertRowId(std::int64_t rowid) noexcept {
+  if (valid()) {
+    state_->last_insert_rowid = rowid;
+  }
+}
+
 bool WriteSession::autocommit() const noexcept {
   return valid() && state_->coordinator.autocommit();
+}
+
+WriteSession::TransactionState WriteSession::transaction_state() const noexcept {
+  if (!valid()) {
+    return TransactionState::kNone;
+  }
+  switch (state_->pager->state()) {
+    case PagerState::kReader:
+      return TransactionState::kRead;
+    case PagerState::kWriterLocked:
+    case PagerState::kWriterCacheModified:
+    case PagerState::kWriterDatabaseModified:
+    case PagerState::kWriterFinished:
+      return TransactionState::kWrite;
+    case PagerState::kOpen:
+    case PagerState::kError:
+      return TransactionState::kNone;
+  }
+  return TransactionState::kNone;
+}
+
+bool WriteSession::foreign_keys() const noexcept { return valid() && state_->foreign_keys; }
+
+bool WriteSession::SetForeignKeys(bool enabled) noexcept {
+  if (!valid()) {
+    return false;
+  }
+  if (state_->coordinator.autocommit() && state_->foreign_keys != enabled) {
+    state_->foreign_keys = enabled;
+    ++state_->fk_config_generation;
+  }
+  return state_->foreign_keys;
 }
 
 void WriteSession::SetBusyHandler(BusyHandler handler) {

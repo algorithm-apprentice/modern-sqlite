@@ -2,7 +2,9 @@
 #define MODERN_SQLITE_SYNTAX_LEXER_HPP_
 
 #include <compare>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 #include "modern_sqlite/base/bytes.hpp"
@@ -220,6 +222,10 @@ class Lexer final {
 }
 
 [[nodiscard]] std::string_view TokenKindName(TokenKind kind) noexcept;
+
+[[nodiscard]] std::size_t SqliteKeywordCount() noexcept;
+[[nodiscard]] std::optional<std::string_view> SqliteKeywordName(std::size_t index) noexcept;
+[[nodiscard]] bool IsSqliteKeyword(std::string_view text) noexcept;
 
 }  // namespace modern_sqlite
 
