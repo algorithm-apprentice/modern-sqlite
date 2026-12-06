@@ -24,26 +24,38 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
     bool is_top_level) {
   const bool inside_trigger = trigger_bind_ctx != nullptr;
+  const auto find_target_view = [&](const ResolvedDmlTarget& target) -> std::optional<ViewId> {
+    if (target.schema.has_value()) {
+      return ctx_.catalog->FindView(target.name, *target.schema);
+    }
+    return ctx_.catalog->FindView(target.name);
+  };
+  const auto find_target_table = [&](const ResolvedDmlTarget& target) -> std::optional<TableId> {
+    if (target.schema == SchemaScope::kTemp) {
+      return std::nullopt;
+    }
+    return ctx_.catalog->FindTable(target.name);
+  };
   if (const auto* ins = std::get_if<InsertStatement>(&tree.statement()); ins != nullptr) {
-    auto target_name = ResolveTargetName(tree, ins->table, inside_trigger);
-    if (!target_name.has_value()) {
-      return std::unexpected(std::move(target_name.error()));
+    auto target = ResolveTargetName(tree, ins->table, inside_trigger);
+    if (!target.has_value()) {
+      return std::unexpected(std::move(target.error()));
     }
     const ConflictAction effective_conflict =
         (ins->conflict == ConflictAction::kDefault && trigger_bind_ctx != nullptr)
             ? trigger_bind_ctx->conflict_override
             : ins->conflict;
-    if (const auto view_id = ctx_.catalog->FindView(*target_name); view_id.has_value()) {
-      if (!TableHasAnyTriggerFor(*ctx_.catalog, ctx_.catalog->view(*view_id).name,
-                                 TriggerEvent::kInsert, true)) {
+    if (const auto view_id = find_target_view(*target); view_id.has_value()) {
+      const CatalogView& view = ctx_.catalog->view(*view_id);
+      if (!TableHasAnyTriggerFor(*ctx_.catalog, view.name, TriggerEvent::kInsert, true, {},
+                                 view.scope)) {
         return std::unexpected(MakeFailure(TriggerError(
-            ErrorCode::kGeneric,
-            "cannot modify " + ctx_.catalog->view(*view_id).name + " because it is a view")));
+            ErrorCode::kGeneric, "cannot modify " + view.name + " because it is a view")));
       }
       return PrepareViewInsertFrame(sql, tree, *ins, *view_id, effective_conflict,
                                     param_occurrences, bound_parameters, trigger_bind_ctx);
     }
-    if (const auto table_id = ctx_.catalog->FindTable(*target_name); table_id.has_value()) {
+    if (const auto table_id = find_target_table(*target); table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
       const bool has_upsert_or_ret =
           !ins->upserts.empty() || !ins->returning.empty() || ins->alias.has_value();
@@ -76,9 +88,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     return {};
   }
   if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
-    auto target_name = ResolveTargetName(tree, upd->table, inside_trigger);
-    if (!target_name.has_value()) {
-      return std::unexpected(std::move(target_name.error()));
+    auto target = ResolveTargetName(tree, upd->table, inside_trigger);
+    if (!target.has_value()) {
+      return std::unexpected(std::move(target.error()));
     }
     const ConflictAction effective_conflict =
         (upd->conflict == ConflictAction::kDefault && trigger_bind_ctx != nullptr)
@@ -93,17 +105,17 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       }
       updated_cols.push_back(std::move(*col));
     }
-    if (const auto view_id = ctx_.catalog->FindView(*target_name); view_id.has_value()) {
-      if (!TableHasAnyTriggerFor(*ctx_.catalog, ctx_.catalog->view(*view_id).name,
-                                 TriggerEvent::kUpdate, true, updated_cols)) {
+    if (const auto view_id = find_target_view(*target); view_id.has_value()) {
+      const CatalogView& view = ctx_.catalog->view(*view_id);
+      if (!TableHasAnyTriggerFor(*ctx_.catalog, view.name, TriggerEvent::kUpdate, true,
+                                 updated_cols, view.scope)) {
         return std::unexpected(MakeFailure(TriggerError(
-            ErrorCode::kGeneric,
-            "cannot modify " + ctx_.catalog->view(*view_id).name + " because it is a view")));
+            ErrorCode::kGeneric, "cannot modify " + view.name + " because it is a view")));
       }
       return PrepareViewUpdateFrame(sql, tree, *upd, *view_id, effective_conflict, updated_cols,
                                     param_occurrences, bound_parameters, trigger_bind_ctx);
     }
-    if (const auto table_id = ctx_.catalog->FindTable(*target_name); table_id.has_value()) {
+    if (const auto table_id = find_target_table(*target); table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
       if (table.rowid_alias.has_value()) {
         const std::size_t orig_n = updated_cols.size();
@@ -142,21 +154,21 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     return {};
   }
   if (const auto* del = std::get_if<DeleteStatement>(&tree.statement()); del != nullptr) {
-    auto target_name = ResolveTargetName(tree, del->table, inside_trigger);
-    if (!target_name.has_value()) {
-      return std::unexpected(std::move(target_name.error()));
+    auto target = ResolveTargetName(tree, del->table, inside_trigger);
+    if (!target.has_value()) {
+      return std::unexpected(std::move(target.error()));
     }
-    if (const auto view_id = ctx_.catalog->FindView(*target_name); view_id.has_value()) {
-      if (!TableHasAnyTriggerFor(*ctx_.catalog, ctx_.catalog->view(*view_id).name,
-                                 TriggerEvent::kDelete, true)) {
+    if (const auto view_id = find_target_view(*target); view_id.has_value()) {
+      const CatalogView& view = ctx_.catalog->view(*view_id);
+      if (!TableHasAnyTriggerFor(*ctx_.catalog, view.name, TriggerEvent::kDelete, true, {},
+                                 view.scope)) {
         return std::unexpected(MakeFailure(TriggerError(
-            ErrorCode::kGeneric,
-            "cannot modify " + ctx_.catalog->view(*view_id).name + " because it is a view")));
+            ErrorCode::kGeneric, "cannot modify " + view.name + " because it is a view")));
       }
       return PrepareViewDeleteFrame(sql, tree, *del, *view_id, param_occurrences, bound_parameters,
                                     trigger_bind_ctx);
     }
-    if (const auto table_id = ctx_.catalog->FindTable(*target_name); table_id.has_value()) {
+    if (const auto table_id = find_target_table(*target); table_id.has_value()) {
       const CatalogTable& table = ctx_.catalog->table(*table_id);
       const bool has_ret = !del->returning.empty();
       const bool has_fk = ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
@@ -672,6 +684,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewInser
   }
   ViewDmlFrame frame{
       .view_name = view.name,
+      .view_scope = view.scope,
       .event = TriggerEvent::kInsert,
       .effective_conflict = effective_conflict,
       .view_columns = *view_cols,
@@ -743,7 +756,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewUpdat
     sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
                                             tree.expression(a.expression).span));
   }
-  sql.append(" FROM " + QualifiedTargetSql(*ctx_.catalog, view.name));
+  sql.append(" FROM " + QualifiedViewSql(*ctx_.catalog, view));
   if (upd.where.has_value()) {
     sql.append(" WHERE ");
     sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
@@ -764,6 +777,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewUpdat
   }
   ViewDmlFrame frame{
       .view_name = view.name,
+      .view_scope = view.scope,
       .event = TriggerEvent::kUpdate,
       .effective_conflict = effective_conflict,
       .updated_cols = std::vector<std::string>{updated_cols.begin(), updated_cols.end()},
@@ -813,7 +827,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewDelet
     }
     sql.append(QuoteIdent((*view_cols)[i]));
   }
-  sql.append(" FROM " + QualifiedTargetSql(*ctx_.catalog, view.name));
+  sql.append(" FROM " + QualifiedViewSql(*ctx_.catalog, view));
   if (del.where.has_value()) {
     sql.append(" WHERE ");
     sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
@@ -834,6 +848,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewDelet
   }
   ViewDmlFrame frame{
       .view_name = view.name,
+      .view_scope = view.scope,
       .event = TriggerEvent::kDelete,
       .effective_conflict = ConflictAction::kDefault,
       .view_columns = *view_cols,
@@ -853,9 +868,10 @@ void TriggerExecutor::PushFireTriggers(std::string_view target_name, TriggerTimi
                                        TriggerEvent event, std::optional<TriggerRowValues> old_row,
                                        std::optional<TriggerRowValues> new_row,
                                        ConflictAction outer_conflict,
-                                       std::span<const std::string> updated_columns) {
-  std::vector<TriggerId> matched =
-      CollectMatchingTriggersLifo(*ctx_.catalog, target_name, timing, event, updated_columns);
+                                       std::span<const std::string> updated_columns,
+                                       SchemaScope target_scope) {
+  std::vector<TriggerId> matched = CollectMatchingTriggersLifo(
+      *ctx_.catalog, target_name, timing, event, updated_columns, target_scope);
   if (matched.empty()) {
     last_outcome_ = TriggerOutcome::kContinue;
     return;
@@ -1795,7 +1811,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepViewDml(View
   }
   f.waiting_after_instead_of = true;
   PushFireTriggers(f.view_name, TriggerTiming::kInsteadOf, f.event, std::move(old_copy),
-                   std::move(new_copy), f.effective_conflict, f.updated_cols);
+                   std::move(new_copy), f.effective_conflict, f.updated_cols, f.view_scope);
   return {};
 }
 

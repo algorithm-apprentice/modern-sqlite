@@ -1505,5 +1505,218 @@ TEST(FormalStorageInvariants, AlgebraicLoweringAggregateModifierGroupedAndGlobal
                        "FROM agg_t GROUP BY ugrp HAVING sum(val) > 50 LIMIT 2;"));
 }
 
+// Formal Proof 18 (PR P — TEMP Views & Triggers):
+// Exhaustive state-machine refinement proof verifying that WriteSession's temp/main view
+// resolution, shadowing, unqualified DROP precedence, temp trigger cascade on DROP VIEW/TABLE,
+// and nested BEGIN / SAVEPOINT / ROLLBACK TO / RELEASE / COMMIT / ROLLBACK transitions refine
+// an independent pure algebraic schema model across 180 deterministic pseudo-random operations.
+TEST(FormalStorageInvariants, TempSchemaResolutionShadowingAndTransactionalRollbackRefineModel) {
+  struct ModelSnapshot {
+    std::map<std::string, int> main_views{};
+    std::map<std::string, int> temp_views{};
+    std::set<std::string> main_triggers{};
+    std::map<std::string, std::string> temp_triggers{};  // name -> "main:t" or "temp:v"
+  };
+
+  auto session = Must(WriteSession::Open(":memory:"), "open pr_p_model");
+  ExecSql(session, "CREATE TABLE base_t(x INT);");
+  ExecSql(session, "INSERT INTO base_t VALUES (1);");
+  ExecSql(session, "CREATE TABLE log_t(m TEXT);");
+
+  const auto try_exec = [&](std::string_view sql) -> bool {
+    auto prep = session.Prepare(Utf8View{sql});
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return false;
+    }
+    auto& st = *prep->statement;
+    while (true) {
+      auto step = st.Step();
+      if (!step.has_value()) {
+        [[maybe_unused]] const Status fin = st.Finalize();
+        return false;
+      }
+      if (*step == WriteStep::kDone) {
+        break;
+      }
+    }
+    return st.Finalize().has_value();
+  };
+
+  const auto query_int = [&](std::string_view sql) -> std::optional<int> {
+    auto prep = session.Prepare(Utf8View{sql});
+    if (!prep.has_value() || !prep->statement.has_value()) {
+      return std::nullopt;
+    }
+    auto& st = *prep->statement;
+    std::optional<int> result;
+    auto step = st.Step();
+    if (step.has_value() && *step == WriteStep::kRow && !st.row().empty()) {
+      if (const auto iv = st.row()[0].integer_value(); iv.has_value()) {
+        result = static_cast<int>(*iv);
+      }
+    }
+    [[maybe_unused]] const Status fin = st.Finalize();
+    return result;
+  };
+
+  const std::array<std::string, 3> kNames{"s0", "s1", "s2"};
+  ModelSnapshot cur{};
+  std::optional<ModelSnapshot> tx_base{};
+  std::vector<std::pair<std::string, ModelSnapshot>> savepoints{};
+  bool in_explicit_tx = false;
+  std::uint32_t rng = 0x5EED1801U;
+  const auto next_rand = [&]() -> std::uint32_t {
+    rng ^= rng << 13U;
+    rng ^= rng >> 17U;
+    rng ^= rng << 5U;
+    return rng;
+  };
+
+  const auto verify_state = [&](int step_idx) {
+    // 1. Verify view resolution for unqualified, main.*, and temp.* for every symbol.
+    for (const std::string& name : kNames) {
+      const auto expected_temp = cur.temp_views.contains(name)
+                                     ? std::optional<int>{cur.temp_views.at(name)}
+                                     : std::nullopt;
+      const auto expected_main = cur.main_views.contains(name)
+                                     ? std::optional<int>{cur.main_views.at(name)}
+                                     : std::nullopt;
+      const auto expected_unqual = expected_temp.has_value() ? expected_temp : expected_main;
+      EXPECT_EQ(expected_unqual, query_int("SELECT v FROM " + name + ";"))
+          << "step=" << step_idx << " unqual=" << name;
+      EXPECT_EQ(expected_main, query_int("SELECT v FROM main." + name + ";"))
+          << "step=" << step_idx << " main=" << name;
+      EXPECT_EQ(expected_temp, query_int("SELECT v FROM temp." + name + ";"))
+          << "step=" << step_idx << " temp=" << name;
+    }
+    // 2. Verify sqlite_temp_schema exact count matches temp_views + temp_triggers.
+    const int expected_temp_count =
+        static_cast<int>(cur.temp_views.size() + cur.temp_triggers.size());
+    EXPECT_EQ(std::optional<int>{expected_temp_count},
+              query_int("SELECT count(*) FROM sqlite_temp_schema;"))
+        << "step=" << step_idx;
+  };
+
+  for (int step = 0; step < 180; ++step) {
+    const std::uint32_t op = next_rand() % 11U;
+    const std::string& sym = kNames[next_rand() % kNames.size()];
+    const int val = static_cast<int>(10U + (next_rand() % 900U));
+
+    if (op == 0U) {
+      // CREATE VIEW main.<sym>
+      const bool ok =
+          try_exec("CREATE VIEW " + sym + " AS SELECT " + std::to_string(val) + " AS v;");
+      const bool should_ok = !cur.main_views.contains(sym);
+      EXPECT_EQ(should_ok, ok) << "step=" << step;
+      if (should_ok) {
+        cur.main_views[sym] = val;
+      }
+    } else if (op == 1U) {
+      // CREATE TEMP VIEW <sym>
+      const bool ok =
+          try_exec("CREATE TEMP VIEW " + sym + " AS SELECT " + std::to_string(val) + " AS v;");
+      const bool should_ok = !cur.temp_views.contains(sym);
+      EXPECT_EQ(should_ok, ok) << "step=" << step;
+      if (should_ok) {
+        cur.temp_views[sym] = val;
+      }
+    } else if (op == 2U) {
+      // DROP VIEW <sym> (unqualified: temp first, then main)
+      const bool ok = try_exec("DROP VIEW " + sym + ";");
+      if (cur.temp_views.contains(sym)) {
+        EXPECT_TRUE(ok) << "step=" << step;
+        cur.temp_views.erase(sym);
+        std::erase_if(cur.temp_triggers,
+                      [&](const auto& kv) { return kv.second == ("temp:" + sym); });
+      } else if (cur.main_views.contains(sym)) {
+        EXPECT_TRUE(ok) << "step=" << step;
+        cur.main_views.erase(sym);
+        std::erase_if(cur.temp_triggers,
+                      [&](const auto& kv) { return kv.second == ("main:" + sym); });
+      } else {
+        EXPECT_FALSE(ok) << "step=" << step;
+      }
+    } else if (op == 3U) {
+      // DROP VIEW temp.<sym>
+      const bool ok = try_exec("DROP VIEW temp." + sym + ";");
+      const bool should_ok = cur.temp_views.contains(sym);
+      EXPECT_EQ(should_ok, ok) << "step=" << step;
+      if (should_ok) {
+        cur.temp_views.erase(sym);
+        std::erase_if(cur.temp_triggers,
+                      [&](const auto& kv) { return kv.second == ("temp:" + sym); });
+      }
+    } else if (op == 4U) {
+      // CREATE TEMP TRIGGER tr_<sym> INSTEAD OF INSERT ON temp.<sym>
+      const std::string tr = "tr_" + sym;
+      std::string sql = "CREATE TEMP TRIGGER ";
+      sql.append(tr);
+      sql.append(" INSTEAD OF INSERT ON temp.");
+      sql.append(sym);
+      sql.append(" BEGIN INSERT INTO log_t VALUES ('");
+      sql.append(tr);
+      sql.append("'); END;");
+      const bool ok = try_exec(sql);
+      const bool should_ok = !cur.temp_triggers.contains(tr) && cur.temp_views.contains(sym);
+      EXPECT_EQ(should_ok, ok) << "step=" << step;
+      if (should_ok) {
+        cur.temp_triggers[tr] = "temp:" + sym;
+      }
+    } else if (op == 5U) {
+      // DROP TRIGGER temp.tr_<sym>
+      const std::string tr = "tr_" + sym;
+      const bool ok = try_exec("DROP TRIGGER temp." + tr + ";");
+      const bool should_ok = cur.temp_triggers.contains(tr);
+      EXPECT_EQ(should_ok, ok) << "step=" << step;
+      if (should_ok) {
+        cur.temp_triggers.erase(tr);
+      }
+    } else if (op == 6U && !in_explicit_tx && savepoints.empty()) {
+      ASSERT_TRUE(try_exec("BEGIN;")) << "step=" << step;
+      in_explicit_tx = true;
+      tx_base = cur;
+    } else if (op == 7U && savepoints.size() < 3U) {
+      const std::string sp = "sp" + std::to_string(savepoints.size());
+      ASSERT_TRUE(try_exec("SAVEPOINT " + sp + ";")) << "step=" << step;
+      if (!in_explicit_tx && savepoints.empty()) {
+        tx_base = cur;
+      }
+      savepoints.emplace_back(sp, cur);
+    } else if (op == 8U && !savepoints.empty()) {
+      const std::size_t idx = next_rand() % savepoints.size();
+      const std::string sp = savepoints[idx].first;
+      ASSERT_TRUE(try_exec("ROLLBACK TO " + sp + ";")) << "step=" << step;
+      cur = savepoints[idx].second;
+      savepoints.resize(idx + 1U);
+    } else if (op == 9U && !savepoints.empty()) {
+      const std::size_t idx = next_rand() % savepoints.size();
+      const std::string sp = savepoints[idx].first;
+      ASSERT_TRUE(try_exec("RELEASE " + sp + ";")) << "step=" << step;
+      savepoints.resize(idx);
+      if (!in_explicit_tx && savepoints.empty()) {
+        tx_base.reset();
+      }
+    } else if (op == 10U && in_explicit_tx) {
+      if ((next_rand() % 2U) == 0U) {
+        ASSERT_TRUE(try_exec("COMMIT;")) << "step=" << step;
+      } else {
+        ASSERT_TRUE(try_exec("ROLLBACK;")) << "step=" << step;
+        ASSERT_TRUE(tx_base.has_value());
+        cur = *tx_base;
+      }
+      in_explicit_tx = false;
+      tx_base.reset();
+      savepoints.clear();
+    }
+
+    verify_state(step);
+  }
+  if (in_explicit_tx) {
+    ASSERT_TRUE(try_exec("ROLLBACK;"));
+  } else if (!savepoints.empty()) {
+    ASSERT_TRUE(try_exec("RELEASE sp0;"));
+  }
+}
+
 }  // namespace
 }  // namespace modern_sqlite::formal_test

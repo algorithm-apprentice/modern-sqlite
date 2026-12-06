@@ -10,6 +10,7 @@
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
+#include "modern_sqlite/catalog/catalog_loader.hpp"
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
@@ -40,6 +41,8 @@ struct PragmaExecutionContext {
   std::int64_t* busy_timeout_ms = nullptr;
   std::atomic<bool>* interrupted = nullptr;
   bool in_memory = false;
+  bool temp_schema_active = false;
+  std::span<const TempSchemaEntry> temp_schema_entries{};
   std::string_view display_path{};
   const SessionRegistrationSnapshot* registrations = nullptr;
 };

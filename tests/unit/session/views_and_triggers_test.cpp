@@ -78,7 +78,7 @@ void Exec(WriteSession& session, std::string_view sql) {
   while (true) {
     auto step = prepared->statement->Step();
     if (!step.has_value()) {
-      static_cast<void>(prepared->statement->Finalize());
+      [[maybe_unused]] const Status fin = prepared->statement->Finalize();
       return std::unexpected(std::move(step.error()));
     }
     if (*step == WriteStep::kDone) {
@@ -93,28 +93,32 @@ void Exec(WriteSession& session, std::string_view sql) {
     case SqlValueType::kNull:
       return "NULL";
     case SqlValueType::kInteger:
-      return std::to_string(*value.integer_value());
+      return std::to_string(value.integer_value().value_or(0));
     case SqlValueType::kReal:
-      return std::to_string(*value.real_value());
+      return std::to_string(value.real_value().value_or(0.0));
     case SqlValueType::kText:
-      return std::string{value.text_value()->bytes()};
+      return std::string{value.text_value().value_or(Utf8View{}).bytes()};
     case SqlValueType::kBlob:
-      return "<blob:" + std::to_string(value.blob_value()->size()) + ">";
+      return "<blob:" + std::to_string(value.blob_value().value_or(ByteView{}).size()) + ">";
   }
   return "?";
 }
 
 [[nodiscard]] std::vector<std::string> QueryRows(WriteSession& session, std::string_view sql) {
   auto prepared = Must(session.Prepare(Utf8View{sql}));
-  EXPECT_TRUE(prepared.statement.has_value()) << sql;
+  if (!prepared.statement.has_value()) {
+    ADD_FAILURE() << sql;
+    return {};
+  }
+  auto& stmt = *prepared.statement;
   std::vector<std::string> rows;
   while (true) {
-    auto step = Must(prepared.statement->Step());
+    const auto step = Must(stmt.Step());
     if (step == WriteStep::kDone) {
       break;
     }
     std::string line;
-    const auto cells = prepared.statement->row();
+    const auto cells = stmt.row();
     for (std::size_t i = 0; i < cells.size(); ++i) {
       if (i > 0U) {
         line.push_back('|');
@@ -123,12 +127,12 @@ void Exec(WriteSession& session, std::string_view sql) {
     }
     rows.push_back(std::move(line));
   }
-  EXPECT_TRUE(prepared.statement->Finalize().has_value());
+  EXPECT_TRUE(stmt.Finalize().has_value());
   return rows;
 }
 
 TEST(ViewsAndTriggers, CreateDropAndQueryViews) {
-  TempDatabase db{"views-basic"};
+  const TempDatabase db{"views-basic"};
   {
     auto session = Must(WriteSession::Open(db.path().string()));
     Exec(session, "CREATE TABLE items(id INTEGER PRIMARY KEY, cat TEXT, val INT)");
@@ -182,7 +186,7 @@ TEST(ViewsAndTriggers, CreateDropAndQueryViews) {
 }
 
 TEST(ViewsAndTriggers, ViewErrorPathsAndBoundaries) {
-  TempDatabase db{"views-errors"};
+  const TempDatabase db{"views-errors"};
   auto session = Must(WriteSession::Open(db.path().string()));
 
   // Lazy binding: view referencing missing table succeeds at CREATE VIEW, fails on SELECT,
@@ -221,7 +225,7 @@ TEST(ViewsAndTriggers, ViewErrorPathsAndBoundaries) {
 }
 
 TEST(ViewsAndTriggers, BeforeAndAfterInsertTriggersAndLifoOrder) {
-  TempDatabase db{"tr-insert"};
+  const TempDatabase db{"tr-insert"};
   auto session = Must(WriteSession::Open(db.path().string()));
   Exec(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, x INT DEFAULT 99, y TEXT)");
   Exec(session, "CREATE TABLE log(msg TEXT)");
@@ -257,7 +261,7 @@ TEST(ViewsAndTriggers, BeforeAndAfterInsertTriggersAndLifoOrder) {
 }
 
 TEST(ViewsAndTriggers, UpdateOfAndBeforeUpdateDeletesRow) {
-  TempDatabase db{"tr-update"};
+  const TempDatabase db{"tr-update"};
   auto session = Must(WriteSession::Open(db.path().string()));
   Exec(session, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT)");
   Exec(session, "CREATE TABLE log(msg TEXT)");
@@ -297,7 +301,7 @@ TEST(ViewsAndTriggers, UpdateOfAndBeforeUpdateDeletesRow) {
 }
 
 TEST(ViewsAndTriggers, InsteadOfViewTriggersAndDropViewCascade) {
-  TempDatabase db{"tr-instead-of"};
+  const TempDatabase db{"tr-instead-of"};
   auto session = Must(WriteSession::Open(db.path().string()));
   Exec(session, "CREATE TABLE base(id INT, name TEXT)");
   Exec(session, "CREATE VIEW v AS SELECT id, name FROM base");
@@ -332,7 +336,7 @@ TEST(ViewsAndTriggers, InsteadOfViewTriggersAndDropViewCascade) {
 }
 
 TEST(ViewsAndTriggers, RaiseModesIgnoreAbortFailRollbackAndDynamicMsg) {
-  TempDatabase db{"tr-raise"};
+  const TempDatabase db{"tr-raise"};
   auto session = Must(WriteSession::Open(db.path().string()));
 
   // RAISE outside a trigger is rejected.
@@ -401,7 +405,7 @@ TEST(ViewsAndTriggers, RaiseModesIgnoreAbortFailRollbackAndDynamicMsg) {
 }
 
 TEST(ViewsAndTriggers, RecursiveTriggersPragmaAndReplaceCascade) {
-  TempDatabase db{"tr-recursive"};
+  const TempDatabase db{"tr-recursive"};
   auto session = Must(WriteSession::Open(db.path().string()));
 
   EXPECT_FALSE(session.recursive_triggers());
@@ -452,7 +456,7 @@ TEST(ViewsAndTriggers, RecursiveTriggersPragmaAndReplaceCascade) {
 }
 
 TEST(ViewsAndTriggers, ConflictPropagationParameterizedDmlAndReprepare) {
-  TempDatabase db{"tr-params-conflict"};
+  const TempDatabase db{"tr-params-conflict"};
   auto session = Must(WriteSession::Open(db.path().string()));
 
   // Conflict propagation from outer INSERT OR IGNORE into default-conflict trigger INSERT.
@@ -504,7 +508,7 @@ TEST(ViewsAndTriggers, ConflictPropagationParameterizedDmlAndReprepare) {
 }
 
 TEST(ViewsAndTriggers, CreateTriggerValidationAndPersistenceAcrossReopen) {
-  TempDatabase db{"tr-persist"};
+  const TempDatabase db{"tr-persist"};
   {
     auto session = Must(WriteSession::Open(db.path().string()));
     Exec(session, "CREATE TABLE tbl(a INT)");
@@ -538,7 +542,7 @@ TEST(ViewsAndTriggers, CreateTriggerValidationAndPersistenceAcrossReopen) {
 }
 
 TEST(ViewsAndTriggers, AdversarialReviewRegressions) {
-  TempDatabase db{"vt-adv-reg"};
+  const TempDatabase db{"vt-adv-reg"};
   auto session = Must(WriteSession::Open(db.path().string()));
 
   // C1: Non-integer / NULL rowid rejected BEFORE BEFORE triggers fire.
@@ -666,6 +670,191 @@ TEST(ViewsAndTriggers, AdversarialReviewRegressions) {
   Exec(session, "PRAGMA recursive_triggers = +1");
   EXPECT_TRUE(session.recursive_triggers());
   EXPECT_EQ((std::vector<std::string>{"1"}), QueryRows(session, "PRAGMA recursive_triggers"));
+}
+
+TEST(ViewsAndTriggersTest, TempViewsAndTriggersLifecycleShadowingAndTransactions) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+  WriteSession& session = *opened;
+
+  // Before any temp object is created: sqlite_temp_schema is empty, database_list has only main.
+  EXPECT_TRUE(QueryRows(session, "SELECT * FROM sqlite_temp_schema").empty());
+  EXPECT_TRUE(QueryRows(session, "SELECT * FROM temp.sqlite_schema").empty());
+  EXPECT_EQ((std::vector<std::string>{"0|main|"}), QueryRows(session, "PRAGMA database_list"));
+
+  // Creating a temp view on an empty database (page_count == 0) works cleanly.
+  Exec(session, "CREATE TEMP VIEW empty_db_v AS SELECT 42 AS answer");
+  EXPECT_EQ((std::vector<std::string>{"42"}), QueryRows(session, "SELECT * FROM empty_db_v"));
+  EXPECT_EQ((std::vector<std::string>{"0|main|", "1|temp|"}),
+            QueryRows(session, "PRAGMA database_list"));
+  Exec(session, "DROP VIEW empty_db_v");
+
+  Exec(session, "CREATE TABLE t1(x INT)");
+  Exec(session, "INSERT INTO t1 VALUES (1), (2)");
+  Exec(session, "CREATE TABLE log(msg TEXT)");
+
+  // CREATE TEMP / TEMPORARY / temp. qualified forms + duplicate / IF NOT EXISTS / R-48195-55336.
+  Exec(session, "CREATE TEMP VIEW v_a AS SELECT x + 1 AS y FROM t1");
+  Exec(session, "CREATE TEMPORARY VIEW v_b AS SELECT x + 2 AS y FROM t1");
+  Exec(session, "CREATE VIEW temp.v_c AS SELECT x + 3 AS y FROM t1");
+  Exec(session, "CREATE TEMP VIEW temp.v_d AS SELECT x + 4 AS y FROM t1");
+  EXPECT_EQ((std::vector<std::string>{"2", "3"}),
+            QueryRows(session, "SELECT y FROM v_a ORDER BY y"));
+  EXPECT_EQ((std::vector<std::string>{"3", "4"}),
+            QueryRows(session, "SELECT y FROM temp.v_b ORDER BY y"));
+  EXPECT_EQ((std::vector<std::string>{"4", "5"}),
+            QueryRows(session, "SELECT y FROM v_c ORDER BY y"));
+  EXPECT_EQ((std::vector<std::string>{"5", "6"}),
+            QueryRows(session, "SELECT y FROM v_d ORDER BY y"));
+  EXPECT_FALSE(TryExec(session, "CREATE TEMP VIEW v_a AS SELECT 1").has_value());
+  Exec(session, "CREATE TEMP VIEW IF NOT EXISTS v_a AS SELECT 1");
+  EXPECT_FALSE(TryExec(session, "CREATE TEMP VIEW main.bad_v AS SELECT 1").has_value());
+  EXPECT_FALSE(
+      TryExec(session,
+              "CREATE TEMPORARY TRIGGER main.bad_tr AFTER INSERT ON t1 BEGIN SELECT 1; END")
+          .has_value());
+
+  // Persistent main views cannot reference temp objects (explicit or unqualified).
+  EXPECT_FALSE(TryExec(session, "CREATE VIEW main_ref_temp AS SELECT * FROM temp.v_a").has_value());
+  Exec(session, "CREATE VIEW main_unqual_ref AS SELECT * FROM v_a");
+  EXPECT_FALSE(session.Prepare(Utf8View{"SELECT * FROM main_unqual_ref"}).has_value());
+  Exec(session, "DROP VIEW main_unqual_ref");
+
+  // Temp view shadowing main table and main view.
+  Exec(session, "CREATE VIEW v_both AS SELECT 100 AS v");
+  Exec(session, "CREATE TEMP VIEW v_both AS SELECT 200 AS v");
+  EXPECT_EQ((std::vector<std::string>{"200"}), QueryRows(session, "SELECT v FROM v_both"));
+  EXPECT_EQ((std::vector<std::string>{"100"}), QueryRows(session, "SELECT v FROM main.v_both"));
+  EXPECT_EQ((std::vector<std::string>{"200"}), QueryRows(session, "SELECT v FROM temp.v_both"));
+
+  // Unqualified DROP VIEW drops temp first, leaving main intact; second drop removes main.
+  Exec(session, "DROP VIEW v_both");
+  EXPECT_EQ((std::vector<std::string>{"100"}), QueryRows(session, "SELECT v FROM v_both"));
+  Exec(session, "DROP VIEW v_both");
+  EXPECT_FALSE(TryExec(session, "DROP VIEW v_both").has_value());
+  Exec(session, "DROP VIEW IF EXISTS v_both");
+
+  // Shadowing main table t1 with temp view t1 + PRAGMA table_info scoping + DROP TABLE shadowing.
+  Exec(session, "CREATE TEMP VIEW t1 AS SELECT x * 10 AS x FROM main.t1");
+  EXPECT_EQ((std::vector<std::string>{"10", "20"}),
+            QueryRows(session, "SELECT x FROM t1 ORDER BY x"));
+  EXPECT_EQ((std::vector<std::string>{"1", "2"}),
+            QueryRows(session, "SELECT x FROM main.t1 ORDER BY x"));
+  EXPECT_EQ((std::vector<std::string>{"10", "20"}),
+            QueryRows(session, "SELECT x FROM temp.t1 ORDER BY x"));
+  EXPECT_EQ((std::vector<std::string>{"0|x||0|NULL|0"}),
+            QueryRows(session, "PRAGMA table_info(t1)"));
+  EXPECT_EQ((std::vector<std::string>{"0|x|INT|0|NULL|0"}),
+            QueryRows(session, "PRAGMA main.table_info(t1)"));
+  EXPECT_EQ((std::vector<std::string>{"0|x||0|NULL|0"}),
+            QueryRows(session, "PRAGMA temp.table_info(t1)"));
+  EXPECT_FALSE(TryExec(session, "DROP TABLE t1").has_value());
+  // INSTEAD OF trigger on shadowing temp view t1 intercepts INSERT INTO t1.
+  Exec(session,
+       "CREATE TEMP TRIGGER tr_shadow INSTEAD OF INSERT ON t1 "
+       "BEGIN INSERT INTO log VALUES ('shadow:' || NEW.x); END");
+  Exec(session, "INSERT INTO t1 VALUES (99)");
+  EXPECT_EQ((std::vector<std::string>{"shadow:99"}), QueryRows(session, "SELECT msg FROM log"));
+  // Dropping temp view t1 cascades its temp trigger and restores unqualified t1 to main.t1.
+  Exec(session, "DROP VIEW t1");
+  EXPECT_EQ((std::vector<std::string>{"1", "2"}),
+            QueryRows(session, "SELECT x FROM t1 ORDER BY x"));
+  EXPECT_TRUE(
+      QueryRows(session, "SELECT name FROM sqlite_temp_schema WHERE name = 'tr_shadow'").empty());
+
+  // Trigger firing order: temp triggers FIFO before main triggers LIFO.
+  Exec(session, "DELETE FROM log");
+  Exec(session, "CREATE TRIGGER m1 AFTER INSERT ON t1 BEGIN INSERT INTO log VALUES ('m1'); END");
+  Exec(session, "CREATE TRIGGER m2 AFTER INSERT ON t1 BEGIN INSERT INTO log VALUES ('m2'); END");
+  Exec(session, "CREATE TRIGGER m3 AFTER INSERT ON t1 BEGIN INSERT INTO log VALUES ('m3'); END");
+  Exec(session,
+       "CREATE TEMP TRIGGER tr1 AFTER INSERT ON t1 BEGIN INSERT INTO log VALUES ('t1'); END");
+  Exec(session,
+       "CREATE TEMPORARY TRIGGER tr2 AFTER INSERT ON main.t1 BEGIN INSERT INTO log VALUES ('t2'); "
+       "END");
+  Exec(session,
+       "CREATE TRIGGER temp.tr3 AFTER INSERT ON t1 BEGIN INSERT INTO log VALUES ('t3'); END");
+  Exec(session, "INSERT INTO t1 VALUES (3)");
+  EXPECT_EQ((std::vector<std::string>{"t1", "t2", "t3", "m3", "m2", "m1"}),
+            QueryRows(session, "SELECT msg FROM log ORDER BY rowid"));
+
+  // Same-named temp and main trigger: unqualified DROP TRIGGER removes temp first.
+  Exec(session,
+       "CREATE TEMP TRIGGER m1 AFTER INSERT ON t1 BEGIN INSERT INTO log VALUES ('temp_m1'); END");
+  Exec(session, "DROP TRIGGER m1");
+  EXPECT_TRUE(QueryRows(session, "SELECT name FROM sqlite_temp_schema WHERE name = 'm1'").empty());
+  EXPECT_EQ(
+      (std::vector<std::string>{"m1"}),
+      QueryRows(session, "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name = 'm1'"));
+
+  // sqlite_temp_schema & temp.sqlite_master expose temp views and triggers cleanly.
+  EXPECT_EQ((std::vector<std::string>{"view|v_a|v_a|0", "view|v_b|v_b|0", "view|v_c|v_c|0",
+                                      "view|v_d|v_d|0", "trigger|tr1|t1|0", "trigger|tr2|t1|0",
+                                      "trigger|tr3|t1|0"}),
+            QueryRows(session, "SELECT type, name, tbl_name, rootpage FROM sqlite_temp_schema"));
+  EXPECT_EQ(QueryRows(session, "SELECT name FROM sqlite_temp_schema ORDER BY name"),
+            QueryRows(session, "SELECT name FROM temp.sqlite_master ORDER BY name"));
+  // main.sqlite_schema has ZERO temp objects.
+  EXPECT_TRUE(
+      QueryRows(session, "SELECT name FROM sqlite_schema WHERE name IN ('v_a','tr1')").empty());
+
+  // Transaction & savepoint rollback atomicity for temp views, temp triggers, and DROP TABLE
+  // cascade.
+  Exec(session, "BEGIN");
+  Exec(session, "CREATE TEMP VIEW v_tx AS SELECT 77 AS z");
+  EXPECT_EQ((std::vector<std::string>{"77"}), QueryRows(session, "SELECT z FROM v_tx"));
+  Exec(session, "SAVEPOINT sp1");
+  Exec(session, "CREATE TEMP VIEW v_sp AS SELECT 88 AS z");
+  Exec(session, "DROP VIEW v_a");
+  Exec(session, "DROP TABLE main.t1");
+  EXPECT_TRUE(
+      QueryRows(session, "SELECT name FROM sqlite_temp_schema WHERE type = 'trigger'").empty());
+  Exec(session, "ROLLBACK TO sp1");
+  // Savepoint rollback restores v_a, main.t1, AND temp triggers targeting main.t1, while dropping
+  // v_sp.
+  EXPECT_EQ((std::vector<std::string>{"2", "3", "4"}),
+            QueryRows(session, "SELECT y FROM v_a ORDER BY y"));
+  EXPECT_EQ((std::vector<std::string>{"tr1", "tr2", "tr3"}),
+            QueryRows(session, "SELECT name FROM sqlite_temp_schema WHERE type = 'trigger'"));
+  EXPECT_FALSE(session.Prepare(Utf8View{"SELECT * FROM v_sp"}).has_value());
+  Exec(session, "ROLLBACK");
+  // Full ROLLBACK also reverts v_tx.
+  EXPECT_FALSE(session.Prepare(Utf8View{"SELECT * FROM v_tx"}).has_value());
+  // And triggers on t1 still fire after rollback.
+  Exec(session, "DELETE FROM log");
+  Exec(session, "INSERT INTO t1 VALUES (4)");
+  EXPECT_EQ((std::vector<std::string>{"t1", "t2", "t3", "m3", "m2", "m1"}),
+            QueryRows(session, "SELECT msg FROM log ORDER BY rowid"));
+
+  // Committing DROP TABLE main.t1 permanently cascades temp triggers on t1.
+  Exec(session, "DROP TABLE t1");
+  EXPECT_TRUE(
+      QueryRows(session, "SELECT name FROM sqlite_temp_schema WHERE type = 'trigger'").empty());
+
+  // Persistence isolation: temp views & triggers never write to on-disk main sqlite_schema
+  // and vanish automatically when the database connection closes.
+  {
+    const TempDatabase db("temp_schema_isolation");
+    {
+      auto f1 = WriteSession::Open(db.path().string());
+      ASSERT_TRUE(f1.has_value()) << f1.error().ToString();
+      Exec(*f1, "CREATE TABLE p(x INT)");
+      Exec(*f1, "INSERT INTO p VALUES (7)");
+      Exec(*f1, "CREATE TEMP VIEW tv_ephemeral AS SELECT x * 3 AS y FROM p");
+      Exec(*f1, "CREATE TEMP TRIGGER tr_ephemeral AFTER INSERT ON p BEGIN SELECT 1; END");
+      EXPECT_EQ((std::vector<std::string>{"21"}), QueryRows(*f1, "SELECT y FROM tv_ephemeral"));
+      EXPECT_EQ((std::vector<std::string>{"ok"}), QueryRows(*f1, "PRAGMA integrity_check"));
+    }
+    {
+      auto f2 = WriteSession::Open(db.path().string());
+      ASSERT_TRUE(f2.has_value()) << f2.error().ToString();
+      EXPECT_EQ((std::vector<std::string>{"7"}), QueryRows(*f2, "SELECT x FROM p"));
+      EXPECT_FALSE(f2->Prepare(Utf8View{"SELECT * FROM tv_ephemeral"}).has_value());
+      EXPECT_TRUE(QueryRows(*f2, "SELECT * FROM sqlite_temp_schema").empty());
+      EXPECT_EQ((std::vector<std::string>{"p"}), QueryRows(*f2, "SELECT name FROM sqlite_schema"));
+      EXPECT_EQ((std::vector<std::string>{"ok"}), QueryRows(*f2, "PRAGMA integrity_check"));
+    }
+  }
 }
 
 }  // namespace

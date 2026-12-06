@@ -34,11 +34,15 @@ struct CatalogBuildData {
   std::vector<TableId> table_lookup;
   std::vector<IndexId> index_lookup;
   std::vector<ViewId> view_lookup;
+  std::vector<ViewId> temp_view_lookup;
   std::vector<TriggerId> trigger_lookup;
+  std::vector<TriggerId> temp_trigger_lookup;
   std::vector<VirtualTableId> virtual_table_lookup;
   std::vector<std::vector<ColumnId>> column_lookups;
   std::vector<std::vector<IndexId>> table_indexes;
   std::vector<std::optional<IndexId>> primary_key_indexes;
+  bool has_temp_views = false;
+  bool has_temp_triggers = false;
 };
 
 constexpr std::size_t kEmptyLookupValue = std::numeric_limits<std::size_t>::max();
@@ -328,11 +332,15 @@ class CatalogBuilder final {
         .table_lookup = std::move(table_lookup_),
         .index_lookup = std::move(index_lookup_),
         .view_lookup = std::move(view_lookup_),
+        .temp_view_lookup = std::move(temp_view_lookup_),
         .trigger_lookup = std::move(trigger_lookup_),
+        .temp_trigger_lookup = std::move(temp_trigger_lookup_),
         .virtual_table_lookup = std::move(virtual_table_lookup_),
         .column_lookups = std::move(column_lookups_),
         .table_indexes = std::move(table_indexes_),
         .primary_key_indexes = std::move(primary_key_indexes_),
+        .has_temp_views = has_temp_views_,
+        .has_temp_triggers = has_temp_triggers_,
     };
   }
 
@@ -873,10 +881,19 @@ class CatalogBuilder final {
                                          "view column name is invalid"));
         }
       }
+      if (input.scope != SchemaScope::kMain && input.scope != SchemaScope::kTemp) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
+                                       CatalogObjectKind::kView, index,
+                                       "view schema scope is invalid"));
+      }
+      if (input.scope == SchemaScope::kTemp) {
+        has_temp_views_ = true;
+      }
       views_.push_back(CatalogView{
           .definition = input.definition,
           .name = std::move(input.name),
           .column_names = std::move(input.column_names),
+          .scope = input.scope,
       });
     }
     return Success();
@@ -941,6 +958,16 @@ class CatalogBuilder final {
           return status;
         }
       }
+      if ((input.scope != SchemaScope::kMain && input.scope != SchemaScope::kTemp) ||
+          (input.target_scope != SchemaScope::kMain && input.target_scope != SchemaScope::kTemp) ||
+          (input.scope == SchemaScope::kMain && input.target_scope != SchemaScope::kMain)) {
+        return Failure(ValidationError(CatalogValidationCode::kInvalidTableShape,
+                                       CatalogObjectKind::kTrigger, index,
+                                       "trigger schema scope is invalid"));
+      }
+      if (input.scope == SchemaScope::kTemp) {
+        has_temp_triggers_ = true;
+      }
       triggers_.push_back(CatalogTrigger{
           .definition = input.definition,
           .name = std::move(input.name),
@@ -949,6 +976,8 @@ class CatalogBuilder final {
           .event = input.event,
           .update_columns = std::move(input.update_columns),
           .when_expression = input.when_expression,
+          .scope = input.scope,
+          .target_scope = input.target_scope,
       });
     }
     return Success();
@@ -1018,8 +1047,28 @@ class CatalogBuilder final {
       }
     }
 
-    view_lookup_ = CreateLookup<ViewId>(views_.size());
+    std::size_t main_view_count = 0U;
+    std::size_t temp_view_count = 0U;
+    for (const CatalogView& view : views_) {
+      if (view.scope == SchemaScope::kTemp) {
+        ++temp_view_count;
+      } else {
+        ++main_view_count;
+      }
+    }
+    view_lookup_ = CreateLookup<ViewId>(main_view_count);
+    temp_view_lookup_ = CreateLookup<ViewId>(temp_view_count);
     for (std::size_t index = 0; index < views_.size(); ++index) {
+      if (views_[index].scope == SchemaScope::kTemp) {
+        if (InsertLookup(temp_view_lookup_, ViewId{index}, views_[index].name,
+                         [this](ViewId id) -> std::string_view { return views_[id.value].name; })
+                .has_value()) {
+          return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
+                                         CatalogObjectKind::kView, index,
+                                         "temp schema contains duplicate view names"));
+        }
+        continue;
+      }
       if (InsertLookup(view_lookup_, ViewId{index}, views_[index].name,
                        [this](ViewId id) -> std::string_view { return views_[id.value].name; })
               .has_value()) {
@@ -1036,10 +1085,22 @@ class CatalogBuilder final {
       }
     }
 
-    trigger_lookup_ = CreateLookup<TriggerId>(triggers_.size());
+    std::size_t main_trigger_count = 0U;
+    std::size_t temp_trigger_count = 0U;
+    for (const CatalogTrigger& trigger : triggers_) {
+      if (trigger.scope == SchemaScope::kTemp) {
+        ++temp_trigger_count;
+      } else {
+        ++main_trigger_count;
+      }
+    }
+    trigger_lookup_ = CreateLookup<TriggerId>(main_trigger_count);
+    temp_trigger_lookup_ = CreateLookup<TriggerId>(temp_trigger_count);
     for (std::size_t index = 0; index < triggers_.size(); ++index) {
+      auto& lookup =
+          triggers_[index].scope == SchemaScope::kTemp ? temp_trigger_lookup_ : trigger_lookup_;
       if (InsertLookup(
-              trigger_lookup_, TriggerId{index}, triggers_[index].name,
+              lookup, TriggerId{index}, triggers_[index].name,
               [this](TriggerId id) -> std::string_view { return triggers_[id.value].name; })
               .has_value()) {
         return Failure(ValidationError(CatalogValidationCode::kDuplicateName,
@@ -1417,11 +1478,15 @@ class CatalogBuilder final {
   std::vector<TableId> table_lookup_;
   std::vector<IndexId> index_lookup_;
   std::vector<ViewId> view_lookup_;
+  std::vector<ViewId> temp_view_lookup_;
   std::vector<TriggerId> trigger_lookup_;
+  std::vector<TriggerId> temp_trigger_lookup_;
   std::vector<VirtualTableId> virtual_table_lookup_;
   std::vector<std::vector<ColumnId>> column_lookups_;
   std::vector<std::vector<IndexId>> table_indexes_;
   std::vector<std::optional<IndexId>> primary_key_indexes_;
+  bool has_temp_views_ = false;
+  bool has_temp_triggers_ = false;
 };
 
 [[nodiscard]] std::expected<CatalogBuildData, CatalogValidationError> BuildCatalog(
@@ -1475,9 +1540,11 @@ CatalogSnapshotResult CatalogSnapshot::Create(CatalogInput input) {
       std::move(data.schema_name), data.version, std::move(data.definitions),
       std::move(data.tables), std::move(data.indexes), std::move(data.views),
       std::move(data.triggers), std::move(data.virtual_tables), std::move(data.table_lookup),
-      std::move(data.index_lookup), std::move(data.view_lookup), std::move(data.trigger_lookup),
+      std::move(data.index_lookup), std::move(data.view_lookup), std::move(data.temp_view_lookup),
+      std::move(data.trigger_lookup), std::move(data.temp_trigger_lookup),
       std::move(data.virtual_table_lookup), std::move(data.column_lookups),
-      std::move(data.table_indexes), std::move(data.primary_key_indexes))};
+      std::move(data.table_indexes), std::move(data.primary_key_indexes), data.has_temp_views,
+      data.has_temp_triggers)};
   return CatalogSnapshotPtr{std::move(snapshot)};
 }
 
@@ -1487,10 +1554,12 @@ CatalogSnapshot::CatalogSnapshot(
     std::vector<CatalogView> views, std::vector<CatalogTrigger> triggers,
     std::vector<CatalogVirtualTable> virtual_tables, std::vector<TableId> table_lookup,
     std::vector<IndexId> index_lookup, std::vector<ViewId> view_lookup,
-    std::vector<TriggerId> trigger_lookup, std::vector<VirtualTableId> virtual_table_lookup,
+    std::vector<ViewId> temp_view_lookup, std::vector<TriggerId> trigger_lookup,
+    std::vector<TriggerId> temp_trigger_lookup, std::vector<VirtualTableId> virtual_table_lookup,
     std::vector<std::vector<ColumnId>> column_lookups,
     std::vector<std::vector<IndexId>> table_indexes,
-    std::vector<std::optional<IndexId>> primary_key_indexes) noexcept
+    std::vector<std::optional<IndexId>> primary_key_indexes, bool has_temp_views,
+    bool has_temp_triggers) noexcept
     : schema_name_(std::move(schema_name)),
       version_(version),
       definitions_(std::move(definitions)),
@@ -1502,11 +1571,15 @@ CatalogSnapshot::CatalogSnapshot(
       table_lookup_(std::move(table_lookup)),
       index_lookup_(std::move(index_lookup)),
       view_lookup_(std::move(view_lookup)),
+      temp_view_lookup_(std::move(temp_view_lookup)),
       trigger_lookup_(std::move(trigger_lookup)),
+      temp_trigger_lookup_(std::move(temp_trigger_lookup)),
       virtual_table_lookup_(std::move(virtual_table_lookup)),
       column_lookups_(std::move(column_lookups)),
       table_indexes_(std::move(table_indexes)),
-      primary_key_indexes_(std::move(primary_key_indexes)) {}
+      primary_key_indexes_(std::move(primary_key_indexes)),
+      has_temp_views_(has_temp_views),
+      has_temp_triggers_(has_temp_triggers) {}
 
 const SyntaxTree& CatalogSnapshot::definition(SchemaDefinitionId id) const noexcept {
   assert(id.value < definitions_.size());
@@ -1569,12 +1642,30 @@ std::optional<IndexId> CatalogSnapshot::FindIndex(std::string_view name) const n
 }
 
 std::optional<ViewId> CatalogSnapshot::FindView(std::string_view name) const noexcept {
-  return FindLookup(std::span<const ViewId>{view_lookup_}, name,
+  if (const auto temp = FindView(name, SchemaScope::kTemp); temp.has_value()) {
+    return temp;
+  }
+  return FindView(name, SchemaScope::kMain);
+}
+
+std::optional<ViewId> CatalogSnapshot::FindView(std::string_view name,
+                                                SchemaScope scope) const noexcept {
+  const auto& lookup = scope == SchemaScope::kTemp ? temp_view_lookup_ : view_lookup_;
+  return FindLookup(std::span<const ViewId>{lookup}, name,
                     [this](ViewId id) -> std::string_view { return views_[id.value].name; });
 }
 
 std::optional<TriggerId> CatalogSnapshot::FindTrigger(std::string_view name) const noexcept {
-  return FindLookup(std::span<const TriggerId>{trigger_lookup_}, name,
+  if (const auto temp = FindTrigger(name, SchemaScope::kTemp); temp.has_value()) {
+    return temp;
+  }
+  return FindTrigger(name, SchemaScope::kMain);
+}
+
+std::optional<TriggerId> CatalogSnapshot::FindTrigger(std::string_view name,
+                                                      SchemaScope scope) const noexcept {
+  const auto& lookup = scope == SchemaScope::kTemp ? temp_trigger_lookup_ : trigger_lookup_;
+  return FindLookup(std::span<const TriggerId>{lookup}, name,
                     [this](TriggerId id) -> std::string_view { return triggers_[id.value].name; });
 }
 

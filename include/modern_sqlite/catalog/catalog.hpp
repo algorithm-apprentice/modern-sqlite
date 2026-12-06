@@ -275,10 +275,16 @@ struct CatalogIndex {
   IndexStatistics statistics{};
 };
 
+enum class SchemaScope : std::uint8_t {
+  kMain = 0,
+  kTemp = 1,
+};
+
 struct CatalogViewInput {
   SchemaDefinitionId definition{};
   std::string name{};
   std::vector<std::string> column_names{};
+  SchemaScope scope = SchemaScope::kMain;
 };
 
 struct CatalogTriggerInput {
@@ -289,6 +295,8 @@ struct CatalogTriggerInput {
   TriggerEvent event = TriggerEvent::kInsert;
   std::vector<std::string> update_columns{};
   std::optional<SchemaExpression> when_expression{};
+  SchemaScope scope = SchemaScope::kMain;
+  SchemaScope target_scope = SchemaScope::kMain;
 };
 
 struct CatalogVirtualTableInput {
@@ -302,6 +310,7 @@ struct CatalogView {
   SchemaDefinitionId definition{};
   std::string name{};
   std::vector<std::string> column_names{};
+  SchemaScope scope = SchemaScope::kMain;
 };
 
 struct CatalogTrigger {
@@ -312,6 +321,8 @@ struct CatalogTrigger {
   TriggerEvent event = TriggerEvent::kInsert;
   std::vector<std::string> update_columns{};
   std::optional<SchemaExpression> when_expression{};
+  SchemaScope scope = SchemaScope::kMain;
+  SchemaScope target_scope = SchemaScope::kMain;
 };
 
 struct CatalogVirtualTable {
@@ -378,11 +389,18 @@ class CatalogSnapshot final {
   [[nodiscard]] std::optional<TableId> FindTable(std::string_view name) const noexcept;
   [[nodiscard]] std::optional<IndexId> FindIndex(std::string_view name) const noexcept;
   [[nodiscard]] std::optional<ViewId> FindView(std::string_view name) const noexcept;
+  [[nodiscard]] std::optional<ViewId> FindView(std::string_view name,
+                                               SchemaScope scope) const noexcept;
   [[nodiscard]] std::optional<TriggerId> FindTrigger(std::string_view name) const noexcept;
+  [[nodiscard]] std::optional<TriggerId> FindTrigger(std::string_view name,
+                                                     SchemaScope scope) const noexcept;
   [[nodiscard]] std::optional<VirtualTableId> FindVirtualTable(
       std::string_view name) const noexcept;
   [[nodiscard]] std::optional<ColumnId> FindColumn(TableId table,
                                                    std::string_view name) const noexcept;
+  [[nodiscard]] bool has_temp_objects() const noexcept {
+    return has_temp_views_ || has_temp_triggers_;
+  }
 
  private:
   CatalogSnapshot(std::string schema_name, CatalogVersion version,
@@ -391,11 +409,13 @@ class CatalogSnapshot final {
                   std::vector<CatalogTrigger> triggers,
                   std::vector<CatalogVirtualTable> virtual_tables,
                   std::vector<TableId> table_lookup, std::vector<IndexId> index_lookup,
-                  std::vector<ViewId> view_lookup, std::vector<TriggerId> trigger_lookup,
+                  std::vector<ViewId> view_lookup, std::vector<ViewId> temp_view_lookup,
+                  std::vector<TriggerId> trigger_lookup, std::vector<TriggerId> temp_trigger_lookup,
                   std::vector<VirtualTableId> virtual_table_lookup,
                   std::vector<std::vector<ColumnId>> column_lookups,
                   std::vector<std::vector<IndexId>> table_indexes,
-                  std::vector<std::optional<IndexId>> primary_key_indexes) noexcept;
+                  std::vector<std::optional<IndexId>> primary_key_indexes, bool has_temp_views,
+                  bool has_temp_triggers) noexcept;
 
   std::string schema_name_;
   CatalogVersion version_;
@@ -408,11 +428,15 @@ class CatalogSnapshot final {
   std::vector<TableId> table_lookup_;
   std::vector<IndexId> index_lookup_;
   std::vector<ViewId> view_lookup_;
+  std::vector<ViewId> temp_view_lookup_;
   std::vector<TriggerId> trigger_lookup_;
+  std::vector<TriggerId> temp_trigger_lookup_;
   std::vector<VirtualTableId> virtual_table_lookup_;
   std::vector<std::vector<ColumnId>> column_lookups_;
   std::vector<std::vector<IndexId>> table_indexes_;
   std::vector<std::optional<IndexId>> primary_key_indexes_;
+  bool has_temp_views_ = false;
+  bool has_temp_triggers_ = false;
 };
 
 }  // namespace modern_sqlite

@@ -205,6 +205,7 @@ struct TableSourceDefinition {
   std::optional<SelectQueryId> subquery{};
   std::optional<CteRef> cte{};
   std::optional<ViewId> view{};
+  bool temp_schema_table = false;
   std::optional<VirtualTableId> virtual_table{};
   std::string virtual_module_name{};
   bool virtual_eponymous = false;
@@ -554,6 +555,14 @@ static_assert(kMaximumExpressionConstructionDepth <= std::numeric_limits<std::ui
 
 [[nodiscard]] inline bool IsSchemaTableName(std::string_view name) noexcept {
   return NamesEqual(name, "sqlite_schema") || NamesEqual(name, "sqlite_master");
+}
+
+[[nodiscard]] inline bool IsTempSchemaName(std::string_view name) noexcept {
+  return NamesEqual(name, "temp");
+}
+
+[[nodiscard]] inline bool IsTempSchemaTableName(std::string_view name) noexcept {
+  return NamesEqual(name, "sqlite_temp_schema") || NamesEqual(name, "sqlite_temp_master");
 }
 
 [[nodiscard]] inline bool IsHexadecimalLiteral(std::string_view token) noexcept {
@@ -926,6 +935,7 @@ class StatementBinder final {
                                                                           SourceSpan span);
 
   [[nodiscard]] BindExpected<BoundQueryId> BindViewSubquery(ViewId view_id, SourceSpan span);
+  [[nodiscard]] BindExpected<BoundQueryId> BindTempSchemaSubquery(SourceSpan span);
 
   [[nodiscard]] BindExpected<BoundQueryId> BindViewRootAsNestedQuery(SelectQueryId view_query,
                                                                      BoundQueryId parent_query,
@@ -2386,6 +2396,7 @@ class StatementBinder final {
   BindOptions options_;
   const TriggerBindContext* trigger_context_ = nullptr;
   bool detached_syntax_tree_ = false;
+  bool restrict_to_main_schema_ = false;
   BoundQueryId active_query_{0};
   std::optional<BoundQueryId> expression_owner_;
   std::size_t resolution_height_ = 0;

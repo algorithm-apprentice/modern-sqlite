@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 
 #include "modern_sqlite/base/result.hpp"
@@ -11,6 +12,16 @@
 
 namespace modern_sqlite {
 
+struct TempSchemaEntry {
+  std::string object_type{};
+  std::string object_name{};
+  std::string target_name{};
+  SchemaScope target_scope = SchemaScope::kMain;
+  std::string sql{};
+
+  [[nodiscard]] bool operator==(const TempSchemaEntry&) const noexcept = default;
+};
+
 struct CatalogLoadOptions {
   std::string schema_name = "main";
   std::uint64_t generation = 0;
@@ -18,6 +29,7 @@ struct CatalogLoadOptions {
   std::size_t maximum_schema_objects = 10'000'000;
   std::size_t maximum_sql_bytes = 1'000'000'000;
   std::size_t maximum_columns = 2'000;
+  std::span<const TempSchemaEntry> temp_entries{};
 };
 
 [[nodiscard]] Result<CatalogSnapshotPtr> LoadCatalog(BtreeDatabase& database);

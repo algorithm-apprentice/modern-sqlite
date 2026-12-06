@@ -150,9 +150,11 @@ namespace trigger_internal {
 [[nodiscard]] bool TableHasAnyTriggerFor(const CatalogSnapshot& catalog,
                                          std::string_view target_name, TriggerEvent event,
                                          bool check_instead_of,
-                                         std::span<const std::string> updated_columns) {
+                                         std::span<const std::string> updated_columns,
+                                         SchemaScope target_scope) {
   for (const CatalogTrigger& trigger : catalog.triggers()) {
-    if (!CatalogNamesEqual(trigger.target_name, target_name) || trigger.event != event) {
+    if (trigger.target_scope != target_scope ||
+        !CatalogNamesEqual(trigger.target_name, target_name) || trigger.event != event) {
       continue;
     }
     const bool timing_match = check_instead_of ? (trigger.timing == TriggerTiming::kInsteadOf)
@@ -185,15 +187,14 @@ namespace trigger_internal {
 
 [[nodiscard]] std::vector<TriggerId> CollectMatchingTriggersLifo(
     const CatalogSnapshot& catalog, std::string_view target_name, TriggerTiming timing,
-    TriggerEvent event, std::span<const std::string> updated_columns) {
+    TriggerEvent event, std::span<const std::string> updated_columns, SchemaScope target_scope) {
   std::vector<TriggerId> matched;
   const auto triggers = catalog.triggers();
-  for (std::size_t idx = triggers.size(); idx > 0U; --idx) {
-    const std::size_t i = idx - 1U;
-    const CatalogTrigger& trigger = triggers[i];
-    if (!CatalogNamesEqual(trigger.target_name, target_name) || trigger.timing != timing ||
+  const auto trigger_matches = [&](const CatalogTrigger& trigger) -> bool {
+    if (trigger.target_scope != target_scope ||
+        !CatalogNamesEqual(trigger.target_name, target_name) || trigger.timing != timing ||
         trigger.event != event) {
-      continue;
+      return false;
     }
     if (event == TriggerEvent::kUpdate && !trigger.update_columns.empty()) {
       bool any_col = false;
@@ -209,10 +210,22 @@ namespace trigger_internal {
         }
       }
       if (!any_col) {
-        continue;
+        return false;
       }
     }
-    matched.push_back(TriggerId{i});
+    return true;
+  };
+  // SQLite fires TEMP triggers first (FIFO creation order), followed by MAIN triggers (LIFO).
+  for (std::size_t i = 0; i < triggers.size(); ++i) {
+    if (triggers[i].scope == SchemaScope::kTemp && trigger_matches(triggers[i])) {
+      matched.push_back(TriggerId{i});
+    }
+  }
+  for (std::size_t idx = triggers.size(); idx > 0U; --idx) {
+    const std::size_t i = idx - 1U;
+    if (triggers[i].scope == SchemaScope::kMain && trigger_matches(triggers[i])) {
+      matched.push_back(TriggerId{i});
+    }
   }
   return matched;
 }
@@ -1238,20 +1251,21 @@ TriggerExecutor::MaterializeInsertSourceRows(
 
 std::expected<std::vector<std::string>, TriggeredExecutionFailure>
 TriggerExecutor::ProbeViewColumns(const CatalogView& view) {
-  auto res = ExecuteSubSelect(
-      "SELECT * FROM " + QualifiedTargetSql(*ctx_.catalog, view.name) + " WHERE 0", {}, nullptr);
+  auto res = ExecuteSubSelect("SELECT * FROM " + QualifiedViewSql(*ctx_.catalog, view) + " WHERE 0",
+                              {}, nullptr);
   if (!res.has_value()) {
     return std::unexpected(std::move(res.error()));
   }
   return std::move(res->column_names);
 }
 
-std::expected<std::string, TriggeredExecutionFailure> TriggerExecutor::ResolveTargetName(
+std::expected<ResolvedDmlTarget, TriggeredExecutionFailure> TriggerExecutor::ResolveTargetName(
     const SyntaxTree& tree, const QualifiedName& qname, bool inside_trigger) const {
   if (qname.parts.empty() || qname.parts.size() > 2U) {
     return std::unexpected(
         MakeFailure(TriggerError(ErrorCode::kGeneric, "invalid target table name")));
   }
+  std::optional<SchemaScope> schema_scope;
   if (qname.parts.size() == 2U) {
     if (inside_trigger) {
       return std::unexpected(MakeFailure(TriggerError(
@@ -1263,7 +1277,11 @@ std::expected<std::string, TriggeredExecutionFailure> TriggerExecutor::ResolveTa
     if (!schema.has_value()) {
       return std::unexpected(MakeFailure(std::move(schema.error())));
     }
-    if (!CatalogNamesEqual(*schema, ctx_.catalog->schema_name())) {
+    if (CatalogNamesEqual(*schema, "temp")) {
+      schema_scope = SchemaScope::kTemp;
+    } else if (CatalogNamesEqual(*schema, ctx_.catalog->schema_name())) {
+      schema_scope = SchemaScope::kMain;
+    } else {
       return std::unexpected(
           MakeFailure(TriggerError(ErrorCode::kGeneric, "no such table: " + *schema)));
     }
@@ -1272,7 +1290,7 @@ std::expected<std::string, TriggeredExecutionFailure> TriggerExecutor::ResolveTa
   if (!name.has_value()) {
     return std::unexpected(MakeFailure(std::move(name.error())));
   }
-  return std::move(*name);
+  return ResolvedDmlTarget{.schema = schema_scope, .name = std::move(*name)};
 }
 
 }  // namespace trigger_internal
@@ -1282,6 +1300,7 @@ namespace {
 using trigger_internal::DequoteIdent;
 using trigger_internal::IsRowIdAliasName;
 using trigger_internal::QualifiedTargetSql;
+using trigger_internal::QualifiedViewSql;
 using trigger_internal::QuoteIdent;
 using trigger_internal::RewriteSpanWithIndexedParams;
 using trigger_internal::SliceSpan;
@@ -1358,8 +1377,7 @@ CollectParameters(const SyntaxTree& tree) {
                                               bool* schema_check,
                                               const SessionRegistrationSnapshot* registrations) {
   const CatalogView& view = catalog->view(view_id);
-  const std::string probe_sql =
-      "SELECT * FROM " + QualifiedTargetSql(*catalog, view.name) + " WHERE 0";
+  const std::string probe_sql = "SELECT * FROM " + QualifiedViewSql(*catalog, view) + " WHERE 0";
   auto probe_parsed = ParseOne(Utf8View{probe_sql});
   if (!probe_parsed.has_value() || !probe_parsed->tree.has_value()) {
     return std::unexpected(TriggerError(ErrorCode::kInternal, "unable to parse view probe"));
@@ -1476,7 +1494,7 @@ CollectParameters(const SyntaxTree& tree) {
       check_sql.append(RewriteSpanWithIndexedParams(
           full_sql, params->second, tree.expression(upd->assignments[i].expression).span));
     }
-    check_sql.append(" FROM " + QualifiedTargetSql(*catalog, view.name));
+    check_sql.append(" FROM " + QualifiedViewSql(*catalog, view));
     if (upd->where.has_value()) {
       check_sql.append(" WHERE ");
       check_sql.append(RewriteSpanWithIndexedParams(full_sql, params->second,
@@ -1496,7 +1514,7 @@ CollectParameters(const SyntaxTree& tree) {
             RewriteSpanWithIndexedParams(full_sql, params->second, del->with_clause->span));
         check_sql.push_back(' ');
       }
-      check_sql.append("SELECT 1 FROM " + QualifiedTargetSql(*catalog, view.name) + " WHERE ");
+      check_sql.append("SELECT 1 FROM " + QualifiedViewSql(*catalog, view) + " WHERE ");
       check_sql.append(RewriteSpanWithIndexedParams(full_sql, params->second,
                                                     tree.expression(*del->where).span));
       auto ok = bind_check_select(check_sql);
@@ -1541,9 +1559,17 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
     if (qname.parts.empty() || qname.parts.size() > 2U) {
       return false;
     }
+    std::optional<SchemaScope> target_schema;
     if (qname.parts.size() == 2U) {
       auto schema = DequoteIdent(tree, qname.parts.front());
-      if (!schema.has_value() || !CatalogNamesEqual(*schema, catalog->schema_name())) {
+      if (!schema.has_value()) {
+        return false;
+      }
+      if (CatalogNamesEqual(*schema, "temp")) {
+        target_schema = SchemaScope::kTemp;
+      } else if (CatalogNamesEqual(*schema, catalog->schema_name())) {
+        target_schema = SchemaScope::kMain;
+      } else {
         return false;
       }
     }
@@ -1551,9 +1577,24 @@ Result<std::unique_ptr<TriggeredMutation>> MaybePrepareTriggeredMutation(
     if (!target_name.has_value()) {
       return std::unexpected(std::move(target_name.error()));
     }
-    if (const auto view_id = catalog->FindView(*target_name); view_id.has_value()) {
-      if (TableHasAnyTriggerFor(*catalog, catalog->view(*view_id).name, event, true,
-                                updated_cols)) {
+    if (!target_schema.has_value() || *target_schema == SchemaScope::kTemp) {
+      if (const auto temp_view_id = catalog->FindView(*target_name, SchemaScope::kTemp);
+          temp_view_id.has_value()) {
+        if (TableHasAnyTriggerFor(*catalog, catalog->view(*temp_view_id).name, event, true,
+                                  updated_cols, SchemaScope::kTemp)) {
+          matched_view = *temp_view_id;
+          return true;
+        }
+        return false;
+      }
+      if (target_schema == SchemaScope::kTemp) {
+        return false;
+      }
+    }
+    if (const auto view_id = catalog->FindView(*target_name, SchemaScope::kMain);
+        view_id.has_value()) {
+      if (TableHasAnyTriggerFor(*catalog, catalog->view(*view_id).name, event, true, updated_cols,
+                                SchemaScope::kMain)) {
         matched_view = *view_id;
         return true;
       }

@@ -1026,8 +1026,13 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
   if (!parts.has_value()) {
     return std::unexpected(std::move(parts.error()));
   }
-  if (parts->empty() || parts->size() > 2U ||
-      (parts->size() == 2U && !NamesEqual((*parts)[0], catalog_->schema_name()))) {
+  if (parts->empty() || parts->size() > 2U) {
+    return NoSuchTable(source.name.span);
+  }
+  const bool explicit_temp = parts->size() == 2U && IsTempSchemaName((*parts)[0]);
+  const bool explicit_main =
+      parts->size() == 2U && NamesEqual((*parts)[0], catalog_->schema_name());
+  if (parts->size() == 2U && !explicit_temp && !explicit_main) {
     return NoSuchTable(source.name.span);
   }
 
@@ -1040,6 +1045,61 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
     }
     return {};
   };
+  const auto make_temp_schema_def = [&]() -> BindExpected<TableSourceDefinition> {
+    if (restrict_to_main_schema_) {
+      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, source.name.span,
+                                         "view cannot reference objects in database temp"));
+    }
+    if (auto ok = reject_unexpected_args(); !ok.has_value()) {
+      return std::unexpected(std::move(ok.error()));
+    }
+    return TableSourceDefinition{
+        .kind = BoundSourceKind::kSubquery,
+        .table = std::nullopt,
+        .subquery = std::nullopt,
+        .cte = std::nullopt,
+        .view = std::nullopt,
+        .temp_schema_table = true,
+        .name = "sqlite_temp_schema",
+        .alias = std::move(alias),
+        .subquery_columns = {"type", "name", "tbl_name", "rootpage", "sql"},
+    };
+  };
+  const auto make_view_def = [&](ViewId view_id) -> BindExpected<TableSourceDefinition> {
+    if (auto ok = reject_unexpected_args(); !ok.has_value()) {
+      return std::unexpected(std::move(ok.error()));
+    }
+    auto columns = PrepareViewColumns(view_id, source.name.span);
+    if (!columns.has_value()) {
+      return std::unexpected(std::move(columns.error()));
+    }
+    return TableSourceDefinition{
+        .kind = BoundSourceKind::kSubquery,
+        .table = std::nullopt,
+        .subquery = std::nullopt,
+        .cte = std::nullopt,
+        .view = view_id,
+        .name = catalog_->view(view_id).name,
+        .alias = std::move(alias),
+        .subquery_columns = std::move(*columns),
+    };
+  };
+
+  if (explicit_temp) {
+    if (restrict_to_main_schema_) {
+      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, source.name.span,
+                                         "view cannot reference objects in database temp"));
+    }
+    if (IsSchemaTableName(requested_name) || IsTempSchemaTableName(requested_name)) {
+      return make_temp_schema_def();
+    }
+    if (const auto temp_view_id = catalog_->FindView(requested_name, SchemaScope::kTemp);
+        temp_view_id.has_value()) {
+      return make_view_def(*temp_view_id);
+    }
+    return NoSuchTable(source.name.span);
+  }
+
   if (parts->size() == 1U) {
     const RecursiveWorkingTableState* active_rec = ActiveRecursiveTable();
     if (active_rec != nullptr && active_rec->direct_from_allowed &&
@@ -1086,6 +1146,9 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
           .subquery_columns = std::move(*columns),
       };
     }
+    if (IsTempSchemaTableName(requested_name)) {
+      return make_temp_schema_def();
+    }
   }
   if (IsSchemaTableName(requested_name)) {
     if (auto ok = reject_unexpected_args(); !ok.has_value()) {
@@ -1097,6 +1160,13 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .name = "sqlite_schema",
         .alias = std::move(alias),
     };
+  }
+
+  if (!explicit_main && !restrict_to_main_schema_) {
+    if (const auto temp_view_id = catalog_->FindView(requested_name, SchemaScope::kTemp);
+        temp_view_id.has_value()) {
+      return make_view_def(*temp_view_id);
+    }
   }
 
   const std::optional<TableId> table_id = catalog_->FindTable(requested_name);
@@ -1111,25 +1181,9 @@ BindExpected<TableSourceDefinition> StatementBinder::ResolveTableSourceDefinitio
         .alias = std::move(alias),
     };
   }
-  const std::optional<ViewId> view_id = catalog_->FindView(requested_name);
+  const std::optional<ViewId> view_id = catalog_->FindView(requested_name, SchemaScope::kMain);
   if (view_id.has_value()) {
-    if (auto ok = reject_unexpected_args(); !ok.has_value()) {
-      return std::unexpected(std::move(ok.error()));
-    }
-    auto columns = PrepareViewColumns(*view_id, source.name.span);
-    if (!columns.has_value()) {
-      return std::unexpected(std::move(columns.error()));
-    }
-    return TableSourceDefinition{
-        .kind = BoundSourceKind::kSubquery,
-        .table = std::nullopt,
-        .subquery = std::nullopt,
-        .cte = std::nullopt,
-        .view = view_id,
-        .name = catalog_->view(*view_id).name,
-        .alias = std::move(alias),
-        .subquery_columns = std::move(*columns),
-    };
+    return make_view_def(*view_id);
   }
 
   const auto vtab_id = catalog_->FindVirtualTable(requested_name);

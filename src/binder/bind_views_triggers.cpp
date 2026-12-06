@@ -28,6 +28,7 @@ BindExpected<std::vector<std::string>> StatementBinder::PrepareViewColumns(ViewI
 
   StatementBinder child(view_tree, impl_, catalog_, environment_, options_, next_source_id_,
                         active_views_, next_values_producer_id_);
+  child.restrict_to_main_schema_ = restrict_to_main_schema_ || view.scope == SchemaScope::kMain;
   child.parameter_bindings_.resize(view_tree.expressions().size());
   child.query_source_preparations_.resize(view_tree.select_queries().size());
   child.query_bindings_.resize(view_tree.select_queries().size());
@@ -84,12 +85,133 @@ BindExpected<BoundQueryId> StatementBinder::BindViewSubquery(ViewId view_id, Sou
 
   StatementBinder child(view_tree, impl_, catalog_, environment_, options_, next_source_id_,
                         active_views_, next_values_producer_id_);
+  child.restrict_to_main_schema_ = restrict_to_main_schema_ || view.scope == SchemaScope::kMain;
   auto bound = child.BindViewRootAsNestedQuery(create_view->query, active_query_, span);
   if (!bound.has_value()) {
     return std::unexpected(std::move(bound.error()));
   }
   core_metadata_.resize(impl_->query_cores.size());
   return *bound;
+}
+
+BindExpected<BoundQueryId> StatementBinder::BindTempSchemaSubquery(SourceSpan span) {
+  if (impl_->nested_queries.size() >= std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected(
+        BinderError(BindErrorCode::kInternalInvariant, span, "bound query identity overflow"));
+  }
+  constexpr std::array<std::string_view, 5U> kColNames = {"type", "name", "tbl_name", "rootpage",
+                                                          "sql"};
+  constexpr std::array<TypeAffinity, 5U> kColAffinities = {
+      TypeAffinity::kText, TypeAffinity::kText, TypeAffinity::kText, TypeAffinity::kInteger,
+      TypeAffinity::kText};
+  const auto append_lit = [&](SqlValue value,
+                              TypeAffinity affinity) -> BindExpected<BoundExpressionId> {
+    return AppendExpression(span, BoundLiteralExpression{.value = std::move(value)},
+                            ExpressionProperties{.affinity = affinity, .collation = std::nullopt},
+                            ExpressionFlagSource::ExplicitProperties);
+  };
+
+  std::vector<std::vector<BoundExpressionId>> rows;
+  for (const CatalogView& view : catalog_->views()) {
+    if (view.scope != SchemaScope::kTemp) {
+      continue;
+    }
+    std::vector<BoundExpressionId> row;
+    row.reserve(5U);
+    auto c0 = append_lit(SqlValue::Text("view"), TypeAffinity::kText);
+    auto c1 = append_lit(SqlValue::Text(view.name), TypeAffinity::kText);
+    auto c2 = append_lit(SqlValue::Text(view.name), TypeAffinity::kText);
+    auto c3 = append_lit(SqlValue::Integer(0), TypeAffinity::kInteger);
+    auto c4 = append_lit(
+        SqlValue::Text(std::string{catalog_->definition(view.definition).source().bytes()}),
+        TypeAffinity::kText);
+    if (!c0.has_value() || !c1.has_value() || !c2.has_value() || !c3.has_value() ||
+        !c4.has_value()) {
+      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+                                         "unable to materialize sqlite_temp_schema view row"));
+    }
+    row.push_back(*c0);
+    row.push_back(*c1);
+    row.push_back(*c2);
+    row.push_back(*c3);
+    row.push_back(*c4);
+    rows.push_back(std::move(row));
+  }
+  for (const CatalogTrigger& trigger : catalog_->triggers()) {
+    if (trigger.scope != SchemaScope::kTemp) {
+      continue;
+    }
+    std::vector<BoundExpressionId> row;
+    row.reserve(5U);
+    auto c0 = append_lit(SqlValue::Text("trigger"), TypeAffinity::kText);
+    auto c1 = append_lit(SqlValue::Text(trigger.name), TypeAffinity::kText);
+    auto c2 = append_lit(SqlValue::Text(trigger.target_name), TypeAffinity::kText);
+    auto c3 = append_lit(SqlValue::Integer(0), TypeAffinity::kInteger);
+    auto c4 = append_lit(
+        SqlValue::Text(std::string{catalog_->definition(trigger.definition).source().bytes()}),
+        TypeAffinity::kText);
+    if (!c0.has_value() || !c1.has_value() || !c2.has_value() || !c3.has_value() ||
+        !c4.has_value()) {
+      return std::unexpected(BinderError(BindErrorCode::kInternalInvariant, span,
+                                         "unable to materialize sqlite_temp_schema trigger row"));
+    }
+    row.push_back(*c0);
+    row.push_back(*c1);
+    row.push_back(*c2);
+    row.push_back(*c3);
+    row.push_back(*c4);
+    rows.push_back(std::move(row));
+  }
+
+  const BoundQueryId id{static_cast<std::uint32_t>(impl_->nested_queries.size() + 1U)};
+  const std::size_t core_begin = impl_->query_cores.size();
+  std::vector<BoundResultColumn> results;
+  results.reserve(5U);
+
+  if (rows.empty()) {
+    for (std::size_t i = 0; i < 5U; ++i) {
+      auto null_expr = append_lit(SqlValue{}, kColAffinities[i]);
+      if (!null_expr.has_value()) {
+        return std::unexpected(std::move(null_expr.error()));
+      }
+      results.push_back(BoundResultColumn{
+          .expression = *null_expr,
+          .name = std::string{kColNames[i]},
+          .affinity = kColAffinities[i],
+      });
+    }
+    auto where_false = append_lit(SqlValue::Integer(0), TypeAffinity::kInteger);
+    if (!where_false.has_value()) {
+      return std::unexpected(std::move(where_false.error()));
+    }
+    impl_->query_cores.emplace_back(BoundSelectCore{
+        .result_columns = results,
+        .where = *where_false,
+    });
+  } else {
+    for (std::size_t i = 0; i < 5U; ++i) {
+      results.push_back(BoundResultColumn{
+          .expression = rows.front()[i],
+          .name = std::string{kColNames[i]},
+          .affinity = kColAffinities[i],
+      });
+    }
+    impl_->query_cores.emplace_back(BoundValuesCore{
+        .rows = std::move(rows),
+        .result_columns = results,
+        .schedule = BoundValuesEvaluationSchedule::kConsumerFiltered,
+    });
+  }
+  core_metadata_.resize(impl_->query_cores.size());
+  impl_->nested_queries.push_back(BoundQuery{
+      .id = id,
+      .parent = active_query_,
+      .destination = BoundQueryDestination::kMaterialized,
+      .core_begin = core_begin,
+      .core_count = 1U,
+      .output_columns = std::move(results),
+  });
+  return id;
 }
 
 BindExpected<BoundQueryId> StatementBinder::BindViewRootAsNestedQuery(SelectQueryId view_query,
@@ -148,10 +270,6 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateView() {
   if (auto env = ValidateEnvironment(); !env.has_value()) {
     return std::unexpected(std::move(env.error()));
   }
-  if (view.temporary) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, view.span,
-                                       "TEMPORARY views are not supported"));
-  }
   for (const Expression& expr : tree_.expressions()) {
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
       return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, expr.span,
@@ -162,10 +280,26 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateView() {
   if (!parts.has_value()) {
     return std::unexpected(std::move(parts.error()));
   }
-  if (parts->empty() || parts->size() > 2U ||
-      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
+  if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, view.name.span,
-                                       "only the main schema is writable"));
+                                       "only the main and temp schemas are writable"));
+  }
+  SchemaScope target_scope = view.temporary ? SchemaScope::kTemp : SchemaScope::kMain;
+  if (parts->size() == 2U) {
+    if (view.temporary) {
+      if (!IsTempSchemaName(parts->front())) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, view.name.span,
+                                           "temporary view name must be unqualified"));
+      }
+      target_scope = SchemaScope::kTemp;
+    } else if (IsTempSchemaName(parts->front())) {
+      target_scope = SchemaScope::kTemp;
+    } else if (NamesEqual(parts->front(), catalog_->schema_name())) {
+      target_scope = SchemaScope::kMain;
+    } else {
+      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, view.name.span,
+                                         "unknown database " + std::string{parts->front()}));
+    }
   }
   const std::string_view view_name = parts->back();
   if (HasSqlitePrefix(view_name)) {
@@ -173,27 +307,82 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateView() {
         SchemaLookupError(BindErrorCode::kObjectNameReserved, view.name.span,
                           "object name reserved for internal use: " + std::string{view_name}));
   }
-  if (catalog_->FindIndex(view_name).has_value()) {
-    return std::unexpected(
-        SchemaLookupError(BindErrorCode::kViewAlreadyExists, view.name.span,
-                          "there is already an index named " + std::string{view_name}));
-  }
-  if (catalog_->FindTable(view_name).has_value() || catalog_->FindView(view_name).has_value() ||
-      catalog_->FindVirtualTable(view_name).has_value()) {
-    if (!view.if_not_exists) {
+  if (target_scope == SchemaScope::kMain) {
+    // Reject persistent views that explicitly reference temp schema objects.
+    const auto check_core_for_temp_ref = [&](const QueryCore& qcore) -> BindExpected<void> {
+      const auto* sc = std::get_if<SelectCore>(&qcore);
+      if (sc == nullptr) {
+        return {};
+      }
+      for (const TableSource& src : sc->from) {
+        if (src.subquery.has_value() || src.name.parts.empty()) {
+          continue;
+        }
+        auto src_parts = NameParts(src.name);
+        if (!src_parts.has_value()) {
+          continue;
+        }
+        if ((src_parts->size() == 2U && IsTempSchemaName(src_parts->front())) ||
+            (src_parts->size() == 1U && IsTempSchemaTableName(src_parts->front()))) {
+          return std::unexpected(BinderError(
+              BindErrorCode::kUnsupportedFeature, src.name.span,
+              "view " + std::string{view_name} + " cannot reference objects in database temp"));
+        }
+      }
+      return {};
+    };
+    for (const SelectStatement& sq : tree_.select_queries()) {
+      if (auto ok = check_core_for_temp_ref(sq.first); !ok.has_value()) {
+        return std::unexpected(std::move(ok.error()));
+      }
+      for (const CompoundTerm& term : sq.compounds) {
+        if (auto ok = check_core_for_temp_ref(term.core); !ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+      }
+    }
+    if (catalog_->FindIndex(view_name).has_value()) {
       return std::unexpected(
           SchemaLookupError(BindErrorCode::kViewAlreadyExists, view.name.span,
-                            "view " + std::string{view_name} + " already exists"));
+                            "there is already an index named " + std::string{view_name}));
     }
-    return BoundSchemaDdl{
-        .catalog = catalog_,
-        .required_catalog_version = catalog_->version(),
-        .kind = BoundSchemaDdlKind::kCreateView,
-        .object_type = "view",
-        .object_name = std::string{view_name},
-        .target_name = std::string{view_name},
-        .no_op = true,
-    };
+    if (catalog_->FindTable(view_name).has_value() ||
+        catalog_->FindView(view_name, SchemaScope::kMain).has_value() ||
+        catalog_->FindVirtualTable(view_name).has_value()) {
+      if (!view.if_not_exists) {
+        return std::unexpected(
+            SchemaLookupError(BindErrorCode::kViewAlreadyExists, view.name.span,
+                              "view " + std::string{view_name} + " already exists"));
+      }
+      return BoundSchemaDdl{
+          .catalog = catalog_,
+          .required_catalog_version = catalog_->version(),
+          .kind = BoundSchemaDdlKind::kCreateView,
+          .scope = SchemaScope::kMain,
+          .object_type = "view",
+          .object_name = std::string{view_name},
+          .target_name = std::string{view_name},
+          .no_op = true,
+      };
+    }
+  } else {
+    if (catalog_->FindView(view_name, SchemaScope::kTemp).has_value()) {
+      if (!view.if_not_exists) {
+        return std::unexpected(
+            SchemaLookupError(BindErrorCode::kViewAlreadyExists, view.name.span,
+                              "view " + std::string{view_name} + " already exists"));
+      }
+      return BoundSchemaDdl{
+          .catalog = catalog_,
+          .required_catalog_version = catalog_->version(),
+          .kind = BoundSchemaDdlKind::kCreateView,
+          .scope = SchemaScope::kTemp,
+          .object_type = "view",
+          .object_name = std::string{view_name},
+          .target_name = std::string{view_name},
+          .no_op = true,
+      };
+    }
   }
   if (auto with_ok = ValidateAllWithClauseDuplicates(); !with_ok.has_value()) {
     return std::unexpected(std::move(with_ok.error()));
@@ -207,6 +396,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateView() {
       .catalog = catalog_,
       .required_catalog_version = catalog_->version(),
       .kind = BoundSchemaDdlKind::kCreateView,
+      .scope = target_scope,
       .object_type = "view",
       .object_name = std::string{view_name},
       .target_name = std::string{view_name},
@@ -224,18 +414,57 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunDropView() {
   if (!parts.has_value()) {
     return std::unexpected(std::move(parts.error()));
   }
-  if (parts->empty() || parts->size() > 2U ||
-      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
+  if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, drop.name.span,
-                                       "only the main schema is writable"));
+                                       "only the main and temp schemas are writable"));
+  }
+  std::optional<SchemaScope> explicit_scope;
+  if (parts->size() == 2U) {
+    if (IsTempSchemaName(parts->front())) {
+      explicit_scope = SchemaScope::kTemp;
+    } else if (NamesEqual(parts->front(), catalog_->schema_name())) {
+      explicit_scope = SchemaScope::kMain;
+    } else {
+      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, drop.name.span,
+                                         "unknown database " + std::string{parts->front()}));
+    }
   }
   const std::string_view view_name = parts->back();
+  if (!explicit_scope.has_value() || *explicit_scope == SchemaScope::kTemp) {
+    if (const auto temp_existing = catalog_->FindView(view_name, SchemaScope::kTemp);
+        temp_existing.has_value()) {
+      return BoundSchemaDdl{
+          .catalog = catalog_,
+          .required_catalog_version = catalog_->version(),
+          .kind = BoundSchemaDdlKind::kDropView,
+          .scope = SchemaScope::kTemp,
+          .object_type = "view",
+          .object_name = catalog_->view(*temp_existing).name,
+          .no_op = false,
+      };
+    }
+    if (explicit_scope == SchemaScope::kTemp) {
+      if (!drop.if_exists) {
+        return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchView, drop.name.span,
+                                                 "no such view: temp." + std::string{view_name}));
+      }
+      return BoundSchemaDdl{
+          .catalog = catalog_,
+          .required_catalog_version = catalog_->version(),
+          .kind = BoundSchemaDdlKind::kDropView,
+          .scope = SchemaScope::kTemp,
+          .object_type = "view",
+          .object_name = std::string{view_name},
+          .no_op = true,
+      };
+    }
+  }
   if (catalog_->FindTable(view_name).has_value()) {
     return std::unexpected(
         SchemaLookupError(BindErrorCode::kNoSuchView, drop.name.span,
                           "use DROP TABLE to delete table " + std::string{view_name}));
   }
-  const std::optional<ViewId> existing = catalog_->FindView(view_name);
+  const std::optional<ViewId> existing = catalog_->FindView(view_name, SchemaScope::kMain);
   if (!existing.has_value()) {
     if (!drop.if_exists) {
       return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchView, drop.name.span,
@@ -245,6 +474,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunDropView() {
         .catalog = catalog_,
         .required_catalog_version = catalog_->version(),
         .kind = BoundSchemaDdlKind::kDropView,
+        .scope = SchemaScope::kMain,
         .object_type = "view",
         .object_name = std::string{view_name},
         .no_op = true,
@@ -254,6 +484,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunDropView() {
       .catalog = catalog_,
       .required_catalog_version = catalog_->version(),
       .kind = BoundSchemaDdlKind::kDropView,
+      .scope = SchemaScope::kMain,
       .object_type = "view",
       .object_name = catalog_->view(*existing).name,
       .no_op = false,
@@ -265,10 +496,6 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
   if (auto env = ValidateEnvironment(); !env.has_value()) {
     return std::unexpected(std::move(env.error()));
   }
-  if (trigger.temporary) {
-    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, trigger.span,
-                                       "TEMPORARY triggers are not supported"));
-  }
   for (const Expression& expr : tree_.expressions()) {
     if (std::holds_alternative<VariableExpression>(expr.payload)) {
       return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, expr.span,
@@ -279,10 +506,26 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
   if (!name_parts.has_value()) {
     return std::unexpected(std::move(name_parts.error()));
   }
-  if (name_parts->empty() || name_parts->size() > 2U ||
-      (name_parts->size() == 2U && !NamesEqual(name_parts->front(), catalog_->schema_name()))) {
+  if (name_parts->empty() || name_parts->size() > 2U) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, trigger.name.span,
-                                       "only the main schema is writable"));
+                                       "only the main and temp schemas are writable"));
+  }
+  SchemaScope trigger_scope = trigger.temporary ? SchemaScope::kTemp : SchemaScope::kMain;
+  if (name_parts->size() == 2U) {
+    if (trigger.temporary) {
+      if (!IsTempSchemaName(name_parts->front())) {
+        return std::unexpected(BinderError(BindErrorCode::kInvalidInput, trigger.name.span,
+                                           "temporary trigger name must be unqualified"));
+      }
+      trigger_scope = SchemaScope::kTemp;
+    } else if (IsTempSchemaName(name_parts->front())) {
+      trigger_scope = SchemaScope::kTemp;
+    } else if (NamesEqual(name_parts->front(), catalog_->schema_name())) {
+      trigger_scope = SchemaScope::kMain;
+    } else {
+      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, trigger.name.span,
+                                         "unknown database " + std::string{name_parts->front()}));
+    }
   }
   const std::string_view trigger_name = name_parts->back();
   if (HasSqlitePrefix(trigger_name)) {
@@ -290,7 +533,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
         SchemaLookupError(BindErrorCode::kObjectNameReserved, trigger.name.span,
                           "object name reserved for internal use: " + std::string{trigger_name}));
   }
-  if (catalog_->FindTrigger(trigger_name).has_value()) {
+  if (catalog_->FindTrigger(trigger_name, trigger_scope).has_value()) {
     if (!trigger.if_not_exists) {
       return std::unexpected(
           SchemaLookupError(BindErrorCode::kTriggerAlreadyExists, trigger.name.span,
@@ -300,6 +543,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
         .catalog = catalog_,
         .required_catalog_version = catalog_->version(),
         .kind = BoundSchemaDdlKind::kCreateTrigger,
+        .scope = trigger_scope,
         .object_type = "trigger",
         .object_name = std::string{trigger_name},
         .no_op = true,
@@ -309,13 +553,46 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
   if (!target_parts.has_value()) {
     return std::unexpected(std::move(target_parts.error()));
   }
-  if (target_parts->size() != 1U) {
+  if (target_parts->empty() || target_parts->size() > 2U) {
+    return std::unexpected(
+        SchemaLookupError(BindErrorCode::kNoSuchTable, trigger.target.span,
+                          "no such table: " + std::string{SpanText(trigger.target.span)}));
+  }
+  if (trigger_scope == SchemaScope::kMain && target_parts->size() != 1U) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, trigger.target.span,
                                        "CREATE TRIGGER target table must be unqualified"));
   }
-  const std::string_view target_req = target_parts->front();
-  const std::optional<TableId> target_table = catalog_->FindTable(target_req);
-  const std::optional<ViewId> target_view = catalog_->FindView(target_req);
+  const std::string_view target_req = target_parts->back();
+  std::optional<TableId> target_table;
+  std::optional<ViewId> target_view;
+  SchemaScope resolved_target_scope = SchemaScope::kMain;
+  if (target_parts->size() == 2U) {
+    if (IsTempSchemaName(target_parts->front())) {
+      target_view = catalog_->FindView(target_req, SchemaScope::kTemp);
+      resolved_target_scope = SchemaScope::kTemp;
+    } else if (NamesEqual(target_parts->front(), catalog_->schema_name())) {
+      target_table = catalog_->FindTable(target_req);
+      target_view = catalog_->FindView(target_req, SchemaScope::kMain);
+      resolved_target_scope = SchemaScope::kMain;
+    } else {
+      return std::unexpected(SchemaLookupError(
+          BindErrorCode::kNoSuchTable, trigger.target.span,
+          "no such table: " + std::string{target_parts->front()} + "." + std::string{target_req}));
+    }
+  } else if (trigger_scope == SchemaScope::kTemp) {
+    if (const auto tv = catalog_->FindView(target_req, SchemaScope::kTemp); tv.has_value()) {
+      target_view = tv;
+      resolved_target_scope = SchemaScope::kTemp;
+    } else {
+      target_table = catalog_->FindTable(target_req);
+      target_view = catalog_->FindView(target_req, SchemaScope::kMain);
+      resolved_target_scope = SchemaScope::kMain;
+    }
+  } else {
+    target_table = catalog_->FindTable(target_req);
+    target_view = catalog_->FindView(target_req, SchemaScope::kMain);
+    resolved_target_scope = SchemaScope::kMain;
+  }
   if (!target_table.has_value() && !target_view.has_value()) {
     return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, trigger.target.span,
                                              "no such table: main." + std::string{target_req}));
@@ -389,6 +666,8 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunCreateTrigger() {
       .catalog = catalog_,
       .required_catalog_version = catalog_->version(),
       .kind = BoundSchemaDdlKind::kCreateTrigger,
+      .scope = trigger_scope,
+      .target_scope = resolved_target_scope,
       .object_type = "trigger",
       .object_name = std::string{trigger_name},
       .target_name = canonical_target,
@@ -406,13 +685,53 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunDropTrigger() {
   if (!parts.has_value()) {
     return std::unexpected(std::move(parts.error()));
   }
-  if (parts->empty() || parts->size() > 2U ||
-      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
+  if (parts->empty() || parts->size() > 2U) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, drop.name.span,
-                                       "only the main schema is writable"));
+                                       "only the main and temp schemas are writable"));
+  }
+  std::optional<SchemaScope> explicit_scope;
+  if (parts->size() == 2U) {
+    if (IsTempSchemaName(parts->front())) {
+      explicit_scope = SchemaScope::kTemp;
+    } else if (NamesEqual(parts->front(), catalog_->schema_name())) {
+      explicit_scope = SchemaScope::kMain;
+    } else {
+      return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, drop.name.span,
+                                         "unknown database " + std::string{parts->front()}));
+    }
   }
   const std::string_view trigger_name = parts->back();
-  const std::optional<TriggerId> existing = catalog_->FindTrigger(trigger_name);
+  if (!explicit_scope.has_value() || *explicit_scope == SchemaScope::kTemp) {
+    if (const auto temp_existing = catalog_->FindTrigger(trigger_name, SchemaScope::kTemp);
+        temp_existing.has_value()) {
+      return BoundSchemaDdl{
+          .catalog = catalog_,
+          .required_catalog_version = catalog_->version(),
+          .kind = BoundSchemaDdlKind::kDropTrigger,
+          .scope = SchemaScope::kTemp,
+          .object_type = "trigger",
+          .object_name = catalog_->trigger(*temp_existing).name,
+          .no_op = false,
+      };
+    }
+    if (explicit_scope == SchemaScope::kTemp) {
+      if (!drop.if_exists) {
+        return std::unexpected(
+            SchemaLookupError(BindErrorCode::kNoSuchTrigger, drop.name.span,
+                              "no such trigger: temp." + std::string{trigger_name}));
+      }
+      return BoundSchemaDdl{
+          .catalog = catalog_,
+          .required_catalog_version = catalog_->version(),
+          .kind = BoundSchemaDdlKind::kDropTrigger,
+          .scope = SchemaScope::kTemp,
+          .object_type = "trigger",
+          .object_name = std::string{trigger_name},
+          .no_op = true,
+      };
+    }
+  }
+  const std::optional<TriggerId> existing = catalog_->FindTrigger(trigger_name, SchemaScope::kMain);
   if (!existing.has_value()) {
     if (!drop.if_exists) {
       return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTrigger, drop.name.span,
@@ -422,6 +741,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunDropTrigger() {
         .catalog = catalog_,
         .required_catalog_version = catalog_->version(),
         .kind = BoundSchemaDdlKind::kDropTrigger,
+        .scope = SchemaScope::kMain,
         .object_type = "trigger",
         .object_name = std::string{trigger_name},
         .no_op = true,
@@ -431,6 +751,7 @@ BindExpected<BoundSchemaDdl> StatementBinder::RunDropTrigger() {
       .catalog = catalog_,
       .required_catalog_version = catalog_->version(),
       .kind = BoundSchemaDdlKind::kDropTrigger,
+      .scope = SchemaScope::kMain,
       .object_type = "trigger",
       .object_name = catalog_->trigger(*existing).name,
       .no_op = false,
@@ -451,9 +772,16 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
         BinderError(BindErrorCode::kInvalidInput, pragma.name.span, "invalid PRAGMA name"));
   }
   const bool schema_qualified = parts->size() == 2U;
-  if (schema_qualified && !NamesEqual(parts->front(), catalog_->schema_name())) {
-    return std::unexpected(BinderError(BindErrorCode::kNoSuchTable, pragma.name.span,
-                                       "unknown database " + std::string{parts->front()}));
+  std::optional<SchemaScope> pragma_scope;
+  if (schema_qualified) {
+    if (IsTempSchemaName(parts->front())) {
+      pragma_scope = SchemaScope::kTemp;
+    } else if (NamesEqual(parts->front(), catalog_->schema_name())) {
+      pragma_scope = SchemaScope::kMain;
+    } else {
+      return std::unexpected(BinderError(BindErrorCode::kNoSuchTable, pragma.name.span,
+                                         "unknown database " + std::string{parts->front()}));
+    }
   }
   const std::string_view name = parts->back();
 
@@ -636,6 +964,7 @@ BindExpected<BoundPragma> StatementBinder::RunPragma() {
     return BoundPragma{
         .kind = kind,
         .target_name = read_arg_text(),
+        .schema_scope = pragma_scope,
         .has_argument = has_arg,
         .schema_qualified = schema_qualified,
     };
@@ -768,7 +1097,7 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
                                        "only the main schema is writable"));
   }
   const std::string_view table_req = parts->back();
-  if (catalog_->FindView(table_req).has_value()) {
+  if (catalog_->FindView(table_req, SchemaScope::kMain).has_value()) {
     return std::unexpected(
         SchemaLookupError(BindErrorCode::kInvalidInput, alter.table.span,
                           "view " + std::string{table_req} + " may not be altered"));
@@ -801,7 +1130,8 @@ BindExpected<BoundAlterTable> StatementBinder::RunAlterTable() {
           SchemaLookupError(BindErrorCode::kObjectNameReserved, rename_tbl->new_name,
                             "object name reserved for internal use: " + *new_name));
     }
-    if (catalog_->FindTable(*new_name).has_value() || catalog_->FindView(*new_name).has_value() ||
+    if (catalog_->FindTable(*new_name).has_value() ||
+        catalog_->FindView(*new_name, SchemaScope::kMain).has_value() ||
         catalog_->FindVirtualTable(*new_name).has_value() ||
         catalog_->FindIndex(*new_name).has_value()) {
       return std::unexpected(SchemaLookupError(
@@ -1571,17 +1901,44 @@ BindExpected<BoundDropObject> StatementBinder::RunDropTable() {
   if (!parts.has_value()) {
     return std::unexpected(std::move(parts.error()));
   }
-  if (parts->empty() || parts->size() > 2U ||
-      (parts->size() == 2U && !NamesEqual(parts->front(), catalog_->schema_name()))) {
+  if (parts->empty() || parts->size() > 2U) {
+    return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, drop.name.span,
+                                       "only the main schema is writable"));
+  }
+  const bool explicit_temp = parts->size() == 2U && IsTempSchemaName(parts->front());
+  const bool explicit_main =
+      parts->size() == 2U && NamesEqual(parts->front(), catalog_->schema_name());
+  if (parts->size() == 2U && !explicit_temp && !explicit_main) {
     return std::unexpected(BinderError(BindErrorCode::kUnsupportedFeature, drop.name.span,
                                        "only the main schema is writable"));
   }
   const std::string_view table_name = parts->back();
-  if (IsSchemaTableName(table_name)) {
+  if (IsSchemaTableName(table_name) || (!explicit_main && IsTempSchemaTableName(table_name))) {
     return std::unexpected(BinderError(BindErrorCode::kObjectNameReserved, drop.name.span,
                                        "table " + std::string{table_name} + " may not be dropped"));
   }
-  if (catalog_->FindView(table_name).has_value()) {
+  if (explicit_temp) {
+    if (catalog_->FindView(table_name, SchemaScope::kTemp).has_value()) {
+      return std::unexpected(
+          SchemaLookupError(BindErrorCode::kNoSuchTable, drop.name.span,
+                            "use DROP VIEW to delete view " + std::string{table_name}));
+    }
+    if (!drop.if_exists) {
+      return std::unexpected(SchemaLookupError(BindErrorCode::kNoSuchTable, drop.name.span,
+                                               "no such table: temp." + std::string{table_name}));
+    }
+    return BoundDropObject{
+        .catalog = catalog_,
+        .required_catalog_version = catalog_->version(),
+        .object_name = std::string{table_name},
+        .kind = BoundDropObjectKind::kTable,
+        .no_op = true,
+    };
+  }
+  const bool has_shadowing_view =
+      explicit_main ? catalog_->FindView(table_name, SchemaScope::kMain).has_value()
+                    : catalog_->FindView(table_name).has_value();
+  if (has_shadowing_view) {
     return std::unexpected(
         SchemaLookupError(BindErrorCode::kNoSuchTable, drop.name.span,
                           "use DROP VIEW to delete view " + std::string{table_name}));
@@ -1729,7 +2086,7 @@ BindExpected<BoundCreateVirtualTable> StatementBinder::RunCreateVirtualTable() {
                     "there is already an index named " + std::string{table_name}));
   }
   const bool exists = catalog_->FindTable(table_name).has_value() ||
-                      catalog_->FindView(table_name).has_value() ||
+                      catalog_->FindView(table_name, SchemaScope::kMain).has_value() ||
                       catalog_->FindVirtualTable(table_name).has_value();
   if (exists) {
     if (!vtab.if_not_exists) {
@@ -1823,10 +2180,12 @@ BindExpected<BoundCreateTableAsSelect> StatementBinder::RunCreateTableAsSelect()
   for (const BoundParameter& param : impl_->parameters) {
     param_names.push_back(param.name);
   }
-  if (catalog_->FindTable(table_name).has_value() || catalog_->FindView(table_name).has_value() ||
+  if (catalog_->FindTable(table_name).has_value() ||
+      catalog_->FindView(table_name, SchemaScope::kMain).has_value() ||
       catalog_->FindVirtualTable(table_name).has_value()) {
     if (!table.if_not_exists) {
-      const char* kind_label = catalog_->FindView(table_name).has_value() ? "view" : "table";
+      const char* kind_label =
+          catalog_->FindView(table_name, SchemaScope::kMain).has_value() ? "view" : "table";
       return std::unexpected(SchemaLookupError(
           BindErrorCode::kTableAlreadyExists, table.name.span,
           std::string{kind_label} + " " + std::string{table_name} + " already exists"));
