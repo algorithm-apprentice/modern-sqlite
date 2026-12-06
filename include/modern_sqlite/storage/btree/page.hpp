@@ -1,8 +1,10 @@
 #ifndef MODERN_SQLITE_STORAGE_BTREE_PAGE_HPP_
 #define MODERN_SQLITE_STORAGE_BTREE_PAGE_HPP_
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 
 #include "modern_sqlite/base/bytes.hpp"
@@ -234,10 +236,11 @@ class BtreePageView final {
       return false;
     }
     const std::size_t usable_size = geometry_.usable_size().value();
-    const std::byte* const p = page_.data() + cell_pointer_array_offset_ + index * 2U;
+    std::uint16_t raw_off = 0U;
+    std::memcpy(&raw_off, page_.data() + cell_pointer_array_offset_ + (index * 2U),
+                sizeof(raw_off));
     const std::size_t offset =
-        (static_cast<std::size_t>(std::to_integer<std::uint8_t>(p[0])) << 8U) |
-        static_cast<std::size_t>(std::to_integer<std::uint8_t>(p[1]));
+        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
     if (offset < cell_content_offset_ || offset > usable_size - 4U) {
       return false;
     }
@@ -309,19 +312,18 @@ class BtreePageView final {
       return true;
     }
     const std::size_t usable_size = geometry_.usable_size().value();
-    const std::byte* const ptr = page_.data() + cell_pointer_array_offset_ + child_slot * 2U;
+    std::uint16_t raw_off = 0U;
+    std::memcpy(&raw_off, page_.data() + cell_pointer_array_offset_ + (child_slot * 2U),
+                sizeof(raw_off));
     const std::size_t offset =
-        (static_cast<std::size_t>(std::to_integer<std::uint8_t>(ptr[0])) << 8U) |
-        static_cast<std::size_t>(std::to_integer<std::uint8_t>(ptr[1]));
+        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
     if (offset < cell_content_offset_ || offset > usable_size - 5U) {
       return false;
     }
-    const std::byte* const cp = page_.data() + offset;
+    std::uint32_t raw_le = 0U;
+    std::memcpy(&raw_le, page_.data() + offset, sizeof(raw_le));
     const std::uint32_t raw =
-        (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cp[0])) << 24U) |
-        (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cp[1])) << 16U) |
-        (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cp[2])) << 8U) |
-        static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(cp[3]));
+        std::endian::native == std::endian::little ? std::byteswap(raw_le) : raw_le;
     if (raw == 0U || raw > 0xfffffffeU || raw == geometry_.locking_page().value()) {
       return false;
     }

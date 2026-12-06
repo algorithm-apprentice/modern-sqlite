@@ -187,11 +187,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const OpenWriteCursorInstruction
   }
   RuntimeWriteCursor& runtime = WriteCursor(operation.cursor);
   if (descriptor.storage == WriteCursorStorageKind::kRowIdTable) {
-    auto table = writer_->OpenTableBtree(PageNumber(descriptor.root_page.value()));
-    if (!table.has_value()) {
-      return std::unexpected(std::move(table.error()));
+    if (!writer_->TryOpenTableBtreeFast(PageNumber(descriptor.root_page.value()), runtime.table)) {
+      auto table = writer_->OpenTableBtree(PageNumber(descriptor.root_page.value()));
+      if (!table.has_value()) {
+        return std::unexpected(std::move(table.error()));
+      }
+      runtime.table = std::move(*table);
     }
-    runtime.table = std::move(*table);
   } else {
     const std::size_t native_key_count =
         descriptor.unique_not_null ? descriptor.key_term_count : descriptor.index_columns.size();
@@ -217,6 +219,11 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const CloseWriteCursorInstructio
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const ResolveInsertRowIdInstruction& operation) {
   const SqlValue& input = Register(operation.input);
+  if (input.type() == SqlValueType::kInteger && !operation.autoinc_max.has_value()) {
+    SqlValueAccess::SetInteger(registers_[operation.output.value()],
+                               SqlValueAccess::Integer(input));
+    return std::nullopt;
+  }
   if (input.type() != SqlValueType::kNull) {
     const std::optional<std::int64_t> rowid = LosslessRowId(input);
     if (!rowid.has_value()) {
@@ -1209,18 +1216,33 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTableInstruction& op
   if (!runtime.table.has_value()) {
     return std::unexpected(VmError(ErrorCode::kInternal, "insert used a closed write cursor"));
   }
-  const std::optional<std::int64_t> rowid = LosslessRowId(Register(operation.rowid));
-  const std::optional<ByteView> record = Register(operation.record).blob_value();
-  if (!rowid.has_value() || !record.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
-  }
-  Status inserted = runtime.table->Insert(*rowid, *record, BtreeInsertMode::kInsertOnly);
-  ++column_write_counter_;
-  if (!inserted.has_value()) {
-    if (inserted.error().code() == ErrorCode::kConstraint) {
-      return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+  const SqlValue& rowid_reg = Register(operation.rowid);
+  const SqlValue& record_reg = Register(operation.record);
+  std::int64_t rowid_val = 0;
+  ByteView record_val{};
+  if (rowid_reg.type() == SqlValueType::kInteger && record_reg.type() == SqlValueType::kBlob) {
+    rowid_val = SqlValueAccess::Integer(rowid_reg);
+    record_val = SqlValueAccess::Blob(record_reg);
+  } else {
+    const std::optional<std::int64_t> rowid = LosslessRowId(rowid_reg);
+    const std::optional<ByteView> record = record_reg.blob_value();
+    if (!rowid.has_value() || !record.has_value()) {
+      return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
     }
-    return std::unexpected(std::move(inserted.error()));
+    rowid_val = *rowid;
+    record_val = *record;
+  }
+  if (!runtime.table->TryInsertRightmostFast(rowid_val, record_val)) {
+    Status inserted = runtime.table->Insert(rowid_val, record_val, BtreeInsertMode::kInsertOnly);
+    ++column_write_counter_;
+    if (!inserted.has_value()) {
+      if (inserted.error().code() == ErrorCode::kConstraint) {
+        return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
+      }
+      return std::unexpected(std::move(inserted.error()));
+    }
+  } else {
+    ++column_write_counter_;
   }
   if (program_->mutation_result().publishes_changes) {
     if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
@@ -1229,7 +1251,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTableInstruction& op
     ++change_count_;
   }
   if (program_->mutation_result().publishes_last_insert_rowid) {
-    last_insert_rowid_event_ = rowid;
+    last_insert_rowid_event_ = rowid_val;
   }
   return std::nullopt;
 }
@@ -1306,21 +1328,47 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
   if (!runtime.table.has_value()) {
     return std::unexpected(VmError(ErrorCode::kInternal, "update used a closed write cursor"));
   }
-  const std::optional<std::int64_t> old_rowid = LosslessRowId(Register(operation.old_rowid));
-  const std::optional<std::int64_t> new_rowid = LosslessRowId(Register(operation.new_rowid));
-  const std::optional<ByteView> record = Register(operation.record).blob_value();
-  if (!old_rowid.has_value() || !new_rowid.has_value() || !record.has_value()) {
-    return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+  const SqlValue& old_reg = Register(operation.old_rowid);
+  const SqlValue& new_reg = Register(operation.new_rowid);
+  const SqlValue& rec_reg = Register(operation.record);
+  std::int64_t old_rowid_val = 0;
+  std::int64_t new_rowid_val = 0;
+  ByteView record_val{};
+  if (old_reg.type() == SqlValueType::kInteger && new_reg.type() == SqlValueType::kInteger &&
+      rec_reg.type() == SqlValueType::kBlob) {
+    old_rowid_val = SqlValueAccess::Integer(old_reg);
+    new_rowid_val = SqlValueAccess::Integer(new_reg);
+    record_val = SqlValueAccess::Blob(rec_reg);
+  } else {
+    const std::optional<std::int64_t> old_rowid = LosslessRowId(old_reg);
+    const std::optional<std::int64_t> new_rowid = LosslessRowId(new_reg);
+    const std::optional<ByteView> record = rec_reg.blob_value();
+    if (!old_rowid.has_value() || !new_rowid.has_value() || !record.has_value()) {
+      return std::unexpected(VmError(ErrorCode::kTypeMismatch, "datatype mismatch"));
+    }
+    old_rowid_val = *old_rowid;
+    new_rowid_val = *new_rowid;
+    record_val = *record;
   }
 
-  if (*new_rowid == *old_rowid) {
+  if (new_rowid_val == old_rowid_val) {
     std::optional<TableLeafHint> hint;
     if (has_last_table_leaf_hint_ && last_table_root_ == runtime.table->root_page() &&
-        last_table_rowid_ == *old_rowid && last_table_write_counter_ == column_write_counter_ &&
+        last_table_rowid_ == old_rowid_val && last_table_write_counter_ == column_write_counter_ &&
         pager_ != nullptr && last_table_data_version_ == pager_->data_version()) {
-      hint = TableLeafHint{.leaf_page = last_table_leaf_, .cell_index = last_table_cell_index_};
+      const TableLeafHint leaf_hint{.leaf_page = last_table_leaf_,
+                                    .cell_index = last_table_cell_index_};
+      if (runtime.table->TryUpdateExistingInPlaceFast(old_rowid_val, record_val, leaf_hint)) {
+        ++column_write_counter_;
+        if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
+          return std::unexpected(VmError(ErrorCode::kTooLarge, "VM change count is exhausted"));
+        }
+        ++change_count_;
+        return std::nullopt;
+      }
+      hint = leaf_hint;
     }
-    auto updated = runtime.table->UpdateExisting(*old_rowid, *record, hint);
+    auto updated = runtime.table->UpdateExisting(old_rowid_val, record_val, hint);
     if (!updated.has_value()) {
       return std::unexpected(std::move(updated.error()));
     }
@@ -1335,14 +1383,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
       if (!cursor.has_value()) {
         return std::unexpected(std::move(cursor.error()));
       }
-      auto old_exists = cursor->Seek(*old_rowid, BtreeSeekMode::kEqual);
+      auto old_exists = cursor->Seek(old_rowid_val, BtreeSeekMode::kEqual);
       if (!old_exists.has_value()) {
         return std::unexpected(std::move(old_exists.error()));
       }
       if (!*old_exists) {
         return std::nullopt;
       }
-      auto new_exists = cursor->Seek(*new_rowid, BtreeSeekMode::kEqual);
+      auto new_exists = cursor->Seek(new_rowid_val, BtreeSeekMode::kEqual);
       if (!new_exists.has_value()) {
         return std::unexpected(std::move(new_exists.error()));
       }
@@ -1350,7 +1398,7 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
         return std::unexpected(VmError(ErrorCode::kConstraint, "UNIQUE constraint failed"));
       }
     }
-    auto deleted = runtime.table->Delete(*old_rowid);
+    auto deleted = runtime.table->Delete(old_rowid_val);
     if (!deleted.has_value()) {
       return std::unexpected(std::move(deleted.error()));
     }
@@ -1358,7 +1406,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
       return std::nullopt;
     }
     ++column_write_counter_;
-    Status inserted = runtime.table->Insert(*new_rowid, *record, BtreeInsertMode::kInsertOnly);
+    Status inserted =
+        runtime.table->Insert(new_rowid_val, record_val, BtreeInsertMode::kInsertOnly);
     ++column_write_counter_;
     if (!inserted.has_value()) {
       return std::unexpected(std::move(inserted.error()));

@@ -5,6 +5,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -369,6 +370,69 @@ class RecordColumnLayout final {
   if (hdr >= 0x80U || hdr < 2U || hdr > len) {
     return {};
   }
+  if (hdr == 3U && index <= 1U) {
+    const std::uint8_t st0 = std::to_integer<std::uint8_t>(base[1]);
+    const std::uint8_t st1 = std::to_integer<std::uint8_t>(base[2]);
+    if (static_cast<std::uint8_t>(st0 - 1U) <= 5U && static_cast<std::uint8_t>(st1 - 1U) <= 5U) {
+      const std::size_t sz0 = st0 <= 4U ? st0 : static_cast<std::size_t>((st0 - 2U) << 1U);
+      const std::size_t sz1 = st1 <= 4U ? st1 : static_cast<std::size_t>((st1 - 2U) << 1U);
+      if (3U + sz0 + sz1 != len) {
+        return {};
+      }
+      const std::uint8_t st = index == 0U ? st0 : st1;
+      const std::byte* const p = base + (index == 0U ? 3U : 3U + sz0);
+      std::int64_t v = 0;
+      switch (st) {
+        case 1U:
+          v = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0]));
+          break;
+        case 2U: {
+          std::uint16_t raw = 0U;
+          std::memcpy(&raw, p, sizeof(raw));
+          v = static_cast<std::int16_t>(
+              std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
+          break;
+        }
+        case 3U: {
+          const auto b0 = static_cast<std::int64_t>(
+              static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0])));
+          v = std::bit_cast<std::int64_t>(
+              (std::bit_cast<std::uint64_t>(b0) << 16U) |
+              (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 8U) |
+              static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2])));
+          break;
+        }
+        case 4U: {
+          std::uint32_t raw = 0U;
+          std::memcpy(&raw, p, sizeof(raw));
+          v = static_cast<std::int32_t>(
+              std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
+          break;
+        }
+        case 5U: {
+          const auto b0 = static_cast<std::int64_t>(
+              static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0])));
+          std::uint32_t low = 0U;
+          std::memcpy(&low, p + 2U, sizeof(low));
+          const std::uint32_t low_be =
+              std::endian::native == std::endian::little ? std::byteswap(low) : low;
+          v = std::bit_cast<std::int64_t>(
+              (std::bit_cast<std::uint64_t>(b0) << 40U) |
+              (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 32U) |
+              static_cast<std::uint64_t>(low_be));
+          break;
+        }
+        default: {
+          std::uint64_t raw = 0U;
+          std::memcpy(&raw, p, sizeof(raw));
+          v = std::bit_cast<std::int64_t>(
+              std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
+          break;
+        }
+      }
+      return FastRecordScalar{.kind = FastRecordScalarKind::kInteger, .integer_value = v};
+    }
+  }
   std::size_t pos = 1U;
   std::size_t offset = hdr;
   std::size_t field = 0U;
@@ -399,19 +463,67 @@ class RecordColumnLayout final {
       }
       if (st <= 6U) {
         const std::byte* const p = base + offset;
-        std::int64_t v = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0]));
-        for (std::size_t i = 1U; i < sz; ++i) {
-          v = static_cast<std::int64_t>((static_cast<std::uint64_t>(v) << 8U) |
-                                        std::to_integer<std::uint8_t>(p[i]));
+        std::int64_t v = 0;
+        switch (st) {
+          case 1U:
+            v = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0]));
+            break;
+          case 2U: {
+            std::uint16_t raw = 0U;
+            std::memcpy(&raw, p, sizeof(raw));
+            const std::uint16_t be =
+                std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+            v = static_cast<std::int16_t>(be);
+            break;
+          }
+          case 3U: {
+            const auto b0 = static_cast<std::int64_t>(
+                static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0])));
+            const std::uint64_t u =
+                (std::bit_cast<std::uint64_t>(b0) << 16U) |
+                (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 8U) |
+                static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2]));
+            v = std::bit_cast<std::int64_t>(u);
+            break;
+          }
+          case 4U: {
+            std::uint32_t raw = 0U;
+            std::memcpy(&raw, p, sizeof(raw));
+            const std::uint32_t be =
+                std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+            v = static_cast<std::int32_t>(be);
+            break;
+          }
+          case 5U: {
+            const auto b0 = static_cast<std::int64_t>(
+                static_cast<std::int8_t>(std::to_integer<std::uint8_t>(p[0])));
+            std::uint32_t low = 0U;
+            std::memcpy(&low, p + 2U, sizeof(low));
+            const std::uint32_t low_be =
+                std::endian::native == std::endian::little ? std::byteswap(low) : low;
+            const std::uint64_t u =
+                (std::bit_cast<std::uint64_t>(b0) << 40U) |
+                (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 32U) |
+                static_cast<std::uint64_t>(low_be);
+            v = std::bit_cast<std::int64_t>(u);
+            break;
+          }
+          default: {
+            std::uint64_t raw = 0U;
+            std::memcpy(&raw, p, sizeof(raw));
+            const std::uint64_t be =
+                std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
+            v = std::bit_cast<std::int64_t>(be);
+            break;
+          }
         }
         return FastRecordScalar{.kind = FastRecordScalarKind::kInteger, .integer_value = v};
       }
       if (st == 7U) {
-        const std::byte* const p = base + offset;
-        std::uint64_t bits = 0U;
-        for (std::size_t i = 0U; i < 8U; ++i) {
-          bits = (bits << 8U) | std::to_integer<std::uint8_t>(p[i]);
-        }
+        std::uint64_t raw = 0U;
+        std::memcpy(&raw, base + offset, sizeof(raw));
+        const std::uint64_t bits =
+            std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
         const double dv = std::bit_cast<double>(bits);
         if (dv != dv) {
           return FastRecordScalar{.kind = FastRecordScalarKind::kNull};

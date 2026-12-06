@@ -288,9 +288,10 @@ template <bool kLeaf>
   std::uint64_t probes = 0U;
   while (true) {
     const auto idx = static_cast<std::size_t>(index);
+    std::uint16_t raw_off = 0U;
+    std::memcpy(&raw_off, ptr_base + (idx * 2U), sizeof(raw_off));
     const std::size_t offset =
-        (static_cast<std::size_t>(std::to_integer<std::uint8_t>(ptr_base[idx * 2U])) << 8U) |
-        static_cast<std::size_t>(std::to_integer<std::uint8_t>(ptr_base[idx * 2U + 1U]));
+        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
     if (offset < ctx.cell_content_offset || offset > max_offset) {
       return false;
     }
@@ -798,10 +799,10 @@ template <bool kLeaf, bool kDesc, bool kPositiveBias>
   std::uint32_t probes = 0U;
   while (lower < upper) {
     const std::uint32_t index = lower + ((upper - lower - 1U) >> 1U);
-    const std::byte* const ptr = ptr_base + (static_cast<std::size_t>(index) * 2U);
+    std::uint16_t raw_off = 0U;
+    std::memcpy(&raw_off, ptr_base + (static_cast<std::size_t>(index) * 2U), sizeof(raw_off));
     const std::uint32_t offset =
-        (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(ptr[0])) << 8U) |
-        static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(ptr[1]));
+        std::endian::native == std::endian::little ? std::byteswap(raw_off) : raw_off;
     if (offset < content_off || offset > max_off) [[unlikely]] {
       return false;
     }
@@ -827,17 +828,18 @@ template <bool kLeaf, bool kDesc, bool kPositiveBias>
       const auto st1 = std::to_integer<std::uint8_t>(rec[2]);
       if (static_cast<std::uint8_t>(st0 - 1U) <= 5U && static_cast<std::uint8_t>(st1 - 1U) <= 5U)
           [[likely]] {
-        if (3U + kIndexSmallSizes[st0] + kIndexSmallSizes[st1] != payload_size) [[unlikely]] {
+        const std::uint32_t sz0 = st0 <= 4U ? st0 : static_cast<std::uint32_t>((st0 - 2U) << 1U);
+        const std::uint32_t sz1 = st1 <= 4U ? st1 : static_cast<std::uint32_t>((st1 - 2U) << 1U);
+        if (3U + sz0 + sz1 != payload_size) [[unlikely]] {
           return false;
         }
         std::uint64_t raw = 0U;
         std::memcpy(&raw, rec + 3U, sizeof(raw));
         const std::uint64_t be =
             std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-        const std::uint8_t shift = kSignedIntRightShift[st0];
-        const std::uint64_t shifted = be >> shift;
-        const std::uint64_t sign_bit = std::uint64_t{1} << (63U - shift);
-        lv = std::bit_cast<std::int64_t>((shifted ^ sign_bit) - sign_bit);
+        const std::uint32_t shift = 64U - (sz0 << 3U);
+        const std::uint64_t m = std::uint64_t{0} - (be >> 63U);
+        lv = std::bit_cast<std::int64_t>(((be ^ m) >> shift) ^ m);
       } else {
         std::int64_t slow_lv = 0;
         if (!TryDecodeIndexCellInt64Slow(ctx, index, slow_lv)) {

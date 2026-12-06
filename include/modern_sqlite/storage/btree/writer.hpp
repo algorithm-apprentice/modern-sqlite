@@ -65,6 +65,8 @@ class BtreeWriteSession final {
   [[nodiscard]] Result<TableBtreeWriter> CreateTableBtree();
   [[nodiscard]] Result<IndexBtreeWriter> CreateIndexBtree(IndexComparisonInfo comparison_info);
   [[nodiscard]] Result<TableBtreeWriter> OpenTableBtree(PageNumber root_page);
+  [[nodiscard]] bool TryOpenTableBtreeFast(PageNumber root_page,
+                                           std::optional<TableBtreeWriter>& out) noexcept;
   [[nodiscard]] Result<IndexBtreeWriter> OpenIndexBtree(PageNumber root_page,
                                                         IndexComparisonInfo comparison_info);
   [[nodiscard]] Status DropBtree(PageNumber root_page);
@@ -103,8 +105,11 @@ class TableBtreeWriter final {
   [[nodiscard]] Result<std::optional<std::int64_t>> MaxRowId() const;
   [[nodiscard]] Status Insert(std::int64_t rowid, ByteView payload,
                               BtreeInsertMode mode = BtreeInsertMode::kInsertOnly);
+  [[nodiscard]] bool TryInsertRightmostFast(std::int64_t rowid, ByteView payload) noexcept;
   [[nodiscard]] Result<bool> UpdateExisting(std::int64_t rowid, ByteView payload,
                                             std::optional<TableLeafHint> leaf_hint = std::nullopt);
+  [[nodiscard]] bool TryUpdateExistingInPlaceFast(std::int64_t rowid, ByteView payload,
+                                                  TableLeafHint leaf_hint) noexcept;
   [[nodiscard]] Result<bool> Delete(std::int64_t rowid);
   [[nodiscard]] Result<TableBtreeMutationCursor> OpenMutationCursor();
   [[nodiscard]] Result<std::uint64_t> Clear();
