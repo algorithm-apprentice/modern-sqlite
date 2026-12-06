@@ -740,8 +740,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       const BoundAggregateInvocation& invocation);
 
   [[nodiscard]] LoweringResult<OrderingRecordDescriptor> BuildAggregateOrderDescriptor(
-      const BoundAggregateInvocation& invocation,
-      const lowering_internal::AggregateModifierRuntime& runtime);
+      const BoundAggregateInvocation& invocation, std::uint32_t order_key_count,
+      std::uint32_t record_field_count);
 
   [[nodiscard]] LoweringResult<void> AddAggregateModifierDescriptors();
 
@@ -2297,13 +2297,11 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<void> EmitGlobalAggregatePlan();
 
-  [[nodiscard]] LoweringResult<lowering_internal::AggregateModifierInput>
-  MakeAggregateModifierInput();
+  [[nodiscard]] lowering_internal::AggregateModifierInput MakeAggregateModifierInput() noexcept;
 
   [[nodiscard]] LoweringResult<void> PrepareGroupedAggregateConstants();
 
-  [[nodiscard]] LoweringResult<lowering_internal::GroupedAggregateInput>
-  MakeGroupedAggregateInput();
+  [[nodiscard]] lowering_internal::GroupedAggregateInput MakeGroupedAggregateInput() noexcept;
 
   [[nodiscard]] LoweringResult<void> EmitGroupedAggregatePlan();
 

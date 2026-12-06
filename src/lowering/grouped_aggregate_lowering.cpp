@@ -1,9 +1,11 @@
 #include "grouped_aggregate_lowering.hpp"
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <utility>
+#include <variant>
 
 namespace modern_sqlite::lowering_internal {
 namespace {
@@ -11,13 +13,15 @@ namespace {
 class GroupedAggregateEmitter final {
  public:
   GroupedAggregateEmitter(const GroupedAggregateInput& input,
-                          GroupedAggregateServices* services) noexcept
-      : input_(input), services_(services) {}
+                          GroupedAggregateServices& services) noexcept
+      : input_(input), services_(services) {
+    assert(!input_.program.group_by.empty());
+    assert(!input_.stops_after_output || input_.may_stop_early);
+    assert(input_.representative_registers.size() == input_.program.representative_leaves.size());
+    assert(input_.retained_leaves.size() == input_.retained_leaf_registers.size());
+  }
 
   [[nodiscard]] LoweringResult<void> Initialize() {
-    if (services_ == nullptr) {
-      return std::unexpected(InternalFailure("grouped aggregate services are unavailable"));
-    }
     if (auto loaded = Append(LoadConstantInstruction{
             .constant = input_.zero_constant,
             .output = input_.has_group_register,
@@ -25,7 +29,7 @@ class GroupedAggregateEmitter final {
         !loaded.has_value()) {
       return loaded;
     }
-    for (std::size_t index = 0; index < input_.program->group_by.size(); ++index) {
+    for (std::size_t index = 0; index < input_.program.group_by.size(); ++index) {
       if (auto loaded = Append(LoadConstantInstruction{
               .constant = input_.zero_constant,
               .output = PreviousGroup(index),
@@ -43,66 +47,45 @@ class GroupedAggregateEmitter final {
         return loaded;
       }
     }
-    if (input_.representative_replace_register.has_value()) {
-      if (!input_.representative_replace_constant.has_value()) {
-        return std::unexpected(
-            InternalFailure("grouped representative replacement constant is unavailable"));
-      }
+    if (input_.representative_controller.has_value()) {
       if (auto loaded = Append(LoadConstantInstruction{
-              .constant = AssumeValue(input_.representative_replace_constant),
-              .output = AssumeValue(input_.representative_replace_register),
+              .constant = input_.representative_controller->replace_constant,
+              .output = input_.representative_controller->replace_register,
           });
           !loaded.has_value()) {
         return loaded;
       }
     }
-    if (input_.aggregate->strategy == PhysicalAggregateStrategy::kSortedGroup) {
-      if (!input_.group_sorter.has_value()) {
-        return std::unexpected(InternalFailure("sorted grouping has no sorter"));
-      }
-      if (auto opened = Append(OpenSorterInstruction{.sorter = AssumeValue(input_.group_sorter)});
+    if (const auto* sorted = std::get_if<SortedGroupMode>(&input_.mode); sorted != nullptr) {
+      if (auto opened = Append(OpenSorterInstruction{.sorter = sorted->sorter});
           !opened.has_value()) {
         return opened;
       }
     }
-    return services_->OpenGroupedAggregateInvocations();
+    return services_.OpenGroupedAggregateInvocations();
   }
 
   [[nodiscard]] LoweringResult<void> EmitRow() {
-    if (services_ == nullptr) {
-      return std::unexpected(InternalFailure("grouped aggregate services are unavailable"));
+    if (const auto* sorted = std::get_if<SortedGroupMode>(&input_.mode); sorted != nullptr) {
+      return InsertSortedRow(*sorted);
     }
-    if (input_.aggregate->strategy == PhysicalAggregateStrategy::kOrderedGroup) {
-      if (auto keys =
-              EmitGroupKeys(AggregateExpressionSource::AccessRow, input_.current_group_first);
-          !keys.has_value()) {
-        return keys;
-      }
-      return ConsumeCurrentRow(AggregateExpressionSource::AccessRow);
+    if (auto keys = EmitGroupKeys(AggregateExpressionSource::AccessRow, input_.current_group_first);
+        !keys.has_value()) {
+      return keys;
     }
-    if (input_.aggregate->strategy != PhysicalAggregateStrategy::kSortedGroup) {
-      return std::unexpected(InternalFailure("grouped aggregate strategy is invalid"));
-    }
-    return InsertSortedRow();
+    return ConsumeCurrentRow(AggregateExpressionSource::AccessRow);
   }
 
   [[nodiscard]] LoweringResult<void> Complete() {
-    if (services_ == nullptr) {
-      return std::unexpected(InternalFailure("grouped aggregate services are unavailable"));
+    if (const auto* sorted = std::get_if<SortedGroupMode>(&input_.mode); sorted != nullptr) {
+      return DrainSortedRows(*sorted);
     }
-    if (input_.aggregate->strategy == PhysicalAggregateStrategy::kOrderedGroup) {
-      return FinishActiveGroup(false);
-    }
-    if (input_.aggregate->strategy != PhysicalAggregateStrategy::kSortedGroup ||
-        !input_.group_sorter.has_value()) {
-      return std::unexpected(InternalFailure("sorted grouping completion is invalid"));
-    }
-    return DrainSortedRows();
+    return FinishActiveGroup(std::nullopt);
   }
 
  private:
   [[nodiscard]] LoweringResult<void> Append(Instruction instruction) {
-    auto appended = ConvertProgramResult(input_.builder->Append(instruction),
+    auto appended = ConvertProgramResult(input_.builder.Append(instruction),
                                          "unable to append a bytecode instruction");
     if (!appended.has_value()) {
       return std::unexpected(std::move(appended.error()));
@@ -111,12 +94,12 @@ class GroupedAggregateEmitter final {
   }
 
   [[nodiscard]] LoweringResult<Label> CreateLabel() {
-    return ConvertProgramResult(input_.builder->CreateLabel(), "unable to create a bytecode label");
+    return ConvertProgramResult(input_.builder.CreateLabel(), "unable to create a bytecode label");
   }
 
   [[nodiscard]] LoweringResult<void> BindLabel(Label label) {
     auto bound =
-        ConvertProgramResult(input_.builder->BindLabel(label), "unable to bind a bytecode label");
+        ConvertProgramResult(input_.builder.BindLabel(label), "unable to bind a bytecode label");
     if (!bound.has_value()) {
       return std::unexpected(std::move(bound.error()));
     }
@@ -124,7 +107,7 @@ class GroupedAggregateEmitter final {
   }
 
   [[nodiscard]] LoweringResult<void> EmitJump(Label target) {
-    auto emitted = ConvertProgramResult(input_.builder->EmitJump(target), kEmitJumpFailureDetail);
+    auto emitted = ConvertProgramResult(input_.builder.EmitJump(target), kEmitJumpFailureDetail);
     if (!emitted.has_value()) {
       return std::unexpected(std::move(emitted.error()));
     }
@@ -133,7 +116,7 @@ class GroupedAggregateEmitter final {
 
   [[nodiscard]] LoweringResult<void> EmitJumpIf(RegisterId input, JumpCondition condition,
                                                 Label target) {
-    auto emitted = ConvertProgramResult(input_.builder->EmitJumpIf(input, condition, target),
+    auto emitted = ConvertProgramResult(input_.builder.EmitJumpIf(input, condition, target),
                                         kEmitConditionalJumpFailureDetail);
     if (!emitted.has_value()) {
       return std::unexpected(std::move(emitted.error()));
@@ -151,9 +134,9 @@ class GroupedAggregateEmitter final {
 
   [[nodiscard]] LoweringResult<void> EmitGroupKeys(AggregateExpressionSource source,
                                                    RegisterId first) {
-    for (std::size_t index = 0; index < input_.program->group_by.size(); ++index) {
-      if (auto emitted = services_->EmitAggregateExpression(
-              input_.program->group_by[index].expression,
+    for (std::size_t index = 0; index < input_.program.group_by.size(); ++index) {
+      if (auto emitted = services_.EmitAggregateExpression(
+              input_.program.group_by[index].expression,
               RegisterId{first.value() + static_cast<std::uint32_t>(index)}, source);
           !emitted.has_value()) {
         return emitted;
@@ -163,7 +146,7 @@ class GroupedAggregateEmitter final {
   }
 
   [[nodiscard]] LoweringResult<void> CopyCurrentGroup() {
-    for (std::size_t index = 0; index < input_.program->group_by.size(); ++index) {
+    for (std::size_t index = 0; index < input_.program.group_by.size(); ++index) {
       if (auto copied = Append(CopyInstruction{
               .input = CurrentGroup(index),
               .output = PreviousGroup(index),
@@ -176,11 +159,9 @@ class GroupedAggregateEmitter final {
   }
 
   [[nodiscard]] LoweringResult<void> CompareCurrentGroup(Label changed) {
-    for (std::size_t index = 0; index < input_.program->group_by.size(); ++index) {
-      const BoundCollationId collation = input_.program->group_by[index].collation;
-      if (collation.value() >= input_.collation_symbols.size()) {
-        return std::unexpected(InternalFailure("grouping collation is unavailable"));
-      }
+    for (std::size_t index = 0; index < input_.program.group_by.size(); ++index) {
+      const BoundCollationId collation = input_.program.group_by[index].collation;
+      assert(collation.value() < input_.collation_symbols.size());
       if (auto compared = Append(CompareInstruction{
               .comparison = SqlComparison::kIs,
               .affinity = TypeAffinity::kNone,
@@ -201,10 +182,10 @@ class GroupedAggregateEmitter final {
   }
 
   [[nodiscard]] LoweringResult<void> CaptureRepresentative(AggregateExpressionSource source) {
-    for (std::size_t index = 0; index < input_.program->representative_leaves.size(); ++index) {
+    for (std::size_t index = 0; index < input_.program.representative_leaves.size(); ++index) {
       if (auto emitted =
-              services_->EmitAggregateExpression(input_.program->representative_leaves[index],
-                                                 input_.representative_registers[index], source);
+              services_.EmitAggregateExpression(input_.program.representative_leaves[index],
+                                                input_.representative_registers[index], source);
           !emitted.has_value()) {
         return emitted;
       }
@@ -214,23 +195,16 @@ class GroupedAggregateEmitter final {
 
   [[nodiscard]] LoweringResult<void> StepAggregates(AggregateExpressionSource source,
                                                     bool first_row) {
-    const bool has_representative = !input_.program->representative_leaves.empty();
-    const bool has_controller = has_representative && input_.has_representative_controller;
-    if (has_controller && (!input_.representative_effect_register.has_value() ||
-                           !input_.representative_replace_register.has_value())) {
-      return std::unexpected(
-          InternalFailure("grouped representative effect registers are unavailable"));
-    }
-
-    if (auto stepped = services_->StepGroupedAggregateInvocations(source, first_row);
+    if (auto stepped = services_.StepGroupedAggregateInvocations(source, first_row);
         !stepped.has_value()) {
       return stepped;
     }
 
-    if (!has_representative) {
+    if (input_.program.representative_leaves.empty()) {
       return {};
     }
-    if (!has_controller) {
+    if (!input_.representative_controller.has_value() ||
+        !input_.representative_controller->active) {
       return first_row ? CaptureRepresentative(source) : LoweringResult<void>{};
     }
 
@@ -242,8 +216,8 @@ class GroupedAggregateEmitter final {
             .comparison = SqlComparison::kEqual,
             .affinity = TypeAffinity::kNone,
             .collation = input_.binary_collation,
-            .left = AssumeValue(input_.representative_effect_register),
-            .right = AssumeValue(input_.representative_replace_register),
+            .left = input_.representative_controller->effect_register,
+            .right = input_.representative_controller->replace_register,
             .output = input_.comparison_register,
         });
         !compared.has_value()) {
@@ -273,20 +247,20 @@ class GroupedAggregateEmitter final {
   }
 
   [[nodiscard]] bool OutputMayContinue() const noexcept {
-    return !input_.stops_after_output || input_.program->having.has_value();
+    return !input_.stops_after_output || input_.program.having.has_value();
   }
 
   [[nodiscard]] LoweringResult<void> StopAtCompletedGroup(bool source_row_active) {
-    if (auto closed = services_->CloseGroupedAggregateInvocations(); !closed.has_value()) {
+    if (auto closed = services_.CloseGroupedAggregateInvocations(); !closed.has_value()) {
       return closed;
     }
-    if (input_.group_sorter.has_value()) {
-      if (auto closed = Append(CloseSorterInstruction{.sorter = AssumeValue(input_.group_sorter)});
+    if (const auto* sorted = std::get_if<SortedGroupMode>(&input_.mode); sorted != nullptr) {
+      if (auto closed = Append(CloseSorterInstruction{.sorter = sorted->sorter});
           !closed.has_value()) {
         return closed;
       }
     }
-    return services_->EmitGroupedEarlyStopCompletion(source_row_active);
+    return services_.EmitGroupedEarlyStopCompletion(source_row_active);
   }
 
   [[nodiscard]] LoweringResult<void> ConsumeCurrentRow(AggregateExpressionSource source) {
@@ -332,10 +306,10 @@ class GroupedAggregateEmitter final {
     if (auto bound = BindLabel(*changed); !bound.has_value()) {
       return bound;
     }
-    if (auto finalized = services_->FinalizeGroupedAggregateInvocations(); !finalized.has_value()) {
+    if (auto finalized = services_.FinalizeGroupedAggregateInvocations(); !finalized.has_value()) {
       return finalized;
     }
-    if (auto output = services_->EmitCompletedGroupedAggregate(GroupedCompletionTargets{
+    if (auto output = services_.EmitCompletedGroupedAggregate(GroupedCompletionTargets{
             .skipped = *continue_group,
             .stopped = stopped.value_or(*continue_group),
         });
@@ -346,7 +320,7 @@ class GroupedAggregateEmitter final {
       return bound;
     }
     if (OutputMayContinue()) {
-      if (auto reset = services_->ResetGroupedAggregateInvocations(); !reset.has_value()) {
+      if (auto reset = services_.ResetGroupedAggregateInvocations(); !reset.has_value()) {
         return reset;
       }
       if (auto copied = CopyCurrentGroup(); !copied.has_value()) {
@@ -380,37 +354,34 @@ class GroupedAggregateEmitter final {
     return BindLabel(*done);
   }
 
-  [[nodiscard]] LoweringResult<void> InsertSortedRow() {
-    if (!input_.group_sorter.has_value() || !input_.group_sorter_record_first.has_value()) {
-      return std::unexpected(InternalFailure("sorted grouping record metadata is unavailable"));
-    }
-    const RegisterId record_first = AssumeValue(input_.group_sorter_record_first);
-    if (auto keys = EmitGroupKeys(AggregateExpressionSource::AccessRow, record_first);
+  [[nodiscard]] LoweringResult<void> InsertSortedRow(const SortedGroupMode& sorted) {
+    if (auto keys = EmitGroupKeys(AggregateExpressionSource::AccessRow, sorted.record_first);
         !keys.has_value()) {
       return keys;
     }
-    const auto key_count = static_cast<std::uint32_t>(input_.program->group_by.size());
+    const auto key_count = static_cast<std::uint32_t>(input_.program.group_by.size());
     for (std::size_t index = 0; index < input_.retained_leaves.size(); ++index) {
-      if (auto emitted = services_->EmitAggregateExpression(
-              input_.retained_leaves[index],
-              RegisterId{record_first.value() + key_count + static_cast<std::uint32_t>(index)},
-              AggregateExpressionSource::AccessRow);
+      if (auto emitted =
+              services_.EmitAggregateExpression(input_.retained_leaves[index],
+                                                RegisterId{sorted.record_first.value() + key_count +
+                                                           static_cast<std::uint32_t>(index)},
+                                                AggregateExpressionSource::AccessRow);
           !emitted.has_value()) {
         return emitted;
       }
     }
     return Append(InsertSorterInstruction{
-        .sorter = AssumeValue(input_.group_sorter),
-        .first_value = record_first,
-        .value_count = static_cast<std::uint32_t>(input_.program->group_by.size() +
+        .sorter = sorted.sorter,
+        .first_value = sorted.record_first,
+        .value_count = static_cast<std::uint32_t>(input_.program.group_by.size() +
                                                   input_.retained_leaves.size()),
     });
   }
 
-  [[nodiscard]] LoweringResult<void> ReadSortedRow() {
-    for (std::size_t index = 0; index < input_.program->group_by.size(); ++index) {
+  [[nodiscard]] LoweringResult<void> ReadSortedRow(SorterId sorter) {
+    for (std::size_t index = 0; index < input_.program.group_by.size(); ++index) {
       if (auto read = Append(ReadSorterFieldInstruction{
-              .sorter = AssumeValue(input_.group_sorter),
+              .sorter = sorter,
               .field = static_cast<std::uint32_t>(index),
               .output = CurrentGroup(index),
           });
@@ -418,10 +389,10 @@ class GroupedAggregateEmitter final {
         return read;
       }
     }
-    const auto key_count = static_cast<std::uint32_t>(input_.program->group_by.size());
+    const auto key_count = static_cast<std::uint32_t>(input_.program.group_by.size());
     for (std::size_t index = 0; index < input_.retained_leaf_registers.size(); ++index) {
       if (auto read = Append(ReadSorterFieldInstruction{
-              .sorter = AssumeValue(input_.group_sorter),
+              .sorter = sorter,
               .field = key_count + static_cast<std::uint32_t>(index),
               .output = input_.retained_leaf_registers[index],
           });
@@ -432,7 +403,7 @@ class GroupedAggregateEmitter final {
     return {};
   }
 
-  [[nodiscard]] LoweringResult<void> FinishActiveGroup(bool close_group_sorter) {
+  [[nodiscard]] LoweringResult<void> FinishActiveGroup(std::optional<SorterId> close_sorter) {
     auto no_group = CreateLabel();
     auto close_active = CreateLabel();
     auto finish = CreateLabel();
@@ -458,10 +429,10 @@ class GroupedAggregateEmitter final {
         !jumped.has_value()) {
       return jumped;
     }
-    if (auto finalized = services_->FinalizeGroupedAggregateInvocations(); !finalized.has_value()) {
+    if (auto finalized = services_.FinalizeGroupedAggregateInvocations(); !finalized.has_value()) {
       return finalized;
     }
-    if (auto output = services_->EmitCompletedGroupedAggregate(GroupedCompletionTargets{
+    if (auto output = services_.EmitCompletedGroupedAggregate(GroupedCompletionTargets{
             .skipped = *close_active,
             .stopped = stopped.value_or(*close_active),
         });
@@ -472,7 +443,7 @@ class GroupedAggregateEmitter final {
       if (auto bound = BindLabel(*close_active); !bound.has_value()) {
         return bound;
       }
-      if (auto closed = services_->CloseGroupedAggregateInvocations(); !closed.has_value()) {
+      if (auto closed = services_.CloseGroupedAggregateInvocations(); !closed.has_value()) {
         return closed;
       }
       if (auto jumped = EmitJump(*finish); !jumped.has_value()) {
@@ -482,25 +453,22 @@ class GroupedAggregateEmitter final {
     if (auto bound = BindLabel(*no_group); !bound.has_value()) {
       return bound;
     }
-    if (auto finalized = services_->FinalizeGroupedAggregateInvocations(); !finalized.has_value()) {
+    if (auto finalized = services_.FinalizeGroupedAggregateInvocations(); !finalized.has_value()) {
       return finalized;
     }
-    if (auto closed = services_->CloseGroupedAggregateInvocations(); !closed.has_value()) {
+    if (auto closed = services_.CloseGroupedAggregateInvocations(); !closed.has_value()) {
       return closed;
     }
     if (auto bound = BindLabel(*finish); !bound.has_value()) {
       return bound;
     }
-    if (close_group_sorter) {
-      if (!input_.group_sorter.has_value()) {
-        return std::unexpected(InternalFailure("group sorter close is unavailable"));
-      }
-      if (auto closed = Append(CloseSorterInstruction{.sorter = AssumeValue(input_.group_sorter)});
+    if (close_sorter.has_value()) {
+      if (auto closed = Append(CloseSorterInstruction{.sorter = *close_sorter});
           !closed.has_value()) {
         return closed;
       }
     }
-    if (auto completed = services_->EmitGroupedOutputCompletion(); !completed.has_value()) {
+    if (auto completed = services_.EmitGroupedOutputCompletion(); !completed.has_value()) {
       return completed;
     }
     if (stopped.has_value()) {
@@ -517,7 +485,7 @@ class GroupedAggregateEmitter final {
     return {};
   }
 
-  [[nodiscard]] LoweringResult<void> DrainSortedRows() {
+  [[nodiscard]] LoweringResult<void> DrainSortedRows(const SortedGroupMode& sorted) {
     auto empty = CreateLabel();
     auto row = CreateLabel();
     if (!empty.has_value()) {
@@ -526,98 +494,54 @@ class GroupedAggregateEmitter final {
     if (!row.has_value()) {
       return std::unexpected(std::move(row.error()));
     }
-    auto rewound = ConvertProgramResult(
-        input_.builder->EmitRewindSorter(AssumeValue(input_.group_sorter), *empty),
-        "unable to emit grouped sorter rewind");
+    auto rewound = ConvertProgramResult(input_.builder.EmitRewindSorter(sorted.sorter, *empty),
+                                        "unable to emit grouped sorter rewind");
     if (!rewound.has_value()) {
       return std::unexpected(std::move(rewound.error()));
     }
     if (auto bound = BindLabel(*row); !bound.has_value()) {
       return bound;
     }
-    if (auto read = ReadSortedRow(); !read.has_value()) {
+    if (auto read = ReadSortedRow(sorted.sorter); !read.has_value()) {
       return read;
     }
     if (auto consumed = ConsumeCurrentRow(AggregateExpressionSource::SortedRow);
         !consumed.has_value()) {
       return consumed;
     }
-    auto advanced =
-        ConvertProgramResult(input_.builder->EmitNextSorter(AssumeValue(input_.group_sorter), *row),
-                             "unable to emit grouped sorter advance");
+    auto advanced = ConvertProgramResult(input_.builder.EmitNextSorter(sorted.sorter, *row),
+                                         "unable to emit grouped sorter advance");
     if (!advanced.has_value()) {
       return std::unexpected(std::move(advanced.error()));
     }
-    if (auto finished = FinishActiveGroup(true); !finished.has_value()) {
+    if (auto finished = FinishActiveGroup(sorted.sorter); !finished.has_value()) {
       return finished;
     }
     if (auto bound = BindLabel(*empty); !bound.has_value()) {
       return bound;
     }
-    return FinishActiveGroup(true);
+    return FinishActiveGroup(sorted.sorter);
   }
 
   const GroupedAggregateInput& input_;
-  GroupedAggregateServices* services_;
+  GroupedAggregateServices& services_;
 };
-
-[[nodiscard]] LoweringResult<void> ValidateInput(const GroupedAggregateInput& input) {
-  if (input.builder == nullptr || input.program == nullptr || input.aggregate == nullptr) {
-    return std::unexpected(InternalFailure("grouped aggregate services are incomplete"));
-  }
-  if (input.program->group_by.empty()) {
-    return std::unexpected(InternalFailure("grouped aggregate program has no grouping terms"));
-  }
-  if (input.stops_after_output && !input.may_stop_early) {
-    return std::unexpected(InternalFailure("grouped output stop has no early-stop lifecycle"));
-  }
-  if (input.representative_registers.size() != input.program->representative_leaves.size()) {
-    return std::unexpected(
-        InternalFailure("grouped aggregate representative register count is invalid"));
-  }
-  if (input.retained_leaves.size() != input.retained_leaf_registers.size()) {
-    return std::unexpected(InternalFailure("grouped aggregate retained register count is invalid"));
-  }
-  if (input.has_representative_controller && (!input.representative_effect_register.has_value() ||
-                                              !input.representative_replace_register.has_value())) {
-    return std::unexpected(
-        InternalFailure("grouped aggregate representative metadata is incomplete"));
-  }
-  if (input.aggregate->strategy == PhysicalAggregateStrategy::kSortedGroup &&
-      (!input.group_sorter.has_value() || !input.group_sorter_record_first.has_value())) {
-    return std::unexpected(InternalFailure("sorted grouped aggregate input is incomplete"));
-  }
-  if (input.aggregate->strategy != PhysicalAggregateStrategy::kOrderedGroup &&
-      input.aggregate->strategy != PhysicalAggregateStrategy::kSortedGroup) {
-    return std::unexpected(InternalFailure("grouped aggregate strategy is invalid"));
-  }
-  return {};
-}
 
 }  // namespace
 
 LoweringResult<void> EmitGroupedAggregateInitialization(const GroupedAggregateInput& input,
                                                         GroupedAggregateServices& services) {
-  if (auto valid = ValidateInput(input); !valid.has_value()) {
-    return valid;
-  }
-  return GroupedAggregateEmitter(input, &services).Initialize();
+  return GroupedAggregateEmitter(input, services).Initialize();
 }
 
 LoweringResult<void> EmitGroupedAggregateRow(const GroupedAggregateInput& input,
                                              GroupedAggregateServices& services) {
-  if (auto valid = ValidateInput(input); !valid.has_value()) {
-    return valid;
-  }
-  return GroupedAggregateEmitter(input, &services).EmitRow();
+  return GroupedAggregateEmitter(input, services).EmitRow();
 }
 
 LoweringResult<void> EmitGroupedAggregateCompletion(const GroupedAggregateInput& input,
                                                     GroupedAggregateServices& services) {
-  if (auto valid = ValidateInput(input); !valid.has_value()) {
-    return valid;
-  }
-  return GroupedAggregateEmitter(input, &services).Complete();
+  return GroupedAggregateEmitter(input, services).Complete();
 }
 
 }  // namespace modern_sqlite::lowering_internal

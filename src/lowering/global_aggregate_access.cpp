@@ -50,7 +50,7 @@ class GlobalAggregateAccessEmitter final {
     if (const auto* close = std::get_if<CloseCursorInstruction>(&instruction); close != nullptr) {
       return services_.EmitCloseReadCursor(close->cursor);
     }
-    auto appended = ConvertProgramResult(builder_->Append(instruction),
+    auto appended = ConvertProgramResult(builder_.Append(instruction),
                                          "unable to append a bytecode instruction");
     if (!appended.has_value()) {
       return std::unexpected(std::move(appended.error()));
@@ -59,12 +59,11 @@ class GlobalAggregateAccessEmitter final {
   }
 
   [[nodiscard]] LoweringResult<Label> CreateLabel() {
-    return ConvertProgramResult(builder_->CreateLabel(), "unable to create a bytecode label");
+    return ConvertProgramResult(builder_.CreateLabel(), "unable to create a bytecode label");
   }
 
   [[nodiscard]] LoweringResult<void> BindLabel(Label label) {
-    auto bound =
-        ConvertProgramResult(builder_->BindLabel(label), "unable to bind a bytecode label");
+    auto bound = ConvertProgramResult(builder_.BindLabel(label), "unable to bind a bytecode label");
     if (!bound.has_value()) {
       return std::unexpected(std::move(bound.error()));
     }
@@ -72,7 +71,7 @@ class GlobalAggregateAccessEmitter final {
   }
 
   [[nodiscard]] LoweringResult<void> EmitJump(Label target) {
-    auto emitted = ConvertProgramResult(builder_->EmitJump(target), kEmitJumpFailureDetail);
+    auto emitted = ConvertProgramResult(builder_.EmitJump(target), kEmitJumpFailureDetail);
     if (!emitted.has_value()) {
       return std::unexpected(std::move(emitted.error()));
     }
@@ -81,7 +80,7 @@ class GlobalAggregateAccessEmitter final {
 
   [[nodiscard]] LoweringResult<void> EmitJumpIf(RegisterId input, JumpCondition condition,
                                                 Label target) {
-    auto emitted = ConvertProgramResult(builder_->EmitJumpIf(input, condition, target),
+    auto emitted = ConvertProgramResult(builder_.EmitJumpIf(input, condition, target),
                                         kEmitConditionalJumpFailureDetail);
     if (!emitted.has_value()) {
       return std::unexpected(std::move(emitted.error()));
@@ -299,7 +298,7 @@ class GlobalAggregateAccessEmitter final {
         return filtered;
       }
     } else {
-      auto rewound = ConvertProgramResult(builder_->EmitRewind(AssumeValue(cursor_), *exhausted),
+      auto rewound = ConvertProgramResult(builder_.EmitRewind(AssumeValue(cursor_), *exhausted),
                                           "unable to emit global aggregate table rewind");
       if (!rewound.has_value()) {
         return std::unexpected(std::move(rewound.error()));
@@ -317,7 +316,7 @@ class GlobalAggregateAccessEmitter final {
     if (auto bound = BindLabel(*advance); !bound.has_value()) {
       return bound;
     }
-    auto next = ConvertProgramResult(builder_->EmitNext(AssumeValue(cursor_), *row),
+    auto next = ConvertProgramResult(builder_.EmitNext(AssumeValue(cursor_), *row),
                                      "unable to emit global aggregate table advance");
     if (!next.has_value()) {
       return std::unexpected(std::move(next.error()));
@@ -351,7 +350,7 @@ class GlobalAggregateAccessEmitter final {
 
   [[nodiscard]] LoweringResult<void> EmitGlobalAggregateRowIdRange(
       const PhysicalRowIdRangeNode& range) {
-    if (!cursor_.has_value() || aggregate_ == nullptr) {
+    if (!cursor_.has_value()) {
       return std::unexpected(
           InternalFailure("global aggregate rowid range resources are incomplete"));
     }
@@ -365,7 +364,7 @@ class GlobalAggregateAccessEmitter final {
       return std::unexpected(
           InternalFailure("global aggregate rowid range end resources are incomplete"));
     }
-    const bool indexed_min_max = aggregate_->strategy == PhysicalAggregateStrategy::kIndexedMinMax;
+    const bool indexed_min_max = aggregate_.strategy == PhysicalAggregateStrategy::kIndexedMinMax;
 
     std::optional<Label> preopen_completion;
     if (limit_ != nullptr) {
@@ -422,15 +421,15 @@ class GlobalAggregateAccessEmitter final {
         return emitted;
       }
       auto sought = ConvertProgramResult(
-          builder_->EmitSeekRowId(AssumeValue(cursor_), *key, *unpositioned, traversal.start_mode),
+          builder_.EmitSeekRowId(AssumeValue(cursor_), *key, *unpositioned, traversal.start_mode),
           "unable to emit global aggregate rowid range seek");
       if (!sought.has_value()) {
         return std::unexpected(std::move(sought.error()));
       }
     } else {
       const ProgramResult<InstructionAddress> positioned =
-          traversal.reverse ? builder_->EmitLast(AssumeValue(cursor_), *unpositioned)
-                            : builder_->EmitRewind(AssumeValue(cursor_), *unpositioned);
+          traversal.reverse ? builder_.EmitLast(AssumeValue(cursor_), *unpositioned)
+                            : builder_.EmitRewind(AssumeValue(cursor_), *unpositioned);
       auto rewound = ConvertProgramResult(
           positioned, "unable to emit global aggregate rowid range positioning");
       if (!rewound.has_value()) {
@@ -464,7 +463,7 @@ class GlobalAggregateAccessEmitter final {
         return std::unexpected(std::move(binary.error()));
       }
       if (auto checked = EmitRowIdTraversalEndCheck(
-              *builder_, traversal, AssumeValue(cursor_), AssumeValue(end_key),
+              builder_, traversal, AssumeValue(cursor_), AssumeValue(end_key),
               AssumeValue(rowid_range_rowid_register_),
               AssumeValue(rowid_range_comparison_register_), *binary, *positioned_end);
           !checked.has_value()) {
@@ -493,8 +492,8 @@ class GlobalAggregateAccessEmitter final {
         return bound;
       }
       const ProgramResult<InstructionAddress> advanced =
-          traversal.reverse ? builder_->EmitPrevious(AssumeValue(cursor_), *row)
-                            : builder_->EmitNext(AssumeValue(cursor_), *row);
+          traversal.reverse ? builder_.EmitPrevious(AssumeValue(cursor_), *row)
+                            : builder_.EmitNext(AssumeValue(cursor_), *row);
       auto next =
           ConvertProgramResult(advanced, "unable to emit global aggregate rowid range advance");
       if (!next.has_value()) {
@@ -547,7 +546,7 @@ class GlobalAggregateAccessEmitter final {
       return std::unexpected(
           InternalFailure("global aggregate covering index metadata is invalid"));
     }
-    auto resolved_traversal = ResolveIndexTraversal(index, *bound_select_->catalog());
+    auto resolved_traversal = ResolveIndexTraversal(index, *bound_select_.catalog());
     if (!resolved_traversal.has_value()) {
       return std::unexpected(std::move(resolved_traversal.error()));
     }
@@ -620,14 +619,14 @@ class GlobalAggregateAccessEmitter final {
     }
     if (has_start_key) {
       auto sought = ConvertProgramResult(
-          EmitIndexTraversalSeek(*builder_, index, traversal, AssumeValue(cursor_),
+          EmitIndexTraversalSeek(builder_, index, traversal, AssumeValue(cursor_),
                                  AssumeValue(index_key_first_), start_key_count, *unpositioned),
           "unable to emit global aggregate index seek");
       if (!sought.has_value()) {
         return std::unexpected(std::move(sought.error()));
       }
     } else {
-      auto rewound = ConvertProgramResult(builder_->EmitRewind(AssumeValue(cursor_), *unpositioned),
+      auto rewound = ConvertProgramResult(builder_.EmitRewind(AssumeValue(cursor_), *unpositioned),
                                           "unable to emit global aggregate index rewind");
       if (!rewound.has_value()) {
         return std::unexpected(std::move(rewound.error()));
@@ -660,7 +659,7 @@ class GlobalAggregateAccessEmitter final {
     }
     if (has_end_key) {
       auto checked = ConvertProgramResult(
-          EmitIndexTraversalEndCheck(*builder_, index, traversal, AssumeValue(cursor_),
+          EmitIndexTraversalEndCheck(builder_, index, traversal, AssumeValue(cursor_),
                                      AssumeValue(index_key_first_), end_key_count,
                                      AssumeValue(positioned_end)),
           "unable to emit global aggregate index end check");
@@ -677,7 +676,7 @@ class GlobalAggregateAccessEmitter final {
     if (auto bound = BindLabel(*advance); !bound.has_value()) {
       return bound;
     }
-    auto next = ConvertProgramResult(builder_->EmitNext(AssumeValue(cursor_), *row),
+    auto next = ConvertProgramResult(builder_.EmitNext(AssumeValue(cursor_), *row),
                                      "unable to emit global aggregate index advance");
     if (!next.has_value()) {
       return std::unexpected(std::move(next.error()));
@@ -772,9 +771,8 @@ class GlobalAggregateAccessEmitter final {
       }
       rejected = *label;
     }
-    auto sought =
-        ConvertProgramResult(builder_->EmitSeekRowId(AssumeValue(cursor_), *key, *missing),
-                             "unable to emit global aggregate rowid seek");
+    auto sought = ConvertProgramResult(builder_.EmitSeekRowId(AssumeValue(cursor_), *key, *missing),
+                                       "unable to emit global aggregate rowid seek");
     if (!sought.has_value()) {
       return std::unexpected(std::move(sought.error()));
     }
@@ -842,7 +840,7 @@ class GlobalAggregateAccessEmitter final {
     }
     const CursorId index_cursor = AssumeValue(index_cursor_);
     const CursorId table_cursor = AssumeValue(cursor_);
-    auto resolved_traversal = ResolveIndexTraversal(index, *bound_select_->catalog());
+    auto resolved_traversal = ResolveIndexTraversal(index, *bound_select_.catalog());
     if (!resolved_traversal.has_value()) {
       return std::unexpected(std::move(resolved_traversal.error()));
     }
@@ -905,14 +903,14 @@ class GlobalAggregateAccessEmitter final {
     }
     if (has_start_key) {
       auto sought = ConvertProgramResult(
-          EmitIndexTraversalSeek(*builder_, index, traversal, index_cursor,
+          EmitIndexTraversalSeek(builder_, index, traversal, index_cursor,
                                  AssumeValue(index_key_first_), start_key_count, *index_missing),
           "unable to emit global aggregate noncovering seek");
       if (!sought.has_value()) {
         return std::unexpected(std::move(sought.error()));
       }
     } else {
-      auto rewound = ConvertProgramResult(builder_->EmitRewind(index_cursor, *index_missing),
+      auto rewound = ConvertProgramResult(builder_.EmitRewind(index_cursor, *index_missing),
                                           "unable to emit global aggregate noncovering rewind");
       if (!rewound.has_value()) {
         return std::unexpected(std::move(rewound.error()));
@@ -965,7 +963,7 @@ class GlobalAggregateAccessEmitter final {
 
     if (has_end_key) {
       auto checked =
-          ConvertProgramResult(EmitIndexTraversalEndCheck(*builder_, index, traversal, index_cursor,
+          ConvertProgramResult(EmitIndexTraversalEndCheck(builder_, index, traversal, index_cursor,
                                                           AssumeValue(index_key_first_),
                                                           end_key_count, AssumeValue(first_end)),
                                "unable to emit first global aggregate noncovering end check");
@@ -973,7 +971,7 @@ class GlobalAggregateAccessEmitter final {
         return std::unexpected(std::move(checked.error()));
       }
     }
-    if (auto sought = EmitIndexTableLookup(*builder_, index_cursor, table_cursor,
+    if (auto sought = EmitIndexTableLookup(builder_, index_cursor, table_cursor,
                                            AssumeValue(index_rowid_register_), true);
         !sought.has_value()) {
       return sought;
@@ -987,7 +985,7 @@ class GlobalAggregateAccessEmitter final {
     }
     if (has_end_key) {
       auto checked = ConvertProgramResult(
-          EmitIndexTraversalEndCheck(*builder_, index, traversal, index_cursor,
+          EmitIndexTraversalEndCheck(builder_, index, traversal, index_cursor,
                                      AssumeValue(index_key_first_), end_key_count,
                                      AssumeValue(positioned_end)),
           "unable to emit global aggregate noncovering end check");
@@ -995,7 +993,7 @@ class GlobalAggregateAccessEmitter final {
         return std::unexpected(std::move(checked.error()));
       }
     }
-    if (auto sought = EmitIndexTableLookup(*builder_, index_cursor, table_cursor,
+    if (auto sought = EmitIndexTableLookup(builder_, index_cursor, table_cursor,
                                            AssumeValue(index_rowid_register_));
         !sought.has_value()) {
       return sought;
@@ -1012,7 +1010,7 @@ class GlobalAggregateAccessEmitter final {
     if (auto bound = BindLabel(*advance); !bound.has_value()) {
       return bound;
     }
-    auto next = ConvertProgramResult(builder_->EmitNext(index_cursor, *subsequent),
+    auto next = ConvertProgramResult(builder_.EmitNext(index_cursor, *subsequent),
                                      "unable to emit global aggregate noncovering advance");
     if (!next.has_value()) {
       return std::unexpected(std::move(next.error()));
@@ -1117,10 +1115,10 @@ class GlobalAggregateAccessEmitter final {
   };
 
   [[nodiscard]] LoweringResult<IndexedMinMaxRuntime> ResolveIndexedMinMaxRuntime() const {
-    if (aggregate_ == nullptr || !aggregate_->min_max.has_value()) {
+    if (!aggregate_.min_max.has_value()) {
       return std::unexpected(InternalFailure("indexed MIN/MAX metadata is unavailable"));
     }
-    const BoundAggregateInvocationId invocation_id = aggregate_->min_max->invocation;
+    const BoundAggregateInvocationId invocation_id = aggregate_.min_max->invocation;
     if (invocation_id.value() >= aggregate_invocations_.size() ||
         invocation_id.value() >= aggregate_descriptors_.size() ||
         invocation_id.value() >= aggregate_argument_blocks_.size() ||
@@ -1143,7 +1141,7 @@ class GlobalAggregateAccessEmitter final {
         .argument = invocation.arguments.front(),
         .argument_register = AssumeValue(aggregate_argument_blocks_[invocation_id.value()]),
         .extremum = extremum,
-        .nullable = aggregate_->min_max->null_strategy ==
+        .nullable = aggregate_.min_max->null_strategy ==
                     PhysicalMinMaxNullStrategy::kNonNullFirstWithSingleNullFallback,
     };
   }
@@ -1163,10 +1161,10 @@ class GlobalAggregateAccessEmitter final {
         continue;
       }
       const auto* column = std::get_if<BoundColumnExpression>(&expression.payload);
-      if (column == nullptr || column->column.value() >= bound_select_->source_columns().size()) {
+      if (column == nullptr || column->column.value() >= bound_select_.source_columns().size()) {
         return std::nullopt;
       }
-      return bound_select_->source_columns()[column->column.value()].catalog_column;
+      return bound_select_.source_columns()[column->column.value()].catalog_column;
     }
     return std::nullopt;
   }
@@ -1176,10 +1174,10 @@ class GlobalAggregateAccessEmitter final {
     if (!runtime.nullable) {
       return IndexedMinMaxNullPolicy{};
     }
-    if (aggregate_ == nullptr || !aggregate_->min_max.has_value()) {
+    if (!aggregate_.min_max.has_value()) {
       return std::unexpected(InternalFailure("indexed MIN/MAX NULL metadata is unavailable"));
     }
-    if (!aggregate_->min_max->argument_fixed_by_equality) {
+    if (!aggregate_.min_max->argument_fixed_by_equality) {
       return IndexedMinMaxNullPolicy{
           .kind = index.range.has_value() ? IndexedMinMaxNullPolicyKind::kNone
                                           : IndexedMinMaxNullPolicyKind::kUnconstrained,
@@ -1214,7 +1212,7 @@ class GlobalAggregateAccessEmitter final {
         return std::unexpected(std::move(key_count.error()));
       }
       auto sought = ConvertProgramResult(
-          EmitIndexTraversalSeek(*builder_, index, traversal, index_cursor,
+          EmitIndexTraversalSeek(builder_, index, traversal, index_cursor,
                                  AssumeValue(index_key_first_), *key_count, missing),
           "unable to emit indexed MIN/MAX seek");
       if (!sought.has_value()) {
@@ -1223,14 +1221,14 @@ class GlobalAggregateAccessEmitter final {
       return {};
     }
     if (index.direction == PhysicalScanDirection::kForward) {
-      auto rewound = ConvertProgramResult(builder_->EmitRewind(index_cursor, missing),
+      auto rewound = ConvertProgramResult(builder_.EmitRewind(index_cursor, missing),
                                           "unable to emit indexed MIN/MAX rewind");
       if (!rewound.has_value()) {
         return std::unexpected(std::move(rewound.error()));
       }
       return {};
     }
-    auto last = ConvertProgramResult(builder_->EmitLast(index_cursor, missing),
+    auto last = ConvertProgramResult(builder_.EmitLast(index_cursor, missing),
                                      "unable to emit indexed MIN/MAX last");
     if (!last.has_value()) {
       return std::unexpected(std::move(last.error()));
@@ -1287,8 +1285,8 @@ class GlobalAggregateAccessEmitter final {
                                    ? IndexSeekMode::kGreaterOrEqual
                                    : IndexSeekMode::kLessOrEqual;
     auto sought =
-        ConvertProgramResult(builder_->EmitSeekIndex(index_cursor, AssumeValue(index_key_first_),
-                                                     *key_count, missing, mode),
+        ConvertProgramResult(builder_.EmitSeekIndex(index_cursor, AssumeValue(index_key_first_),
+                                                    *key_count, missing, mode),
                              "unable to emit indexed MIN/MAX NULL seek");
     if (!sought.has_value()) {
       return std::unexpected(std::move(sought.error()));
@@ -1313,8 +1311,8 @@ class GlobalAggregateAccessEmitter final {
                                    ? IndexSeekMode::kGreater
                                    : IndexSeekMode::kLess;
     auto sought =
-        ConvertProgramResult(builder_->EmitSeekIndex(index_cursor, AssumeValue(index_key_first_),
-                                                     *key_count, missing, mode),
+        ConvertProgramResult(builder_.EmitSeekIndex(index_cursor, AssumeValue(index_key_first_),
+                                                    *key_count, missing, mode),
                              "unable to emit indexed MIN/MAX non-NULL seek");
     if (!sought.has_value()) {
       return std::unexpected(std::move(sought.error()));
@@ -1331,7 +1329,7 @@ class GlobalAggregateAccessEmitter final {
     }
 
     auto checked = ConvertProgramResult(
-        EmitIndexTraversalEndCheck(*builder_, index, traversal, index_cursor,
+        EmitIndexTraversalEndCheck(builder_, index, traversal, index_cursor,
                                    AssumeValue(index_key_first_), key_count, end),
         "unable to emit indexed MIN/MAX end check");
     if (!checked.has_value()) {
@@ -1354,7 +1352,7 @@ class GlobalAggregateAccessEmitter final {
                                        ? IndexRangeEndMode::kExclusive
                                        : IndexRangeEndMode::kReverseExclusive;
     auto checked =
-        ConvertProgramResult(builder_->EmitCheckIndexRange(
+        ConvertProgramResult(builder_.EmitCheckIndexRange(
                                  index_cursor, AssumeValue(index_key_first_), key_count, end, mode),
                              "unable to emit indexed MIN/MAX non-NULL end check");
     if (!checked.has_value()) {
@@ -1370,7 +1368,7 @@ class GlobalAggregateAccessEmitter final {
                                        ? IndexRangeEndMode::kInclusive
                                        : IndexRangeEndMode::kReverseInclusive;
     auto checked =
-        ConvertProgramResult(builder_->EmitCheckIndexRange(
+        ConvertProgramResult(builder_.EmitCheckIndexRange(
                                  index_cursor, AssumeValue(index_key_first_), key_count, end, mode),
                              "unable to emit indexed MIN/MAX NULL end check");
     if (!checked.has_value()) {
@@ -1401,7 +1399,7 @@ class GlobalAggregateAccessEmitter final {
     if (!index_rowid_register_.has_value()) {
       return std::unexpected(InternalFailure("indexed MIN/MAX table lookup has no rowid register"));
     }
-    return EmitIndexTableLookup(*builder_, index_cursor, *table_cursor,
+    return EmitIndexTableLookup(builder_, index_cursor, *table_cursor,
                                 AssumeValue(index_rowid_register_));
   }
 
@@ -1419,14 +1417,14 @@ class GlobalAggregateAccessEmitter final {
   [[nodiscard]] LoweringResult<void> EmitIndexedMinMaxAdvance(const PhysicalIndexScanNode& index,
                                                               CursorId cursor, Label candidate) {
     if (index.direction == PhysicalScanDirection::kForward) {
-      auto next = ConvertProgramResult(builder_->EmitNext(cursor, candidate),
+      auto next = ConvertProgramResult(builder_.EmitNext(cursor, candidate),
                                        "unable to emit indexed MIN/MAX next");
       if (!next.has_value()) {
         return std::unexpected(std::move(next.error()));
       }
       return {};
     }
-    auto previous = ConvertProgramResult(builder_->EmitPrevious(cursor, candidate),
+    auto previous = ConvertProgramResult(builder_.EmitPrevious(cursor, candidate),
                                          "unable to emit indexed MIN/MAX previous");
     if (!previous.has_value()) {
       return std::unexpected(std::move(previous.error()));
@@ -1674,7 +1672,7 @@ class GlobalAggregateAccessEmitter final {
 
   [[nodiscard]] LoweringResult<void> EmitIndexedMinMaxIndexScan(
       const PhysicalIndexScanNode& index) {
-    if (!cursor_.has_value() || aggregate_ == nullptr || !aggregate_->min_max.has_value() ||
+    if (!cursor_.has_value() || !aggregate_.min_max.has_value() ||
         (!index.covering && (!index_cursor_.has_value() || !index_rowid_register_.has_value()))) {
       return std::unexpected(InternalFailure("indexed MIN/MAX index metadata is invalid"));
     }
@@ -1682,7 +1680,7 @@ class GlobalAggregateAccessEmitter final {
         index.covering ? AssumeValue(cursor_) : AssumeValue(index_cursor_);
     const std::optional<CursorId> table_cursor =
         index.covering ? std::nullopt : std::optional<CursorId>{AssumeValue(cursor_)};
-    auto resolved_traversal = ResolveIndexTraversal(index, *bound_select_->catalog());
+    auto resolved_traversal = ResolveIndexTraversal(index, *bound_select_.catalog());
     if (!resolved_traversal.has_value()) {
       return std::unexpected(std::move(resolved_traversal.error()));
     }
@@ -1823,9 +1821,8 @@ class GlobalAggregateAccessEmitter final {
   }
 
   [[nodiscard]] LoweringResult<void> EmitIndexedMinMaxTableScan() {
-    if (table_scan_ == nullptr || !cursor_.has_value() || aggregate_ == nullptr ||
-        !aggregate_->min_max.has_value() ||
-        aggregate_->min_max->null_strategy != PhysicalMinMaxNullStrategy::kNone) {
+    if (table_scan_ == nullptr || !cursor_.has_value() || !aggregate_.min_max.has_value() ||
+        aggregate_.min_max->null_strategy != PhysicalMinMaxNullStrategy::kNone) {
       return std::unexpected(InternalFailure("indexed MIN/MAX table metadata is invalid"));
     }
     const CursorId cursor = AssumeValue(cursor_);
@@ -1885,9 +1882,9 @@ class GlobalAggregateAccessEmitter final {
     } else {
       LoweringResult<InstructionAddress> positioned =
           table_scan_->direction == PhysicalScanDirection::kForward
-              ? ConvertProgramResult(builder_->EmitRewind(cursor, *exhausted),
+              ? ConvertProgramResult(builder_.EmitRewind(cursor, *exhausted),
                                      "unable to emit indexed MIN/MAX table rewind")
-              : ConvertProgramResult(builder_->EmitLast(cursor, *exhausted),
+              : ConvertProgramResult(builder_.EmitLast(cursor, *exhausted),
                                      "unable to emit indexed MIN/MAX table last");
       if (!positioned.has_value()) {
         return std::unexpected(std::move(positioned.error()));
@@ -1917,9 +1914,9 @@ class GlobalAggregateAccessEmitter final {
       LoweringResult<InstructionAddress> advanced =
           (table_scan_->source_kind == BoundSourceKind::kVirtualTable ||
            table_scan_->direction == PhysicalScanDirection::kForward)
-              ? ConvertProgramResult(builder_->EmitNext(cursor, *row),
+              ? ConvertProgramResult(builder_.EmitNext(cursor, *row),
                                      "unable to emit indexed MIN/MAX table next")
-              : ConvertProgramResult(builder_->EmitPrevious(cursor, *row),
+              : ConvertProgramResult(builder_.EmitPrevious(cursor, *row),
                                      "unable to emit indexed MIN/MAX table previous");
       if (!advanced.has_value()) {
         return std::unexpected(std::move(advanced.error()));
@@ -1952,10 +1949,7 @@ class GlobalAggregateAccessEmitter final {
   }
 
   [[nodiscard]] LoweringResult<void> EmitGlobalAggregatePlan() {
-    if (aggregate_ == nullptr) {
-      return std::unexpected(InternalFailure("global aggregate metadata is unavailable"));
-    }
-    if (aggregate_->strategy == PhysicalAggregateStrategy::kIndexedMinMax) {
+    if (aggregate_.strategy == PhysicalAggregateStrategy::kIndexedMinMax) {
       if (table_scan_ != nullptr) {
         return EmitIndexedMinMaxTableScan();
       }
@@ -1971,13 +1965,13 @@ class GlobalAggregateAccessEmitter final {
       return std::unexpected(
           UnsupportedFailure("indexed global aggregate lowering is not implemented"));
     }
-    if (aggregate_->strategy != PhysicalAggregateStrategy::kGlobal) {
+    if (aggregate_.strategy != PhysicalAggregateStrategy::kGlobal) {
       return std::unexpected(UnsupportedFailure("grouped aggregate lowering is not implemented"));
     }
-    if (std::holds_alternative<PhysicalEmptyNode>(leaf_->payload)) {
+    if (std::holds_alternative<PhysicalEmptyNode>(leaf_.payload)) {
       return EmitGlobalAggregateEmpty();
     }
-    if (std::holds_alternative<PhysicalSingleRowNode>(leaf_->payload)) {
+    if (std::holds_alternative<PhysicalSingleRowNode>(leaf_.payload)) {
       return EmitGlobalAggregateSingleRow();
     }
     if (table_scan_ != nullptr) {
@@ -1999,21 +1993,21 @@ class GlobalAggregateAccessEmitter final {
   }
 
   GlobalAggregateAccessServices& services_;
-  ProgramBuilder* builder_;
-  const BoundQueryView* bound_select_;
+  ProgramBuilder& builder_;
+  const BoundQueryView& bound_select_;
   std::span<const BoundExpression> expressions_;
   std::span<const BoundAggregateFunction> aggregate_functions_;
   std::span<const BoundAggregateInvocation> aggregate_invocations_;
   std::span<const std::optional<AggregateId>> aggregate_descriptors_;
   std::span<const std::optional<RegisterId>> aggregate_argument_blocks_;
-  const PhysicalNode* leaf_;
+  const PhysicalNode& leaf_;
   const PhysicalTableScanNode* table_scan_;
   const PhysicalRowIdLookupNode* rowid_lookup_;
   const PhysicalRowIdRangeNode* rowid_range_;
   const PhysicalIndexScanNode* index_scan_;
   const PhysicalFilterNode* filter_;
   const PhysicalLimitNode* limit_;
-  const PhysicalAggregateNode* aggregate_;
+  const PhysicalAggregateNode& aggregate_;
   std::optional<CursorId> cursor_;
   std::optional<CursorId> index_cursor_;
   std::optional<RegisterId> index_key_first_;
@@ -2028,10 +2022,6 @@ class GlobalAggregateAccessEmitter final {
 
 LoweringResult<void> EmitGlobalAggregateAccess(const GlobalAggregateAccessInput& input,
                                                GlobalAggregateAccessServices& services) {
-  if (input.builder == nullptr || input.bound_select == nullptr || input.leaf == nullptr ||
-      input.aggregate == nullptr) {
-    return std::unexpected(InternalFailure("global aggregate access input is incomplete"));
-  }
   return GlobalAggregateAccessEmitter(input, services).Run();
 }
 

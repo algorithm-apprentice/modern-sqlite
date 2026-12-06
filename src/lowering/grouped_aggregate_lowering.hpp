@@ -3,6 +3,7 @@
 
 #include <optional>
 #include <span>
+#include <variant>
 
 #include "aggregate_modifier_lowering.hpp"
 #include "modern_sqlite/binder/bound_select.hpp"
@@ -15,6 +16,22 @@ namespace modern_sqlite::lowering_internal {
 struct GroupedCompletionTargets {
   Label skipped;
   Label stopped;
+};
+
+struct OrderedGroupMode {};
+
+struct SortedGroupMode {
+  SorterId sorter{0};
+  RegisterId record_first{0};
+};
+
+using GroupedAggregateMode = std::variant<OrderedGroupMode, SortedGroupMode>;
+
+struct GroupedRepresentativeController {
+  RegisterId effect_register{0};
+  RegisterId replace_register{0};
+  ConstantId replace_constant{0};
+  bool active = false;
 };
 
 class GroupedAggregateServices : public AggregateModifierServices {
@@ -35,26 +52,21 @@ class GroupedAggregateServices : public AggregateModifierServices {
 };
 
 struct GroupedAggregateInput {
-  ProgramBuilder* builder = nullptr;
-  const BoundAggregateProgram* program = nullptr;
-  const PhysicalAggregateNode* aggregate = nullptr;
+  ProgramBuilder& builder;
+  const BoundAggregateProgram& program;
+  GroupedAggregateMode mode = OrderedGroupMode{};
   std::span<const SymbolId> collation_symbols{};
   std::span<const BoundExpressionId> retained_leaves{};
   std::span<const RegisterId> retained_leaf_registers{};
   std::span<const RegisterId> representative_registers{};
-  std::optional<SorterId> group_sorter{};
-  std::optional<RegisterId> group_sorter_record_first{};
   RegisterId current_group_first{0};
   RegisterId previous_group_first{0};
   RegisterId has_group_register{0};
   RegisterId comparison_register{0};
-  std::optional<RegisterId> representative_effect_register{};
-  std::optional<RegisterId> representative_replace_register{};
-  std::optional<ConstantId> representative_replace_constant{};
+  std::optional<GroupedRepresentativeController> representative_controller{};
   SymbolId binary_collation{0};
   ConstantId zero_constant{0};
   ConstantId one_constant{0};
-  bool has_representative_controller = false;
   bool may_stop_early = false;
   bool stops_after_output = false;
 };

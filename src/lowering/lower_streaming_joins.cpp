@@ -1183,11 +1183,8 @@ LoweringResult<void> PlanLowerer::EmitJoinedAggregateInput(const StreamingCorePl
     if (auto constants = PrepareGroupedAggregateConstants(); !constants.has_value()) {
       return constants;
     }
-    auto input = MakeGroupedAggregateInput();
-    if (!input.has_value()) {
-      return std::unexpected(std::move(input.error()));
-    }
-    if (auto initialized = lowering_internal::EmitGroupedAggregateInitialization(*input, *this);
+    if (auto initialized = lowering_internal::EmitGroupedAggregateInitialization(
+            MakeGroupedAggregateInput(), *this);
         !initialized.has_value()) {
       return initialized;
     }
@@ -1196,11 +1193,7 @@ LoweringResult<void> PlanLowerer::EmitJoinedAggregateInput(const StreamingCorePl
     if (global_aggregate_query_) {
       return StepGlobalAggregates();
     }
-    auto input = MakeGroupedAggregateInput();
-    if (!input.has_value()) {
-      return std::unexpected(std::move(input.error()));
-    }
-    return lowering_internal::EmitGroupedAggregateRow(*input, *this);
+    return lowering_internal::EmitGroupedAggregateRow(MakeGroupedAggregateInput(), *this);
   };
   if (auto rows = EmitJoinedSourceRows(core, consume, false, std::nullopt, std::nullopt);
       !rows.has_value()) {
@@ -1209,11 +1202,7 @@ LoweringResult<void> PlanLowerer::EmitJoinedAggregateInput(const StreamingCorePl
   if (global_aggregate_query_) {
     return EmitGlobalAggregateCompletion();
   }
-  auto input = MakeGroupedAggregateInput();
-  if (!input.has_value()) {
-    return std::unexpected(std::move(input.error()));
-  }
-  return lowering_internal::EmitGroupedAggregateCompletion(*input, *this);
+  return lowering_internal::EmitGroupedAggregateCompletion(MakeGroupedAggregateInput(), *this);
 }
 
 LoweringResult<void> PlanLowerer::EmitStreamingCursorCore(const StreamingCorePlan& core,

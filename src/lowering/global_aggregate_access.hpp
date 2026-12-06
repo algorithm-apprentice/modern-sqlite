@@ -45,21 +45,21 @@ class GlobalAggregateAccessServices {
 };
 
 struct GlobalAggregateAccessInput {
-  ProgramBuilder* builder = nullptr;
-  const BoundQueryView* bound_select = nullptr;
+  ProgramBuilder& builder;
+  const BoundQueryView& bound_select;
   std::span<const BoundExpression> expressions{};
   std::span<const BoundAggregateFunction> aggregate_functions{};
   std::span<const BoundAggregateInvocation> aggregate_invocations{};
   std::span<const std::optional<AggregateId>> aggregate_descriptors{};
   std::span<const std::optional<RegisterId>> aggregate_argument_blocks{};
-  const PhysicalNode* leaf = nullptr;
+  const PhysicalNode& leaf;
   const PhysicalTableScanNode* table_scan = nullptr;
   const PhysicalRowIdLookupNode* rowid_lookup = nullptr;
   const PhysicalRowIdRangeNode* rowid_range = nullptr;
   const PhysicalIndexScanNode* index_scan = nullptr;
   const PhysicalFilterNode* filter = nullptr;
   const PhysicalLimitNode* limit = nullptr;
-  const PhysicalAggregateNode* aggregate = nullptr;
+  const PhysicalAggregateNode& aggregate;
   std::optional<CursorId> cursor{};
   std::optional<CursorId> index_cursor{};
   std::optional<RegisterId> index_key_first{};
