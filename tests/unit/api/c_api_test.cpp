@@ -1718,4 +1718,45 @@ TEST(Sqlite3CApiTest, CompositeIndexRangeTableAggregateEdgeCases) {
   ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
 }
 
+TEST(Sqlite3CApiTest, DateTimeAndPrintfEndToEndSqlAndIndexes) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db,
+                         "CREATE TABLE events("
+                         "  id INTEGER PRIMARY KEY,"
+                         "  ts TEXT,"
+                         "  day TEXT GENERATED ALWAYS AS (date(ts)) STORED,"
+                         "  label TEXT GENERATED ALWAYS AS (format('%s [%s]', date(ts), "
+                         "strftime('%H:%M', ts))) VIRTUAL"
+                         ");",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "CREATE INDEX idx_ev_day ON events(day);", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db,
+                         "INSERT INTO events(id, ts) VALUES"
+                         "(1, '2024-01-31 09:15:00'),"
+                         "(2, '2024-02-29 23:45:30.500');",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+
+  sqlite3_stmt* st = nullptr;
+  ASSERT_EQ(
+      sqlite3_prepare_v2(db,
+                         "SELECT label, printf('%04d:%s', id, date(ts, '+1 month', 'floor')), "
+                         "unixepoch(ts, 'subsec'), timediff('2024-03-01 00:00:00', ts) "
+                         "FROM events WHERE date(ts) = '2024-01-31';",
+                         -1, &st, nullptr),
+      SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(st, 0)), "2024-01-31 [09:15]");
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(st, 1)), "0001:2024-02-29");
+  EXPECT_DOUBLE_EQ(sqlite3_column_double(st, 2), 1706692500.0);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(st, 3)),
+               "+0000-00-29 14:45:00.000");
+  ASSERT_EQ(sqlite3_step(st), SQLITE_DONE);
+  ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
 }  // namespace

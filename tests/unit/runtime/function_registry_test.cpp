@@ -1147,5 +1147,163 @@ TEST(CoreFunctionTest, LikeAndGlobZeroAllocPrefixWildcardsUtf8AndNulEdges) {
   ExpectInteger(InvokeCore("glob", std::array{TextValue("[A-Z]*[0-9]"), TextValue("hello9")}), 0);
 }
 
+TEST(CoreFunctionTest, PrintfAndFormatCoverSpecifiersFlagsEdgeCasesAndLimits) {
+  // 0 args or NULL format returns NULL.
+  ExpectNull(InvokeCore("printf", {}));
+  ExpectNull(InvokeCore("format", {}));
+  ExpectNull(InvokeCore("printf", std::array{SqlValue{}}));
+  ExpectNull(InvokeCore("printf", std::array{SqlValue{}, SqlValue::Integer(1)}));
+
+  // Integer / unsigned / octal / hex / pointer / commas / sign / padding.
+  ExpectText(
+      InvokeCore("printf", std::array{TextValue("%d %i %u %o %x %X %p"), SqlValue::Integer(-5),
+                                      SqlValue::Integer(42), SqlValue::Integer(-1),
+                                      SqlValue::Integer(63), SqlValue::Integer(255),
+                                      SqlValue::Integer(255), SqlValue::Integer(255)}),
+      "-5 42 18446744073709551615 77 ff FF FF");
+  ExpectText(
+      InvokeCore("printf", std::array{TextValue("%,d %,d %,f"), SqlValue::Integer(1234567),
+                                      SqlValue::Integer(-1234567), SqlValue::Real(1234567.89)}),
+      "1,234,567 -1,234,567 1,234,567.890000");
+  ExpectText(InvokeCore("printf", std::array{TextValue("%05d|%-5d|%+5d|% 5d"), SqlValue::Integer(7),
+                                             SqlValue::Integer(7), SqlValue::Integer(7),
+                                             SqlValue::Integer(7)}),
+             "00007|7    |   +7|    7");
+  ExpectText(InvokeCore("printf", std::array{TextValue("%#06x|%#6x|%#x|%#o"), SqlValue::Integer(15),
+                                             SqlValue::Integer(15), SqlValue::Integer(0),
+                                             SqlValue::Integer(0)}),
+             "0x00000f|   0xf|0|0");
+  ExpectText(
+      InvokeCore("printf", std::array{TextValue("%d %d"),
+                                      SqlValue::Integer(std::numeric_limits<std::int64_t>::min()),
+                                      SqlValue::Integer(std::numeric_limits<std::int64_t>::max())}),
+      "-9223372036854775808 9223372036854775807");
+
+  // SQL quoting (%q, %Q, %w), NULL handling, missing args, and format() alias.
+  ExpectText(InvokeCore("printf", std::array{TextValue("%q|%Q|%w"), TextValue("a'b"),
+                                             TextValue("a'b"), TextValue("a\"b")}),
+             "a''b|'a''b'|a\"\"b");
+  ExpectText(
+      InvokeCore("printf", std::array{TextValue("%q|%Q|%w"), SqlValue{}, SqlValue{}, SqlValue{}}),
+      "(NULL)|NULL|(NULL)");
+  ExpectText(
+      InvokeCore("printf", std::array{TextValue("%s|%d|%f"), SqlValue{}, SqlValue{}, SqlValue{}}),
+      "|0|0.000000");
+  ExpectText(InvokeCore("printf", std::array{TextValue("%d|%s"), SqlValue::Integer(1)}), "1|");
+  ExpectText(InvokeCore("format", std::array{TextValue("hello %s #%d%%"), TextValue("world"),
+                                             SqlValue::Integer(42)}),
+             "hello world #42%");
+
+  // UTF-8 '!' flag, dynamic '*' width/precision (including negative), and '%.*c' repeat.
+  ExpectText(
+      InvokeCore("printf", std::array{TextValue("%!5s|%!5.2s"), TextValue("\xC3\xA9\xC3\xA9"),
+                                      TextValue("\xC3\xA9\xC3\xA9\xC3\xA9")}),
+      "   \xC3\xA9\xC3\xA9|   \xC3\xA9\xC3\xA9");
+  ExpectText(InvokeCore("printf",
+                        std::array{TextValue("%.*c"), SqlValue::Integer(4), TextValue("\xC3\xA9")}),
+             "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9");
+  ExpectText(InvokeCore("printf", std::array{TextValue("%*.*f|%*d|%.*s"), SqlValue::Integer(10),
+                                             SqlValue::Integer(2), SqlValue::Real(3.14159),
+                                             SqlValue::Integer(-5), SqlValue::Integer(42),
+                                             SqlValue::Integer(-3), TextValue("abcdef")}),
+             "      3.14|42   |abc");
+  ExpectText(
+      InvokeCore("printf", std::array{TextValue("%f|%f|%k"),
+                                      SqlValue::Real(std::numeric_limits<double>::infinity()),
+                                      SqlValue::Real(-std::numeric_limits<double>::infinity()),
+                                      SqlValue::Integer(123)}),
+      "Inf|-Inf|");
+}
+
+TEST(CoreFunctionTest, DateTimeStrftimeAndTimeDiffMatchSqliteSemantics) {
+  // Basic parsing, ISO-8601 + timezone, time-only, and current UTC time (0 args).
+  const auto now_date = InvokeCore("date", {});
+  ASSERT_TRUE(now_date.has_value());
+  ASSERT_TRUE(now_date->text_value().has_value());
+  EXPECT_EQ(now_date->text_value()->bytes().size(), 10U);
+
+  ExpectText(InvokeCore("date", std::array{TextValue("2024-02-29")}), "2024-02-29");
+  ExpectText(InvokeCore("time", std::array{TextValue("12:34:56")}), "12:34:56");
+  ExpectText(InvokeCore("datetime", std::array{TextValue("12:34:56")}), "2000-01-01 12:34:56");
+  ExpectText(InvokeCore("datetime", std::array{TextValue("2024-06-15T14:30:45+02:00")}),
+             "2024-06-15 12:30:45");
+  ExpectText(InvokeCore("datetime", std::array{TextValue("2024-06-15T14:30:45Z")}),
+             "2024-06-15 14:30:45");
+
+  // Modifiers: years/months/days/hours/minutes/seconds, floor/ceiling, start of, weekday, subsec.
+  ExpectText(InvokeCore("date", std::array{TextValue("2024-02-29"), TextValue("+1 year")}),
+             "2025-03-01");
+  ExpectText(InvokeCore("date", std::array{TextValue("2024-01-31"), TextValue("+1 month")}),
+             "2024-03-02");
+  ExpectText(InvokeCore("date", std::array{TextValue("2024-01-31"), TextValue("+1 month"),
+                                           TextValue("floor")}),
+             "2024-02-29");
+  ExpectText(InvokeCore("date", std::array{TextValue("2024-01-31"), TextValue("floor"),
+                                           TextValue("+1 month")}),
+             "2024-03-02");
+  ExpectText(InvokeCore("date", std::array{TextValue("2024-01-01"), TextValue("weekday 0")}),
+             "2024-01-07");
+  ExpectText(InvokeCore("date", std::array{TextValue("2024-06-15"), TextValue("start of month")}),
+             "2024-06-01");
+  ExpectText(
+      InvokeCore("datetime", std::array{TextValue("2024-03-15 10:20:30.456"), TextValue("subsec")}),
+      "2024-03-15 10:20:30.456");
+
+  // Numeric inputs: julianday, unixepoch, auto.
+  ExpectReal(InvokeCore("julianday", std::array{TextValue("2000-01-01 12:00:00")}), 2451545.0);
+  ExpectInteger(InvokeCore("unixepoch", std::array{TextValue("2024-01-01 00:00:00")}), 1704067200);
+  ExpectReal(InvokeCore("unixepoch",
+                        std::array{TextValue("1969-12-31 23:59:59.500"), TextValue("subsec")}),
+             -0.5);
+  ExpectInteger(InvokeCore("unixepoch", std::array{TextValue("1969-12-31 23:59:59.500")}), -1);
+  ExpectText(InvokeCore("datetime", std::array{SqlValue::Integer(1700000000), TextValue("auto")}),
+             "2023-11-14 22:13:20");
+  ExpectText(InvokeCore("datetime", std::array{SqlValue::Real(2460000.5), TextValue("auto")}),
+             "2023-02-25 00:00:00");
+  ExpectText(InvokeCore("datetime", std::array{TextValue("2024-01-01 00:00:00"),
+                                               TextValue("localtime"), TextValue("utc")}),
+             "2024-01-01 00:00:00");
+
+  // strftime specifiers (including ISO weeks, 12h clock, AM/PM, subsec %s, %J, %%).
+  ExpectText(
+      InvokeCore("strftime",
+                 std::array{TextValue("%Y-%m-%d %H:%M:%S.%f %j %w %W %U %u %G-%g-%V %e %k %l %I "
+                                      "%p %P %s %%"),
+                            TextValue("2024-01-05 09:05:03.125")}),
+      "2024-01-05 09:05:03.03.125 005 5 01 00 5 2024-24-01  5  9  9 09 AM am 1704445503 %");
+  ExpectText(InvokeCore("strftime",
+                        std::array{TextValue("%U %W %G %g %V %u %w"), TextValue("2024-12-30")}),
+             "52 53 2025 25 01 1 1");
+  ExpectText(
+      InvokeCore("strftime", std::array{TextValue("%s"), TextValue("2024-01-01 00:00:00.500"),
+                                        TextValue("subsec")}),
+      "1704067200.500");
+
+  // timediff + roundtrip as shift modifier.
+  ExpectText(InvokeCore("timediff", std::array{TextValue("2024-03-01 10:00:00"),
+                                               TextValue("2023-01-15 08:30:15.500")}),
+             "+0001-01-15 01:29:44.500");
+  ExpectText(InvokeCore("timediff", std::array{TextValue("2023-01-15 08:30:15.500"),
+                                               TextValue("2024-03-01 10:00:00")}),
+             "-0001-01-17 01:29:44.500");
+  ExpectText(InvokeCore("timediff", std::array{TextValue("2024-03-01"), TextValue("2024-01-31")}),
+             "+0000-00-30 00:00:00.000");
+  ExpectText(InvokeCore("datetime",
+                        std::array{TextValue("2023-01-15 08:30:15.500"),
+                                   TextValue("+0001-01-15 01:29:44.500"), TextValue("subsec")}),
+             "2024-03-01 10:00:00.000");
+
+  // Invalid / NULL / out-of-range inputs return NULL cleanly.
+  ExpectNull(InvokeCore("date", std::array{SqlValue{}}));
+  ExpectNull(InvokeCore("date", std::array{TextValue("not-a-date")}));
+  ExpectNull(InvokeCore("date", std::array{TextValue("2024-01-01"), TextValue("invalid-mod")}));
+  ExpectNull(InvokeCore("date", std::array{TextValue("2024-01-01"), SqlValue{}}));
+  ExpectNull(InvokeCore("datetime", std::array{SqlValue::Real(5373484.5)}));
+  ExpectNull(InvokeCore("datetime", std::array{SqlValue::Real(-0.1)}));
+  ExpectNull(InvokeCore("strftime", std::array{SqlValue{}, TextValue("2024-01-01")}));
+  ExpectNull(InvokeCore("strftime", std::array{TextValue("%Q"), TextValue("2024-01-01")}));
+  ExpectNull(InvokeCore("timediff", std::array{SqlValue{}, TextValue("2024-01-01")}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite
