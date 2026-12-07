@@ -2659,6 +2659,20 @@ set_tests_properties(
 )
 
 add_test(
+  NAME cli.modern_sqlite_shell
+  COMMAND
+    "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/cli/modern_sqlite_cli_test.py"
+    --binary "$<TARGET_FILE:modern_sqlite_cli>"
+)
+set_tests_properties(
+  cli.modern_sqlite_shell
+  PROPERTIES
+    LABELS cli
+    TIMEOUT 15
+)
+
+add_test(
   NAME cli.read_trace
   COMMAND
     "${Python3_EXECUTABLE}"
@@ -2672,20 +2686,6 @@ set_tests_properties(
   PROPERTIES
     LABELS cli
     TIMEOUT 10
-)
-
-add_test(
-  NAME cli.modern_sqlite_shell
-  COMMAND
-    "${Python3_EXECUTABLE}"
-    "${PROJECT_SOURCE_DIR}/tests/cli/modern_sqlite_cli_test.py"
-    --binary "$<TARGET_FILE:modern_sqlite_cli>"
-)
-set_tests_properties(
-  cli.modern_sqlite_shell
-  PROPERTIES
-    LABELS cli
-    TIMEOUT 15
 )
 
 set(_modern_sqlite_read_compatibility_import_options "")
