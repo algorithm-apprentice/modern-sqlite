@@ -30,8 +30,13 @@ option(
 )
 option(
   MODERN_SQLITE_BUILD_SHARED_C_API
-  "Build drop-in shared SQLite3 C API library (libsqlite3)"
+  "Build shared SQLite3 C API library"
   ON
+)
+option(
+  MODERN_SQLITE_DROPIN_SQLITE3_NAME
+  "Name the shared C API library sqlite3/libsqlite3 instead of modern_sqlite3 (use in isolated prefixes)"
+  OFF
 )
 option(
   MODERN_SQLITE_INSTALL
@@ -960,10 +965,15 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
       modern_sqlite::modern_sqlite
       "$<BUILD_INTERFACE:modern_sqlite_project_warnings>"
   )
+  if(MODERN_SQLITE_DROPIN_SQLITE3_NAME)
+    set(_modern_sqlite_shared_c_api_name sqlite3)
+  else()
+    set(_modern_sqlite_shared_c_api_name modern_sqlite3)
+  endif()
   set_target_properties(
     modern_sqlite_c_api_shared
     PROPERTIES
-      OUTPUT_NAME sqlite3
+      OUTPUT_NAME "${_modern_sqlite_shared_c_api_name}"
       VERSION 3.54.0
       SOVERSION 0
       CXX_VISIBILITY_PRESET hidden
@@ -1057,6 +1067,11 @@ if(MODERN_SQLITE_INSTALL)
       "${CMAKE_CURRENT_BINARY_DIR}/modern_sqliteConfigVersion.cmake"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/modern_sqlite"
   )
+  if(MODERN_SQLITE_BUILD_SHARED_C_API)
+    set(MODERN_SQLITE_PC_LIB_NAME "${_modern_sqlite_shared_c_api_name}")
+  else()
+    set(MODERN_SQLITE_PC_LIB_NAME modern_sqlite_c_api)
+  endif()
   configure_file(
     "${PROJECT_SOURCE_DIR}/cmake/modern-sqlite.pc.in"
     "${CMAKE_CURRENT_BINARY_DIR}/modern-sqlite.pc"

@@ -6,5 +6,5 @@ includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 Name: modern-sqlite
 Description: Ground-up C++23 SQLite 3.54-compatible database engine
 Version: @PROJECT_VERSION@
-Libs: -L${libdir} -lsqlite3
+Libs: -L${libdir} -l@MODERN_SQLITE_PC_LIB_NAME@
 Cflags: -I${includedir}/modern_sqlite/api
