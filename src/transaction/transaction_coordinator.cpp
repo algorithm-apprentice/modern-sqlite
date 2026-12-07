@@ -958,6 +958,15 @@ class CoordinatorState final {
     return pager_->EnsureMinimumSchemaFormat(static_cast<std::uint32_t>(minimum_format));
   }
 
+  [[nodiscard]] Status ReplaceDatabasePages(std::uint64_t token, std::span<const ByteView> pages) {
+    auto writer = WriterFor(token);
+    if (!writer.has_value()) {
+      return std::unexpected(std::move(writer.error()));
+    }
+    schema_changed_ = true;
+    return pager_->ReplaceDatabaseImage(pages);
+  }
+
   [[nodiscard]] bool TryOpenTableBtreeFast(std::uint64_t token, PageNumber root_page,
                                            std::optional<TableBtreeWriter>& out) noexcept {
     return active_.has_value() && active_->token == token &&
@@ -1418,6 +1427,10 @@ Status TransactionWriter::SetApplicationId(std::uint32_t application_id) {
 
 Status TransactionWriter::EnsureMinimumSchemaFormat(DatabaseSchemaFormat minimum_format) {
   return state_->EnsureMinimumSchemaFormat(token_, minimum_format);
+}
+
+Status TransactionWriter::ReplaceDatabasePages(std::span<const ByteView> pages) {
+  return state_->ReplaceDatabasePages(token_, pages);
 }
 
 Result<TableBtreeWriter> TransactionWriter::OpenTableBtree(PageNumber root_page) {

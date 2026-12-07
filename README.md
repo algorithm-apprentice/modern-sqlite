@@ -36,7 +36,8 @@ All **52/52** roadmap DAG nodes are complete.
     `ATTACH`/`DETACH DATABASE` (file-backed & `:memory:`, cross-DB `JOIN` /
     `INSERT ... SELECT` / `CTAS` / `ALTER` / `DROP` / multi-DB transactions),
     `ALTER TABLE` (`RENAME TO`, `ADD COLUMN`, `RENAME COLUMN`, `DROP COLUMN`),
-    `CREATE TABLE AS SELECT`, `REINDEX`, `ANALYZE` (`sqlite_stat1`).
+    `CREATE TABLE AS SELECT`, `VACUUM` / `VACUUM INTO`, `REINDEX`, `ANALYZE`
+    (`sqlite_stat1`).
   - Complete constraints & DML: `NOT NULL`, `CHECK`, `UNIQUE`, composite
     `PRIMARY KEY`, `FOREIGN KEY` (`CASCADE`/`SET NULL`/`SET DEFAULT`/
     `RESTRICT`/`DEFERRABLE`), `ON CONFLICT` clauses, `UPSERT`, `RETURNING`,

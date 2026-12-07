@@ -1760,7 +1760,6 @@ TEST(Parser, RejectsRecognizedButUnmodeledSqliteSyntax) {
       Case{.sql = "SELECT * FROM (SELECT 1) INDEXED BY idx",
            .first_unsupported = TokenKind::kIndexed},
       Case{.sql = "SELECT * FROM (SELECT 1) NOT INDEXED", .first_unsupported = TokenKind::kNot},
-      Case{.sql = "VACUUM", .first_unsupported = TokenKind::kVacuum},
   };
 
   for (const Case& test_case : cases) {

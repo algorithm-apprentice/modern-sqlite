@@ -713,7 +713,7 @@ using PhysicalStatementPlan =
                  BoundCreateVirtualTable, BoundDropObject, BoundReindex, BoundPragma,
                  BoundAlterTable, BoundBeginTransaction, BoundCommitTransaction,
                  BoundRollbackTransaction, BoundSavepoint, BoundReleaseSavepoint,
-                 BoundRollbackToSavepoint, BoundAttachDatabase, BoundDetachDatabase>;
+                 BoundRollbackToSavepoint, BoundAttachDatabase, BoundDetachDatabase, BoundVacuum>;
 
 using OptimizeLogicalStatementPlanResult = std::expected<PhysicalStatementPlan, OptimizerError>;
 

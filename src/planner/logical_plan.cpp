@@ -1289,9 +1289,15 @@ class LogicalStatementPlanBuilder final {
           std::get<BoundAttachDatabase>(std::move(bound_statement)),
       };
     }
+    if (std::holds_alternative<BoundDetachDatabase>(bound_statement)) {
+      return LogicalStatementPlan{
+          std::in_place_type<BoundDetachDatabase>,
+          std::get<BoundDetachDatabase>(std::move(bound_statement)),
+      };
+    }
     return LogicalStatementPlan{
-        std::in_place_type<BoundDetachDatabase>,
-        std::get<BoundDetachDatabase>(std::move(bound_statement)),
+        std::in_place_type<BoundVacuum>,
+        std::get<BoundVacuum>(std::move(bound_statement)),
     };
   }
 

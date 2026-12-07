@@ -21,6 +21,7 @@
 #include "write_session_attached.hpp"
 #include "write_session_drop_ctas.hpp"
 #include "write_session_triggers.hpp"
+#include "write_session_vacuum.hpp"
 #include "write_session_vtab.hpp"
 
 namespace modern_sqlite::session_detail {
@@ -1530,6 +1531,123 @@ template <typename Statement>
     if (auto detached = stmt.state->attached_dbs.Detach(cmd.schema_name); !detached.has_value()) {
       return stmt.Fail(std::move(detached.error()));
     }
+    stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
+    stmt.state->catalog_initialized = false;
+    stmt.state->prepared_cache.Clear();
+  }
+  stmt.lifecycle = decltype(stmt.lifecycle)::kDone;
+  return WriteStep::kDone;
+} catch (const std::bad_alloc&) {
+  return std::unexpected(stmt.FailForOutOfMemory(true));
+} catch (const std::length_error&) {
+  return std::unexpected(stmt.FailForOutOfMemory(true));
+}
+
+template <typename Statement>
+[[nodiscard]] Result<WriteStep> StepVacuumImpl(Statement& stmt) try {
+  if (!stmt.vacuum.has_value()) {
+    return stmt.Fail(DdlStepInternal("VACUUM execution missing command"));
+  }
+  const VacuumCommand& cmd = *stmt.vacuum;
+  if (!stmt.state->coordinator.autocommit()) {
+    return stmt.Fail(DdlStepError(ErrorCode::kGeneric, "cannot VACUUM from within a transaction"));
+  }
+  if (stmt.state->coordinator.statement_active()) {
+    return stmt.Fail(DdlStepError(ErrorCode::kBusy, "cannot VACUUM - SQL statements in progress"));
+  }
+  std::string into_path;
+  if (cmd.has_into) {
+    if (cmd.into_literal_path.has_value()) {
+      into_path = *cmd.into_literal_path;
+    } else if (stmt.execution != nullptr) {
+      auto read_tx = stmt.state->coordinator.BeginStatement(
+          TransactionStatementOptions{.access = StatementAccess::kRead});
+      if (!read_tx.has_value()) {
+        return stmt.Fail(std::move(read_tx.error()));
+      }
+      ExtraStatementGroup extra_reads;
+      const bool uses_extra = stmt.execution->program->uses_extra_databases();
+      if (uses_extra) {
+        if (auto ex = stmt.state->attached_dbs.BeginExtraStatements(
+                std::nullopt, false, StatementRollbackMode::kStatement, extra_reads);
+            !ex.has_value()) {
+          [[maybe_unused]] const Status rb = read_tx->Rollback(ex.error().code());
+          return stmt.Fail(std::move(ex.error()));
+        }
+      }
+      const auto generation = stmt.state->catalog_initialized
+                                  ? std::optional<std::uint64_t>{stmt.state->catalog_generation}
+                                  : std::nullopt;
+      VmExecutionContext vm_ctx{*stmt.state->database, generation, stmt.state->temporary_storage,
+                                &stmt.state->interrupted};
+      if (uses_extra) {
+        vm_ctx.WithExtraDatabases(extra_reads.vm_views);
+      }
+      if (auto att = stmt.execution->vm.AttachExecutionContext(vm_ctx); !att.has_value()) {
+        [[maybe_unused]] const Status ex_rb = extra_reads.Rollback(att.error().code());
+        [[maybe_unused]] const Status rb = read_tx->Rollback(att.error().code());
+        return stmt.Fail(std::move(att.error()));
+      }
+      auto stepped = stmt.execution->vm.Step();
+      bool valid_text = false;
+      if (stepped.has_value() && *stepped == VmStep::kRow && !stmt.execution->vm.row().empty()) {
+        const SqlValue& val = stmt.execution->vm.row()[0];
+        if (const auto tv = val.text_value(); tv.has_value()) {
+          into_path.assign(tv->bytes());
+          valid_text = true;
+        }
+      }
+      if (stmt.execution->vm.has_execution_context()) {
+        [[maybe_unused]] const Status det = stmt.execution->vm.DetachExecutionContext();
+      }
+      [[maybe_unused]] const Status rst = stmt.execution->vm.Reset();
+      if (!stepped.has_value()) {
+        [[maybe_unused]] const Status ex_rb = extra_reads.Rollback(stepped.error().code());
+        [[maybe_unused]] const Status rb = read_tx->Rollback(stepped.error().code());
+        return stmt.Fail(std::move(stepped.error()));
+      }
+      [[maybe_unused]] const Status ex_ok = extra_reads.Succeed();
+      if (auto closed = read_tx->Succeed(); !closed.has_value()) {
+        return stmt.Fail(std::move(closed.error()));
+      }
+      if (!valid_text) {
+        return stmt.Fail(DdlStepError(ErrorCode::kGeneric, "non-text filename"));
+      }
+    } else {
+      return stmt.Fail(DdlStepError(ErrorCode::kGeneric, "non-text filename"));
+    }
+  }
+
+  VacuumExecutionContext vac_ctx{
+      .source_database = stmt.state->database,
+      .source_pager = stmt.state->pager,
+      .source_coordinator = &stmt.state->coordinator,
+      .source_read_only = stmt.state->read_only,
+      .interrupted = &stmt.state->interrupted,
+  };
+  if (cmd.database_index != kMainDatabaseIndex) {
+    AttachedDatabaseSlot* const slot = stmt.state->attached_dbs.FindSlot(cmd.database_index);
+    if (slot == nullptr) {
+      if (cmd.database_index == kTempDatabaseIndex) {
+        vac_ctx.source_database = nullptr;
+        vac_ctx.source_pager = nullptr;
+        vac_ctx.source_coordinator = nullptr;
+        vac_ctx.source_read_only = false;
+      } else {
+        return stmt.Fail(DdlStepError(ErrorCode::kGeneric, "unknown database " + cmd.schema_name));
+      }
+    } else {
+      vac_ctx.source_database = slot->database;
+      vac_ctx.source_pager = slot->pager;
+      vac_ctx.source_coordinator = &slot->coordinator;
+      vac_ctx.source_read_only = slot->read_only;
+    }
+  }
+
+  if (auto st = ExecuteVacuum(vac_ctx, cmd.has_into, into_path); !st.has_value()) {
+    return stmt.Fail(std::move(st.error()));
+  }
+  if (!cmd.has_into) {
     stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
     stmt.state->catalog_initialized = false;
     stmt.state->prepared_cache.Clear();

@@ -938,6 +938,12 @@ struct DetachDatabaseStatement {
   SourceSpan schema_name;
 };
 
+struct VacuumStatement {
+  SourceSpan span;
+  std::optional<SourceSpan> schema_name{};
+  std::optional<ExpressionId> into_expression{};
+};
+
 using Statement =
     std::variant<SelectStatement, CreateTableStatement, CreateIndexStatement, CreateViewStatement,
                  CreateTriggerStatement, CreateVirtualTableStatement, DropStatement,
@@ -945,7 +951,7 @@ using Statement =
                  InsertStatement, UpdateStatement, DeleteStatement, BeginTransactionStatement,
                  CommitTransactionStatement, RollbackTransactionStatement, SavepointStatement,
                  ReleaseSavepointStatement, RollbackToSavepointStatement, AttachDatabaseStatement,
-                 DetachDatabaseStatement>;
+                 DetachDatabaseStatement, VacuumStatement>;
 
 class SyntaxTree final {
  public:

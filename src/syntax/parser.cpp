@@ -1566,7 +1566,6 @@ bool Parser::IsUnsupportedStatementStart(TokenKind kind) const noexcept {
     case TokenKind::kSavepoint:
     case TokenKind::kRelease:
     case TokenKind::kPragma:
-    case TokenKind::kVacuum:
     case TokenKind::kDrop:
       return true;
     default:
@@ -1648,6 +1647,9 @@ StatementResult Parser::ParseStatement() {
   }
   if (token.kind == TokenKind::kDetach) {
     return ParseDetach();
+  }
+  if (token.kind == TokenKind::kVacuum) {
+    return ParseVacuum();
   }
   if (IsUnsupportedStatementStart(token.kind)) {
     return std::unexpected(Unsupported(token));

@@ -477,6 +477,35 @@ StatementResult Parser::ParseDetach() {
   }};
 }
 
+StatementResult Parser::ParseVacuum() {
+  const Token vacuum_kw = Consume();
+  ByteOffset end = vacuum_kw.span.end();
+  std::optional<SourceSpan> schema_name;
+  std::optional<ExpressionId> into_expr;
+  if (Peek().kind != TokenKind::kInto && Peek().kind != TokenKind::kSemicolon &&
+      Peek().kind != TokenKind::kEndOfInput) {
+    auto parsed_schema = ParseNameToken(NameClass::kNm);
+    if (!parsed_schema.has_value()) {
+      return std::unexpected(parsed_schema.error());
+    }
+    schema_name = parsed_schema->span;
+    end = parsed_schema->span.end();
+  }
+  if (ConsumeIf(TokenKind::kInto)) {
+    auto expr = ParseGeneralExpression();
+    if (!expr.has_value()) {
+      return std::unexpected(expr.error());
+    }
+    into_expr = *expr;
+    end = expressions_[expr->value].span.end();
+  }
+  return Statement{VacuumStatement{
+      .span = MakeSpan(vacuum_kw.span.begin(), end),
+      .schema_name = schema_name,
+      .into_expression = into_expr,
+  }};
+}
+
 StatementResult Parser::ParseCreateVirtualTable(Token create_keyword) {
   auto table_kw = Expect(TokenKind::kTable, ParseExpectation::kStatement);
   if (!table_kw.has_value()) {

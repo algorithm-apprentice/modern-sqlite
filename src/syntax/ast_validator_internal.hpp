@@ -349,6 +349,7 @@ class AstValidator final {
   [[nodiscard]] Status ValidateSavepoint(SourceSpan span, SourceSpan name) const;
   [[nodiscard]] Status ValidateAttach(const AttachDatabaseStatement& attach);
   [[nodiscard]] Status ValidateDetach(const DetachDatabaseStatement& detach) const;
+  [[nodiscard]] Status ValidateVacuum(const VacuumStatement& vacuum);
 
   std::size_t source_size_;
   std::span<const Expression> expressions_;

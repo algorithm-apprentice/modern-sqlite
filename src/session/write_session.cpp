@@ -92,6 +92,7 @@ struct CompiledStatement {
   std::optional<BoundReindex> reindex{};
   std::optional<session_detail::CtasExecutionSpec> ctas{};
   std::optional<session_detail::AttachDetachCommand> attach_detach{};
+  std::optional<session_detail::VacuumCommand> vacuum{};
   std::optional<TransactionCommand> transaction{};
   std::vector<std::optional<std::string>> parameter_names{};
   std::size_t cache_slot = session_detail::PreparedReadCache::kNoSlot;
@@ -300,24 +301,9 @@ struct WriteSession::State final {
       std::vector<std::optional<std::string>> vparams = (*maybe_vtab_mut)->parameter_names;
       std::vector<SqlValue> vvals(vparams.size());
       return CompiledStatement{
-          .execution = nullptr,
-          .triggered = nullptr,
-          .triggered_parameters = {},
           .vtab_mutation = std::move(*maybe_vtab_mut),
           .vtab_parameters = std::move(vvals),
-          .ctas_parameters = {},
-          .pragma = std::nullopt,
-          .pragma_columns = {},
-          .alter = std::nullopt,
-          .create_vtab = std::nullopt,
-          .drop_object = std::nullopt,
-          .temp_ddl = std::nullopt,
-          .dropped_main_view_name = std::nullopt,
-          .reindex = std::nullopt,
-          .ctas = std::nullopt,
-          .transaction = std::nullopt,
           .parameter_names = std::move(vparams),
-          .refreshes_catalog = false,
       };
     }
     auto maybe_triggered =
@@ -335,24 +321,9 @@ struct WriteSession::State final {
       std::vector<std::optional<std::string>> trig_params = (*maybe_triggered)->parameter_names;
       std::vector<SqlValue> trig_values(trig_params.size());
       return CompiledStatement{
-          .execution = nullptr,
           .triggered = std::move(*maybe_triggered),
           .triggered_parameters = std::move(trig_values),
-          .vtab_mutation = nullptr,
-          .vtab_parameters = {},
-          .ctas_parameters = {},
-          .pragma = std::nullopt,
-          .pragma_columns = {},
-          .alter = std::nullopt,
-          .create_vtab = std::nullopt,
-          .drop_object = std::nullopt,
-          .temp_ddl = std::nullopt,
-          .dropped_main_view_name = std::nullopt,
-          .reindex = std::nullopt,
-          .ctas = std::nullopt,
-          .transaction = std::nullopt,
           .parameter_names = std::move(trig_params),
-          .refreshes_catalog = false,
       };
     }
     auto bound = BindStatement(
@@ -364,6 +335,33 @@ struct WriteSession::State final {
       }
       return std::unexpected(BindFailure(bound.error()));
     }
+    const auto compile_scalar_select =
+        [&](BoundSelect query) -> Result<std::unique_ptr<StatementExecution>> {
+      auto logical = BuildLogicalStatementPlan(BoundStatement{std::move(query)});
+      if (!logical.has_value()) {
+        return std::unexpected(LogicalFailure(logical.error()));
+      }
+      auto physical = OptimizeLogicalStatementPlan(
+          std::move(*logical), OptimizerOptions{
+                                   .allow_file_backed_automatic_indexes =
+                                       temporary_storage.file_spill_enabled() || in_memory,
+                                   .virtual_tables = reg_snap->virtual_table_registry(),
+                               });
+      if (!physical.has_value()) {
+        return std::unexpected(OptimizerFailure(physical.error()));
+      }
+      auto lowered = LowerPlan(std::get<PhysicalPlan>(*physical));
+      if (!lowered.has_value()) {
+        return std::unexpected(LoweringFailure(lowered.error()));
+      }
+      auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
+      auto vm = Vm::Create(*program, reg_snap->vm_environment());
+      if (!vm.has_value()) {
+        return std::unexpected(std::move(vm.error()));
+      }
+      return std::make_unique<StatementExecution>(std::move(reg_snap), std::move(program),
+                                                  std::move(*vm));
+    };
     if (auto* attach_stmt = std::get_if<BoundAttachDatabase>(&*bound); attach_stmt != nullptr) {
       CompiledStatement output{
           .attach_detach =
@@ -376,31 +374,11 @@ struct WriteSession::State final {
           .refreshes_catalog = true,
       };
       if (attach_stmt->path_query.has_value()) {
-        auto logical =
-            BuildLogicalStatementPlan(BoundStatement{std::move(*attach_stmt->path_query)});
-        if (!logical.has_value()) {
-          return std::unexpected(LogicalFailure(logical.error()));
+        auto exec = compile_scalar_select(std::move(*attach_stmt->path_query));
+        if (!exec.has_value()) {
+          return std::unexpected(std::move(exec.error()));
         }
-        auto physical = OptimizeLogicalStatementPlan(
-            std::move(*logical), OptimizerOptions{
-                                     .allow_file_backed_automatic_indexes =
-                                         temporary_storage.file_spill_enabled() || in_memory,
-                                     .virtual_tables = reg_snap->virtual_table_registry(),
-                                 });
-        if (!physical.has_value()) {
-          return std::unexpected(OptimizerFailure(physical.error()));
-        }
-        auto lowered = LowerPlan(std::get<PhysicalPlan>(*physical));
-        if (!lowered.has_value()) {
-          return std::unexpected(LoweringFailure(lowered.error()));
-        }
-        auto program = std::make_shared<BytecodeProgram>(std::move(*lowered));
-        auto vm = Vm::Create(*program, reg_snap->vm_environment());
-        if (!vm.has_value()) {
-          return std::unexpected(std::move(vm.error()));
-        }
-        output.execution = std::make_unique<StatementExecution>(std::move(reg_snap),
-                                                                std::move(program), std::move(*vm));
+        output.execution = std::move(*exec);
       }
       return output;
     }
@@ -414,26 +392,31 @@ struct WriteSession::State final {
           .refreshes_catalog = true,
       };
     }
+    if (auto* vacuum_stmt = std::get_if<BoundVacuum>(&*bound); vacuum_stmt != nullptr) {
+      CompiledStatement output{
+          .vacuum =
+              session_detail::VacuumCommand{
+                  .database_index = vacuum_stmt->database_index,
+                  .schema_name = std::move(vacuum_stmt->schema_name),
+                  .has_into = vacuum_stmt->has_into,
+                  .into_literal_path = std::move(vacuum_stmt->into_literal_path),
+              },
+          .parameter_names = std::move(vacuum_stmt->parameter_names),
+          .refreshes_catalog = !vacuum_stmt->has_into,
+      };
+      if (vacuum_stmt->into_path_query.has_value()) {
+        auto exec = compile_scalar_select(std::move(*vacuum_stmt->into_path_query));
+        if (!exec.has_value()) {
+          return std::unexpected(std::move(exec.error()));
+        }
+        output.execution = std::move(*exec);
+      }
+      return output;
+    }
     if (const auto* schema_ddl = std::get_if<BoundSchemaDdl>(&*bound);
         schema_ddl != nullptr && schema_ddl->scope == SchemaScope::kTemp) {
       return CompiledStatement{
-          .execution = nullptr,
-          .triggered = nullptr,
-          .triggered_parameters = {},
-          .vtab_mutation = nullptr,
-          .vtab_parameters = {},
-          .ctas_parameters = {},
-          .pragma = std::nullopt,
-          .pragma_columns = {},
-          .alter = std::nullopt,
-          .create_vtab = std::nullopt,
-          .drop_object = std::nullopt,
           .temp_ddl = *schema_ddl,
-          .dropped_main_view_name = std::nullopt,
-          .reindex = std::nullopt,
-          .ctas = std::nullopt,
-          .transaction = std::nullopt,
-          .parameter_names = {},
           .refreshes_catalog = !schema_ddl->no_op,
       };
     }
@@ -459,24 +442,8 @@ struct WriteSession::State final {
     }
 
     CompiledStatement output{
-        .execution = nullptr,
-        .triggered = nullptr,
-        .triggered_parameters = {},
-        .vtab_mutation = nullptr,
-        .vtab_parameters = {},
-        .ctas_parameters = {},
-        .pragma = std::nullopt,
-        .pragma_columns = {},
-        .alter = std::nullopt,
-        .create_vtab = std::nullopt,
-        .drop_object = std::nullopt,
-        .temp_ddl = std::nullopt,
         .dropped_main_view_name = std::move(dropped_main_view_name),
-        .reindex = std::nullopt,
-        .ctas = std::nullopt,
-        .transaction = std::nullopt,
         .parameter_names = std::move(parameter_names),
-        .refreshes_catalog = false,
     };
     if (const auto* read = std::get_if<PhysicalPlan>(&*physical); read != nullptr) {
       auto lowered = LowerPlan(*read);
@@ -582,7 +549,8 @@ struct WriteSession::State final {
                         !std::is_same_v<T, BoundDropObject> && !std::is_same_v<T, BoundReindex> &&
                         !std::is_same_v<T, BoundPragma> && !std::is_same_v<T, BoundAlterTable> &&
                         !std::is_same_v<T, BoundAttachDatabase> &&
-                        !std::is_same_v<T, BoundDetachDatabase>) {
+                        !std::is_same_v<T, BoundDetachDatabase> &&
+                        !std::is_same_v<T, BoundVacuum>) {
             output.transaction.emplace(std::forward<decltype(command)>(command));
           }
         },
@@ -675,6 +643,7 @@ struct WriteStatement::Impl final {
         reindex(std::move(compiled.reindex)),
         ctas(std::move(compiled.ctas)),
         attach_detach(std::move(compiled.attach_detach)),
+        vacuum(std::move(compiled.vacuum)),
         transaction(std::move(compiled.transaction)),
         compiled_fk_config_generation(state != nullptr ? state->fk_config_generation : 0U),
         compiled_registration_generation(state != nullptr ? state->registrations.generation() : 0U),
@@ -693,7 +662,7 @@ struct WriteStatement::Impl final {
                          !alter.has_value() && !create_vtab.has_value() &&
                          vtab_mutation == nullptr && !drop_object.has_value() &&
                          !temp_ddl.has_value() && !reindex.has_value() && !ctas.has_value() &&
-                         !attach_detach.has_value();
+                         !attach_detach.has_value() && !vacuum.has_value();
   }
 
   [[nodiscard]] bool valid() const noexcept {
@@ -701,7 +670,8 @@ struct WriteStatement::Impl final {
            (execution != nullptr || triggered != nullptr || vtab_mutation != nullptr ||
             pragma.has_value() || alter.has_value() || create_vtab.has_value() ||
             drop_object.has_value() || temp_ddl.has_value() || reindex.has_value() ||
-            ctas.has_value() || attach_detach.has_value() || transaction.has_value());
+            ctas.has_value() || attach_detach.has_value() || vacuum.has_value() ||
+            transaction.has_value());
   }
 
   [[nodiscard]] Result<void> Recompile() {
@@ -734,6 +704,7 @@ struct WriteStatement::Impl final {
         reindex.has_value() != compiled->reindex.has_value() ||
         ctas.has_value() != compiled->ctas.has_value() ||
         attach_detach.has_value() != compiled->attach_detach.has_value() ||
+        vacuum.has_value() != compiled->vacuum.has_value() ||
         (vtab_mutation != nullptr) != (compiled->vtab_mutation != nullptr) ||
         transaction.has_value() != compiled->transaction.has_value()) {
       return std::unexpected(Internal("automatic reprepare changed statement metadata"));
@@ -786,6 +757,7 @@ struct WriteStatement::Impl final {
     reindex = std::move(compiled->reindex);
     ctas = std::move(compiled->ctas);
     attach_detach = std::move(compiled->attach_detach);
+    vacuum = std::move(compiled->vacuum);
     transaction = std::move(compiled->transaction);
     compiled_fk_config_generation = state->fk_config_generation;
     compiled_registration_generation = state->registrations.generation();
@@ -1019,14 +991,15 @@ struct WriteStatement::Impl final {
     if (lifecycle == StatementState::kRow && execution != nullptr && !pragma.has_value() &&
         triggered == nullptr && !alter.has_value() && !create_vtab.has_value() &&
         vtab_mutation == nullptr && !drop_object.has_value() && !temp_ddl.has_value() &&
-        !reindex.has_value() && !ctas.has_value() && !attach_detach.has_value()) {
+        !reindex.has_value() && !ctas.has_value() && !attach_detach.has_value() &&
+        !vacuum.has_value()) {
       return session_detail::StepDataStatement(*this, false);
     }
     if (lifecycle == StatementState::kReady && execution != nullptr && !pragma.has_value() &&
         !transaction.has_value() && triggered == nullptr && !alter.has_value() &&
         !create_vtab.has_value() && vtab_mutation == nullptr && !drop_object.has_value() &&
         !temp_ddl.has_value() && !reindex.has_value() && !ctas.has_value() &&
-        !attach_detach.has_value()) {
+        !attach_detach.has_value() && !vacuum.has_value()) {
       auto cleaned = state->CleanupPreparation();
       if (!cleaned.has_value()) {
         return Fail(std::move(cleaned.error()));
@@ -1294,6 +1267,9 @@ struct WriteStatement::Impl final {
     if (attach_detach.has_value()) {
       return session_detail::StepAttachDetachImpl(*this);
     }
+    if (vacuum.has_value()) {
+      return session_detail::StepVacuumImpl(*this);
+    }
 
     return session_detail::StepDataStatement(*this, prepared_before_entry);
   }
@@ -1475,6 +1451,7 @@ struct WriteStatement::Impl final {
     reindex.reset();
     ctas.reset();
     attach_detach.reset();
+    vacuum.reset();
     extra_statements.Discard();
     pragma_columns.clear();
     pragma_rows.clear();
@@ -1583,6 +1560,7 @@ struct WriteStatement::Impl final {
     reindex.reset();
     ctas.reset();
     attach_detach.reset();
+    vacuum.reset();
     extra_statements.Discard();
     pragma_columns.clear();
     pragma_rows.clear();
@@ -1620,6 +1598,7 @@ struct WriteStatement::Impl final {
   std::optional<BoundReindex> reindex;
   std::optional<session_detail::CtasExecutionSpec> ctas;
   std::optional<session_detail::AttachDetachCommand> attach_detach;
+  std::optional<session_detail::VacuumCommand> vacuum;
   std::vector<std::vector<SqlValue>> pragma_rows{};
   std::size_t pragma_row_index = 0U;
   std::vector<std::vector<SqlValue>> returning_rows{};
@@ -1685,7 +1664,8 @@ bool WriteStatement::read_only() const noexcept {
   }
   if (impl_->triggered != nullptr || impl_->vtab_mutation != nullptr || impl_->alter.has_value() ||
       impl_->create_vtab.has_value() || impl_->drop_object.has_value() ||
-      impl_->temp_ddl.has_value() || impl_->reindex.has_value() || impl_->ctas.has_value()) {
+      impl_->temp_ddl.has_value() || impl_->reindex.has_value() || impl_->ctas.has_value() ||
+      impl_->vacuum.has_value()) {
     return false;
   }
   if (impl_->execution != nullptr) {
@@ -1736,7 +1716,8 @@ std::size_t WriteStatement::parameter_index(std::string_view name) const noexcep
 }
 
 std::span<const ResultColumnMetadata> WriteStatement::result_columns() const noexcept {
-  if (!valid() || impl_->ctas.has_value() || impl_->attach_detach.has_value()) {
+  if (!valid() || impl_->ctas.has_value() || impl_->attach_detach.has_value() ||
+      impl_->vacuum.has_value()) {
     return {};
   }
   if (impl_->execution != nullptr) {
@@ -1756,7 +1737,8 @@ std::uint64_t WriteStatement::metadata_version() const noexcept {
 }
 
 std::span<const SqlValue> WriteStatement::row() const noexcept {
-  if (!valid() || impl_->ctas.has_value() || impl_->attach_detach.has_value()) {
+  if (!valid() || impl_->ctas.has_value() || impl_->attach_detach.has_value() ||
+      impl_->vacuum.has_value()) {
     return {};
   }
   if (impl_->execution != nullptr) {
