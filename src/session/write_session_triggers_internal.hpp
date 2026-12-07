@@ -165,6 +165,7 @@ struct DeleteRowIdFrame {
   ConflictAction outer_conflict = ConflictAction::Default;
   bool is_top_level = false;
   bool fire_delete_triggers = true;
+  bool suppress_update_hook = false;
   std::optional<PreparedReturning> returning{};
   Phase phase = Phase::Start;
   std::optional<TriggerRowValues> old_row{};
@@ -323,7 +324,8 @@ class TriggerExecutor final {
   ReadTableRowByRowId(const CatalogTable& table, std::int64_t rowid);
 
   [[nodiscard]] std::expected<std::uint64_t, TriggeredExecutionFailure> DeleteRowByRowIdDirect(
-      TableId table_id, const CatalogTable& table, std::int64_t rowid);
+      TableId table_id, const CatalogTable& table, std::int64_t rowid,
+      bool suppress_update_hook = false);
 
   [[nodiscard]] std::expected<SqlValue, TriggeredExecutionFailure> EvaluateColumnDefault(
       const CatalogColumn& col);
@@ -451,6 +453,7 @@ class TriggerExecutor final {
   std::size_t depth_ = 0;
   TriggerOutcome last_outcome_ = TriggerOutcome::Continue;
   bool pending_ignore_in_body_ = false;
+  bool suppress_direct_update_hook_ = false;
   std::uint64_t top_level_changes_ = 0;
   std::optional<std::int64_t> top_level_last_insert_rowid_{};
   std::int64_t immediate_fk_violations_ = 0;

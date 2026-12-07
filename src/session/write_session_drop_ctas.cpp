@@ -318,6 +318,7 @@ struct StatTableClearFilter {
       .initial_deferred_imm_fk = ctx.deferred_imm_fk_violations,
       .suppress_top_level_triggers = true,
       .registrations = ctx.registrations,
+      .update_hook = ctx.update_hook,
   };
   auto deleted = ExecuteTriggeredMutation(trig_ctx, synthetic_mutation, {});
   if (!deleted.has_value()) {

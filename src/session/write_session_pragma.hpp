@@ -40,6 +40,7 @@ struct PragmaExecutionContext {
   std::int64_t* deferred_imm_fk_violations = nullptr;
   std::int64_t* configured_cache_size = nullptr;
   std::int64_t* busy_timeout_ms = nullptr;
+  BusyHandler* custom_busy_handler = nullptr;
   std::atomic<bool>* interrupted = nullptr;
   bool in_memory = false;
   bool temp_schema_active = false;

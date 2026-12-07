@@ -154,6 +154,7 @@ class WriteSession final {
     std::uint32_t table_root_page = 0U;
     std::uint64_t catalog_generation = 0U;
     std::uint64_t mutation_generation = 0U;
+    std::uint64_t invalidation_generation = 0U;
     ByteBuffer data{};
     bool is_text = false;
     bool writable = false;
@@ -228,15 +229,22 @@ class WriteSession final {
   void SetUpdateHook(UpdateHookCallback callback, void* user_data) noexcept;
   void SetWalHook(WalHookCallback callback, void* user_data) noexcept;
 
+  struct DatabaseVersionStamp {
+    std::uint64_t mutation_generation = 0U;
+    std::uint64_t data_version = 0U;
+
+    [[nodiscard]] constexpr bool operator==(const DatabaseVersionStamp&) const noexcept = default;
+  };
+
   [[nodiscard]] bool HasSchema(std::string_view schema) const noexcept;
-  [[nodiscard]] std::optional<std::string_view> SchemaFilePath(
-      std::string_view schema) const noexcept;
+  [[nodiscard]] std::optional<const char*> SchemaFilePath(std::string_view schema) const noexcept;
   [[nodiscard]] int SchemaReadOnly(std::string_view schema) const noexcept;
-  [[nodiscard]] std::uint64_t DatabaseChangeGeneration(std::string_view schema) const noexcept;
+  [[nodiscard]] DatabaseVersionStamp DatabaseChangeStamp(std::string_view schema) const noexcept;
 
   [[nodiscard]] Result<CapturedDatabaseImage> SerializeDatabase(std::string_view schema = "main");
   [[nodiscard]] Status DeserializeDatabase(std::string_view schema, ByteView image,
-                                           bool read_only = false);
+                                           bool read_only = false,
+                                           std::optional<std::uint64_t> max_bytes = std::nullopt);
   [[nodiscard]] Result<std::pair<std::uint32_t, std::uint32_t>> DatabasePageGeometry(
       std::string_view schema = "main");
   [[nodiscard]] Result<ByteBuffer> ReadDatabasePage(std::string_view schema,
@@ -248,6 +256,7 @@ class WriteSession final {
   [[nodiscard]] Result<BlobHandleState> OpenBlob(std::string_view schema, std::string_view table,
                                                  std::string_view column, std::int64_t rowid,
                                                  bool writable);
+  [[nodiscard]] bool IsBlobValid(const BlobHandleState& blob) const noexcept;
   [[nodiscard]] Status ReopenBlob(BlobHandleState& blob, std::int64_t rowid);
   [[nodiscard]] Status ReadBlob(BlobHandleState& blob, std::size_t offset, MutableByteView dst);
   [[nodiscard]] Status WriteBlob(BlobHandleState& blob, std::size_t offset, ByteView src);

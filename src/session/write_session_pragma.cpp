@@ -2392,6 +2392,9 @@ Result<std::vector<std::vector<SqlValue>>> ExecutePragma(const BoundPragma& prag
       if (pragma.has_argument) {
         const std::int64_t ms = std::max<std::int64_t>(0, pragma.int_value.value_or(0));
         *ctx.busy_timeout_ms = ms;
+        if (ctx.custom_busy_handler != nullptr) {
+          *ctx.custom_busy_handler = {};
+        }
         ctx.coordinator->SetBusyTimeout(std::chrono::milliseconds{ms});
       }
       return SingleScalarRow(SqlValue::Integer(*ctx.busy_timeout_ms));

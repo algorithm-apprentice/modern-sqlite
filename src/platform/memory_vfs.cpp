@@ -42,6 +42,7 @@ struct MemoryBlob final {
 struct MemoryFileMode final {
   bool writable = false;
   bool delete_on_close = false;
+  bool is_main_database = false;
 };
 
 }  // namespace
@@ -49,6 +50,7 @@ struct MemoryFileMode final {
 struct MemoryVfs::State final {
   std::mutex mutex;
   std::unordered_map<std::string, std::shared_ptr<MemoryBlob>> files;
+  std::atomic<std::uint64_t> max_main_db_bytes{(std::numeric_limits<std::uint64_t>::max)()};
 };
 
 class MemoryVfs::MemoryFile final : public File {
@@ -123,6 +125,12 @@ class MemoryVfs::MemoryFile final : public File {
     }
     const std::scoped_lock lock(blob_->mutex);
     const std::uint64_t end = offset.value() + static_cast<std::uint64_t>(source.size());
+    if (mode_.is_main_database && vfs_state_ != nullptr) {
+      const std::uint64_t limit = vfs_state_->max_main_db_bytes.load(std::memory_order_acquire);
+      if (end > limit) {
+        return std::unexpected(Error::Create(ErrorCode::Full, "database or disk is full"));
+      }
+    }
     const std::uint64_t needed_blocks_u64 = BlocksForByteSize(end);
     if (needed_blocks_u64 > (std::numeric_limits<std::size_t>::max)()) {
       return std::unexpected(Error::Create(ErrorCode::TooLarge, "in-memory file exceeds capacity"));
@@ -250,6 +258,13 @@ class MemoryVfs::MemoryFile final : public File {
 MemoryVfs::MemoryVfs() : state_(std::make_shared<State>()) {}
 MemoryVfs::~MemoryVfs() = default;
 
+void MemoryVfs::SetMainDatabaseMaxBytes(std::optional<std::uint64_t> max_bytes) noexcept {
+  if (state_ != nullptr) {
+    state_->max_main_db_bytes.store(max_bytes.value_or((std::numeric_limits<std::uint64_t>::max)()),
+                                    std::memory_order_release);
+  }
+}
+
 Result<OpenedFile> MemoryVfs::DoOpen(std::optional<std::string_view> path,
                                      FileOpenOptions options) try {
   if (!path.has_value()) {
@@ -267,6 +282,7 @@ Result<OpenedFile> MemoryVfs::DoOpen(std::optional<std::string_view> path,
   const MemoryFileMode mode{
       .writable = options.access == FileAccessMode::ReadWrite,
       .delete_on_close = options.delete_on_close,
+      .is_main_database = options.kind == FileKind::MainDatabase,
   };
 
   std::unique_ptr<MemoryFile> file;

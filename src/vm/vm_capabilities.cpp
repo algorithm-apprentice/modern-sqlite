@@ -1106,6 +1106,7 @@ bool Vm::Impl::TryAttachExecutionContextFast(VmExecutionContext context) noexcep
   temporary_storage_ = context.temporary_storage_;
   interrupt_flag_ = context.interrupt_flag_;
   progress_handler_ = context.progress_handler_;
+  update_hook_ = context.update_hook_;
   progress_op_accum_ = 0U;
   attached_data_version_ = program_->requires_database_snapshot()
                                ? std::optional<std::uint64_t>{pager_->data_version()}
@@ -1153,6 +1154,7 @@ bool Vm::Impl::TryDetachExecutionContextFast() noexcept {
   temporary_storage_ = nullptr;
   interrupt_flag_ = nullptr;
   progress_handler_ = nullptr;
+  update_hook_ = nullptr;
   progress_op_accum_ = 0U;
   attached_data_version_.reset();
   return true;

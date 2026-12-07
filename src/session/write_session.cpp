@@ -626,6 +626,9 @@ struct WriteStatement::Impl final {
   }
 
   [[nodiscard]] Result<void> Recompile() {
+    if (state->pending_deserialized_error.has_value()) {
+      return std::unexpected(*state->pending_deserialized_error);
+    }
     ParseResult parsed = ParseOne(Utf8View{sql});
     if (!parsed.has_value()) {
       return std::unexpected(ParseFailure(parsed.error()));
@@ -1115,6 +1118,7 @@ struct WriteStatement::Impl final {
             .deferred_imm_fk_violations = &state->deferred_imm_fk_violations,
             .configured_cache_size = &state->configured_cache_size,
             .busy_timeout_ms = &state->busy_timeout_ms,
+            .custom_busy_handler = &state->custom_busy_handler,
             .interrupted = &state->interrupted,
             .in_memory = state->in_memory,
             .temp_schema_active = state->temp_schema_ever_opened,
@@ -2194,6 +2198,7 @@ bool WriteSession::SetForeignKeys(bool enabled) noexcept {
 void WriteSession::SetBusyHandler(BusyHandler handler) {
   if (valid()) {
     state_->busy_timeout_ms = 0;
+    state_->custom_busy_handler = handler;
     state_->coordinator.SetBusyHandler(std::move(handler));
   }
 }
@@ -2202,6 +2207,7 @@ void WriteSession::SetBusyTimeout(std::chrono::milliseconds timeout) {
   if (valid()) {
     const std::int64_t ms = timeout.count() < 0 ? 0 : timeout.count();
     state_->busy_timeout_ms = ms;
+    state_->custom_busy_handler = {};
     state_->coordinator.SetBusyTimeout(std::chrono::milliseconds{ms});
   }
 }

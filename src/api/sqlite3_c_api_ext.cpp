@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -30,7 +32,7 @@ struct sqlite3_backup final {
   std::uint32_t page_size = 4096U;
   std::uint32_t total_pages = 0U;
   std::uint32_t copied_pages = 0U;
-  std::uint64_t source_generation = 0U;
+  modern_sqlite::WriteSession::DatabaseVersionStamp source_stamp{};
   int remaining = 0;
   int pagecount = 0;
   int last_rc = SQLITE_OK;
@@ -47,33 +49,6 @@ struct sqlite3_blob final {
 namespace modern_sqlite::c_api_detail {
 namespace {
 
-[[nodiscard]] bool IsUsableDb(const sqlite3* db) noexcept {
-  return db != nullptr && !db->zombie.load(std::memory_order_acquire) && db->session.has_value() &&
-         db->session->valid();
-}
-
-[[nodiscard]] WriteSession* GetUsableSession(sqlite3* db) noexcept {
-  if (db == nullptr || db->zombie.load(std::memory_order_acquire) || !db->session.has_value() ||
-      !db->session->valid()) {
-    return nullptr;
-  }
-  return &*db->session;
-}
-
-[[nodiscard]] bool CaseInsensitiveAsciiEqual(std::string_view left,
-                                             std::string_view right) noexcept {
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < left.size(); ++i) {
-    if (AsciiToLower(static_cast<unsigned char>(left[i])) !=
-        AsciiToLower(static_cast<unsigned char>(right[i]))) {
-      return false;
-    }
-  }
-  return true;
-}
-
 [[nodiscard]] std::int64_t SteadyNowNs() noexcept {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -85,7 +60,7 @@ class DualDbLockGuard final {
   DualDbLockGuard(sqlite3* first, sqlite3* second) noexcept {
     if (first == second) {
       first_ = first != nullptr ? first->mutex.get() : nullptr;
-    } else if (first < second) {
+    } else if (std::less<const sqlite3*>{}(first, second)) {
       first_ = first != nullptr ? first->mutex.get() : nullptr;
       second_ = second != nullptr ? second->mutex.get() : nullptr;
     } else {
@@ -128,6 +103,12 @@ struct WindowCallbackOwner final {
   void (*x_inverse)(sqlite3_context*, int, sqlite3_value**) = nullptr;
   void (*x_destroy)(void*) = nullptr;
 
+  WindowCallbackOwner() = default;
+  WindowCallbackOwner(const WindowCallbackOwner&) = delete;
+  WindowCallbackOwner& operator=(const WindowCallbackOwner&) = delete;
+  WindowCallbackOwner(WindowCallbackOwner&&) = delete;
+  WindowCallbackOwner& operator=(WindowCallbackOwner&&) = delete;
+
   ~WindowCallbackOwner() {
     if (x_destroy != nullptr) {
       x_destroy(app);
@@ -146,25 +127,10 @@ struct WindowCallbackOwner final {
   ctx.user_data = owner->app;
   ctx.agg_storage = &storage;
 
-  std::vector<sqlite3_value> wrapped;
-  wrapped.reserve(args.size());
-  for (const SqlValue& arg : args) {
-    sqlite3_value v;
-    v.value = arg.Clone();
-    wrapped.push_back(std::move(v));
-  }
-  std::vector<sqlite3_value*> arg_ptrs;
-  arg_ptrs.reserve(wrapped.size());
-  for (sqlite3_value& v : wrapped) {
-    arg_ptrs.push_back(&v);
-  }
-
-  fn(&ctx, static_cast<int>(arg_ptrs.size()), arg_ptrs.empty() ? nullptr : arg_ptrs.data());
+  WrappedSqlValueArgs wrapped{args};
+  fn(&ctx, wrapped.argc(), wrapped.argv());
   if (ctx.error_code != SQLITE_OK) {
-    return std::unexpected(Error::Create(ReverseErrorCode(ctx.error_code),
-                                         ctx.error_message.empty()
-                                             ? std::string{sqlite3_errstr(ctx.error_code)}
-                                             : std::move(ctx.error_message)));
+    return std::unexpected(ContextErrorToError(ctx));
   }
   return {};
 } catch (const std::bad_alloc&) {
@@ -202,10 +168,7 @@ struct WindowCallbackOwner final {
 
   fn(&ctx);
   if (ctx.error_code != SQLITE_OK) {
-    return std::unexpected(Error::Create(ReverseErrorCode(ctx.error_code),
-                                         ctx.error_message.empty()
-                                             ? std::string{sqlite3_errstr(ctx.error_code)}
-                                             : std::move(ctx.error_message)));
+    return std::unexpected(ContextErrorToError(ctx));
   }
   return std::move(ctx.result);
 } catch (const std::bad_alloc&) {
@@ -639,26 +602,36 @@ sqlite3_backup* sqlite3_backup_init(sqlite3* pDest, const char* zDestName, sqlit
       (zDestName != nullptr && zDestName[0] != '\0') ? std::string_view{zDestName} : "main";
   const std::string_view src_schema =
       (zSourceName != nullptr && zSourceName[0] != '\0') ? std::string_view{zSourceName} : "main";
-  if (pDest == pSource && CaseInsensitiveAsciiEqual(dest_schema, src_schema)) {
+  if (pDest == pSource && AsciiCaseInsensitiveEqual(dest_schema, src_schema)) {
     pDest->SetError(SQLITE_ERROR, "source and destination must be distinct");
     return nullptr;
   }
-  if (!dest_session->HasSchema(dest_schema)) {
-    pDest->SetError(SQLITE_ERROR, "unknown database " + std::string{dest_schema});
-    return nullptr;
-  }
-  if (!src_session->HasSchema(src_schema)) {
-    pDest->SetError(SQLITE_ERROR, "unknown database " + std::string{src_schema});
-    return nullptr;
-  }
   try {
+    if (!dest_session->HasSchema(dest_schema)) {
+      pDest->SetError(SQLITE_ERROR, "unknown database " + std::string{dest_schema});
+      return nullptr;
+    }
+    if (!src_session->HasSchema(src_schema)) {
+      pDest->SetError(SQLITE_ERROR, "unknown database " + std::string{src_schema});
+      return nullptr;
+    }
     auto handle = std::make_unique<sqlite3_backup>();
     handle->dest = pDest;
     handle->dest_name = std::string{dest_schema};
     handle->source = pSource;
     handle->source_name = std::string{src_schema};
+    // Reserve tracking slots on both connections before mutating either so OOM cannot leak.
+    pDest->backups.reserve(pDest->backups.size() + 1U);
+    if (pSource != pDest) {
+      pSource->backups.reserve(pSource->backups.size() + 1U);
+    }
+    sqlite3_backup* const raw = handle.release();
+    pDest->backups.push_back(raw);
+    if (pSource != pDest) {
+      pSource->backups.push_back(raw);
+    }
     pDest->SetOk();
-    return handle.release();
+    return raw;
   } catch (const std::bad_alloc&) {
     pDest->SetError(SQLITE_NOMEM, "out of memory");
     return nullptr;
@@ -672,97 +645,144 @@ int sqlite3_backup_step(sqlite3_backup* p, int nPage) {
   const DualDbLockGuard lock{p->dest, p->source};
   auto* const dest_session = GetUsableSession(p->dest);
   auto* const src_session = GetUsableSession(p->source);
-  if (dest_session == nullptr || src_session == nullptr) {
-    p->last_rc = SQLITE_MISUSE;
-    p->last_error = "database handle closed during backup";
-    return SQLITE_MISUSE;
-  }
-  if (p->finished) {
-    return SQLITE_DONE;
-  }
-  if (dest_session->SchemaReadOnly(p->dest_name) > 0) {
-    p->last_rc = SQLITE_READONLY;
-    p->last_error = "attempt to write a readonly database";
-    return SQLITE_READONLY;
-  }
-  if (!dest_session->autocommit()) {
-    p->last_rc = SQLITE_ERROR;
-    p->last_error = "backup destination has an open transaction";
-    return SQLITE_ERROR;
-  }
-
   try {
-    const std::uint64_t current_gen = src_session->DatabaseChangeGeneration(p->source_name);
-    if (!p->started || current_gen != p->source_generation) {
+    if (dest_session == nullptr || src_session == nullptr) {
+      p->last_rc = SQLITE_MISUSE;
+      p->last_error = "database handle closed during backup";
+      return SQLITE_MISUSE;
+    }
+    if (p->finished) {
+      return SQLITE_DONE;
+    }
+    if (dest_session->SchemaReadOnly(p->dest_name) > 0) {
+      p->last_rc = SQLITE_READONLY;
+      p->last_error = "attempt to write a readonly database";
+      return SQLITE_READONLY;
+    }
+    if (!dest_session->autocommit()) {
+      p->last_rc = SQLITE_ERROR;
+      p->last_error = "backup destination has an open transaction";
+      return SQLITE_ERROR;
+    }
+
+    const auto reset_from_geometry = [&]() -> int {
       auto geom = src_session->DatabasePageGeometry(p->source_name);
       if (!geom.has_value()) {
         p->last_rc = MapErrorCode(geom.error().code());
         p->last_error = std::string{geom.error().message()};
         return p->last_rc;
       }
+      // Capture source_stamp AFTER DatabasePageGeometry() so pager->data_version() reflects the
+      // refreshed read snapshot rather than a stale pre-read value.
+      const WriteSession::DatabaseVersionStamp fresh_stamp =
+          src_session->DatabaseChangeStamp(p->source_name);
       p->page_size = geom->first;
       p->total_pages = geom->second;
       p->copied_pages = 0U;
       p->remaining = static_cast<int>(p->total_pages);
       p->pagecount = static_cast<int>(p->total_pages);
-      p->source_generation = current_gen;
+      p->source_stamp = fresh_stamp;
       p->staged_pages.clear();
       p->staged_pages.reserve(p->total_pages);
       p->started = true;
+      return SQLITE_OK;
+    };
+
+    if (!p->started || src_session->DatabaseChangeStamp(p->source_name) != p->source_stamp) {
+      if (const int rc = reset_from_geometry(); rc != SQLITE_OK) {
+        return rc;
+      }
     }
 
-    if (p->total_pages == 0U) {
-      auto applied = dest_session->ReplaceDatabaseFromPages(p->dest_name, {}, p->page_size);
+    if (nPage == 0) {
+      p->last_rc = SQLITE_OK;
+      return SQLITE_OK;
+    }
+
+    constexpr int kMaxConcurrentRestartAttempts = 8;
+    for (int attempt = 0; attempt < kMaxConcurrentRestartAttempts; ++attempt) {
+      if (p->total_pages == 0U) {
+        auto applied = dest_session->ReplaceDatabaseFromPages(p->dest_name, {}, p->page_size);
+        if (!applied.has_value()) {
+          p->last_rc = MapErrorCode(applied.error().code());
+          p->last_error = std::string{applied.error().message()};
+          return p->last_rc;
+        }
+        p->remaining = 0;
+        p->pagecount = 0;
+        p->staged_pages.clear();
+        p->staged_pages.shrink_to_fit();
+        p->finished = true;
+        p->last_rc = SQLITE_DONE;
+        return SQLITE_DONE;
+      }
+
+      const std::uint32_t left = p->total_pages - p->copied_pages;
+      const std::uint32_t batch =
+          (nPage < 0) ? left : std::min<std::uint32_t>(left, static_cast<std::uint32_t>(nPage));
+      bool source_changed = false;
+      for (std::uint32_t i = 0U; i < batch; ++i) {
+        const std::uint32_t page_no = p->copied_pages + 1U;
+        auto page = src_session->ReadDatabasePage(p->source_name, page_no);
+        if (!page.has_value()) {
+          if (src_session->DatabaseChangeStamp(p->source_name) != p->source_stamp) {
+            source_changed = true;
+            break;
+          }
+          p->last_rc = MapErrorCode(page.error().code());
+          p->last_error = std::string{page.error().message()};
+          return p->last_rc;
+        }
+        if (src_session->DatabaseChangeStamp(p->source_name) != p->source_stamp) {
+          // Source changed mid-backup (e.g. external connection committed to disk); discard
+          // staged pages and restart from page 1 so we never commit mixed-version pages.
+          source_changed = true;
+          break;
+        }
+        p->staged_pages.push_back(std::move(*page));
+        ++p->copied_pages;
+      }
+      if (source_changed) {
+        if (const int rc = reset_from_geometry(); rc != SQLITE_OK) {
+          return rc;
+        }
+        if (nPage > 0) {
+          p->last_rc = SQLITE_OK;
+          return SQLITE_OK;
+        }
+        continue;
+      }
+
+      p->remaining = static_cast<int>(p->total_pages - p->copied_pages);
+      p->pagecount = static_cast<int>(p->total_pages);
+      if (p->remaining > 0) {
+        p->last_rc = SQLITE_OK;
+        return SQLITE_OK;
+      }
+
+      std::vector<ByteView> page_views;
+      page_views.reserve(p->staged_pages.size());
+      for (const ByteBuffer& buf : p->staged_pages) {
+        page_views.push_back(buf.view());
+      }
+      auto applied = dest_session->ReplaceDatabaseFromPages(p->dest_name, page_views, p->page_size);
       if (!applied.has_value()) {
         p->last_rc = MapErrorCode(applied.error().code());
         p->last_error = std::string{applied.error().message()};
         return p->last_rc;
       }
-      p->remaining = 0;
-      p->pagecount = 0;
+      p->staged_pages.clear();
+      p->staged_pages.shrink_to_fit();
       p->finished = true;
       p->last_rc = SQLITE_DONE;
       return SQLITE_DONE;
     }
-
-    const std::uint32_t left = p->total_pages - p->copied_pages;
-    const std::uint32_t batch =
-        (nPage <= 0) ? left : std::min<std::uint32_t>(left, static_cast<std::uint32_t>(nPage));
-    for (std::uint32_t i = 0U; i < batch; ++i) {
-      const std::uint32_t page_no = p->copied_pages + 1U;
-      auto page = src_session->ReadDatabasePage(p->source_name, page_no);
-      if (!page.has_value()) {
-        p->last_rc = MapErrorCode(page.error().code());
-        p->last_error = std::string{page.error().message()};
-        return p->last_rc;
-      }
-      p->staged_pages.push_back(std::move(*page));
-      ++p->copied_pages;
-    }
-    p->remaining = static_cast<int>(p->total_pages - p->copied_pages);
-    p->pagecount = static_cast<int>(p->total_pages);
-    if (p->remaining > 0) {
-      p->last_rc = SQLITE_OK;
-      return SQLITE_OK;
-    }
-
-    std::vector<ByteView> page_views;
-    page_views.reserve(p->staged_pages.size());
-    for (const ByteBuffer& buf : p->staged_pages) {
-      page_views.push_back(buf.view());
-    }
-    auto applied = dest_session->ReplaceDatabaseFromPages(p->dest_name, page_views, p->page_size);
-    if (!applied.has_value()) {
-      p->last_rc = MapErrorCode(applied.error().code());
-      p->last_error = std::string{applied.error().message()};
-      return p->last_rc;
-    }
-    p->finished = true;
-    p->last_rc = SQLITE_DONE;
-    return SQLITE_DONE;
+    p->last_rc = SQLITE_BUSY;
+    p->last_error = "source database modified repeatedly during backup";
+    return SQLITE_BUSY;
   } catch (const std::bad_alloc&) {
     p->last_rc = SQLITE_NOMEM;
-    p->last_error = "out of memory";
+    p->last_error.clear();
     return SQLITE_NOMEM;
   }
 }
@@ -772,17 +792,36 @@ int sqlite3_backup_finish(sqlite3_backup* p) {  // NOLINT(misc-const-correctness
     return SQLITE_OK;
   }
   const int rc = (p->last_rc == SQLITE_DONE) ? SQLITE_OK : p->last_rc;
-  if (p->dest != nullptr) {
-    const DbLockGuard lock{p->dest};
-    if (!p->dest->zombie.load(std::memory_order_acquire)) {
-      if (rc == SQLITE_OK) {
-        p->dest->SetOk();
-      } else {
-        p->dest->SetError(rc, p->last_error);
+  sqlite3* const dest = p->dest;
+  sqlite3* const source = p->source;
+  bool destroy_dest = false;
+  bool destroy_source = false;
+  {
+    const DualDbLockGuard lock{dest, source};
+    if (dest != nullptr) {
+      std::erase(dest->backups, p);
+      if (!dest->zombie.load(std::memory_order_acquire)) {
+        if (rc == SQLITE_OK) {
+          dest->SetOk();
+        } else {
+          dest->SetError(rc, p->last_error.empty() ? std::string_view{sqlite3_errstr(rc)}
+                                                   : std::string_view{p->last_error});
+        }
       }
+      destroy_dest = ShouldDestroyZombieDb(dest);
+    }
+    if (source != nullptr && source != dest) {
+      std::erase(source->backups, p);
+      destroy_source = ShouldDestroyZombieDb(source);
     }
   }
   delete p;
+  if (destroy_dest) {
+    delete dest;
+  }
+  if (destroy_source) {
+    delete source;
+  }
   return rc;
 }
 
@@ -820,7 +859,10 @@ int sqlite3_blob_open(sqlite3* db, const char* zDb, const char* zTable, const ch
     auto handle = std::make_unique<sqlite3_blob>();
     handle->db = db;
     handle->state = std::move(*opened);
-    *ppBlob = handle.release();
+    db->blobs.reserve(db->blobs.size() + 1U);
+    sqlite3_blob* const raw = handle.release();
+    db->blobs.push_back(raw);
+    *ppBlob = raw;
     db->SetOk();
     return SQLITE_OK;
   } catch (const std::bad_alloc&) {
@@ -853,13 +895,19 @@ int sqlite3_blob_close(sqlite3_blob* pBlob) {  // NOLINT(misc-const-correctness)
     return SQLITE_OK;
   }
   sqlite3* const db = pBlob->db;
+  bool destroy_db = false;
   if (db != nullptr) {
     const DbLockGuard lock{db};
+    std::erase(db->blobs, pBlob);
     if (!db->zombie.load(std::memory_order_acquire)) {
       db->SetOk();
     }
+    destroy_db = ShouldDestroyZombieDb(db);
   }
   delete pBlob;
+  if (destroy_db) {
+    delete db;
+  }
   return SQLITE_OK;
 }
 
@@ -868,7 +916,9 @@ int sqlite3_blob_bytes(sqlite3_blob* pBlob) {  // NOLINT(misc-const-correctness)
     return 0;
   }
   const DbLockGuard lock{pBlob->db};
-  if (pBlob->state.expired) {
+  const auto* const session = GetUsableSession(pBlob->db);
+  if (session == nullptr || !session->IsBlobValid(pBlob->state)) {
+    pBlob->state.expired = true;
     return 0;
   }
   return static_cast<int>(pBlob->state.data.size().value());
@@ -982,16 +1032,17 @@ int sqlite3_deserialize(sqlite3* db, const char* zSchema, unsigned char* pData,
                         sqlite3_int64 szDb,  // NOLINT(bugprone-easily-swappable-parameters)
                         // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
                         sqlite3_int64 szBuf, unsigned mFlags) {
+  if (db == nullptr) {
+    return SQLITE_MISUSE;
+  }
   const DbLockGuard lock{db};
   const bool free_on_close = (mFlags & static_cast<unsigned>(SQLITE_DESERIALIZE_FREEONCLOSE)) != 0U;
   auto* const session = GetUsableSession(db);
   if (session == nullptr) {
-    if (free_on_close && pData != nullptr) {
-      sqlite3_free(pData);
-    }
     return SQLITE_MISUSE;
   }
-  if (szDb < 0 || szBuf < 0 || szDb > szBuf || (szDb > 0 && pData == nullptr)) {
+  if (szDb < 0 || szBuf < 0 || szDb > szBuf || (szDb > 0 && pData == nullptr) ||
+      std::cmp_greater(szDb, (std::numeric_limits<std::size_t>::max)())) {
     if (free_on_close && pData != nullptr) {
       sqlite3_free(pData);
     }
@@ -1001,10 +1052,14 @@ int sqlite3_deserialize(sqlite3* db, const char* zSchema, unsigned char* pData,
   const std::string_view schema =
       (zSchema != nullptr && zSchema[0] != '\0') ? std::string_view{zSchema} : "main";
   const bool read_only = (mFlags & static_cast<unsigned>(SQLITE_DESERIALIZE_READONLY)) != 0U;
+  const bool resizeable = (mFlags & static_cast<unsigned>(SQLITE_DESERIALIZE_RESIZEABLE)) != 0U;
+  const std::optional<std::uint64_t> max_bytes =
+      (!read_only && !resizeable) ? std::optional<std::uint64_t>{static_cast<std::uint64_t>(szBuf)}
+                                  : std::nullopt;
   const ByteView view =
       szDb > 0 ? ByteView{reinterpret_cast<const std::byte*>(pData), static_cast<std::size_t>(szDb)}
                : ByteView{};
-  auto st = session->DeserializeDatabase(schema, view, read_only);
+  auto st = session->DeserializeDatabase(schema, view, read_only, max_bytes);
   if (!st.has_value()) {
     if (free_on_close && pData != nullptr) {
       sqlite3_free(pData);
@@ -1013,9 +1068,15 @@ int sqlite3_deserialize(sqlite3* db, const char* zSchema, unsigned char* pData,
     db->SetError(rc, st.error().message());
     return rc;
   }
+  if (db->deserialized_owned_buf != nullptr && db->deserialized_owned_buf != pData) {
+    sqlite3_free(db->deserialized_owned_buf);
+    db->deserialized_owned_buf = nullptr;
+  }
   if (free_on_close && pData != nullptr) {
-    // We already copied the serialized bytes into MemoryVfs, so release caller's buffer now.
-    sqlite3_free(pData);
+    // Retain ownership until replacement sqlite3_deserialize() or sqlite3_close() so caller
+    // inspection before close and sqlite3_memory_used() tracking match SQLite's FREEONCLOSE
+    // contract.
+    db->deserialized_owned_buf = pData;
   }
   db->filename.clear();
   db->SetOk();

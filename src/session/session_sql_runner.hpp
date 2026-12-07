@@ -37,6 +37,7 @@ struct InternalSqlContext {
   const TriggerBindContext* trigger_bind_context = nullptr;
   const SessionLimitsState* limits = nullptr;
   const SessionAuthorizerState* authorizer = nullptr;
+  const VmUpdateHook* update_hook = nullptr;
   AuthorizeSelectOptions auth_options{};
   VmLimits vm_limits{};
   bool check_limits = false;

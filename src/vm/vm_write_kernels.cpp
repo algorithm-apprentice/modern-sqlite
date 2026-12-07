@@ -813,7 +813,8 @@ bool Vm::Impl::TryAnalyzeWriteKernels() noexcept {
 }
 
 bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
-  if (writer_ == nullptr || pager_ == nullptr) {
+  if (writer_ == nullptr || pager_ == nullptr ||
+      (update_hook_ != nullptr && update_hook_->callback != nullptr)) {
     return false;
   }
   const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::Four;

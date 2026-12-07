@@ -58,6 +58,7 @@ struct TriggeredExecutionContext {
   const SessionRegistrationSnapshot* registrations = nullptr;
   const SessionAuthorizerState* authorizer = nullptr;
   const SessionLimitsState* limits = nullptr;
+  const VmUpdateHook* update_hook = nullptr;
   VmLimits vm_limits{};
 };
 

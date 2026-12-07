@@ -66,16 +66,13 @@ LowerPlanResult PlanLowerer::RunInsert(const PhysicalInsertMutation& insert) {
       multi_write || target.strict || !target.generated_columns.empty() ||
       EffectiveConflictAction(conflict, target.rowid_primary_key_conflict) == ConflictAction::Abort;
   auto metadata = ConvertProgramResult(
-      AssumeValue(builder_).SetExecutionMetadata(ProgramStatementKind::Insert,
-                                                 ProgramTransactionAccess::Write, rollback_mode,
-                                                 MutationResultMetadata{
-                                                     .publishes_changes = true,
-                                                     .publishes_last_insert_rowid = true,
-                                                 },
-                                                 ProgramWriteEffects{
-                                                     .multi_write = multi_write,
-                                                     .may_abort = may_abort,
-                                                 }),
+      AssumeValue(builder_).SetExecutionMetadata(
+          ProgramStatementKind::Insert, ProgramTransactionAccess::Write, rollback_mode,
+          BuildMutationResultMetadata(target, bound_insert_->catalog(), true),
+          ProgramWriteEffects{
+              .multi_write = multi_write,
+              .may_abort = may_abort,
+          }),
       "unable to set INSERT execution metadata");
   if (!metadata.has_value()) {
     return std::unexpected(std::move(metadata.error()));
@@ -155,10 +152,7 @@ LowerPlanResult PlanLowerer::RunDelete(const PhysicalDeleteMutation& delete_plan
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(
           ProgramStatementKind::Delete, ProgramTransactionAccess::Write, rollback_mode,
-          MutationResultMetadata{
-              .publishes_changes = true,
-              .publishes_last_insert_rowid = false,
-          },
+          BuildMutationResultMetadata(bound_delete_->target(), bound_delete_->catalog(), false),
           ProgramWriteEffects{
               .multi_write = delete_plan.access.kind == MutationAccessKind::TableScan,
           }),
@@ -243,10 +237,7 @@ LowerPlanResult PlanLowerer::RunUpdate(const PhysicalUpdateMutation& update) {
   auto metadata = ConvertProgramResult(
       AssumeValue(builder_).SetExecutionMetadata(
           ProgramStatementKind::Update, ProgramTransactionAccess::Write, rollback_mode,
-          MutationResultMetadata{
-              .publishes_changes = true,
-              .publishes_last_insert_rowid = false,
-          },
+          BuildMutationResultMetadata(bound_update_->target(), bound_update_->catalog(), false),
           ProgramWriteEffects{
               .multi_write = update.access.kind == MutationAccessKind::TableScan || has_replace,
               .may_abort = update.access.kind != MutationAccessKind::Empty &&

@@ -399,6 +399,7 @@ struct WriteCursorDescriptor {
   bool unique = false;
   bool unique_not_null = false;
   bool pending_root = false;
+  bool emits_update_hook = false;
   WriteCursorStorageKind storage = WriteCursorStorageKind::RowIdTable;
   std::uint16_t database_index = 0;
 };
@@ -406,8 +407,10 @@ struct WriteCursorDescriptor {
 struct MutationResultMetadata {
   bool publishes_changes = false;
   bool publishes_last_insert_rowid = false;
+  std::string target_schema_name{};
+  std::string target_table_name{};
 
-  constexpr auto operator<=>(const MutationResultMetadata&) const noexcept = default;
+  [[nodiscard]] bool operator==(const MutationResultMetadata&) const noexcept = default;
 };
 
 struct ResultColumnMetadata {

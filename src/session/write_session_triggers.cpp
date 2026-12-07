@@ -437,6 +437,7 @@ std::expected<SubDmlResult, TriggeredExecutionFailure> TriggerExecutor::ExecuteF
       .trigger_bind_context = trigger_bind_ctx,
       .limits = ctx_.limits,
       .authorizer = ctx_.authorizer,
+      .update_hook = suppress_direct_update_hook_ ? nullptr : ctx_.update_hook,
       .auth_options = AuthorizeSelectOptions{.trigger_or_view = trigger_or_view},
       .vm_limits = ctx_.vm_limits,
       .check_limits = check_authorizer,
@@ -550,11 +551,22 @@ TriggerExecutor::ReadTableRowByRowId(const CatalogTable& table, std::int64_t row
 }
 
 std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::DeleteRowByRowIdDirect(
-    TableId table_id, const CatalogTable& table, std::int64_t rowid) {
+    TableId table_id, const CatalogTable& table, std::int64_t rowid, bool suppress_update_hook) {
   if (const auto rowid_ref = RowIdReferenceForTable(table); rowid_ref.has_value()) {
     const std::string del_sql = "DELETE FROM " + QuoteIdent(table.name) + " WHERE " + *rowid_ref +
                                 " = " + std::to_string(rowid);
-    auto deleted = ExecuteFastPathSql(del_sql, {});
+    struct HookSuppressionGuard final {
+      bool& flag;
+      bool prev;
+      HookSuppressionGuard(bool& target, bool value) noexcept : flag(target), prev(target) {
+        flag = value;
+      }
+      HookSuppressionGuard(const HookSuppressionGuard&) = delete;
+      HookSuppressionGuard& operator=(const HookSuppressionGuard&) = delete;
+      ~HookSuppressionGuard() { flag = prev; }
+    };
+    const HookSuppressionGuard hook_guard{suppress_direct_update_hook_, suppress_update_hook};
+    auto deleted = ExecuteFastPathSql(del_sql, {}, nullptr, false, false);
     if (!deleted.has_value()) {
       return std::unexpected(std::move(deleted.error()));
     }
@@ -574,7 +586,18 @@ std::expected<std::uint64_t, TriggeredExecutionFailure> TriggerExecutor::DeleteR
   if (!removed.has_value()) {
     return std::unexpected(MakeFailure(std::move(removed.error())));
   }
-  return 1U;
+  if (!suppress_update_hook && *removed && ctx_.update_hook != nullptr &&
+      ctx_.update_hook->callback != nullptr &&
+      !(table.name.size() >= 7U && CatalogNamesEqual(table.name.substr(0U, 7U), "sqlite_"))) {
+    const auto db_opt = ctx_.catalog->SchemaNameForDatabase(table.database_index);
+    const std::string db_name =
+        db_opt.has_value() ? std::string{*db_opt}
+                           : (table.database_index == kTempDatabaseIndex ? std::string{"temp"}
+                                                                         : std::string{"main"});
+    ctx_.update_hook->callback(ctx_.update_hook->user_data, 9, db_name.c_str(), table.name.c_str(),
+                               rowid);
+  }
+  return *removed ? 1U : 0U;
 }
 
 std::expected<SqlValue, TriggeredExecutionFailure> TriggerExecutor::EvaluateColumnDefault(

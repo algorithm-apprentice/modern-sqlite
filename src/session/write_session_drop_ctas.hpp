@@ -32,6 +32,7 @@ struct DropExecutionContext {
   std::int64_t deferred_fk_violations = 0;
   std::int64_t deferred_imm_fk_violations = 0;
   const SessionRegistrationSnapshot* registrations = nullptr;
+  const VmUpdateHook* update_hook = nullptr;
 };
 
 struct DropExecutionOutcome {

@@ -77,6 +77,12 @@ struct VmProgressHandler {
   std::uint32_t interval = 0;
 };
 
+struct VmUpdateHook {
+  void (*callback)(void* user_data, int op, const char* db_name, const char* table_name,
+                   std::int64_t rowid) = nullptr;
+  void* user_data = nullptr;
+};
+
 class VmExecutionContext final {
  public:
   // Every referenced capability must outlive the attached VM execution context.
@@ -103,6 +109,11 @@ class VmExecutionContext final {
     return *this;
   }
 
+  VmExecutionContext& WithUpdateHook(const VmUpdateHook* update_hook) noexcept {
+    update_hook_ = update_hook;
+    return *this;
+  }
+
  private:
   friend class Vm;
 
@@ -113,6 +124,7 @@ class VmExecutionContext final {
   const TemporaryStorageFactory* temporary_storage_ = nullptr;
   const std::atomic<bool>* interrupt_flag_ = nullptr;
   const VmProgressHandler* progress_handler_ = nullptr;
+  const VmUpdateHook* update_hook_ = nullptr;
   std::span<const VmAttachedDatabase> extra_databases_{};
 };
 

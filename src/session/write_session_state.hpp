@@ -124,13 +124,13 @@ struct SessionTransactionHooks {
   void* commit_user_data = nullptr;
   WriteSession::RollbackHookCallback rollback_callback = nullptr;
   void* rollback_user_data = nullptr;
-  WriteSession::UpdateHookCallback update_callback = nullptr;
-  void* update_user_data = nullptr;
+  VmUpdateHook update_hook{};
   WriteSession::WalHookCallback wal_callback = nullptr;
   void* wal_user_data = nullptr;
 
   [[nodiscard]] bool has_any_tx_hook() const noexcept {
-    return commit_callback != nullptr || rollback_callback != nullptr || wal_callback != nullptr;
+    return commit_callback != nullptr || rollback_callback != nullptr ||
+           update_hook.callback != nullptr || wal_callback != nullptr;
   }
 };
 
@@ -206,6 +206,7 @@ struct WriteSession::State final {
   std::uint64_t expired_catalog_generation = 0;
   std::uint64_t fk_config_generation = 0;
   std::uint64_t mutation_generation = 0;
+  std::uint64_t blob_invalidation_generation = 0;
   std::uint64_t changes = 0;
   std::uint64_t total_changes = 0;
   std::int64_t last_insert_rowid = 0;
@@ -223,6 +224,7 @@ struct WriteSession::State final {
   std::int64_t deferred_imm_fk_violations = 0;
   std::int64_t configured_cache_size = -2000;
   std::int64_t busy_timeout_ms = 0;
+  BusyHandler custom_busy_handler{};
   std::vector<SavepointFkSnapshot> savepoint_fk_stack{};
   std::vector<TempSchemaEntry> temp_schema_entries{};
   std::optional<std::vector<TempSchemaEntry>> temp_tx_baseline{};

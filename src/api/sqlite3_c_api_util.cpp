@@ -26,28 +26,12 @@
 namespace modern_sqlite::c_api_detail {
 namespace {
 
-[[nodiscard]] bool AsciiCaseInsensitiveEqual(std::string_view left,
-                                             std::string_view right) noexcept {
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < left.size(); ++i) {
-    if (AsciiToLower(static_cast<unsigned char>(left[i])) !=
-        AsciiToLower(static_cast<unsigned char>(right[i]))) {
-      return false;
-    }
-  }
-  return true;
-}
-
 constexpr std::array<const char*, 4U> kCompileOptions = {
     "ENABLE_FTS5",
     "ENABLE_JSON1",
     "ENABLE_RTREE",
     "THREADSAFE=1",
 };
-
-constexpr sqlite3_uint64 kMaxResultBytes = 1'000'000'000ULL;
 
 struct alignas(std::max_align_t) AllocHeader {
   std::uint64_t size = 0U;
@@ -98,19 +82,6 @@ void RecordMemoryDelta(std::int64_t delta) noexcept {
 [[nodiscard]] std::size_t BoundedStrlen(const char* str, std::size_t max_len) noexcept {
   const void* nul = std::memchr(str, '\0', max_len);
   return nul != nullptr ? static_cast<std::size_t>(static_cast<const char*>(nul) - str) : max_len;
-}
-
-[[nodiscard]] bool WordEqualsNoCase(std::string_view word, std::string_view target) noexcept {
-  if (word.size() != target.size()) {
-    return false;
-  }
-  for (std::size_t i = 0U; i < word.size(); ++i) {
-    if (AsciiToLower(static_cast<unsigned char>(word[i])) !=
-        AsciiToLower(static_cast<unsigned char>(target[i]))) {
-      return false;
-    }
-  }
-  return true;
 }
 
 void AppendPadded(std::string& out, std::string_view text, int width, bool left_align,
@@ -320,6 +291,7 @@ struct DoubleFormatSpec {
     }
     if (conv == 'z' || conv == 's') {
       char* const mutable_str = (conv == 'z') ? va_arg(ap, char*) : nullptr;
+      const SqliteFreeGuard z_guard{mutable_str};
       const char* const str = (conv == 'z') ? mutable_str : va_arg(ap, const char*);
       std::string_view sv;
       if (str != nullptr) {
@@ -329,9 +301,6 @@ struct DoubleFormatSpec {
         sv = std::string_view{str, len};
       }
       AppendPadded(out, sv, width, left_align, ' ');
-      if (mutable_str != nullptr) {
-        sqlite3_free(mutable_str);
-      }
       continue;
     }
     if (conv == 'c') {
@@ -473,7 +442,11 @@ const unsigned char* ValueAsText(const sqlite3_value& val) noexcept {
       if (const auto tv = val.value.text_value(); tv.has_value()) {
         val.cached_text.emplace(tv->bytes());
       } else if (const auto bv = val.value.blob_value(); bv.has_value()) {
-        val.cached_text.emplace(reinterpret_cast<const char*>(bv->data()), bv->size());
+        if (bv->empty()) {
+          val.cached_text.emplace();
+        } else {
+          val.cached_text.emplace(reinterpret_cast<const char*>(bv->data()), bv->size());
+        }
       } else {
         const SqlValue text_val = CastValue(val.value.Clone(), CastTarget::Text);
         const auto converted = text_val.text_value();
@@ -914,7 +887,7 @@ void sqlite3_result_text(sqlite3_context* ctx, const char* value, int nByte,
     return;
   }
   const std::size_t len = nByte < 0 ? std::strlen(value) : static_cast<std::size_t>(nByte);
-  if (len > kMaxResultBytes) {
+  if (len > MaxValueBytesForDb(ctx->db)) {
     InvokeCustomDestructor(destructor, value);
     sqlite3_result_error_toobig(ctx);
     return;
@@ -946,7 +919,7 @@ void sqlite3_result_text64(sqlite3_context* ctx, const char* value, sqlite3_uint
     sqlite3_result_null(ctx);
     return;
   }
-  if (nByte > kMaxResultBytes) {
+  if (nByte > MaxValueBytesForDb(ctx->db)) {
     InvokeCustomDestructor(destructor, value);
     sqlite3_result_error_toobig(ctx);
     return;
@@ -989,7 +962,7 @@ void sqlite3_result_blob64(sqlite3_context* ctx, const void* value, sqlite3_uint
     sqlite3_result_null(ctx);
     return;
   }
-  if (nByte > kMaxResultBytes) {
+  if (nByte > MaxValueBytesForDb(ctx->db)) {
     InvokeCustomDestructor(destructor, value);
     sqlite3_result_error_toobig(ctx);
     return;
@@ -1018,7 +991,7 @@ int sqlite3_result_zeroblob64(sqlite3_context* ctx, sqlite3_uint64 n) {
   if (ctx == nullptr) {
     return SQLITE_MISUSE;
   }
-  if (n > kMaxResultBytes) {
+  if (n > MaxValueBytesForDb(ctx->db)) {
     sqlite3_result_error_toobig(ctx);
     return SQLITE_TOOBIG;
   }
@@ -1288,16 +1261,18 @@ int sqlite3_complete(const char* sql) {
         ++p;
       }
       const std::string_view word{start, static_cast<std::size_t>(p - start)};
-      if (WordEqualsNoCase(word, "CREATE")) {
+      if (AsciiCaseInsensitiveEqual(word, "CREATE")) {
         tok = Tok::Create;
-      } else if (WordEqualsNoCase(word, "TEMP") || WordEqualsNoCase(word, "TEMPORARY")) {
+      } else if (AsciiCaseInsensitiveEqual(word, "TEMP") ||
+                 AsciiCaseInsensitiveEqual(word, "TEMPORARY")) {
         tok = Tok::Temp;
-      } else if (WordEqualsNoCase(word, "TRIGGER")) {
+      } else if (AsciiCaseInsensitiveEqual(word, "TRIGGER")) {
         tok = Tok::Trigger;
-      } else if (WordEqualsNoCase(word, "END")) {
+      } else if (AsciiCaseInsensitiveEqual(word, "END")) {
         tok = Tok::End;
-      } else if (WordEqualsNoCase(word, "EXPLAIN") || WordEqualsNoCase(word, "QUERY") ||
-                 WordEqualsNoCase(word, "PLAN")) {
+      } else if (AsciiCaseInsensitiveEqual(word, "EXPLAIN") ||
+                 AsciiCaseInsensitiveEqual(word, "QUERY") ||
+                 AsciiCaseInsensitiveEqual(word, "PLAN")) {
         tok = Tok::Explain;
       } else {
         tok = Tok::Other;
@@ -1420,16 +1395,7 @@ int sqlite3_strnicmp(const char* left,  // NOLINT(bugprone-easily-swappable-para
 char* sqlite3_vmprintf(const char* fmt, va_list ap) {
   try {
     const std::string formatted = FormatSqlitePrintf(fmt, ap);
-    auto* const out =
-        static_cast<char*>(sqlite3_malloc64(static_cast<sqlite3_uint64>(formatted.size()) + 1U));
-    if (out == nullptr) {
-      return nullptr;
-    }
-    if (!formatted.empty()) {
-      std::memcpy(out, formatted.data(), formatted.size());
-    }
-    out[formatted.size()] = '\0';
-    return out;
+    return DuplicateToSqliteMalloc(formatted);
   } catch (...) {
     return nullptr;
   }

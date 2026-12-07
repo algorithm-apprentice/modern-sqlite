@@ -506,9 +506,8 @@ SQLITE_API char* sqlite3_mprintf(const char* fmt, ...);
 SQLITE_API char* sqlite3_vsnprintf(int n, char* buf, const char* fmt, va_list ap);
 SQLITE_API char* sqlite3_snprintf(int n, char* buf, const char* fmt, ...);
 
-/* Virtual table conflict resolution modes (SQLITE_ABORT = 4 is defined above). */
+/* Virtual table conflict resolution modes (SQLITE_IGNORE = 2, SQLITE_ABORT = 4 defined above). */
 #define SQLITE_ROLLBACK 1
-#define SQLITE_IGNORE 2
 #define SQLITE_FAIL 3
 #define SQLITE_REPLACE 5
 

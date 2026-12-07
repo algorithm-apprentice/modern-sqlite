@@ -852,6 +852,10 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
 
   [[nodiscard]] LoweringResult<SourceCursorBinding> SourceCursor(BoundSourceId source) const;
 
+  [[nodiscard]] static MutationResultMetadata BuildMutationResultMetadata(
+      const BoundMutationTarget& target, const CatalogSnapshot* catalog,
+      bool publishes_last_insert_rowid);
+
   [[nodiscard]] LoweringResult<void> AddMutationReadCursorDescriptor(
       const BoundMutationTarget& target, const CatalogSnapshot& catalog);
 

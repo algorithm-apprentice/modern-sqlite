@@ -4890,11 +4890,11 @@ TEST(BytecodeProgramTest, RejectsInstructionsOutsideTheirStatementFamily) {
     input.instructions.push_back(instruction);
     EXPECT_EQ(ProgramErrorCode::InvalidExecutionMetadata, VerifyError(input));
   };
-  constexpr MutationResultMetadata kInsertResults{
+  const MutationResultMetadata kInsertResults{
       .publishes_changes = true,
       .publishes_last_insert_rowid = true,
   };
-  constexpr MutationResultMetadata kMutationResults{
+  const MutationResultMetadata kMutationResults{
       .publishes_changes = true,
       .publishes_last_insert_rowid = false,
   };

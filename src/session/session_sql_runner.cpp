@@ -64,6 +64,9 @@ namespace {
     if (!ctx.extra_databases.empty()) {
       exec_ctx.WithExtraDatabases(ctx.extra_databases);
     }
+    if (ctx.update_hook != nullptr && ctx.update_hook->callback != nullptr) {
+      exec_ctx.WithUpdateHook(ctx.update_hook);
+    }
     return exec_ctx;
   }
   if (ctx.database == nullptr) {
@@ -77,6 +80,9 @@ namespace {
           : VmExecutionContext{*ctx.database, ctx.catalog_generation, ctx.interrupted};
   if (!ctx.extra_databases.empty()) {
     exec_ctx.WithExtraDatabases(ctx.extra_databases);
+  }
+  if (ctx.update_hook != nullptr && ctx.update_hook->callback != nullptr) {
+    exec_ctx.WithUpdateHook(ctx.update_hook);
   }
   return exec_ctx;
 }
