@@ -278,7 +278,7 @@ void AppendUtf8(std::string& out, std::uint32_t cp) {
 }
 
 [[nodiscard]] bool EndsWith(std::string_view s, std::string_view suffix) noexcept {
-  return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+  return s.ends_with(suffix);
 }
 
 void ReplaceSuffixIfM(std::string& word,

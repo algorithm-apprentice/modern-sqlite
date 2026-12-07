@@ -512,8 +512,8 @@ Result<std::shared_ptr<VirtualTable>> ExecuteCreateVirtualTable(
     shadow_sql.push_back(')');
     const std::array<SqlValue, 5> shadow_schema_vals = {
         SqlValue::Text("table"),
-        SqlValue::Text(shadow.content_table_name),
-        SqlValue::Text(shadow.content_table_name),
+        SqlValue::Text(std::string{shadow.content_table_name}),
+        SqlValue::Text(std::string{shadow.content_table_name}),
         SqlValue::Integer(static_cast<std::int64_t>(shadow_root.value())),
         SqlValue::Text(std::move(shadow_sql)),
     };

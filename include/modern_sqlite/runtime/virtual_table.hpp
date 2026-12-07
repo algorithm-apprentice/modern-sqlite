@@ -110,7 +110,7 @@ struct VirtualTableContentRow {
 
 struct VirtualTableShadowPersistence {
   bool uses_content_shadow_table = false;
-  std::string content_table_name{};
+  std::string_view content_table_name{};
   std::size_t content_column_count = 0U;
 };
 

@@ -154,7 +154,8 @@ struct QTok {
 }
 
 [[nodiscard]] std::vector<bool> MakeAllColumnsMask(std::size_t num_columns) {
-  return std::vector<bool>(num_columns, true);
+  std::vector<bool> mask(num_columns, true);
+  return mask;
 }
 
 [[nodiscard]] std::vector<bool> IntersectMasks(const std::vector<bool>& a,

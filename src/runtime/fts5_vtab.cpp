@@ -104,7 +104,7 @@ constexpr double kBm25B = 0.75;
     }
     case SqlValueType::kBlob:
       if (const auto bv = val.blob_value(); bv.has_value() && !bv->empty()) {
-        return std::string{reinterpret_cast<const char*>(bv->data()), bv->size()};
+        return {reinterpret_cast<const char*>(bv->data()), bv->size()};
       }
       return {};
   }
@@ -436,6 +436,7 @@ class Fts5Table final : public VirtualTable {
   Fts5Table(std::string table_name, std::vector<std::string> col_names, std::vector<bool> unindexed,
             Fts5TokenizerConfig tokenizer)
       : table_name_(std::move(table_name)),
+        content_table_name_(table_name_ + "_content"),
         col_names_(std::move(col_names)),
         unindexed_(std::move(unindexed)),
         tokenizer_(std::move(tokenizer)) {
@@ -470,7 +471,7 @@ class Fts5Table final : public VirtualTable {
   [[nodiscard]] VirtualTableShadowPersistence shadow_persistence() const noexcept override {
     return VirtualTableShadowPersistence{
         .uses_content_shadow_table = true,
-        .content_table_name = table_name_ + "_content",
+        .content_table_name = content_table_name_,
         .content_column_count = col_names_.size(),
     };
   }
@@ -804,6 +805,7 @@ class Fts5Table final : public VirtualTable {
   }
 
   std::string table_name_{};
+  std::string content_table_name_{};
   std::vector<std::string> col_names_{};
   std::vector<bool> unindexed_{};
   Fts5TokenizerConfig tokenizer_{};

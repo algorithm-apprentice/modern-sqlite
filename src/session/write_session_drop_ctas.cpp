@@ -373,7 +373,7 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
       const auto shadow_id =
           ctx.current_catalog->FindTable(shadow.content_table_name, drop.database_index);
       if (shadow_id.has_value()) {
-        shadow_table_to_drop = shadow.content_table_name;
+        shadow_table_to_drop = std::string{shadow.content_table_name};
         shadow_root_to_drop = ctx.current_catalog->table(*shadow_id).root_page;
       }
     }
@@ -452,10 +452,11 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
         const auto row_tbl = (*decoded)[2].text_value();
         bool matches = false;
         if (drop.kind == BoundDropObjectKind::kTable) {
-          const bool tbl_match = CatalogNamesEqual(row_tbl->bytes(), drop.object_name) ||
-                                 (shadow_table_to_drop.has_value() &&
-                                  CatalogNamesEqual(row_tbl->bytes(), *shadow_table_to_drop));
-          matches = row_type.has_value() && row_tbl.has_value() && tbl_match &&
+          const bool tbl_match =
+              row_tbl.has_value() && (CatalogNamesEqual(row_tbl->bytes(), drop.object_name) ||
+                                      (shadow_table_to_drop.has_value() &&
+                                       CatalogNamesEqual(row_tbl->bytes(), *shadow_table_to_drop)));
+          matches = row_type.has_value() && tbl_match &&
                     (CatalogNamesEqual(row_type->bytes(), "table") ||
                      CatalogNamesEqual(row_type->bytes(), "index") ||
                      CatalogNamesEqual(row_type->bytes(), "trigger"));
