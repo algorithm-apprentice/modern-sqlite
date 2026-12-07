@@ -187,6 +187,7 @@ struct sqlite3 final {
   void* commit_hook_arg = nullptr;
   void* rollback_hook_arg = nullptr;
   void* update_hook_arg = nullptr;
+  void (*update_hook_cb)(void*, int, const char*, const char*, sqlite3_int64) = nullptr;
   void* wal_hook_arg = nullptr;
   int (*wal_hook_cb)(void*, sqlite3*, const char*, int) = nullptr;
 

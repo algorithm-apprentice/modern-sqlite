@@ -226,6 +226,18 @@ struct WindowCallbackOwner final {
   return InvokeWindowResultCallback(storage, owner, owner != nullptr ? owner->x_value : nullptr);
 }
 
+void UpdateHookTrampoline(void* user_data,  // NOLINT(misc-const-correctness)
+                          int operation, const char* db_name, const char* table_name,
+                          std::int64_t rowid) noexcept {
+  const auto* const db = static_cast<const sqlite3*>(user_data);
+  if (db == nullptr || db->update_hook_cb == nullptr) {
+    return;
+  }
+  const auto cb = db->update_hook_cb;
+  void* const arg = db->update_hook_arg;
+  cb(arg, operation, db_name, table_name, static_cast<sqlite3_int64>(rowid));
+}
+
 int WalHookTrampoline(void* user_data, const char* db_name, int page_count) noexcept {
   auto* const db = static_cast<sqlite3*>(user_data);
   if (db == nullptr || db->wal_hook_cb == nullptr) {
@@ -308,7 +320,8 @@ void EmitTraceProfileEnd(sqlite3_stmt& stmt) noexcept {
   }
   const auto cb = db->trace_callback;
   void* const ctx = db->trace_ctx;
-  sqlite3_int64 elapsed_ns = std::max<sqlite3_int64>(0, SteadyNowNs() - stmt.trace_start_ns);
+  sqlite3_int64 elapsed_ns =
+      std::max<sqlite3_int64>(0, static_cast<sqlite3_int64>(SteadyNowNs() - stmt.trace_start_ns));
   cb(static_cast<unsigned>(SQLITE_TRACE_PROFILE), ctx, &stmt, &elapsed_ns);
 }
 
@@ -574,8 +587,13 @@ void* sqlite3_update_hook(sqlite3* db,
     return nullptr;
   }
   void* const prev = db->update_hook_arg;
+  db->update_hook_cb = callback;
   db->update_hook_arg = callback != nullptr ? arg : nullptr;
-  session->SetUpdateHook(callback, arg);
+  if (callback != nullptr) {
+    session->SetUpdateHook(UpdateHookTrampoline, db);
+  } else {
+    session->SetUpdateHook(nullptr, nullptr);
+  }
   return prev;
 }
 

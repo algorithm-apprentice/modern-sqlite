@@ -670,13 +670,12 @@ void InvokeRollbackHookIfSet(const SessionTransactionHooks& hooks) noexcept {
   }
 }
 
-void InvokeWalHookIfSet(const SessionTransactionHooks& hooks, std::string_view schema,
+void InvokeWalHookIfSet(const SessionTransactionHooks& hooks, const char* schema,
                         int page_count) noexcept {
   const auto cb = hooks.wal_callback;
   void* const ud = hooks.wal_user_data;
   if (cb != nullptr) {
-    const std::string db_name{schema};
-    [[maybe_unused]] const int rc = cb(ud, db_name.c_str(), page_count);
+    [[maybe_unused]] const int rc = cb(ud, schema != nullptr ? schema : "main", page_count);
   }
 }
 

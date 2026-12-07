@@ -26,7 +26,7 @@ enum class AuthorizationOutcome : std::uint8_t {
 
 [[nodiscard]] Status InvokeCommitHookIfSet(const SessionTransactionHooks& hooks);
 void InvokeRollbackHookIfSet(const SessionTransactionHooks& hooks) noexcept;
-void InvokeWalHookIfSet(const SessionTransactionHooks& hooks, std::string_view schema,
+void InvokeWalHookIfSet(const SessionTransactionHooks& hooks, const char* schema,
                         int page_count) noexcept;
 
 }  // namespace modern_sqlite::session_detail
