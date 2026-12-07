@@ -102,6 +102,19 @@ cmake --build --preset windows-debug --parallel
 ctest --preset windows-debug
 ```
 
+### Install, Shared `libsqlite3`, and Interactive CLI
+
+Build and install the C++23 static library, drop-in shared `libsqlite3` (`sqlite3.dll` / `libsqlite3.so` / `libsqlite3.dylib`), `find_package(modern_sqlite CONFIG)` metadata, `pkg-config` (`modern-sqlite.pc`), and interactive `modern-sqlite` CLI shell:
+
+```sh
+cmake --preset release
+cmake --build --preset release
+cmake --install build/release --prefix /usr/local
+
+# Launch the interactive shell or run one-shot SQL / JSON / box output:
+modern-sqlite -box :memory: "SELECT 'hello' AS greeting, 40 + 2 AS answer;"
+```
+
 ### Minimal C++23 Example
 
 ```cpp
