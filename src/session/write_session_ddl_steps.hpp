@@ -738,10 +738,14 @@ template <typename Statement>
     return StepVirtualTableMutationImpl(stmt, true);
   }
   const auto reg_snap = stmt.state->registrations.snapshot();
+  const std::uint32_t current_schema_format =
+      stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
   auto executed =
       ExecuteVirtualTableMutation(*stmt.vtab_mutation, stmt.vtab_parameters,
                                   VirtualTableMutationContext{
                                       .database = stmt.state->database,
+                                      .writer = stmt.active_statement->writer(),
+                                      .schema_format = current_schema_format,
                                       .catalog = stmt.state->catalog,
                                       .catalog_generation = stmt.state->catalog_generation,
                                       .temporary_storage = &stmt.state->temporary_storage,

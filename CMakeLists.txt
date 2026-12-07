@@ -198,6 +198,9 @@ set(
     src/platform/memory_vfs.cpp
     src/platform/vfs.cpp
     src/runtime/collation.cpp
+    src/runtime/fts5_query.cpp
+    src/runtime/fts5_tokenizer.cpp
+    src/runtime/fts5_vtab.cpp
     src/runtime/function_registry.cpp
     src/runtime/json1_core.cpp
     src/runtime/datetime_functions.cpp
@@ -1211,6 +1214,12 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/platform/windows_vfs.cpp"
   "${PROJECT_SOURCE_DIR}/src/platform/vfs.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/collation.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/fts5_query.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/fts5_query.hpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/fts5_tokenizer.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/fts5_tokenizer.hpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/fts5_vtab.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/fts5_vtab.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/function_registry.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_core.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/datetime_functions.cpp"
@@ -1422,6 +1431,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/sqllogictest/sqllogictest_runner.hpp"
   "${PROJECT_SOURCE_DIR}/tests/sqllogictest/sqllogictest_runner_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/json1_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/session/fts5_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/virtual_table_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/format/record_codec_golden_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/compatibility/rollback_journal_fixture.cpp"

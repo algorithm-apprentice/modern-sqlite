@@ -61,6 +61,8 @@ MaybePrepareVirtualTableMutation(const SyntaxTree& tree, const CatalogSnapshotPt
 
 struct VirtualTableMutationContext {
   BtreeDatabase* database = nullptr;
+  TransactionWriter* writer = nullptr;
+  std::uint32_t schema_format = 4U;
   CatalogSnapshotPtr catalog{};
   std::uint64_t catalog_generation = 0U;
   TemporaryStorageFactory* temporary_storage = nullptr;

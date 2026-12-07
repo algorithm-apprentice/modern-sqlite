@@ -55,6 +55,7 @@ add_executable(
   unit/session/core_pragmas_test.cpp
   unit/session/in_memory_and_extensions_test.cpp
   unit/session/json1_test.cpp
+  unit/session/fts5_test.cpp
   unit/session/virtual_table_test.cpp
   unit/session/window_function_test.cpp
   unit/session/read_session_test.cpp

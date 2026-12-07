@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "datetime_internal.hpp"
+#include "fts5_vtab.hpp"
 #include "json1_internal.hpp"
 #include "like_match.hpp"
 #include "modern_sqlite/base/bytes.hpp"
@@ -1274,6 +1275,16 @@ constexpr std::array kCoreFunctions{
                    FunctionCollationUse::kNone, printf_fn::PrintfFunction},
     ScalarFunction{"format", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
                    FunctionCollationUse::kNone, printf_fn::PrintfFunction},
+    ScalarFunction{"match", FunctionArity::Exact(2), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, fts5_detail::Fts5MatchFallbackFunction},
+    ScalarFunction{"bm25", FunctionArity::AtLeast(1), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, fts5_detail::Fts5Bm25Function},
+    ScalarFunction{"highlight", FunctionArity::Exact(4), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, fts5_detail::Fts5HighlightFunction},
+    ScalarFunction{"snippet", FunctionArity::Exact(6), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, fts5_detail::Fts5SnippetFunction},
+    ScalarFunction{"fts5_source_id", FunctionArity::Exact(0), FunctionDeterminism::kDeterministic,
+                   FunctionCollationUse::kNone, fts5_detail::Fts5SourceIdFunction},
     ScalarFunction{"date", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
                    FunctionCollationUse::kNone, datetime::DateFunction},
     ScalarFunction{"time", FunctionArity::AtLeast(0), FunctionDeterminism::kDeterministic,
