@@ -19,6 +19,7 @@
 
 #include "modern_sqlite/api/sqlite3.h"
 #include "modern_sqlite/base/bytes.hpp"
+#include "modern_sqlite/runtime/printf_core.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/session/write_session.hpp"
 #include "sqlite3_c_api_internal.hpp"
@@ -84,335 +85,105 @@ void RecordMemoryDelta(std::int64_t delta) noexcept {
   return nul != nullptr ? static_cast<std::size_t>(static_cast<const char*>(nul) - str) : max_len;
 }
 
-void AppendPadded(std::string& out, std::string_view text, int width, bool left_align,
-                  char pad_char) {
-  const auto target = width > 0 ? static_cast<std::size_t>(width) : 0U;
-  if (text.size() >= target) {
-    out.append(text);
-    return;
-  }
-  const std::size_t pad = target - text.size();
-  if (left_align) {
-    out.append(text);
-    out.append(pad, ' ');
-  } else {
-    out.append(pad, pad_char);
-    out.append(text);
-  }
-}
+class VaListPrintfSource final : public PrintfArgSource {
+ public:
+  explicit VaListPrintfSource(va_list ap) noexcept { va_copy(ap_, ap); }
 
-[[nodiscard]] std::string FormatUnsignedBase(std::uint64_t value, int base, bool uppercase) {
-  std::array<char, 64> buf{};
-  const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), value, base);
-  if (ec != std::errc{}) {
-    return "0";
-  }
-  std::string result{buf.data(), static_cast<std::size_t>(ptr - buf.data())};
-  if (uppercase) {
-    for (char& c : result) {
-      if (c >= 'a' && c <= 'f') {
-        c = static_cast<char>(c - 'a' + 'A');
-      }
+  ~VaListPrintfSource() override { va_end(ap_); }
+
+  [[nodiscard]] std::int64_t NextInt64(PrintfIntLength length) noexcept override {
+    // NOLINTBEGIN(bugprone-branch-clone) -- va_arg extracts distinct promoted C types per branch.
+    switch (length) {
+      case PrintfIntLength::IntMax:
+        return static_cast<std::int64_t>(va_arg(ap_, std::intmax_t));
+      case PrintfIntLength::PtrDiff:
+        return static_cast<std::int64_t>(va_arg(ap_, std::ptrdiff_t));
+      case PrintfIntLength::LongLong:
+        return static_cast<std::int64_t>(va_arg(ap_, long long));
+      case PrintfIntLength::Long:
+        return static_cast<std::int64_t>(va_arg(ap_, long));
+      case PrintfIntLength::Default:
+        return static_cast<std::int64_t>(va_arg(ap_, int));
     }
+    // NOLINTEND(bugprone-branch-clone)
+    return 0;
   }
-  return result;
-}
 
-struct DoubleFormatSpec {
-  char conv = 'g';
-  int precision = -1;
+  [[nodiscard]] std::uint64_t NextUint64(PrintfIntLength length) noexcept override {
+    // NOLINTBEGIN(bugprone-branch-clone) -- va_arg extracts distinct promoted C types per branch.
+    switch (length) {
+      case PrintfIntLength::IntMax:
+        return static_cast<std::uint64_t>(va_arg(ap_, std::uintmax_t));
+      case PrintfIntLength::PtrDiff:
+        return static_cast<std::uint64_t>(va_arg(ap_, std::size_t));
+      case PrintfIntLength::LongLong:
+        return static_cast<std::uint64_t>(va_arg(ap_, unsigned long long));
+      case PrintfIntLength::Long:
+        return static_cast<std::uint64_t>(va_arg(ap_, unsigned long));
+      case PrintfIntLength::Default:
+        return static_cast<std::uint64_t>(va_arg(ap_, unsigned int));
+    }
+    // NOLINTEND(bugprone-branch-clone)
+    return 0U;
+  }
+
+  [[nodiscard]] std::uint64_t NextPointer() noexcept override {
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(va_arg(ap_, void*)));
+  }
+
+  [[nodiscard]] double NextDouble() noexcept override { return va_arg(ap_, double); }
+
+  [[nodiscard]] std::int64_t NextDynamicInt() noexcept override {
+    return static_cast<std::int64_t>(va_arg(ap_, int));
+  }
+
+  [[nodiscard]] Result<PrintfStringArg> NextString(bool free_after_use,
+                                                   std::optional<std::size_t> max_scan_len,
+                                                   std::string& scratch) override {
+    if (free_after_use) {
+      char* const owned = va_arg(ap_, char*);
+      const SqliteFreeGuard z_guard{owned};
+      if (owned == nullptr) {
+        return PrintfStringArg{.value = {}, .is_null = true};
+      }
+      if (max_scan_len.has_value() && *max_scan_len == 0U) {
+        scratch.clear();
+        return PrintfStringArg{.value = {}, .is_null = false};
+      }
+      const std::size_t len =
+          max_scan_len.has_value() ? BoundedStrlen(owned, *max_scan_len) : std::strlen(owned);
+      scratch.assign(owned, len);
+      return PrintfStringArg{.value = scratch, .is_null = false};
+    }
+    const char* const str = va_arg(ap_, const char*);
+    if (str == nullptr) {
+      return PrintfStringArg{.value = {}, .is_null = true};
+    }
+    if (max_scan_len.has_value() && *max_scan_len == 0U) {
+      return PrintfStringArg{.value = {}, .is_null = false};
+    }
+    const std::size_t len =
+        max_scan_len.has_value() ? BoundedStrlen(str, *max_scan_len) : std::strlen(str);
+    return PrintfStringArg{.value = std::string_view{str, len}, .is_null = false};
+  }
+
+  [[nodiscard]] Result<std::string_view> NextChar(std::string& scratch) override {
+    const char ch = static_cast<char>(va_arg(ap_, int));
+    scratch.assign(1U, ch);
+    return std::string_view{scratch};
+  }
+
+ private:
+  va_list ap_{};
 };
 
-// Formats floating point values using compile-time literal format strings (zero
-// -Wformat-nonliteral) and dynamically grows the buffer so arbitrarily large numbers (e.g., 1e300)
-// never truncate.
-[[nodiscard]] std::string FormatDoubleLiteral(double value, DoubleFormatSpec spec) {
-  const auto run_fmt = [&](char* dst, std::size_t cap) -> int {
-    switch (spec.conv) {
-      case 'f':
-      case 'F':
-        return spec.precision >= 0 ? std::snprintf(dst, cap, "%.*f", spec.precision, value)
-                                   : std::snprintf(dst, cap, "%f", value);
-      case 'e':
-        return spec.precision >= 0 ? std::snprintf(dst, cap, "%.*e", spec.precision, value)
-                                   : std::snprintf(dst, cap, "%e", value);
-      case 'E':
-        return spec.precision >= 0 ? std::snprintf(dst, cap, "%.*E", spec.precision, value)
-                                   : std::snprintf(dst, cap, "%E", value);
-      case 'G':
-        return spec.precision >= 0 ? std::snprintf(dst, cap, "%.*G", spec.precision, value)
-                                   : std::snprintf(dst, cap, "%G", value);
-      default:
-        return spec.precision >= 0 ? std::snprintf(dst, cap, "%.*g", spec.precision, value)
-                                   : std::snprintf(dst, cap, "%g", value);
-    }
-  };
-  std::array<char, 128> small{};
-  const int needed = run_fmt(small.data(), small.size());
-  if (needed < 0) {
-    return {};
-  }
-  if (static_cast<std::size_t>(needed) < small.size()) {
-    return std::string{small.data(), static_cast<std::size_t>(needed)};
-  }
-  std::string large(static_cast<std::size_t>(needed) + 1U, '\0');
-  const int written = run_fmt(large.data(), large.size());
-  if (written < 0) {
-    return {};
-  }
-  large.resize(static_cast<std::size_t>(written));
-  return large;
-}
-
-// Self-contained SQLite printf formatter:
-// - Uses only compile-time literal format strings (passes -Wformat=2 -Werror on GCC & Clang)
-// - Supports dynamic `*` width/precision, length modifiers h/hh/l/ll/z/j/t
-// - Handles arbitrary output sizes without truncation
-// - Matches SQLite's `%s` NULL -> "" and `%q`/`%Q`/`%w`/`%z` conventions.
-[[nodiscard]] std::string FormatSqlitePrintf(const char* fmt, va_list ap) {
-  std::string out;
+[[nodiscard]] Result<std::string> FormatSqlitePrintf(const char* fmt, va_list ap,
+                                                     PrintfOptions options) {
   if (fmt == nullptr) {
-    return out;
+    return std::string{};
   }
-  const char* p = fmt;
-  while (*p != '\0') {
-    if (*p != '%') {
-      out.push_back(*p++);
-      continue;
-    }
-    ++p;
-    if (*p == '%') {
-      out.push_back('%');
-      ++p;
-      continue;
-    }
-
-    bool left_align = false;
-    bool plus_sign = false;
-    bool space_sign = false;
-    bool alt_form = false;
-    bool zero_pad = false;
-    while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') {
-      if (*p == '-') {
-        left_align = true;
-      } else if (*p == '+') {
-        plus_sign = true;
-      } else if (*p == ' ') {
-        space_sign = true;
-      } else if (*p == '#') {
-        alt_form = true;
-      } else if (*p == '0') {
-        zero_pad = true;
-      }
-      ++p;
-    }
-
-    int width = 0;
-    if (*p == '*') {
-      width = va_arg(ap, int);
-      if (width < 0) {
-        left_align = true;
-        width = width == (std::numeric_limits<int>::min)() ? 0 : -width;
-      }
-      ++p;
-    } else {
-      while (*p >= '0' && *p <= '9') {
-        if (width < 100'000'000) {
-          width = width * 10 + (*p - '0');
-        }
-        ++p;
-      }
-    }
-
-    int precision = -1;
-    if (*p == '.') {
-      ++p;
-      precision = 0;
-      if (*p == '*') {
-        precision = va_arg(ap, int);
-        if (precision < 0) {
-          precision = -1;
-        }
-        ++p;
-      } else {
-        while (*p >= '0' && *p <= '9') {
-          if (precision < 100'000'000) {
-            precision = precision * 10 + (*p - '0');
-          }
-          ++p;
-        }
-      }
-    }
-
-    int long_count = 0;
-    bool is_size_t = false;
-    while (*p == 'l' || *p == 'h' || *p == 'z' || *p == 'j' || *p == 't') {
-      if (*p == 'l') {
-        if (long_count < 2) {
-          ++long_count;
-        }
-      } else if (*p == 'z' || *p == 'j' || *p == 't') {
-        is_size_t = true;
-      }
-      ++p;
-    }
-    if (*p == '\0') {
-      break;
-    }
-    const char conv = *p++;
-
-    if (conv == 'q' || conv == 'Q' || conv == 'w') {
-      const char* const str = va_arg(ap, const char*);
-      if (str == nullptr) {
-        const std::string_view null_txt = (conv == 'Q') ? "NULL" : "(NULL)";
-        AppendPadded(out, null_txt, width, left_align, ' ');
-        continue;
-      }
-      const std::size_t raw_len = precision >= 0
-                                      ? BoundedStrlen(str, static_cast<std::size_t>(precision))
-                                      : std::strlen(str);
-      const char quote = (conv == 'w') ? '"' : '\'';
-      std::string quoted;
-      quoted.reserve(raw_len + 4U);
-      if (conv == 'Q') {
-        quoted.push_back('\'');
-      }
-      for (std::size_t i = 0U; i < raw_len; ++i) {
-        quoted.push_back(str[i]);
-        if (str[i] == quote) {
-          quoted.push_back(quote);
-        }
-      }
-      if (conv == 'Q') {
-        quoted.push_back('\'');
-      }
-      AppendPadded(out, quoted, width, left_align, ' ');
-      continue;
-    }
-    if (conv == 'z' || conv == 's') {
-      char* const mutable_str = (conv == 'z') ? va_arg(ap, char*) : nullptr;
-      const SqliteFreeGuard z_guard{mutable_str};
-      const char* const str = (conv == 'z') ? mutable_str : va_arg(ap, const char*);
-      std::string_view sv;
-      if (str != nullptr) {
-        const std::size_t len = precision >= 0
-                                    ? BoundedStrlen(str, static_cast<std::size_t>(precision))
-                                    : std::strlen(str);
-        sv = std::string_view{str, len};
-      }
-      AppendPadded(out, sv, width, left_align, ' ');
-      continue;
-    }
-    if (conv == 'c') {
-      const char ch = static_cast<char>(va_arg(ap, int));
-      const std::size_t repeat = precision > 0 ? static_cast<std::size_t>(precision) : 1U;
-      const std::string piece(repeat, ch);
-      AppendPadded(out, piece, width, left_align, ' ');
-      continue;
-    }
-    if (conv == 'd' || conv == 'i') {
-      // NOLINTBEGIN(bugprone-branch-clone) -- va_arg extracts distinct promoted C types per branch.
-      std::int64_t sval = 0;
-      if (is_size_t) {
-        sval = static_cast<std::int64_t>(va_arg(ap, std::ptrdiff_t));
-      } else if (long_count >= 2) {
-        sval = static_cast<std::int64_t>(va_arg(ap, long long));
-      } else if (long_count == 1) {
-        sval = static_cast<std::int64_t>(va_arg(ap, long));
-      } else {
-        sval = static_cast<std::int64_t>(va_arg(ap, int));
-      }
-      // NOLINTEND(bugprone-branch-clone)
-      const bool neg = sval < 0;
-      const std::uint64_t mag =
-          neg ? (static_cast<std::uint64_t>(-(sval + 1)) + 1U) : static_cast<std::uint64_t>(sval);
-      std::string digits =
-          (precision == 0 && mag == 0U) ? std::string{} : FormatUnsignedBase(mag, 10, false);
-      if (precision > 0 && digits.size() < static_cast<std::size_t>(precision)) {
-        digits.insert(0U, static_cast<std::size_t>(precision) - digits.size(), '0');
-      }
-      std::string prefix;
-      if (neg) {
-        prefix = "-";
-      } else if (plus_sign) {
-        prefix = "+";
-      } else if (space_sign) {
-        prefix = " ";
-      }
-      if (zero_pad && !left_align && precision < 0 && width > 0 &&
-          prefix.size() + digits.size() < static_cast<std::size_t>(width)) {
-        digits.insert(0U, static_cast<std::size_t>(width) - prefix.size() - digits.size(), '0');
-      }
-      AppendPadded(out, prefix + digits, width, left_align, ' ');
-      continue;
-    }
-    if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o' || conv == 'p') {
-      std::uint64_t uval = 0U;
-      int base = 10;
-      bool upper = false;
-      if (conv == 'p') {
-        uval = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(va_arg(ap, void*)));
-        base = 16;
-        alt_form = true;
-      } else {
-        // NOLINTBEGIN(bugprone-branch-clone) -- va_arg extracts distinct promoted C types.
-        if (is_size_t) {
-          uval = static_cast<std::uint64_t>(va_arg(ap, std::size_t));
-        } else if (long_count >= 2) {
-          uval = static_cast<std::uint64_t>(va_arg(ap, unsigned long long));
-        } else if (long_count == 1) {
-          uval = static_cast<std::uint64_t>(va_arg(ap, unsigned long));
-        } else {
-          uval = static_cast<std::uint64_t>(va_arg(ap, unsigned int));
-        }
-        // NOLINTEND(bugprone-branch-clone)
-        if (conv == 'x') {
-          base = 16;
-        } else if (conv == 'X') {
-          base = 16;
-          upper = true;
-        } else if (conv == 'o') {
-          base = 8;
-        }
-      }
-      std::string digits = (precision == 0 && uval == 0U && conv != 'p')
-                               ? std::string{}
-                               : FormatUnsignedBase(uval, base, upper);
-      if (precision > 0 && digits.size() < static_cast<std::size_t>(precision)) {
-        digits.insert(0U, static_cast<std::size_t>(precision) - digits.size(), '0');
-      }
-      std::string prefix;
-      if (alt_form && (uval != 0U || conv == 'p')) {
-        if (base == 16) {
-          prefix = upper ? "0X" : "0x";
-        } else if (base == 8 && (digits.empty() || digits[0] != '0')) {
-          prefix = "0";
-        }
-      }
-      if (zero_pad && !left_align && precision < 0 && width > 0 &&
-          prefix.size() + digits.size() < static_cast<std::size_t>(width)) {
-        digits.insert(0U, static_cast<std::size_t>(width) - prefix.size() - digits.size(), '0');
-      }
-      AppendPadded(out, prefix + digits, width, left_align, ' ');
-      continue;
-    }
-    if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
-      const double dval = va_arg(ap, double);
-      std::string formatted =
-          FormatDoubleLiteral(dval, DoubleFormatSpec{.conv = conv, .precision = precision});
-      if (!formatted.empty() && formatted[0] != '-') {
-        if (plus_sign) {
-          formatted.insert(0U, 1U, '+');
-        } else if (space_sign) {
-          formatted.insert(0U, 1U, ' ');
-        }
-      }
-      AppendPadded(out, formatted, width, left_align,
-                   (zero_pad && !left_align && std::isfinite(dval)) ? '0' : ' ');
-      continue;
-    }
-  }
-  return out;
+  VaListPrintfSource source{ap};
+  return FormatSqlitePrintfCore(std::string_view{fmt}, source, options);
 }
 
 }  // namespace
@@ -1394,8 +1165,16 @@ int sqlite3_strnicmp(const char* left,  // NOLINT(bugprone-easily-swappable-para
 
 char* sqlite3_vmprintf(const char* fmt, va_list ap) {
   try {
-    const std::string formatted = FormatSqlitePrintf(fmt, ap);
-    return DuplicateToSqliteMalloc(formatted);
+    auto formatted = FormatSqlitePrintf(fmt, ap,
+                                        PrintfOptions{
+                                            .max_bytes = 1'000'000'000U,
+                                            .truncate_at_max = false,
+                                            .nan_as_zero = false,
+                                        });
+    if (!formatted.has_value()) {
+      return nullptr;
+    }
+    return DuplicateToSqliteMalloc(*formatted);
   } catch (...) {
     return nullptr;
   }
@@ -1414,11 +1193,20 @@ char* sqlite3_vsnprintf(int n, char* buf, const char* fmt, va_list ap) {
     return buf;
   }
   try {
-    const std::string formatted = FormatSqlitePrintf(fmt, ap);
-    const std::size_t copy_len =
-        std::min<std::size_t>(formatted.size(), static_cast<std::size_t>(n) - 1U);
+    const std::size_t max_chars = static_cast<std::size_t>(n) - 1U;
+    auto formatted = FormatSqlitePrintf(fmt, ap,
+                                        PrintfOptions{
+                                            .max_bytes = max_chars,
+                                            .truncate_at_max = true,
+                                            .nan_as_zero = false,
+                                        });
+    if (!formatted.has_value()) {
+      buf[0] = '\0';
+      return buf;
+    }
+    const std::size_t copy_len = std::min<std::size_t>(formatted->size(), max_chars);
     if (copy_len > 0U) {
-      std::memcpy(buf, formatted.data(), copy_len);
+      std::memcpy(buf, formatted->data(), copy_len);
     }
     buf[copy_len] = '\0';
   } catch (...) {

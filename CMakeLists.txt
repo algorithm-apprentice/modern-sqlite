@@ -169,6 +169,7 @@ set(
     src/runtime/json1_core.cpp
     src/runtime/json1_functions.cpp
     src/runtime/json1_vtab.cpp
+    src/runtime/printf_core.cpp
     src/runtime/printf_functions.cpp
     src/runtime/sql_value.cpp
     src/runtime/sqlite_float.cpp
@@ -1340,6 +1341,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/platform/vfs.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/collation.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/function_registry.hpp"
+  "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/printf_core.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/result_column_metadata.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/sql_value.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/virtual_table.hpp"
@@ -1446,6 +1448,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_core.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/datetime_functions.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_functions.cpp"
+  "${PROJECT_SOURCE_DIR}/src/runtime/printf_core.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/printf_functions.cpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/runtime/json1_vtab.cpp"

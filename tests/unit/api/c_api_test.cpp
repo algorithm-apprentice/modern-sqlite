@@ -559,6 +559,78 @@ TEST(CApi, AdversarialReviewRegressions) {
     ASSERT_NE(big, nullptr);
     EXPECT_GT(std::strlen(big), 140U);
     sqlite3_free(big);
+
+    // Unified printf_core SQLite 3.54.1 parity: sign before zero-pad, commas, #0 hex,
+    // %p/%#p, Inf/NaN, UTF-8 '!', negative dynamic precision, and bounded truncation freeing %z.
+    char* sign_pad = sqlite3_mprintf("%08.2f", -3.5);
+    ASSERT_NE(sign_pad, nullptr);
+    EXPECT_STREQ(sign_pad, "-0003.50");
+    sqlite3_free(sign_pad);
+
+    char* parity = sqlite3_mprintf(
+        "%,d|%,.2f|%#08x|%#p|%p|%f|%f|%f|%F", 1234567, 1234567.5, 255U,
+        reinterpret_cast<void*>(std::uintptr_t{0x1234}), static_cast<void*>(nullptr),
+        std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::quiet_NaN(), 1.5);
+    ASSERT_NE(parity, nullptr);
+    EXPECT_STREQ(parity, "1,234,567|1,234,567.50|0x000000ff|0x1234|0|Inf|-Inf|NaN|");
+    sqlite3_free(parity);
+
+    char* zero_prec = sqlite3_mprintf("%.0d|%.0x|%.*s|%.*d", 0, 0U, -3, "abcdef", -3, 5);
+    ASSERT_NE(zero_prec, nullptr);
+    EXPECT_STREQ(zero_prec, "0|0|abc|005");
+    sqlite3_free(zero_prec);
+
+    char* utf8_bang =
+        sqlite3_mprintf("%!5s|%!5.2s", "\xC3\xA9\xC3\xA9", "\xC3\xA9\xC3\xA9\xC3\xA9");
+    ASSERT_NE(utf8_bang, nullptr);
+    EXPECT_STREQ(utf8_bang, "   \xC3\xA9\xC3\xA9|   \xC3\xA9\xC3\xA9");
+    sqlite3_free(utf8_bang);
+
+    const sqlite3_int64 mem_before = sqlite3_memory_used();
+    char* owned_direct = sqlite3_mprintf("owned_value");
+    ASSERT_NE(owned_direct, nullptr);
+    char* from_z = sqlite3_mprintf("[%z]", owned_direct);
+    ASSERT_NE(from_z, nullptr);
+    EXPECT_STREQ(from_z, "[owned_value]");
+    sqlite3_free(from_z);
+    EXPECT_EQ(sqlite3_memory_used(), mem_before);
+
+    std::array<char, 16> small_buf{};
+    char* owned_z = sqlite3_mprintf("freed_even_after_truncation");
+    ASSERT_NE(owned_z, nullptr);
+    EXPECT_STREQ(sqlite3_snprintf(static_cast<int>(small_buf.size()), small_buf.data(),
+                                  "%99999999d%z", 42, owned_z),
+                 "               ");
+    EXPECT_EQ(sqlite3_memory_used(), mem_before);
+
+    EXPECT_STREQ(
+        sqlite3_snprintf(static_cast<int>(small_buf.size()), small_buf.data(), "%.99999999c", 'x'),
+        "xxxxxxxxxxxxxxx");
+    EXPECT_STREQ(
+        sqlite3_snprintf(static_cast<int>(small_buf.size()), small_buf.data(), "%,.99999999d", 5),
+        "0,000,000,000,0");
+    EXPECT_STREQ(
+        sqlite3_snprintf(static_cast<int>(small_buf.size()), small_buf.data(), "%,100.1000d", 5),
+        "0,000,000,000,0");
+    EXPECT_STREQ(sqlite3_snprintf(static_cast<int>(small_buf.size()), small_buf.data(),
+                                  "%,100.99999999d", 5),
+                 "0,000,000,000,0");
+    std::array<char, 8> tiny_q{};
+    EXPECT_STREQ(sqlite3_snprintf(static_cast<int>(tiny_q.size()), tiny_q.data(), "%Q", "a'b'c'd"),
+                 "'a''b''");
+    EXPECT_STREQ(
+        sqlite3_snprintf(static_cast<int>(tiny_q.size()), tiny_q.data(), "%20Q", "a'b'c'd'e'f'g"),
+        "'a''b''");
+    EXPECT_STREQ(
+        sqlite3_snprintf(static_cast<int>(tiny_q.size()), tiny_q.data(), "%14Q", "a'b'c'd"),
+        "  'a''b");
+
+    char* intmax_res =
+        sqlite3_mprintf("%jd|%td", std::intmax_t{1234567890123LL}, std::ptrdiff_t{-42});
+    ASSERT_NE(intmax_res, nullptr);
+    EXPECT_STREQ(intmax_res, "1234567890123|-42");
+    sqlite3_free(intmax_res);
   }
 
   // C2: sqlite3_close_v2(db) inside sqlite3_exec callback must not UAF when exec exits.
