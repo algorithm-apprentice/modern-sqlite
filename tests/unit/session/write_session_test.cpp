@@ -20,6 +20,7 @@
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/catalog/catalog_loader.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
+#include "modern_sqlite/storage/btree/database.hpp"
 #include "modern_sqlite/syntax/ast.hpp"
 #include "tests/unit/pager/write_pager_test_support.hpp"
 

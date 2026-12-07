@@ -667,8 +667,8 @@ LoweringResult<void> PlanLowerer::NativeOriginFailure(PlanLoweringErrorCode code
 
 std::expected<std::optional<BoundExpressionId>, PlanLoweringErrorCode>
 PlanLowerer::SimplifiedLogicalOperand(const BoundBinaryExpression& binary) const {
-  return binder_detail::SelectLogicalOperand(
-      expressions_, binary, [this](BoundExpressionId id) { return NativeTruthHint(id); });
+  return SelectLogicalOperand(expressions_, binary,
+                              [this](BoundExpressionId id) { return NativeTruthHint(id); });
 }
 
 bool PlanLowerer::ExpressionHasSubqueryFlag(BoundExpressionId id) const {
@@ -676,7 +676,7 @@ bool PlanLowerer::ExpressionHasSubqueryFlag(BoundExpressionId id) const {
 }
 
 std::optional<BoundExpressionId> PlanLowerer::NumericLiteralOperand(BoundExpressionId id) const {
-  const auto root = binder_detail::UnaliasedExpressionId(expressions_, id);
+  const auto root = UnaliasedExpressionId(expressions_, id);
   const auto& payload = Expression(root).payload;
   if (const auto* token = std::get_if<BoundLiteralTokenExpression>(&payload); token != nullptr) {
     return token->kind == LiteralKind::Integer || token->kind == LiteralKind::Real

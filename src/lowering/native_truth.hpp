@@ -1,5 +1,5 @@
-#ifndef MODERN_SQLITE_BINDER_NATIVE_TRUTH_HPP_
-#define MODERN_SQLITE_BINDER_NATIVE_TRUTH_HPP_
+#ifndef MODERN_SQLITE_LOWERING_NATIVE_TRUTH_HPP_
+#define MODERN_SQLITE_LOWERING_NATIVE_TRUTH_HPP_
 
 #include <cassert>
 #include <cstdint>
@@ -12,7 +12,7 @@
 #include "modern_sqlite/base/compiler_continuation.hpp"
 #include "modern_sqlite/binder/bound_select.hpp"
 
-namespace modern_sqlite::binder_detail {
+namespace modern_sqlite::lowering_detail {
 
 [[nodiscard]] inline BoundExpressionId UnaliasedExpressionId(
     std::span<const BoundExpression> expressions, BoundExpressionId id) {
@@ -103,6 +103,6 @@ template <typename TruthObserver>
   }
 }
 
-}  // namespace modern_sqlite::binder_detail
+}  // namespace modern_sqlite::lowering_detail
 
-#endif  // MODERN_SQLITE_BINDER_NATIVE_TRUTH_HPP_
+#endif  // MODERN_SQLITE_LOWERING_NATIVE_TRUTH_HPP_

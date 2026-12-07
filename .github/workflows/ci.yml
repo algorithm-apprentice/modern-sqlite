@@ -268,7 +268,7 @@ jobs:
             "-DMODERN_SQLITE_CLANG_TIDY_EXECUTABLE=$clangTidy"
           if ($LASTEXITCODE -ne 0) { throw "Could not configure native Windows quality" }
           cmake --build build\windows-quality --parallel 2 --target `
-            CMakeFiles/modern_sqlite.dir/src/platform/windows_vfs.cpp.obj
+            CMakeFiles/modern_sqlite_platform.dir/src/platform/windows_vfs.cpp.obj
       - name: Report compiler cache
         run: ccache --show-stats
 

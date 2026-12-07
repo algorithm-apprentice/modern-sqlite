@@ -15,6 +15,7 @@ class BytecodeLayeringTest(unittest.TestCase):
         self.assertSetEqual(
             {
                 "modern_sqlite/base/result.hpp",
+                "modern_sqlite/runtime/result_column_metadata.hpp",
                 "modern_sqlite/runtime/sql_value.hpp",
             },
             includes,

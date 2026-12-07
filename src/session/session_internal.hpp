@@ -17,6 +17,7 @@
 #include "modern_sqlite/optimizer/physical_plan.hpp"
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/planner/logical_plan.hpp"
+#include "modern_sqlite/storage/btree/database.hpp"
 #include "modern_sqlite/syntax/parser.hpp"
 
 namespace modern_sqlite::session_detail {

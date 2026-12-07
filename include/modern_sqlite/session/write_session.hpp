@@ -7,17 +7,19 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <utility>
 
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
-#include "modern_sqlite/bytecode/program.hpp"
 #include "modern_sqlite/platform/vfs.hpp"
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/runtime/function_registry.hpp"
+#include "modern_sqlite/runtime/result_column_metadata.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/runtime/virtual_table.hpp"
-#include "modern_sqlite/temporary_storage/temporary_storage.hpp"
+#include "modern_sqlite/temporary_storage/options.hpp"
 #include "modern_sqlite/text/text.hpp"
 
 namespace modern_sqlite {

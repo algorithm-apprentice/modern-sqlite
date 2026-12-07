@@ -13,8 +13,10 @@
 #include <utility>
 
 #include "modern_sqlite/base/result.hpp"
+#include "modern_sqlite/bytecode/program.hpp"
 #include "modern_sqlite/session/write_session.hpp"
 #include "modern_sqlite/syntax/lexer.hpp"
+#include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
 #include "session_internal.hpp"
 #include "write_session_alter.hpp"

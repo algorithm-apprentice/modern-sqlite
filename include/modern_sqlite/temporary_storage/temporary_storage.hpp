@@ -14,6 +14,7 @@
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/platform/vfs.hpp"
+#include "modern_sqlite/temporary_storage/options.hpp"
 
 namespace modern_sqlite {
 
@@ -35,18 +36,6 @@ class StatementStorageAccess;
 class RelationArenaAccess;
 class BoundedTopNAccess;
 }  // namespace temporary_storage_detail
-
-enum class TemporaryStoreMode : std::uint8_t {
-  File,
-  Memory,
-};
-
-struct TemporaryStorageOptions {
-  TemporaryStoreMode mode = TemporaryStoreMode::File;
-  std::optional<ByteCount> sorter_memory_threshold{};
-
-  constexpr auto operator<=>(const TemporaryStorageOptions&) const noexcept = default;
-};
 
 [[nodiscard]] Result<void> ValidateTemporaryStorageOptions(TemporaryStorageOptions options);
 

@@ -8,9 +8,11 @@
 
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
-#include "modern_sqlite/storage/btree/database.hpp"
 
 namespace modern_sqlite {
+
+class BtreeDatabase;
+class Pager;
 
 struct TempSchemaEntry {
   std::string object_type{};
