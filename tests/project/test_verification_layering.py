@@ -184,11 +184,12 @@ class VerificationLayeringTest(unittest.TestCase):
 
     def test_ordinary_engine_target_has_no_fuzzer_runtime_flags(self) -> None:
         cmake = (self.root / "CMakeLists.txt").read_text(encoding="utf-8")
-        ordinary_begin = cmake.index("add_library(\n  modern_sqlite\n  STATIC")
+        ordinary_begin = cmake.index("function(modern_sqlite_add_layer_library target_name)")
         fuzz_begin = cmake.index("if(MODERN_SQLITE_BUILD_FUZZERS)")
         ordinary = cmake[ordinary_begin:fuzz_begin]
 
-        self.assertIn("${MODERN_SQLITE_ENGINE_SOURCES}", ordinary)
+        self.assertIn("ALIAS modern_sqlite::modern_sqlite", ordinary)
+        self.assertIn("SOURCES ${MODERN_SQLITE_SESSION_SOURCES}", ordinary)
         self.assertNotIn("-fsanitize=fuzzer", ordinary)
         self.assertNotIn("sqlite3", ordinary)
         self.assertIn(

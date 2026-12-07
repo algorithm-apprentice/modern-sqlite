@@ -22,7 +22,9 @@
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/planner/logical_plan.hpp"
 #include "modern_sqlite/platform/native_vfs.hpp"
+#include "modern_sqlite/storage/btree/database.hpp"
 #include "modern_sqlite/syntax/parser.hpp"
+#include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/vm/vm.hpp"
 #include "session_internal.hpp"
 

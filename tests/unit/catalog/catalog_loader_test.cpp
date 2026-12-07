@@ -28,6 +28,7 @@
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/pager/pager.hpp"
 #include "modern_sqlite/platform/native_vfs.hpp"
+#include "modern_sqlite/storage/btree/database.hpp"
 
 namespace modern_sqlite {
 namespace {

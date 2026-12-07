@@ -146,88 +146,67 @@ modern_sqlite_enable_sanitizers(modern_sqlite_instrumentation)
 modern_sqlite_enable_clang_tidy(modern_sqlite_instrumentation)
 
 set(
-  MODERN_SQLITE_ENGINE_SOURCES
+  MODERN_SQLITE_BASE_SOURCES
     src/base/bytes.cpp
     src/base/coding.cpp
     src/base/result.cpp
-    src/binder/bind_construction.cpp
-    src/binder/bind_cte.cpp
-    src/binder/bind_ddl_dml.cpp
-    src/binder/bind_schema_constraints.cpp
-    src/binder/bind_expressions.cpp
-    src/binder/bind_names.cpp
-    src/binder/bind_ordering_aggregates.cpp
-    src/binder/bind_query.cpp
-    src/binder/bind_sources.cpp
-    src/binder/bind_views_triggers.cpp
-    src/binder/bind_window.cpp
-    src/binder/bound_select.cpp
-    src/binder/expression_comparison.cpp
-    src/bytecode/program.cpp
-    src/bytecode/program_analysis.cpp
-    src/bytecode/program_dataflow.cpp
-    src/bytecode/program_descriptors.cpp
-    src/bytecode/program_validation.cpp
-    src/catalog/catalog.cpp
-    src/catalog/catalog_loader.cpp
-    src/diagnostics/storage_inspector.cpp
-    src/format/record_codec.cpp
-    src/lowering/aggregate_modifier_lowering.cpp
-    src/lowering/global_aggregate_access.cpp
-    src/lowering/grouped_aggregate_lowering.cpp
-    src/lowering/lower_access.cpp
-    src/lowering/lower_aggregates_ordering.cpp
-    src/lowering/lower_builder_values.cpp
-    src/lowering/lower_compound_distinct.cpp
-    src/lowering/lower_descriptors.cpp
-    src/lowering/lower_constraints.cpp
-    src/lowering/lower_expressions.cpp
-    src/lowering/lower_inspect.cpp
-    src/lowering/lower_mutations.cpp
-    src/lowering/lower_registers.cpp
-    src/lowering/lower_streaming_joins.cpp
-    src/lowering/lower_window.cpp
-    src/lowering/plan_lowering.cpp
-    src/optimizer/aggregate_compound_validation.cpp
-    src/optimizer/physical_plan.cpp
-    src/optimizer/predicate_analysis.cpp
-    src/optimizer/where_loop_solver.cpp
-    src/pager/pager.cpp
-    src/pager/wal_pager.cpp
-    src/pager/write_pager.cpp
-    src/planner/logical_plan.cpp
+    src/text/text.cpp
+)
+set(
+  MODERN_SQLITE_PLATFORM_SOURCES
     ${MODERN_SQLITE_PLATFORM_SOURCE}
     src/platform/memory_vfs.cpp
     src/platform/vfs.cpp
+)
+set(
+  MODERN_SQLITE_RUNTIME_SOURCES
     src/runtime/collation.cpp
+    src/runtime/datetime_functions.cpp
     src/runtime/fts5_query.cpp
     src/runtime/fts5_tokenizer.cpp
     src/runtime/fts5_vtab.cpp
     src/runtime/function_registry.cpp
     src/runtime/json1_core.cpp
-    src/runtime/datetime_functions.cpp
     src/runtime/json1_functions.cpp
-    src/runtime/printf_functions.cpp
     src/runtime/json1_vtab.cpp
-    src/runtime/sqlite_float.cpp
+    src/runtime/printf_functions.cpp
     src/runtime/sql_value.cpp
+    src/runtime/sqlite_float.cpp
     src/runtime/virtual_table.cpp
-    src/session/read_session.cpp
-    src/session/session_registrations.cpp
-    src/session/session_sql_runner.cpp
-    src/session/write_session.cpp
-    src/session/write_session_alter.cpp
-    src/session/write_session_alter_rewrite.cpp
-    src/session/write_session_attached.cpp
-    src/session/write_session_drop_ctas.cpp
-    src/session/write_session_ext.cpp
-    src/session/write_session_pragma.cpp
-    src/session/write_session_triggers.cpp
-    src/session/write_session_triggers_steps.cpp
-    src/session/write_session_fk.cpp
-    src/session/write_session_upsert_returning.cpp
-    src/session/write_session_vacuum.cpp
-    src/session/write_session_vtab.cpp
+)
+set(
+  MODERN_SQLITE_SYNTAX_SOURCES
+    src/syntax/ast.cpp
+    src/syntax/ast_statements.cpp
+    src/syntax/lexer.cpp
+    src/syntax/parser.cpp
+    src/syntax/parser_ddl.cpp
+    src/syntax/parser_statements.cpp
+)
+set(
+  MODERN_SQLITE_PAGER_SOURCES
+    src/pager/pager.cpp
+    src/pager/wal_pager.cpp
+    src/pager/write_pager.cpp
+    src/storage/cache/page_cache.cpp
+    src/storage/database_format.cpp
+    src/storage/journal/journal.cpp
+    src/storage/journal/rollback_journal.cpp
+    src/storage/journal/wal.cpp
+    src/storage/journal/wal_format.cpp
+    src/storage/page_bitvec.cpp
+)
+set(
+  MODERN_SQLITE_BYTECODE_SOURCES
+    src/bytecode/program.cpp
+    src/bytecode/program_analysis.cpp
+    src/bytecode/program_dataflow.cpp
+    src/bytecode/program_descriptors.cpp
+    src/bytecode/program_validation.cpp
+)
+set(
+  MODERN_SQLITE_STORAGE_SOURCES
+    src/format/record_codec.cpp
     src/storage/btree/cursor.cpp
     src/storage/btree/database.cpp
     src/storage/btree/page.cpp
@@ -236,25 +215,60 @@ set(
     src/storage/btree/writer_bulk_index.cpp
     src/storage/btree/writer_cursor.cpp
     src/storage/btree/writer_internal.cpp
-    src/storage/cache/page_cache.cpp
-    src/storage/database_format.cpp
-    src/storage/journal/journal.cpp
-    src/storage/journal/rollback_journal.cpp
-    src/storage/journal/wal.cpp
-    src/storage/journal/wal_format.cpp
-    src/storage/page_bitvec.cpp
-    src/syntax/ast.cpp
-    src/syntax/ast_statements.cpp
-    src/syntax/lexer.cpp
-    src/syntax/parser.cpp
-    src/syntax/parser_ddl.cpp
-    src/syntax/parser_statements.cpp
     src/temporary_storage/bounded_top_n.cpp
     src/temporary_storage/ephemeral_relation.cpp
     src/temporary_storage/record_sorter.cpp
     src/temporary_storage/temporary_storage.cpp
-    src/text/text.cpp
     src/transaction/transaction_coordinator.cpp
+)
+set(
+  MODERN_SQLITE_DIAGNOSTICS_SOURCES
+    src/diagnostics/storage_inspector.cpp
+)
+set(
+  MODERN_SQLITE_PLANNER_SOURCES
+    src/binder/bind_construction.cpp
+    src/binder/bind_cte.cpp
+    src/binder/bind_ddl_dml.cpp
+    src/binder/bind_expressions.cpp
+    src/binder/bind_names.cpp
+    src/binder/bind_ordering_aggregates.cpp
+    src/binder/bind_query.cpp
+    src/binder/bind_schema_constraints.cpp
+    src/binder/bind_sources.cpp
+    src/binder/bind_views_triggers.cpp
+    src/binder/bind_window.cpp
+    src/binder/bound_select.cpp
+    src/binder/expression_comparison.cpp
+    src/catalog/catalog.cpp
+    src/catalog/catalog_loader.cpp
+    src/optimizer/aggregate_compound_validation.cpp
+    src/optimizer/physical_plan.cpp
+    src/optimizer/predicate_analysis.cpp
+    src/optimizer/where_loop_solver.cpp
+    src/planner/logical_plan.cpp
+)
+set(
+  MODERN_SQLITE_LOWERING_SOURCES
+    src/lowering/aggregate_modifier_lowering.cpp
+    src/lowering/global_aggregate_access.cpp
+    src/lowering/grouped_aggregate_lowering.cpp
+    src/lowering/lower_access.cpp
+    src/lowering/lower_aggregates_ordering.cpp
+    src/lowering/lower_builder_values.cpp
+    src/lowering/lower_compound_distinct.cpp
+    src/lowering/lower_constraints.cpp
+    src/lowering/lower_descriptors.cpp
+    src/lowering/lower_expressions.cpp
+    src/lowering/lower_inspect.cpp
+    src/lowering/lower_mutations.cpp
+    src/lowering/lower_registers.cpp
+    src/lowering/lower_streaming_joins.cpp
+    src/lowering/lower_window.cpp
+    src/lowering/plan_lowering.cpp
+)
+set(
+  MODERN_SQLITE_VM_SOURCES
     src/vm/vm.cpp
     src/vm/vm_capabilities.cpp
     src/vm/vm_composite_kernels.cpp
@@ -265,35 +279,205 @@ set(
     src/vm/vm_window.cpp
     src/vm/vm_write_kernels.cpp
 )
+set(
+  MODERN_SQLITE_SESSION_SOURCES
+    src/session/read_session.cpp
+    src/session/session_registrations.cpp
+    src/session/session_sql_runner.cpp
+    src/session/write_session.cpp
+    src/session/write_session_alter.cpp
+    src/session/write_session_alter_rewrite.cpp
+    src/session/write_session_attached.cpp
+    src/session/write_session_drop_ctas.cpp
+    src/session/write_session_ext.cpp
+    src/session/write_session_fk.cpp
+    src/session/write_session_pragma.cpp
+    src/session/write_session_triggers.cpp
+    src/session/write_session_triggers_steps.cpp
+    src/session/write_session_upsert_returning.cpp
+    src/session/write_session_vacuum.cpp
+    src/session/write_session_vtab.cpp
+)
 
-add_library(
-  modern_sqlite
-  STATIC
-    ${MODERN_SQLITE_ENGINE_SOURCES}
+set(
+  MODERN_SQLITE_ENGINE_SOURCES
+    ${MODERN_SQLITE_BASE_SOURCES}
+    ${MODERN_SQLITE_PLATFORM_SOURCES}
+    ${MODERN_SQLITE_RUNTIME_SOURCES}
+    ${MODERN_SQLITE_SYNTAX_SOURCES}
+    ${MODERN_SQLITE_PAGER_SOURCES}
+    ${MODERN_SQLITE_BYTECODE_SOURCES}
+    ${MODERN_SQLITE_STORAGE_SOURCES}
+    ${MODERN_SQLITE_DIAGNOSTICS_SOURCES}
+    ${MODERN_SQLITE_PLANNER_SOURCES}
+    ${MODERN_SQLITE_LOWERING_SOURCES}
+    ${MODERN_SQLITE_VM_SOURCES}
+    ${MODERN_SQLITE_SESSION_SOURCES}
 )
-add_library(modern_sqlite::modern_sqlite ALIAS modern_sqlite)
-target_include_directories(
-  modern_sqlite
-  PUBLIC
-    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
-    "$<INSTALL_INTERFACE:include>"
+
+function(modern_sqlite_add_layer_library target_name)
+  cmake_parse_arguments(ARG "" "ALIAS" "SOURCES;PUBLIC_DEPS" ${ARGN})
+  add_library(
+    "${target_name}"
+    STATIC
+      ${ARG_SOURCES}
+  )
+  add_library("${ARG_ALIAS}" ALIAS "${target_name}")
+  target_include_directories(
+    "${target_name}"
+    PUBLIC
+      "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+      "$<INSTALL_INTERFACE:include>"
+  )
+  target_link_libraries(
+    "${target_name}"
+    PUBLIC
+      modern_sqlite_project_options
+      ${ARG_PUBLIC_DEPS}
+    PRIVATE
+      "$<BUILD_INTERFACE:modern_sqlite_project_warnings>"
+  )
+  string(REGEX REPLACE "^modern_sqlite::" "" _modern_sqlite_export_name "${ARG_ALIAS}")
+  set_target_properties(
+    "${target_name}"
+    PROPERTIES
+      EXPORT_NAME "${_modern_sqlite_export_name}"
+      POSITION_INDEPENDENT_CODE ON
+      CXX_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN ON
+  )
+  modern_sqlite_enable_sanitizers("${target_name}")
+  modern_sqlite_enable_clang_tidy("${target_name}")
+endfunction()
+
+# Acyclic layered engine library DAG matching docs/architecture.md:
+modern_sqlite_add_layer_library(
+  modern_sqlite_base
+  ALIAS modern_sqlite::base
+  SOURCES ${MODERN_SQLITE_BASE_SOURCES}
 )
-target_link_libraries(
-  modern_sqlite
-  PUBLIC
-    modern_sqlite_project_options
-  PRIVATE
-    "$<BUILD_INTERFACE:modern_sqlite_project_warnings>"
+modern_sqlite_add_layer_library(
+  modern_sqlite_platform
+  ALIAS modern_sqlite::platform
+  SOURCES ${MODERN_SQLITE_PLATFORM_SOURCES}
+  PUBLIC_DEPS modern_sqlite::base
 )
-set_target_properties(
-  modern_sqlite
-  PROPERTIES
-    POSITION_INDEPENDENT_CODE ON
-    CXX_VISIBILITY_PRESET hidden
-    VISIBILITY_INLINES_HIDDEN ON
+modern_sqlite_add_layer_library(
+  modern_sqlite_runtime
+  ALIAS modern_sqlite::runtime
+  SOURCES ${MODERN_SQLITE_RUNTIME_SOURCES}
+  PUBLIC_DEPS modern_sqlite::base
 )
-modern_sqlite_enable_sanitizers(modern_sqlite)
-modern_sqlite_enable_clang_tidy(modern_sqlite)
+modern_sqlite_add_layer_library(
+  modern_sqlite_syntax
+  ALIAS modern_sqlite::syntax
+  SOURCES ${MODERN_SQLITE_SYNTAX_SOURCES}
+  PUBLIC_DEPS modern_sqlite::base
+)
+modern_sqlite_add_layer_library(
+  modern_sqlite_pager
+  ALIAS modern_sqlite::pager
+  SOURCES ${MODERN_SQLITE_PAGER_SOURCES}
+  PUBLIC_DEPS
+    modern_sqlite::base
+    modern_sqlite::platform
+)
+modern_sqlite_add_layer_library(
+  modern_sqlite_bytecode
+  ALIAS modern_sqlite::bytecode
+  SOURCES ${MODERN_SQLITE_BYTECODE_SOURCES}
+  PUBLIC_DEPS
+    modern_sqlite::base
+    modern_sqlite::runtime
+)
+modern_sqlite_add_layer_library(
+  modern_sqlite_storage
+  ALIAS modern_sqlite::storage
+  SOURCES ${MODERN_SQLITE_STORAGE_SOURCES}
+  PUBLIC_DEPS
+    modern_sqlite::base
+    modern_sqlite::platform
+    modern_sqlite::runtime
+    modern_sqlite::pager
+)
+modern_sqlite_add_layer_library(
+  modern_sqlite_diagnostics
+  ALIAS modern_sqlite::diagnostics
+  SOURCES ${MODERN_SQLITE_DIAGNOSTICS_SOURCES}
+  PUBLIC_DEPS
+    modern_sqlite::base
+    modern_sqlite::platform
+    modern_sqlite::runtime
+    modern_sqlite::pager
+    modern_sqlite::storage
+)
+modern_sqlite_add_layer_library(
+  modern_sqlite_planner
+  ALIAS modern_sqlite::planner
+  SOURCES ${MODERN_SQLITE_PLANNER_SOURCES}
+  PUBLIC_DEPS
+    modern_sqlite::base
+    modern_sqlite::runtime
+    modern_sqlite::syntax
+    modern_sqlite::pager
+    modern_sqlite::storage
+)
+modern_sqlite_add_layer_library(
+  modern_sqlite_lowering
+  ALIAS modern_sqlite::lowering
+  SOURCES ${MODERN_SQLITE_LOWERING_SOURCES}
+  PUBLIC_DEPS
+    modern_sqlite::base
+    modern_sqlite::runtime
+    modern_sqlite::bytecode
+    modern_sqlite::planner
+)
+modern_sqlite_add_layer_library(
+  modern_sqlite_vm
+  ALIAS modern_sqlite::vm
+  SOURCES ${MODERN_SQLITE_VM_SOURCES}
+  PUBLIC_DEPS
+    modern_sqlite::base
+    modern_sqlite::runtime
+    modern_sqlite::bytecode
+    modern_sqlite::pager
+    modern_sqlite::storage
+)
+
+set(
+  MODERN_SQLITE_LOWER_LAYER_TARGETS
+    modern_sqlite_base
+    modern_sqlite_platform
+    modern_sqlite_runtime
+    modern_sqlite_syntax
+    modern_sqlite_pager
+    modern_sqlite_bytecode
+    modern_sqlite_storage
+    modern_sqlite_diagnostics
+    modern_sqlite_planner
+    modern_sqlite_lowering
+    modern_sqlite_vm
+)
+
+modern_sqlite_add_layer_library(
+  modern_sqlite
+  ALIAS modern_sqlite::modern_sqlite
+  SOURCES ${MODERN_SQLITE_SESSION_SOURCES}
+  PUBLIC_DEPS
+    modern_sqlite::base
+    modern_sqlite::platform
+    modern_sqlite::runtime
+    modern_sqlite::syntax
+    modern_sqlite::pager
+    modern_sqlite::bytecode
+    modern_sqlite::storage
+    modern_sqlite::diagnostics
+    modern_sqlite::planner
+    modern_sqlite::lowering
+    modern_sqlite::vm
+)
+# Ensure `--target modern_sqlite` builds every lower layer (e.g. full-quality clang-tidy checks).
+add_dependencies(modern_sqlite ${MODERN_SQLITE_LOWER_LAYER_TARGETS})
 
 if(MODERN_SQLITE_BUILD_FUZZERS)
   include(CheckCXXSourceCompiles)
@@ -892,7 +1076,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_inspect
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::diagnostics
 )
 modern_sqlite_set_project_warnings(modern_sqlite_inspect PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_inspect)
@@ -1047,12 +1231,12 @@ modern_sqlite_enable_clang_tidy(modern_sqlite_cli)
 
 if(MODERN_SQLITE_ENABLE_INSTRUMENTATION)
   target_compile_definitions(
-    modern_sqlite
+    modern_sqlite_base
     PUBLIC
       MODERN_SQLITE_ENABLE_INSTRUMENTATION=1
   )
   target_link_libraries(
-    modern_sqlite
+    modern_sqlite_base
     PRIVATE
       "$<BUILD_INTERFACE:modern_sqlite::instrumentation>"
   )
@@ -1064,6 +1248,7 @@ if(MODERN_SQLITE_INSTALL)
 
   set(_modern_sqlite_install_targets
       modern_sqlite_project_options
+      ${MODERN_SQLITE_LOWER_LAYER_TARGETS}
       modern_sqlite
       modern_sqlite_c_api
       modern_sqlite_cli
@@ -1155,6 +1340,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/platform/vfs.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/collation.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/function_registry.hpp"
+  "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/result_column_metadata.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/sql_value.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/runtime/virtual_table.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/session/read_session.hpp"
@@ -1174,6 +1360,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/syntax/ast.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/syntax/lexer.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/syntax/parser.hpp"
+  "${PROJECT_SOURCE_DIR}/include/modern_sqlite/temporary_storage/options.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/temporary_storage/temporary_storage.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/text/text.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/transaction/transaction_coordinator.hpp"
@@ -1200,7 +1387,6 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/binder/bound_select.cpp"
   "${PROJECT_SOURCE_DIR}/src/binder/constant_expression.hpp"
   "${PROJECT_SOURCE_DIR}/src/binder/expression_comparison.cpp"
-  "${PROJECT_SOURCE_DIR}/src/binder/native_truth.hpp"
   "${PROJECT_SOURCE_DIR}/src/binder/statement_binder_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program.cpp"
   "${PROJECT_SOURCE_DIR}/src/bytecode/program_analysis.cpp"
@@ -1232,6 +1418,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_registers.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_streaming_joins.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/lower_window.cpp"
+  "${PROJECT_SOURCE_DIR}/src/lowering/native_truth.hpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowerer_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering.cpp"
   "${PROJECT_SOURCE_DIR}/src/lowering/plan_lowering_internal.hpp"

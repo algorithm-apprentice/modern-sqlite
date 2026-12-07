@@ -11,12 +11,13 @@
 #include "modern_sqlite/base/bytes.hpp"
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
-#include "modern_sqlite/platform/vfs.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "modern_sqlite/storage/page_number.hpp"
 
 namespace modern_sqlite {
+
+class Vfs;
 
 enum class StorageIssueCode : std::uint8_t {
   HeaderInvariant,

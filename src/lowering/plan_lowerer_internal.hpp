@@ -22,7 +22,6 @@
 #include <vector>
 
 #include "../binder/constant_expression.hpp"
-#include "../binder/native_truth.hpp"
 #include "aggregate_modifier_lowering.hpp"
 #include "global_aggregate_access.hpp"
 #include "grouped_aggregate_lowering.hpp"
@@ -30,6 +29,7 @@
 #include "modern_sqlite/lowering/plan_lowering.hpp"
 #include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/text/text.hpp"
+#include "native_truth.hpp"
 #include "plan_lowering_internal.hpp"
 
 namespace modern_sqlite::lowering_detail {

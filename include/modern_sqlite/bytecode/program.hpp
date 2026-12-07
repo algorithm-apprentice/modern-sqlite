@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "modern_sqlite/base/result.hpp"
+#include "modern_sqlite/runtime/result_column_metadata.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 
 namespace modern_sqlite {
@@ -411,12 +412,6 @@ struct MutationResultMetadata {
   std::string target_table_name{};
 
   [[nodiscard]] bool operator==(const MutationResultMetadata&) const noexcept = default;
-};
-
-struct ResultColumnMetadata {
-  std::string name;
-  std::optional<std::string> declared_type;
-  TypeAffinity affinity;
 };
 
 struct SchemaVersionRequirement {

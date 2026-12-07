@@ -104,12 +104,12 @@ modern_sqlite_enable_clang_tidy(modern_sqlite_unit_tests)
 include(GoogleTest)
 if(WIN32)
   add_executable(modern_sqlite_windows_vfs_probe platform/windows_vfs_probe.cpp)
-  target_link_libraries(modern_sqlite_windows_vfs_probe PRIVATE modern_sqlite::modern_sqlite)
+  target_link_libraries(modern_sqlite_windows_vfs_probe PRIVATE modern_sqlite::platform)
   target_include_directories(modern_sqlite_windows_vfs_probe PRIVATE "${PROJECT_SOURCE_DIR}")
   modern_sqlite_set_project_warnings(modern_sqlite_windows_vfs_probe PRIVATE)
   modern_sqlite_enable_clang_tidy(modern_sqlite_windows_vfs_probe)
   add_executable(modern_sqlite_windows_vfs_oom_test platform/windows_vfs_oom_test.cpp)
-  target_link_libraries(modern_sqlite_windows_vfs_oom_test PRIVATE modern_sqlite::modern_sqlite)
+  target_link_libraries(modern_sqlite_windows_vfs_oom_test PRIVATE modern_sqlite::platform)
   target_include_directories(modern_sqlite_windows_vfs_oom_test PRIVATE "${PROJECT_SOURCE_DIR}")
   modern_sqlite_set_project_warnings(modern_sqlite_windows_vfs_oom_test PRIVATE)
   modern_sqlite_enable_clang_tidy(modern_sqlite_windows_vfs_oom_test)
@@ -122,7 +122,7 @@ if(WIN32)
   target_link_libraries(
     modern_sqlite_windows_vfs_tests
     PRIVATE
-      modern_sqlite::modern_sqlite
+      modern_sqlite::platform
       GTest::gtest_main
   )
   modern_sqlite_set_project_warnings(modern_sqlite_windows_vfs_tests PRIVATE)
@@ -201,7 +201,7 @@ add_executable(
 )
 target_link_libraries(
   modern_sqlite_record_codec_allocation_test
-  PRIVATE modern_sqlite::modern_sqlite
+  PRIVATE modern_sqlite::storage
 )
 modern_sqlite_set_project_warnings(modern_sqlite_record_codec_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_record_codec_allocation_test)
@@ -217,7 +217,7 @@ target_include_directories(
   modern_sqlite_compiler_continuation_allocation_test PRIVATE "${PROJECT_SOURCE_DIR}"
 )
 target_link_libraries(
-  modern_sqlite_compiler_continuation_allocation_test PRIVATE modern_sqlite::modern_sqlite
+  modern_sqlite_compiler_continuation_allocation_test PRIVATE modern_sqlite::base
 )
 modern_sqlite_set_project_warnings(modern_sqlite_compiler_continuation_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_compiler_continuation_allocation_test)
@@ -248,7 +248,7 @@ target_include_directories(
 )
 target_link_libraries(
   modern_sqlite_sql_value_allocation_test
-  PRIVATE modern_sqlite::modern_sqlite
+  PRIVATE modern_sqlite::runtime
 )
 modern_sqlite_set_project_warnings(modern_sqlite_sql_value_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_sql_value_allocation_test)
@@ -264,7 +264,7 @@ add_executable(
 )
 target_link_libraries(
   modern_sqlite_aggregate_function_oom_test
-  PRIVATE modern_sqlite::modern_sqlite
+  PRIVATE modern_sqlite::runtime
 )
 modern_sqlite_set_project_warnings(modern_sqlite_aggregate_function_oom_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_aggregate_function_oom_test)
@@ -289,7 +289,7 @@ target_include_directories(
 )
 target_link_libraries(
   modern_sqlite_record_sorter_oom_test
-  PRIVATE modern_sqlite::modern_sqlite
+  PRIVATE modern_sqlite::storage
 )
 modern_sqlite_set_project_warnings(modern_sqlite_record_sorter_oom_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_record_sorter_oom_test)
@@ -314,7 +314,7 @@ target_include_directories(
 )
 target_link_libraries(
   modern_sqlite_record_sorter_allocation_test
-  PRIVATE modern_sqlite::modern_sqlite
+  PRIVATE modern_sqlite::storage
 )
 modern_sqlite_set_project_warnings(modern_sqlite_record_sorter_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_record_sorter_allocation_test)
@@ -339,7 +339,7 @@ target_include_directories(
 )
 target_link_libraries(
   modern_sqlite_bounded_top_n_oom_test
-  PRIVATE modern_sqlite::modern_sqlite
+  PRIVATE modern_sqlite::storage
 )
 modern_sqlite_set_project_warnings(modern_sqlite_bounded_top_n_oom_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_bounded_top_n_oom_test)
@@ -365,7 +365,7 @@ foreach(kind allocation oom)
   )
   target_link_libraries(
     modern_sqlite_ephemeral_relation_${kind}_test
-    PRIVATE modern_sqlite::modern_sqlite
+    PRIVATE modern_sqlite::storage
   )
   modern_sqlite_set_project_warnings(modern_sqlite_ephemeral_relation_${kind}_test PRIVATE)
   modern_sqlite_enable_clang_tidy(modern_sqlite_ephemeral_relation_${kind}_test)
@@ -388,7 +388,7 @@ foreach(kind allocation oom)
   )
   target_link_libraries(
     modern_sqlite_page_bitvec_${kind}_test
-    PRIVATE modern_sqlite::modern_sqlite
+    PRIVATE modern_sqlite::pager
   )
   modern_sqlite_set_project_warnings(modern_sqlite_page_bitvec_${kind}_test PRIVATE)
   modern_sqlite_enable_clang_tidy(modern_sqlite_page_bitvec_${kind}_test)
@@ -405,7 +405,7 @@ add_executable(
 )
 target_link_libraries(
   modern_sqlite_page_cache_allocation_test
-  PRIVATE modern_sqlite::modern_sqlite
+  PRIVATE modern_sqlite::pager
 )
 modern_sqlite_set_project_warnings(modern_sqlite_page_cache_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_page_cache_allocation_test)
@@ -421,7 +421,7 @@ add_executable(
 )
 target_link_libraries(
   modern_sqlite_page_cache_oom_test
-  PRIVATE modern_sqlite::modern_sqlite
+  PRIVATE modern_sqlite::pager
 )
 modern_sqlite_set_project_warnings(modern_sqlite_page_cache_oom_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_page_cache_oom_test)
@@ -437,7 +437,7 @@ add_executable(
 )
 target_link_libraries(
   modern_sqlite_btree_cursor_allocation_test
-  PRIVATE modern_sqlite::modern_sqlite
+  PRIVATE modern_sqlite::storage
 )
 target_include_directories(
   modern_sqlite_btree_cursor_allocation_test
@@ -459,7 +459,7 @@ add_executable(
 )
 target_link_libraries(
   modern_sqlite_btree_writer_internal_oom_test
-  PRIVATE modern_sqlite::modern_sqlite
+  PRIVATE modern_sqlite::storage
 )
 target_include_directories(
   modern_sqlite_btree_writer_internal_oom_test
@@ -479,7 +479,7 @@ add_executable(
 )
 target_link_libraries(
   modern_sqlite_transaction_coordinator_oom_test
-  PRIVATE modern_sqlite::modern_sqlite
+  PRIVATE modern_sqlite::storage
 )
 target_include_directories(
   modern_sqlite_transaction_coordinator_oom_test
@@ -632,7 +632,7 @@ target_include_directories(modern_sqlite_bytecode_allocation_test PRIVATE "${PRO
 target_link_libraries(
   modern_sqlite_bytecode_allocation_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::bytecode
 )
 modern_sqlite_set_project_warnings(modern_sqlite_bytecode_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_bytecode_allocation_test)
@@ -654,7 +654,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_journal_allocation_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::pager
 )
 modern_sqlite_set_project_warnings(modern_sqlite_journal_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_journal_allocation_test)
@@ -676,7 +676,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_journal_oom_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::pager
 )
 modern_sqlite_set_project_warnings(modern_sqlite_journal_oom_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_journal_oom_test)
@@ -698,7 +698,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_rollback_journal_allocation_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::pager
 )
 modern_sqlite_set_project_warnings(modern_sqlite_rollback_journal_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_rollback_journal_allocation_test)
@@ -720,7 +720,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_write_pager_allocation_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::pager
 )
 modern_sqlite_set_project_warnings(
   modern_sqlite_write_pager_allocation_test
@@ -745,7 +745,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_write_pager_oom_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::pager
 )
 modern_sqlite_set_project_warnings(
   modern_sqlite_write_pager_oom_test
@@ -770,7 +770,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_rollback_journal_oom_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::pager
 )
 modern_sqlite_set_project_warnings(modern_sqlite_rollback_journal_oom_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_rollback_journal_oom_test)
@@ -792,7 +792,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_binder_oom_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::planner
 )
 modern_sqlite_set_project_warnings(modern_sqlite_binder_oom_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_binder_oom_test)
@@ -814,7 +814,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_binder_allocation_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::planner
 )
 modern_sqlite_set_project_warnings(modern_sqlite_binder_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_binder_allocation_test)
@@ -836,7 +836,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_logical_plan_oom_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::planner
 )
 modern_sqlite_set_project_warnings(modern_sqlite_logical_plan_oom_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_logical_plan_oom_test)
@@ -858,7 +858,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_logical_plan_allocation_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::planner
 )
 modern_sqlite_set_project_warnings(modern_sqlite_logical_plan_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_logical_plan_allocation_test)
@@ -882,7 +882,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_optimizer_oom_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::planner
     Threads::Threads
 )
 modern_sqlite_set_project_warnings(modern_sqlite_optimizer_oom_test PRIVATE)
@@ -911,7 +911,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_optimizer_allocation_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::planner
 )
 modern_sqlite_set_project_warnings(modern_sqlite_optimizer_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_optimizer_allocation_test)
@@ -933,7 +933,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_plan_lowering_oom_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::lowering
     Threads::Threads
 )
 modern_sqlite_set_project_warnings(modern_sqlite_plan_lowering_oom_test PRIVATE)
@@ -962,7 +962,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_plan_lowering_allocation_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::lowering
 )
 modern_sqlite_set_project_warnings(modern_sqlite_plan_lowering_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_plan_lowering_allocation_test)
@@ -990,7 +990,7 @@ target_include_directories(
 target_link_libraries(
   modern_sqlite_vm_oom_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::vm
 )
 modern_sqlite_set_project_warnings(modern_sqlite_vm_oom_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_vm_oom_test)
@@ -1012,7 +1012,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_vm_allocation_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::vm
 )
 modern_sqlite_set_project_warnings(modern_sqlite_vm_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_vm_allocation_test)
@@ -1255,7 +1255,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_storage_inspector_oom_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::diagnostics
 )
 modern_sqlite_set_project_warnings(modern_sqlite_storage_inspector_oom_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_storage_inspector_oom_test)
@@ -1277,7 +1277,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_lexer_allocation_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::syntax
 )
 modern_sqlite_set_project_warnings(modern_sqlite_lexer_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_lexer_allocation_test)
@@ -1299,7 +1299,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_catalog_allocation_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::planner
 )
 modern_sqlite_set_project_warnings(modern_sqlite_catalog_allocation_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_catalog_allocation_test)
@@ -1321,7 +1321,7 @@ add_executable(
 target_link_libraries(
   modern_sqlite_catalog_loader_oom_test
   PRIVATE
-    modern_sqlite::modern_sqlite
+    modern_sqlite::planner
 )
 modern_sqlite_set_project_warnings(modern_sqlite_catalog_loader_oom_test PRIVATE)
 modern_sqlite_enable_clang_tidy(modern_sqlite_catalog_loader_oom_test)
@@ -1344,7 +1344,7 @@ if(UNIX)
   target_link_libraries(
     modern_sqlite_posix_tests
     PRIVATE
-      modern_sqlite::modern_sqlite
+      modern_sqlite::platform
       GTest::gtest_main
   )
   modern_sqlite_set_project_warnings(modern_sqlite_posix_tests PRIVATE)
