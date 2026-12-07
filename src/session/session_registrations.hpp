@@ -85,6 +85,7 @@ class SessionRegistrationTable final {
                                                 std::vector<std::string> module_arguments,
                                                 std::shared_ptr<VirtualTable> instance);
   [[nodiscard]] Status RemoveConnectedVirtualTable(std::string_view table_name);
+  [[nodiscard]] Status ClearConnectedVirtualTables();
   [[nodiscard]] std::shared_ptr<VirtualTableModule> FindModule(std::string_view name) const;
   [[nodiscard]] std::shared_ptr<VirtualTable> FindConnectedVirtualTable(
       std::string_view table_name) const;

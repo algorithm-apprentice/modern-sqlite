@@ -1034,6 +1034,13 @@ Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
     }
   }
   const auto target_pages = static_cast<std::uint32_t>(pages.size());
+  const std::uint32_t locking_page = LockingPage(page_size());
+  if (target_pages == locking_page) {
+    return std::unexpected(
+        Misuse("replacement page count cannot end on the pending-byte locking page"));
+  }
+  const std::uint32_t old_change_counter =
+      current_header_.has_value() ? current_header_->file_change_counter() : 0U;
   const std::uint32_t old_schema_cookie =
       current_header_.has_value() ? current_header_->schema_cookie() : 0U;
   const std::byte version_byte = wal_ != nullptr ? std::byte{2} : std::byte{1};
@@ -1043,6 +1050,12 @@ Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
     }
     dst[18] = version_byte;
     dst[19] = version_byte;
+    // Restore the target DB's pre-replacement file_change_counter so UpdateChangeCounter() on
+    // commit strictly advances old_change_counter + 1 (preventing stale cache hits in concurrent
+    // connections when the staging/source image had a lower change counter).
+    StoreBigEndian<std::uint32_t>(
+        std::span<std::byte, sizeof(std::uint32_t)>{dst.data() + 24, sizeof(std::uint32_t)},
+        old_change_counter);
     StoreBigEndian<std::uint32_t>(
         std::span<std::byte, sizeof(std::uint32_t)>{dst.data() + 28, sizeof(std::uint32_t)},
         target_pages);
@@ -1058,6 +1071,10 @@ Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
   };
 
   for (std::uint32_t p = 1U; p <= target_pages; ++p) {
+    if (p == locking_page) {
+      // Never write to SQLite's pending-byte locking page (databases >= 1 GiB).
+      continue;
+    }
     auto pin = p <= current_page_count_ ? WritePage(PageNumber{p}) : AllocatePage();
     if (!pin.has_value()) {
       return std::unexpected(std::move(pin.error()));
@@ -1073,8 +1090,12 @@ Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
       }
     }
   }
-  if (target_pages < current_page_count_) {
-    // Re-dirty page 1 right before TruncateImage in case cache eviction flushed page 1 earlier.
+  const bool need_page_one_redirty =
+      target_pages < current_page_count_ ||
+      (wal_ != nullptr && !cache_->IsPageDirtyForPager(PageNumber{1U}));
+  if (need_page_one_redirty) {
+    // Re-dirty page 1 if shrinking or if cache eviction spilled page 1 mid-loop in WAL mode, so
+    // Commit()/CommitWal() always runs UpdateChangeCounter() and advances old_change_counter + 1.
     {
       auto page_one = WritePage(PageNumber{1U});
       if (!page_one.has_value()) {
@@ -1089,8 +1110,10 @@ Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
         return patched;
       }
     }
-    if (auto trunc = TruncateImage(target_pages); !trunc.has_value()) {
-      return trunc;
+    if (target_pages < current_page_count_) {
+      if (auto trunc = TruncateImage(target_pages); !trunc.has_value()) {
+        return trunc;
+      }
     }
   }
   return {};

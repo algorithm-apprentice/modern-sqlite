@@ -377,6 +377,21 @@ Status SessionRegistrationTable::RemoveConnectedVirtualTable(std::string_view ta
   return std::unexpected(Error::OutOfMemory());
 }
 
+Status SessionRegistrationTable::ClearConnectedVirtualTables() try {
+  if (connected_tables_.empty()) {
+    return {};
+  }
+  std::vector<ConnectedVirtualTableEntry> previous;
+  connected_tables_.swap(previous);
+  if (auto st = RebuildSnapshot(); !st.has_value()) {
+    connected_tables_.swap(previous);
+    return st;
+  }
+  return {};
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
 std::shared_ptr<VirtualTableModule> SessionRegistrationTable::FindModule(
     std::string_view name) const {
   return snapshot_->virtual_table_registry()->FindModule(name);
