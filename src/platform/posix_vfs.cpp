@@ -556,13 +556,28 @@ class MappedRegion final {
   std::byte* data_ = nullptr;
 };
 
+constexpr std::int32_t kShmSlotUnlocked = 0;
+constexpr std::int32_t kShmSlotExclusive = -1;
+constexpr std::int32_t kShmSlotUnlocking = -2;
+
+struct AtomicShmSlot {
+  // >0: number of local connections holding a shared lock (OS F_RDLCK is held).
+  //  0: unlocked.
+  // -1: held exclusively by one local connection (OS F_WRLCK is held).
+  // -2: 1->0 OS shared-unlock transition in progress under state.mutex.
+  std::atomic<std::int32_t> state{kShmSlotUnlocked};
+  // Pad to a 64-byte cache-line stride so concurrent readers on distinct WAL read-mark slots
+  // never false-share a cache line.
+  std::array<std::byte, 64U - sizeof(std::atomic<std::int32_t>)> pad{};
+};
+
 struct SharedMemoryState {
   std::mutex mutex;
   int descriptor = -1;
   std::string path;
   std::size_t region_size = 0;
   std::vector<std::unique_ptr<MappedRegion>> mappings;
-  std::array<int, kSharedMemoryLockSlotCount> locks{};
+  std::array<AtomicShmSlot, kSharedMemoryLockSlotCount> locks{};
   std::size_t connections = 0;
   bool delete_requested = false;
 
@@ -1385,8 +1400,46 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
     return std::unexpected(MisuseError("shared-memory locks require an attached mapping"));
   }
   SharedMemoryState& state = *shared_memory_;
-  const std::scoped_lock guard{state.mutex};
   const std::uint16_t mask = SharedMemoryMask(range);
+
+  // Lock-free fast path for single-slot shared acquire/release (WAL READ_LOCK hot path).
+  if (mode == SharedMemoryLockMode::kShared && range.count == 1U) {
+    const std::size_t slot = range.offset;
+    if (operation == SharedMemoryLockOperation::kLock) {
+      if (HasAnyBits(shared_memory_shared_mask_, mask)) {
+        return {};
+      }
+      if (HasAnyBits(shared_memory_exclusive_mask_, mask)) {
+        return std::unexpected(MisuseError("shared-memory locks cannot change mode in place"));
+      }
+      std::int32_t cur = state.locks[slot].state.load(std::memory_order_acquire);
+      while (cur >= 1) {
+        if (cur == std::numeric_limits<std::int32_t>::max()) {
+          return std::unexpected(
+              BusyError("shared-memory shared lock counter overflow", state.path));
+        }
+        if (state.locks[slot].state.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+          shared_memory_shared_mask_ = AddBits(shared_memory_shared_mask_, mask);
+          return {};
+        }
+      }
+    } else {
+      if (!HasAllBits(shared_memory_shared_mask_, mask)) {
+        return std::unexpected(MisuseError("the shared-memory shared lock is not held"));
+      }
+      std::int32_t cur = state.locks[slot].state.load(std::memory_order_acquire);
+      while (cur >= 2) {
+        if (state.locks[slot].state.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+          shared_memory_shared_mask_ = ClearBits(shared_memory_shared_mask_, mask);
+          return {};
+        }
+      }
+    }
+  }
+
+  const std::scoped_lock guard{state.mutex};
 
   if (operation == SharedMemoryLockOperation::kUnlock) {
     if (mode == SharedMemoryLockMode::kShared) {
@@ -1394,21 +1447,34 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
         return std::unexpected(MisuseError("the shared-memory shared lock is not held"));
       }
       const std::size_t slot = range.offset;
-      if (state.locks[slot] > 1) {
-        --state.locks[slot];
-      } else {
-        auto unlocked =
-            SetAdvisoryLock(state.descriptor,
-                            AdvisoryLockRange{
-                                .type = F_UNLCK,
-                                .start = kSharedMemoryLockBase + static_cast<off_t>(range.offset),
-                                .length = static_cast<off_t>(range.count),
-                            },
-                            state.path, LockConflict::kIo);
-        if (!unlocked.has_value()) {
-          return unlocked;
+      while (true) {
+        std::int32_t cur = state.locks[slot].state.load(std::memory_order_acquire);
+        if (cur >= 2) {
+          if (state.locks[slot].state.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                                            std::memory_order_acquire)) {
+            break;
+          }
+          continue;
         }
-        state.locks[slot] = 0;
+        std::int32_t expected = 1;
+        if (state.locks[slot].state.compare_exchange_strong(expected, kShmSlotUnlocking,
+                                                            std::memory_order_acq_rel,
+                                                            std::memory_order_acquire)) {
+          auto unlocked =
+              SetAdvisoryLock(state.descriptor,
+                              AdvisoryLockRange{
+                                  .type = F_UNLCK,
+                                  .start = kSharedMemoryLockBase + static_cast<off_t>(range.offset),
+                                  .length = static_cast<off_t>(range.count),
+                              },
+                              state.path, LockConflict::kIo);
+          if (!unlocked.has_value()) {
+            state.locks[slot].state.store(1, std::memory_order_release);
+            return unlocked;
+          }
+          state.locks[slot].state.store(kShmSlotUnlocked, std::memory_order_release);
+          break;
+        }
       }
       shared_memory_shared_mask_ = ClearBits(shared_memory_shared_mask_, mask);
       return {};
@@ -1430,7 +1496,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
     }
     for (std::uint8_t slot = range.offset;
          slot < static_cast<std::uint8_t>(range.offset + range.count); ++slot) {
-      state.locks[slot] = 0;
+      state.locks[slot].state.store(kShmSlotUnlocked, std::memory_order_release);
     }
     shared_memory_exclusive_mask_ = ClearBits(shared_memory_exclusive_mask_, mask);
     return {};
@@ -1444,10 +1510,11 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
       return std::unexpected(MisuseError("shared-memory locks cannot change mode in place"));
     }
     const std::size_t slot = range.offset;
-    if (state.locks[slot] < 0) {
+    std::int32_t cur = state.locks[slot].state.load(std::memory_order_acquire);
+    if (cur < 0) {
       return std::unexpected(BusyError("shared-memory shared lock", state.path));
     }
-    if (state.locks[slot] == 0) {
+    if (cur == kShmSlotUnlocked) {
       auto locked =
           SetAdvisoryLock(state.descriptor,
                           AdvisoryLockRange{
@@ -1459,8 +1526,19 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
       if (!locked.has_value()) {
         return locked;
       }
+      state.locks[slot].state.store(1, std::memory_order_release);
+    } else {
+      while (true) {
+        if (cur == std::numeric_limits<std::int32_t>::max()) {
+          return std::unexpected(
+              BusyError("shared-memory shared lock counter overflow", state.path));
+        }
+        if (state.locks[slot].state.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+          break;
+        }
+      }
     }
-    ++state.locks[slot];
     shared_memory_shared_mask_ = AddBits(shared_memory_shared_mask_, mask);
     return {};
   }
@@ -1470,7 +1548,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
   }
   for (std::uint8_t slot = range.offset;
        slot < static_cast<std::uint8_t>(range.offset + range.count); ++slot) {
-    if (state.locks[slot] != 0) {
+    if (state.locks[slot].state.load(std::memory_order_acquire) != kShmSlotUnlocked) {
       return std::unexpected(BusyError("shared-memory exclusive lock", state.path));
     }
   }
@@ -1487,7 +1565,7 @@ Status PosixFile::DoLockSharedMemory(SharedMemoryLockRange range,
   }
   for (std::uint8_t slot = range.offset;
        slot < static_cast<std::uint8_t>(range.offset + range.count); ++slot) {
-    state.locks[slot] = -1;
+    state.locks[slot].state.store(kShmSlotExclusive, std::memory_order_release);
   }
   shared_memory_exclusive_mask_ = AddBits(shared_memory_exclusive_mask_, mask);
   return {};
@@ -1501,24 +1579,36 @@ Status PosixFile::ReleaseSharedMemoryLocksLocked(SharedMemoryState& state) {
   for (std::uint8_t slot = 0; slot < kSharedMemoryLockSlotCount; ++slot) {
     const std::uint16_t bit = SharedMemoryBit(slot);
     if (HasAnyBits(shared_memory_shared_mask_, bit)) {
-      if (state.locks[slot] > 1) {
-        --state.locks[slot];
-        shared_memory_shared_mask_ = ClearBits(shared_memory_shared_mask_, bit);
-      } else {
-        auto unlocked =
-            SetAdvisoryLock(state.descriptor,
-                            AdvisoryLockRange{
-                                .type = F_UNLCK,
-                                .start = kSharedMemoryLockBase + static_cast<off_t>(slot),
-                                .length = 1,
-                            },
-                            state.path, LockConflict::kIo);
-        if (!unlocked.has_value()) {
-          return unlocked;
+      while (true) {
+        std::int32_t cur = state.locks[slot].state.load(std::memory_order_acquire);
+        if (cur >= 2) {
+          if (state.locks[slot].state.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                                            std::memory_order_acquire)) {
+            break;
+          }
+          continue;
         }
-        state.locks[slot] = 0;
-        shared_memory_shared_mask_ = ClearBits(shared_memory_shared_mask_, bit);
+        std::int32_t expected = 1;
+        if (state.locks[slot].state.compare_exchange_strong(expected, kShmSlotUnlocking,
+                                                            std::memory_order_acq_rel,
+                                                            std::memory_order_acquire)) {
+          auto unlocked =
+              SetAdvisoryLock(state.descriptor,
+                              AdvisoryLockRange{
+                                  .type = F_UNLCK,
+                                  .start = kSharedMemoryLockBase + static_cast<off_t>(slot),
+                                  .length = 1,
+                              },
+                              state.path, LockConflict::kIo);
+          if (!unlocked.has_value()) {
+            state.locks[slot].state.store(1, std::memory_order_release);
+            return unlocked;
+          }
+          state.locks[slot].state.store(kShmSlotUnlocked, std::memory_order_release);
+          break;
+        }
       }
+      shared_memory_shared_mask_ = ClearBits(shared_memory_shared_mask_, bit);
     }
   }
 
@@ -1551,7 +1641,7 @@ Status PosixFile::ReleaseSharedMemoryLocksLocked(SharedMemoryState& state) {
     }
     for (std::uint8_t current = first_slot; current < slot; ++current) {
       const std::uint16_t current_bit = SharedMemoryBit(current);
-      state.locks[current] = 0;
+      state.locks[current].state.store(kShmSlotUnlocked, std::memory_order_release);
       shared_memory_exclusive_mask_ = ClearBits(shared_memory_exclusive_mask_, current_bit);
     }
   }
@@ -1564,16 +1654,27 @@ void PosixFile::BestEffortReleaseSharedMemoryLocksLocked(SharedMemoryState& stat
     if (!HasAnyBits(shared_memory_shared_mask_, bit)) {
       continue;
     }
-    if (state.locks[slot] > 1) {
-      --state.locks[slot];
-    } else {
-      BestEffortSetAdvisoryLock(state.descriptor,
-                                AdvisoryLockRange{
-                                    .type = F_UNLCK,
-                                    .start = kSharedMemoryLockBase + static_cast<off_t>(slot),
-                                    .length = 1,
-                                });
-      state.locks[slot] = 0;
+    while (true) {
+      std::int32_t cur = state.locks[slot].state.load(std::memory_order_acquire);
+      if (cur >= 2) {
+        if (state.locks[slot].state.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+          break;
+        }
+        continue;
+      }
+      std::int32_t expected = 1;
+      if (state.locks[slot].state.compare_exchange_strong(
+              expected, kShmSlotUnlocking, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        BestEffortSetAdvisoryLock(state.descriptor,
+                                  AdvisoryLockRange{
+                                      .type = F_UNLCK,
+                                      .start = kSharedMemoryLockBase + static_cast<off_t>(slot),
+                                      .length = 1,
+                                  });
+        state.locks[slot].state.store(kShmSlotUnlocked, std::memory_order_release);
+        break;
+      }
     }
     shared_memory_shared_mask_ = ClearBits(shared_memory_shared_mask_, bit);
   }
@@ -1598,7 +1699,7 @@ void PosixFile::BestEffortReleaseSharedMemoryLocksLocked(SharedMemoryState& stat
                                   .length = static_cast<off_t>(count),
                               });
     for (std::uint8_t current = first_slot; current < slot; ++current) {
-      state.locks[current] = 0;
+      state.locks[current].state.store(kShmSlotUnlocked, std::memory_order_release);
       shared_memory_exclusive_mask_ =
           ClearBits(shared_memory_exclusive_mask_, SharedMemoryBit(current));
     }

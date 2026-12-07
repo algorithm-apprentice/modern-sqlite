@@ -425,18 +425,8 @@ class Handle final {
   return std::unexpected(Failure(ErrorCode::kTooLarge, "Windows temporary path is too long"));
 }
 
-[[nodiscard]] bool UsesSharedLockHandle(std::wstring_view path) noexcept {
-  if (path.starts_with(L"\\\\?\\") && path.size() >= 7U && path[5] == L':') {
-    path.remove_prefix(4);
-  } else if (path.starts_with(L"\\\\")) {
-    return true;
-  }
-  if (path.size() >= 3U && path[1] == L':') {
-    const std::array root{path[0], L':', L'\\', L'\0'};
-    return ::GetDriveTypeW(root.data()) == DRIVE_REMOTE;
-  }
-  return false;
-}
+// Removed unused UsesSharedLockHandle helper; all shared-memory locks now use the unified
+// mapping_file handle with per-slot atomic lock-free shared fast paths.
 
 class Mapping final {
  public:
@@ -476,8 +466,22 @@ class Mapping final {
   return static_cast<std::uint16_t>(((1U << range.count) - 1U) << range.offset);
 }
 
+constexpr std::int32_t kShmSlotUnlocked = 0;
+constexpr std::int32_t kShmSlotExclusive = -1;
+constexpr std::int32_t kShmSlotUnlocking = -2;
+
+struct AtomicShmSlot {
+  // >0: number of local connections holding a shared lock (OS LockFileEx shared lock held).
+  //  0: unlocked.
+  // -1: held exclusively by one local connection (OS LockFileEx exclusive lock held).
+  // -2: 1->0 OS shared-unlock transition in progress under state.mutex.
+  std::atomic<std::int32_t> state{kShmSlotUnlocked};
+  // Pad to a 64-byte cache-line stride so concurrent readers on distinct WAL read-mark slots
+  // never false-share a cache line.
+  std::array<std::byte, 64U - sizeof(std::atomic<std::int32_t>)> pad{};
+};
+
 struct SharedMemoryConnection {
-  Handle lock_handle;
   std::uint16_t shared_mask = 0;
   std::uint16_t exclusive_mask = 0;
   // Windows unlocks must match the exact ranges originally acquired.
@@ -488,12 +492,12 @@ struct SharedMemoryState {
   std::mutex mutex;
   std::wstring path;
   Handle mapping_file;
-  bool shared_lock_handle = false;
   bool initialized = false;
-  bool retiring = false;
+  std::atomic<bool> retiring{false};
   bool delete_requested = false;
   std::size_t region_size = 0;
   std::vector<Mapping> mappings;
+  std::array<AtomicShmSlot, kSharedMemoryLockSlotCount> locks{};
   // Attachments borrow their immovable File owner's connection until detachment.
   std::vector<SharedMemoryConnection*> connections;
 };
@@ -549,11 +553,10 @@ class WindowsFile final : public File {
   // Mutex acquisition can throw, but destruction must retire every borrowed attachment.
   // NOLINTNEXTLINE(bugprone-exception-escape)
   ~WindowsFile() override {
-    if (auto cleaned = DoUnmapSharedMemory(SharedMemoryUnmapMode::kKeep);
+    if (const auto cleaned = DoUnmapSharedMemory(SharedMemoryUnmapMode::kKeep);
         !cleaned.has_value() && shared_memory_ != nullptr && connection_.has_value()) {
       SharedMemoryRegistry& registry = Registry();
-      const std::scoped_lock registry_guard{registry.mutex};
-      const std::scoped_lock state_guard{shared_memory_->mutex};
+      const std::scoped_lock locks{registry.mutex, shared_memory_->mutex};
       [[maybe_unused]] const Status cleanup =
           ReleaseSharedMemoryLocks(*shared_memory_, *connection_);
       [[maybe_unused]] const bool detached =
@@ -814,7 +817,7 @@ class WindowsFile final : public File {
       }
       SharedMemoryState& state = *shared_memory_;
       const std::scoped_lock guard{state.mutex};
-      if (state.retiring) {
+      if (state.retiring.load(std::memory_order_acquire)) {
         return std::unexpected(Failure(ErrorCode::kIo, "shared-memory cleanup requires retry"));
       }
       if (state.region_size != 0 && state.region_size != region_size.value()) {
@@ -888,56 +891,136 @@ class WindowsFile final : public File {
       return std::unexpected(Failure(ErrorCode::kMisuse, "shared memory has not been attached"));
     }
     SharedMemoryState& state = *shared_memory_;
-    const std::scoped_lock guard{state.mutex};
-    if (state.retiring) {
+    if (state.retiring.load(std::memory_order_acquire)) {
       return std::unexpected(Failure(ErrorCode::kIo, "shared-memory cleanup requires retry"));
     }
     const std::uint16_t mask = LockMask(range);
     SharedMemoryConnection& connection = *connection_;
+
+    // Lock-free fast path for single-slot shared acquire/release (WAL READ_LOCK hot path).
+    if (mode == SharedMemoryLockMode::kShared && range.count == 1U) {
+      const std::size_t slot = range.offset;
+      if (operation == SharedMemoryLockOperation::kLock) {
+        if ((connection.shared_mask & mask) == mask) {
+          return {};
+        }
+        if ((connection.exclusive_mask & mask) != 0U) {
+          return std::unexpected(
+              Failure(ErrorCode::kMisuse, "overlapping shared-memory lock request"));
+        }
+        std::int32_t cur = state.locks[slot].state.load(std::memory_order_acquire);
+        while (cur >= 1) {
+          if (cur == std::numeric_limits<std::int32_t>::max()) {
+            return std::unexpected(
+                Failure(ErrorCode::kBusy, "shared-memory shared lock counter overflow"));
+          }
+          if (state.locks[slot].state.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+                                                            std::memory_order_acquire)) {
+            connection.shared_mask |= mask;
+            return {};
+          }
+        }
+      } else {
+        const auto combined_mask = static_cast<std::uint32_t>(connection.exclusive_mask) |
+                                   static_cast<std::uint32_t>(connection.shared_mask);
+        if ((combined_mask & static_cast<std::uint32_t>(mask)) == 0U) {
+          return {};
+        }
+        if ((static_cast<std::uint32_t>(connection.shared_mask) &
+             static_cast<std::uint32_t>(mask)) != static_cast<std::uint32_t>(mask)) {
+          return std::unexpected(
+              Failure(ErrorCode::kMisuse, "shared-memory lock mode does not match"));
+        }
+        std::int32_t cur = state.locks[slot].state.load(std::memory_order_acquire);
+        while (cur >= 2) {
+          if (state.locks[slot].state.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                                            std::memory_order_acquire)) {
+            connection.shared_mask &= static_cast<std::uint16_t>(~mask);
+            return {};
+          }
+        }
+      }
+    }
+
+    const std::scoped_lock guard{state.mutex};
+    if (state.retiring.load(std::memory_order_acquire)) {
+      return std::unexpected(Failure(ErrorCode::kIo, "shared-memory cleanup requires retry"));
+    }
     if (operation == SharedMemoryLockOperation::kUnlock) {
       return ReleaseSharedMemoryRange(state, connection, range, mode);
     }
     const bool exclusive = mode == SharedMemoryLockMode::kExclusive;
     const std::uint16_t held = exclusive ? connection.exclusive_mask : connection.shared_mask;
-    if ((held & mask) == mask) {
+    if ((static_cast<std::uint32_t>(held) & static_cast<std::uint32_t>(mask)) ==
+        static_cast<std::uint32_t>(mask)) {
       return {};
     }
-    if (((connection.exclusive_mask | connection.shared_mask) & mask) != 0) {
+    const auto combined_held = static_cast<std::uint32_t>(connection.exclusive_mask) |
+                               static_cast<std::uint32_t>(connection.shared_mask);
+    if ((combined_held & static_cast<std::uint32_t>(mask)) != 0U) {
       return std::unexpected(Failure(ErrorCode::kMisuse, "overlapping shared-memory lock request"));
     }
-    bool lock_os = true;
-    if (state.shared_lock_handle) {
-      for (const SharedMemoryConnection* peer : state.connections) {
-        if (((exclusive ? peer->shared_mask | peer->exclusive_mask : peer->exclusive_mask) &
-             mask) != 0) {
-          return std::unexpected(Failure(ErrorCode::kBusy, "shared-memory lock is held locally"));
+    const HANDLE handle = state.mapping_file.get();
+    if (!exclusive) {
+      const std::size_t slot = range.offset;
+      std::int32_t cur = state.locks[slot].state.load(std::memory_order_acquire);
+      if (cur < 0) {
+        return std::unexpected(Failure(ErrorCode::kBusy, "shared-memory lock is held locally"));
+      }
+      if (cur == kShmSlotUnlocked) {
+        if (auto acquired =
+                RequireLock(TryLock(handle, FileOffset{kSharedMemoryLockBase + range.offset},
+                                    ByteCount{range.count}, false));
+            !acquired.has_value()) {
+          return acquired;
         }
-        if (!exclusive && (peer->shared_mask & mask) != 0) {
-          lock_os = false;
+        state.locks[slot].state.store(1, std::memory_order_release);
+      } else {
+        while (true) {
+          if (cur == std::numeric_limits<std::int32_t>::max()) {
+            return std::unexpected(
+                Failure(ErrorCode::kBusy, "shared-memory shared lock counter overflow"));
+          }
+          if (state.locks[slot].state.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+                                                            std::memory_order_acquire)) {
+            break;
+          }
         }
       }
-    }
-    const HANDLE handle =
-        state.shared_lock_handle ? state.mapping_file.get() : connection.lock_handle.get();
-    if (lock_os) {
-      if (auto acquired =
-              RequireLock(TryLock(handle, FileOffset{kSharedMemoryLockBase + range.offset},
-                                  ByteCount{range.count}, exclusive));
-          !acquired.has_value()) {
-        return acquired;
-      }
-    }
-    if (exclusive) {
-      const auto slot = std::ranges::find_if(connection.exclusive_ranges,
-                                             [](const auto& entry) { return !entry.has_value(); });
-      if (slot == connection.exclusive_ranges.end()) {
-        return std::unexpected(Failure(ErrorCode::kInternal, "shared-memory range owner is full"));
-      }
-      *slot = range;
-      connection.exclusive_mask |= mask;
-    } else {
       connection.shared_mask |= mask;
+      return {};
     }
+
+    for (std::uint8_t s = range.offset; s < static_cast<std::uint8_t>(range.offset + range.count);
+         ++s) {
+      if (state.locks[s].state.load(std::memory_order_acquire) != kShmSlotUnlocked) {
+        return std::unexpected(Failure(ErrorCode::kBusy, "shared-memory lock is held locally"));
+      }
+    }
+    if (auto acquired =
+            RequireLock(TryLock(handle, FileOffset{kSharedMemoryLockBase + range.offset},
+                                ByteCount{range.count}, true));
+        !acquired.has_value()) {
+      return acquired;
+    }
+    std::optional<SharedMemoryLockRange>* free_slot = nullptr;
+    for (auto& entry : connection.exclusive_ranges) {
+      if (!entry.has_value()) {
+        free_slot = &entry;
+        break;
+      }
+    }
+    if (free_slot == nullptr) {
+      [[maybe_unused]] const Status rolled_back = UnlockRange(
+          handle, FileOffset{kSharedMemoryLockBase + range.offset}, ByteCount{range.count});
+      return std::unexpected(Failure(ErrorCode::kInternal, "shared-memory range owner is full"));
+    }
+    for (std::uint8_t s = range.offset; s < static_cast<std::uint8_t>(range.offset + range.count);
+         ++s) {
+      state.locks[s].state.store(kShmSlotExclusive, std::memory_order_release);
+    }
+    *free_slot = range;
+    connection.exclusive_mask |= mask;
     return {};
   }
 
@@ -955,14 +1038,14 @@ class WindowsFile final : public File {
     try {
       SharedMemoryRegistry& registry = Registry();
       const std::scoped_lock registry_guard{registry.mutex};
-      auto retained = shared_memory_;
+      const auto retained = shared_memory_;
       SharedMemoryState& state = *retained;
       const std::scoped_lock state_guard{state.mutex};
       if (mode == SharedMemoryUnmapMode::kDelete) {
         state.delete_requested = true;
       }
       if (state.connections.size() == 1U) {
-        state.retiring = true;
+        state.retiring.store(true, std::memory_order_release);
       }
       if (auto released = ReleaseSharedMemoryLocks(state, *connection_); !released.has_value()) {
         return released;
@@ -1025,7 +1108,6 @@ class WindowsFile final : public File {
     if (created) {
       state = std::make_shared<SharedMemoryState>();
       state->path = path;
-      state->shared_lock_handle = UsesSharedLockHandle(path_);
       auto opened = OpenHandle(
           path,
           FileOpenOptions{.access = FileAccessMode::kReadWrite, .create = true, .no_follow = true});
@@ -1036,22 +1118,11 @@ class WindowsFile final : public File {
       registry.states.reserve(registry.states.size() + 1U);
     }
     const std::scoped_lock state_guard{state->mutex};
-    if (state->retiring) {
+    if (state->retiring.load(std::memory_order_acquire)) {
       return std::unexpected(Failure(ErrorCode::kIo, "shared-memory cleanup requires retry"));
-    }
-    Handle lock_handle;
-    if (!state->shared_lock_handle) {
-      auto opened = OpenHandle(
-          path,
-          FileOpenOptions{.access = FileAccessMode::kReadWrite, .create = true, .no_follow = true});
-      if (!opened.has_value()) {
-        return std::unexpected(std::move(opened.error()));
-      }
-      lock_handle = std::move(*opened);
     }
     state->connections.reserve(state->connections.size() + 1U);
     connection_.emplace();
-    connection_->lock_handle = std::move(lock_handle);
     state->connections.push_back(&*connection_);
     if (created) {
       registry.states.push_back(state);
@@ -1080,47 +1151,73 @@ class WindowsFile final : public File {
     const std::uint16_t mask = LockMask(range);
     const bool exclusive = mode == SharedMemoryLockMode::kExclusive;
     const std::uint16_t held = exclusive ? connection.exclusive_mask : connection.shared_mask;
-    if (((connection.exclusive_mask | connection.shared_mask) & mask) == 0) {
+    const auto combined_held = static_cast<std::uint32_t>(connection.exclusive_mask) |
+                               static_cast<std::uint32_t>(connection.shared_mask);
+    if ((combined_held & static_cast<std::uint32_t>(mask)) == 0U) {
       return {};
     }
-    if ((held & mask) != mask) {
+    if ((static_cast<std::uint32_t>(held) & static_cast<std::uint32_t>(mask)) !=
+        static_cast<std::uint32_t>(mask)) {
       return std::unexpected(Failure(ErrorCode::kMisuse, "shared-memory lock mode does not match"));
     }
-    const HANDLE handle =
-        state.shared_lock_handle ? state.mapping_file.get() : connection.lock_handle.get();
+    const HANDLE handle = state.mapping_file.get();
     if (exclusive) {
       for (const auto& entry : connection.exclusive_ranges) {
-        if (entry.has_value() && (LockMask(*entry) & mask) != 0 &&
-            (LockMask(*entry) & mask) != LockMask(*entry)) {
+        if (!entry.has_value()) {
+          continue;
+        }
+        const std::uint32_t entry_mask = LockMask(*entry);
+        const std::uint32_t overlap = entry_mask & static_cast<std::uint32_t>(mask);
+        if (overlap != 0U && overlap != entry_mask) {
           return std::unexpected(
               Failure(ErrorCode::kMisuse, "Windows unlock splits an acquired lock range"));
         }
       }
       for (auto& entry : connection.exclusive_ranges) {
-        if (!entry.has_value() || (LockMask(*entry) & mask) == 0) {
+        if (!entry.has_value()) {
           continue;
         }
-        if (auto released = UnlockRange(handle, FileOffset{kSharedMemoryLockBase + entry->offset},
-                                        ByteCount{entry->count});
+        const SharedMemoryLockRange locked_range = *entry;
+        const std::uint16_t entry_mask = LockMask(locked_range);
+        if ((static_cast<std::uint32_t>(entry_mask) & static_cast<std::uint32_t>(mask)) == 0U) {
+          continue;
+        }
+        if (auto released =
+                UnlockRange(handle, FileOffset{kSharedMemoryLockBase + locked_range.offset},
+                            ByteCount{locked_range.count});
             !released.has_value()) {
           return released;
         }
-        connection.exclusive_mask &= static_cast<std::uint16_t>(~LockMask(*entry));
+        for (std::uint8_t s = locked_range.offset;
+             s < static_cast<std::uint8_t>(locked_range.offset + locked_range.count); ++s) {
+          state.locks[s].state.store(kShmSlotUnlocked, std::memory_order_release);
+        }
+        connection.exclusive_mask &= static_cast<std::uint16_t>(~entry_mask);
         entry.reset();
       }
       return {};
     }
-    bool unlock_os = true;
-    if (state.shared_lock_handle) {
-      unlock_os = std::ranges::none_of(state.connections, [&](const SharedMemoryConnection* peer) {
-        return peer != &connection && (peer->shared_mask & mask) != 0;
-      });
-    }
-    if (unlock_os) {
-      if (auto released = UnlockRange(handle, FileOffset{kSharedMemoryLockBase + range.offset},
-                                      ByteCount{range.count});
-          !released.has_value()) {
-        return released;
+    const std::size_t slot = range.offset;
+    while (true) {
+      std::int32_t cur = state.locks[slot].state.load(std::memory_order_acquire);
+      if (cur >= 2) {
+        if (state.locks[slot].state.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+          break;
+        }
+        continue;
+      }
+      std::int32_t expected = 1;
+      if (state.locks[slot].state.compare_exchange_strong(
+              expected, kShmSlotUnlocking, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (auto released = UnlockRange(handle, FileOffset{kSharedMemoryLockBase + range.offset},
+                                        ByteCount{range.count});
+            !released.has_value()) {
+          state.locks[slot].state.store(1, std::memory_order_release);
+          return released;
+        }
+        state.locks[slot].state.store(kShmSlotUnlocked, std::memory_order_release);
+        break;
       }
     }
     connection.shared_mask &= static_cast<std::uint16_t>(~mask);
@@ -1129,15 +1226,6 @@ class WindowsFile final : public File {
 
   [[nodiscard]] static Status ReleaseSharedMemoryLocks(SharedMemoryState& state,
                                                        SharedMemoryConnection& connection) {
-    if (!state.shared_lock_handle) {
-      auto closed = connection.lock_handle.Close();
-      if (closed.has_value()) {
-        connection.shared_mask = 0;
-        connection.exclusive_mask = 0;
-        connection.exclusive_ranges.fill(std::nullopt);
-      }
-      return closed;
-    }
     for (std::uint8_t slot = 0; slot < kSharedMemoryLockSlotCount; ++slot) {
       const SharedMemoryLockRange range{.offset = slot, .count = 1};
       if ((connection.shared_mask & LockMask(range)) != 0) {

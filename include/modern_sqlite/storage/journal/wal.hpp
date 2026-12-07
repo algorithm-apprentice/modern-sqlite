@@ -167,6 +167,7 @@ class Wal final {
   bool has_valid_header_ = false;
   bool write_lock_ = false;
   int read_lock_ = -1;
+  std::uint32_t preferred_read_slot_ = 1U;
   std::uint32_t checkpoint_sequence_ = 0;
   WalIndexHeader hdr_{};
   WalIndexHeader write_start_hdr_{};
