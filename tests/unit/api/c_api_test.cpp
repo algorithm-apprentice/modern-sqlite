@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "modern_sqlite/api/sqlite3.h"
@@ -1792,6 +1793,331 @@ TEST(Sqlite3CApiTest, TempTableAndAttachDetachDatabase) {
   ASSERT_EQ(sqlite3_exec(db, "DETACH DATABASE aux;", nullptr, nullptr, nullptr), SQLITE_OK);
   EXPECT_NE(sqlite3_exec(db, "SELECT * FROM aux.aux_t;", nullptr, nullptr, nullptr), SQLITE_OK);
   ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(Sqlite3CApiTest, MutexPrimitivesConfigAndOpenFlags) {
+  struct RestoreSerializedGuard {
+    ~RestoreSerializedGuard() {
+      (void)sqlite3_shutdown();
+      (void)sqlite3_config(SQLITE_CONFIG_SERIALIZED);
+      (void)sqlite3_initialize();
+    }
+  } restore_guard;
+
+  EXPECT_EQ(sqlite3_threadsafe(), 1);
+
+  // Null mutex handles follow SQLite no-op rules.
+  sqlite3_mutex_enter(nullptr);
+  EXPECT_EQ(sqlite3_mutex_try(nullptr), SQLITE_OK);
+  EXPECT_EQ(sqlite3_mutex_held(nullptr), 1);
+  EXPECT_EQ(sqlite3_mutex_notheld(nullptr), 1);
+  sqlite3_mutex_leave(nullptr);
+  sqlite3_mutex_free(nullptr);
+
+  // Recursive mutex supports nested enter/leave and reports held/notheld accurately.
+  sqlite3_mutex* rec = sqlite3_mutex_alloc(SQLITE_MUTEX_RECURSIVE);
+  ASSERT_NE(rec, nullptr);
+  EXPECT_EQ(sqlite3_mutex_held(rec), 0);
+  EXPECT_EQ(sqlite3_mutex_notheld(rec), 1);
+  sqlite3_mutex_enter(rec);
+  EXPECT_EQ(sqlite3_mutex_held(rec), 1);
+  EXPECT_EQ(sqlite3_mutex_notheld(rec), 0);
+  EXPECT_EQ(sqlite3_mutex_try(rec), SQLITE_OK);
+  sqlite3_mutex_leave(rec);
+  EXPECT_EQ(sqlite3_mutex_held(rec), 1);
+  sqlite3_mutex_leave(rec);
+  EXPECT_EQ(sqlite3_mutex_held(rec), 0);
+  sqlite3_mutex_free(rec);
+
+  // Fast (non-recursive) mutex returns SQLITE_BUSY on same-thread try_lock.
+  sqlite3_mutex* fast = sqlite3_mutex_alloc(SQLITE_MUTEX_FAST);
+  ASSERT_NE(fast, nullptr);
+  sqlite3_mutex_enter(fast);
+  EXPECT_EQ(sqlite3_mutex_try(fast), SQLITE_BUSY);
+  sqlite3_mutex_leave(fast);
+  sqlite3_mutex_free(fast);
+
+  // Static mutexes return stable singleton pointers and survive free().
+  sqlite3_mutex* st1 = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_MAIN);
+  sqlite3_mutex* st2 = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_MAIN);
+  ASSERT_NE(st1, nullptr);
+  EXPECT_EQ(st1, st2);
+  sqlite3_mutex_free(st1);
+
+  // Default serialized mode equips connections with a mutex unless NOMUTEX is requested.
+  sqlite3* db_default = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db_default), SQLITE_OK);
+  EXPECT_NE(sqlite3_db_mutex(db_default), nullptr);
+  ASSERT_EQ(sqlite3_close(db_default), SQLITE_OK);
+
+  sqlite3* db_nomutex = nullptr;
+  ASSERT_EQ(
+      sqlite3_open_v2(":memory:", &db_nomutex,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nullptr),
+      SQLITE_OK);
+  EXPECT_EQ(sqlite3_db_mutex(db_nomutex), nullptr);
+  ASSERT_EQ(sqlite3_close(db_nomutex), SQLITE_OK);
+
+  // sqlite3_config fails with SQLITE_MISUSE while initialized, succeeds after shutdown.
+  EXPECT_EQ(sqlite3_config(SQLITE_CONFIG_MULTITHREAD), SQLITE_MISUSE);
+  ASSERT_EQ(sqlite3_shutdown(), SQLITE_OK);
+  ASSERT_EQ(sqlite3_config(SQLITE_CONFIG_MULTITHREAD), SQLITE_OK);
+
+  sqlite3* db_mt_default = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db_mt_default), SQLITE_OK);
+  EXPECT_EQ(sqlite3_db_mutex(db_mt_default), nullptr);
+  ASSERT_EQ(sqlite3_close(db_mt_default), SQLITE_OK);
+
+  sqlite3* db_mt_full = nullptr;
+  ASSERT_EQ(
+      sqlite3_open_v2(":memory:", &db_mt_full,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr),
+      SQLITE_OK);
+  EXPECT_NE(sqlite3_db_mutex(db_mt_full), nullptr);
+  ASSERT_EQ(sqlite3_close(db_mt_full), SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_shutdown(), SQLITE_OK);
+  ASSERT_EQ(sqlite3_config(SQLITE_CONFIG_SINGLETHREAD), SQLITE_OK);
+  EXPECT_EQ(sqlite3_mutex_alloc(SQLITE_MUTEX_RECURSIVE), nullptr);
+  sqlite3* db_st = nullptr;
+  ASSERT_EQ(
+      sqlite3_open_v2(":memory:", &db_st,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr),
+      SQLITE_OK);
+  EXPECT_EQ(sqlite3_db_mutex(db_st), nullptr);
+  ASSERT_EQ(sqlite3_close(db_st), SQLITE_OK);
+}
+
+TEST(Sqlite3CApiTest, SerializedSingleConnectionConcurrentThreads) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_NE(sqlite3_db_mutex(db), nullptr);
+  ASSERT_EQ(
+      sqlite3_exec(db, "CREATE TABLE log(id INTEGER PRIMARY KEY AUTOINCREMENT, tid INT, v INT);",
+                   nullptr, nullptr, nullptr),
+      SQLITE_OK);
+
+  constexpr int kThreads = 8;
+  constexpr int kItersPerThread = 40;
+  std::atomic<int> failures{0};
+  std::vector<std::thread> workers;
+  workers.reserve(static_cast<std::size_t>(kThreads));
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([db, t, &failures]() {
+      for (int i = 0; i < kItersPerThread; ++i) {
+        // Atomic single-step INSERT statement + sqlite3_exec SELECT on the shared connection.
+        sqlite3_stmt* ins = nullptr;
+        if (sqlite3_prepare_v2(db, "INSERT INTO log(tid, v) VALUES(?, ?);", -1, &ins, nullptr) !=
+            SQLITE_OK) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        if (sqlite3_bind_int(ins, 1, t) != SQLITE_OK || sqlite3_bind_int(ins, 2, i) != SQLITE_OK ||
+            sqlite3_step(ins) != SQLITE_DONE || sqlite3_finalize(ins) != SQLITE_OK) {
+          (void)sqlite3_finalize(ins);
+          failures.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        if ((i % 5) == 0) {
+          // Hold db_mutex across multi-step prepare -> step(ROW) -> column -> finalize so
+          // another thread cannot interleave an INSERT while our SELECT holds an active snapshot.
+          sqlite3_mutex* const mtx = sqlite3_db_mutex(db);
+          sqlite3_mutex_enter(mtx);
+          sqlite3_stmt* q = nullptr;
+          bool ok = sqlite3_prepare_v2(db, "SELECT count(*) FROM log WHERE tid = ?;", -1, &q,
+                                       nullptr) == SQLITE_OK;
+          if (ok) {
+            ok = sqlite3_bind_int(q, 1, t) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW &&
+                 sqlite3_column_int64(q, 0) >= 1 && sqlite3_finalize(q) == SQLITE_OK;
+          }
+          sqlite3_mutex_leave(mtx);
+          if (!ok) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+            return;
+          }
+        }
+        if ((i % 7) == 0) {
+          // Concurrent sqlite3_exec holds db_mutex internally for its entire lifecycle.
+          const std::string sql = "SELECT count(*) FROM log WHERE tid = " + std::to_string(t) + ";";
+          if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+            return;
+          }
+        }
+      }
+    });
+  }
+  for (std::thread& w : workers) {
+    w.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+
+  sqlite3_stmt* verify = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT count(*), sum(v) FROM log;", -1, &verify, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(verify), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_int64(verify, 0), kThreads * kItersPerThread);
+  const std::int64_t expected_sum =
+      static_cast<std::int64_t>(kThreads) * (kItersPerThread * (kItersPerThread - 1) / 2);
+  EXPECT_EQ(sqlite3_column_int64(verify, 1), expected_sum);
+  ASSERT_EQ(sqlite3_finalize(verify), SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(Sqlite3CApiTest, ConcurrentInterruptFromAnotherThread) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+  ASSERT_NE(sqlite3_db_mutex(db), nullptr);
+
+  std::atomic<bool> query_started{false};
+  std::atomic<int> step_rc{SQLITE_OK};
+  std::thread runner([db, &query_started, &step_rc]() {
+    sqlite3_stmt* st = nullptr;
+    const int prep = sqlite3_prepare_v2(
+        db,
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000000) "
+        "SELECT sum(x) FROM c;",
+        -1, &st, nullptr);
+    if (prep != SQLITE_OK) {
+      step_rc.store(prep, std::memory_order_release);
+      query_started.store(true, std::memory_order_release);
+      return;
+    }
+    query_started.store(true, std::memory_order_release);
+    step_rc.store(sqlite3_step(st), std::memory_order_release);
+    (void)sqlite3_finalize(st);
+  });
+
+  while (!query_started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  // Must NOT deadlock waiting on db->mutex held by runner!
+  sqlite3_interrupt(db);
+  runner.join();
+
+  EXPECT_EQ(step_rc.load(std::memory_order_acquire), SQLITE_INTERRUPT);
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(Sqlite3CApiTest, MultiConnectionWalConcurrentReadersWritersAndCheckpoint) {
+  TempDbPath temp{"wal_mt"};
+  const std::string db_path = temp.path_str();
+
+  {
+    sqlite3* setup = nullptr;
+    ASSERT_EQ(sqlite3_open(db_path.c_str(), &setup), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(setup,
+                           "PRAGMA journal_mode=WAL;"
+                           "CREATE TABLE kv(id INTEGER PRIMARY KEY, val INT);",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(setup), SQLITE_OK);
+  }
+
+  constexpr int kWrites = 80;
+  constexpr int kReaders = 4;
+  std::atomic<bool> writer_done{false};
+  std::atomic<int> errors{0};
+
+  std::thread writer([&]() {
+    sqlite3* db = nullptr;
+    if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) {
+      errors.fetch_add(1, std::memory_order_relaxed);
+      writer_done.store(true, std::memory_order_release);
+      return;
+    }
+    (void)sqlite3_busy_timeout(db, 5000);
+    for (int i = 1; i <= kWrites; ++i) {
+      const std::string sql = "INSERT INTO kv(id, val) VALUES(" + std::to_string(i) + ", " +
+                              std::to_string(i * 10) + ");";
+      if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) {
+        errors.fetch_add(1, std::memory_order_relaxed);
+        break;
+      }
+    }
+    (void)sqlite3_close(db);
+    writer_done.store(true, std::memory_order_release);
+  });
+
+  std::vector<std::thread> readers;
+  readers.reserve(static_cast<std::size_t>(kReaders));
+  for (int r = 0; r < kReaders; ++r) {
+    readers.emplace_back([&]() {
+      sqlite3* db = nullptr;
+      if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) {
+        errors.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      (void)sqlite3_busy_timeout(db, 5000);
+      std::int64_t prev_cnt = 0;
+      while (!writer_done.load(std::memory_order_acquire)) {
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT count(*), coalesce(sum(val), 0) FROM kv;", -1, &q,
+                               nullptr) != SQLITE_OK) {
+          errors.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
+        const int rc = sqlite3_step(q);
+        if (rc == SQLITE_ROW) {
+          const std::int64_t cnt = sqlite3_column_int64(q, 0);
+          const std::int64_t sum = sqlite3_column_int64(q, 1);
+          if (cnt < prev_cnt || sum != cnt * (cnt + 1) * 5) {
+            errors.fetch_add(1, std::memory_order_relaxed);
+          }
+          prev_cnt = cnt;
+        } else {
+          errors.fetch_add(1, std::memory_order_relaxed);
+        }
+        (void)sqlite3_finalize(q);
+      }
+      (void)sqlite3_close(db);
+    });
+  }
+
+  std::thread checkpointer([&]() {
+    sqlite3* db = nullptr;
+    if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) {
+      errors.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    (void)sqlite3_busy_timeout(db, 5000);
+    while (!writer_done.load(std::memory_order_acquire)) {
+      int log_frames = 0;
+      int ckpt_frames = 0;
+      const int rc = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_PASSIVE, &log_frames,
+                                               &ckpt_frames);
+      if (rc != SQLITE_OK && rc != SQLITE_BUSY) {
+        errors.fetch_add(1, std::memory_order_relaxed);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    (void)sqlite3_close(db);
+  });
+
+  writer.join();
+  for (std::thread& r : readers) {
+    r.join();
+  }
+  checkpointer.join();
+
+  EXPECT_EQ(errors.load(), 0);
+
+  sqlite3* verify = nullptr;
+  ASSERT_EQ(sqlite3_open(db_path.c_str(), &verify), SQLITE_OK);
+  sqlite3_stmt* st = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(verify, "SELECT count(*), sum(val) FROM kv;", -1, &st, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_int64(st, 0), kWrites);
+  EXPECT_EQ(sqlite3_column_int64(st, 1), kWrites * (kWrites + 1) * 5);
+  ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+
+  ASSERT_EQ(sqlite3_prepare_v2(verify, "PRAGMA integrity_check;", -1, &st, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+  EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(st, 0)), "ok");
+  ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(verify), SQLITE_OK);
 }
 
 }  // namespace

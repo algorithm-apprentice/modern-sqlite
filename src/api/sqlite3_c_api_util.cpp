@@ -58,6 +58,22 @@ constexpr std::uint64_t kAllocMagic = 0x4D53514C414C4C4FULL;
 
 std::atomic<std::int64_t> g_memory_used{0};
 std::atomic<std::int64_t> g_memory_highwater{0};
+std::atomic<int> g_threading_mode{SQLITE_CONFIG_SERIALIZED};
+std::atomic<bool> g_library_initialized{false};
+
+[[nodiscard]] sqlite3_mutex* StaticMutexSlot(int id) noexcept {
+  constexpr int kFirstStatic = SQLITE_MUTEX_STATIC_MAIN;
+  constexpr int kLastStatic = SQLITE_MUTEX_STATIC_VFS3;
+  if (id < kFirstStatic || id > kLastStatic) {
+    return nullptr;
+  }
+  struct StaticMutexSlotHolder {
+    sqlite3_mutex mutex{true, true};
+  };
+  static std::array<StaticMutexSlotHolder, static_cast<std::size_t>(kLastStatic - kFirstStatic + 1)>
+      kSlots;
+  return &kSlots[static_cast<std::size_t>(id - kFirstStatic)].mutex;
+}
 
 void RecordMemoryDelta(std::int64_t delta) noexcept {
   const std::int64_t current = g_memory_used.fetch_add(delta, std::memory_order_acq_rel) + delta;
@@ -541,6 +557,12 @@ double ValueAsDouble(const sqlite3_value& val) noexcept {
   }
 }
 
+int GlobalThreadingMode() noexcept { return g_threading_mode.load(std::memory_order_acquire); }
+
+void MarkLibraryInitialized() noexcept {
+  g_library_initialized.store(true, std::memory_order_release);
+}
+
 }  // namespace modern_sqlite::c_api_detail
 
 using namespace modern_sqlite;
@@ -552,8 +574,81 @@ const char* sqlite3_libversion(void) { return SQLITE_VERSION; }
 const char* sqlite3_sourceid(void) { return SQLITE_SOURCE_ID; }
 int sqlite3_libversion_number(void) { return SQLITE_VERSION_NUMBER; }
 int sqlite3_threadsafe(void) { return 1; }
-int sqlite3_initialize(void) { return SQLITE_OK; }
-int sqlite3_shutdown(void) { return SQLITE_OK; }
+
+int sqlite3_config(int op, ...) {
+  if (g_library_initialized.load(std::memory_order_acquire)) {
+    return SQLITE_MISUSE;
+  }
+  switch (op) {
+    case SQLITE_CONFIG_SINGLETHREAD:
+    case SQLITE_CONFIG_MULTITHREAD:
+    case SQLITE_CONFIG_SERIALIZED:
+      g_threading_mode.store(op, std::memory_order_release);
+      return SQLITE_OK;
+    default:
+      return SQLITE_ERROR;
+  }
+}
+
+int sqlite3_initialize(void) {
+  g_library_initialized.store(true, std::memory_order_release);
+  return SQLITE_OK;
+}
+
+int sqlite3_shutdown(void) {
+  g_library_initialized.store(false, std::memory_order_release);
+  return SQLITE_OK;
+}
+
+sqlite3_mutex* sqlite3_mutex_alloc(int id) {
+  if (g_threading_mode.load(std::memory_order_acquire) == SQLITE_CONFIG_SINGLETHREAD) {
+    return nullptr;
+  }
+  if (id == SQLITE_MUTEX_FAST) {
+    return new (std::nothrow) sqlite3_mutex(false, false);
+  }
+  if (id == SQLITE_MUTEX_RECURSIVE) {
+    return new (std::nothrow) sqlite3_mutex(true, false);
+  }
+  return StaticMutexSlot(id);
+}
+
+void sqlite3_mutex_free(sqlite3_mutex* mutex) {  // NOLINT(misc-const-correctness)
+  if (mutex != nullptr && !mutex->is_static) {
+    delete mutex;
+  }
+}
+
+void sqlite3_mutex_enter(sqlite3_mutex* mutex) {
+  if (mutex != nullptr) {
+    mutex->Enter();
+  }
+}
+
+int sqlite3_mutex_try(sqlite3_mutex* mutex) {
+  if (mutex == nullptr) {
+    return SQLITE_OK;
+  }
+  return mutex->TryEnter() ? SQLITE_OK : SQLITE_BUSY;
+}
+
+void sqlite3_mutex_leave(sqlite3_mutex* mutex) {
+  if (mutex != nullptr) {
+    mutex->Leave();
+  }
+}
+
+int sqlite3_mutex_held(sqlite3_mutex* mutex) {  // NOLINT(misc-const-correctness)
+  return (mutex == nullptr || mutex->HeldByCurrentThread()) ? 1 : 0;
+}
+
+int sqlite3_mutex_notheld(sqlite3_mutex* mutex) {  // NOLINT(misc-const-correctness)
+  return (mutex == nullptr || !mutex->HeldByCurrentThread()) ? 1 : 0;
+}
+
+sqlite3_mutex* sqlite3_db_mutex(sqlite3* db) {  // NOLINT(misc-const-correctness)
+  return db != nullptr ? db->mutex.get() : nullptr;
+}
 
 const char* sqlite3_errstr(int rc) {
   switch (static_cast<unsigned int>(rc) & 0xFFU) {

@@ -50,6 +50,22 @@ int main(void) {
   if (check_rc(rc, SQLITE_OK, "sqlite3_open(:memory:)")) {
     return 1;
   }
+  {
+    sqlite3_mutex* mtx = sqlite3_db_mutex(db);
+    if (mtx == NULL) {
+      fprintf(stderr, "expected non-null db mutex in default serialized mode\n");
+      sqlite3_close(db);
+      return 1;
+    }
+    sqlite3_mutex_enter(mtx);
+    if (!sqlite3_mutex_held(mtx) || sqlite3_mutex_notheld(mtx)) {
+      fprintf(stderr, "unexpected mutex held state\n");
+      sqlite3_mutex_leave(mtx);
+      sqlite3_close(db);
+      return 1;
+    }
+    sqlite3_mutex_leave(mtx);
+  }
 
   rc = sqlite3_create_function_v2(db, "c_double", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
                                   c_double_val, NULL, NULL, NULL);

@@ -605,19 +605,20 @@ int sqlite3_create_module(sqlite3* db, const char* zName, const sqlite3_module* 
 
 int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sqlite3_module* p,
                              void* pClientData, void (*xDestroy)(void*)) {
+  const DbLockGuard lock{db};
   bool destroy_owned = false;
   const auto fail = [&](int rc, std::string_view msg) -> int {
     if (!destroy_owned && xDestroy != nullptr) {
       xDestroy(pClientData);
     }
-    if (db != nullptr && !db->zombie) {
+    if (db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
       db->SetError(rc, msg);
     }
     return rc;
   };
 
-  if (db == nullptr || db->zombie || !db->session.has_value() || zName == nullptr ||
-      zName[0] == '\0') {
+  if (db == nullptr || db->zombie.load(std::memory_order_acquire) || !db->session.has_value() ||
+      zName == nullptr || zName[0] == '\0') {
     return fail(SQLITE_MISUSE, "invalid arguments to create_module");
   }
   if (p == nullptr) {
@@ -660,7 +661,8 @@ int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sqlite3_modul
 }
 
 int sqlite3_drop_modules(sqlite3* db, const char** azKeep) {  // NOLINT(misc-const-correctness)
-  if (db == nullptr || db->zombie || !db->session.has_value()) {
+  const DbLockGuard lock{db};
+  if (db == nullptr || db->zombie.load(std::memory_order_acquire) || !db->session.has_value()) {
     return SQLITE_MISUSE;
   }
   try {
@@ -685,8 +687,10 @@ int sqlite3_drop_modules(sqlite3* db, const char** azKeep) {  // NOLINT(misc-con
 }
 
 int sqlite3_declare_vtab(sqlite3* db, const char* zSQL) {
-  if (db == nullptr || db->zombie || !db->in_vtab_connect || zSQL == nullptr) {
-    if (db != nullptr && !db->zombie) {
+  const DbLockGuard lock{db};
+  if (db == nullptr || db->zombie.load(std::memory_order_acquire) || !db->in_vtab_connect ||
+      zSQL == nullptr) {
+    if (db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
       db->SetError(SQLITE_MISUSE, "sqlite3_declare_vtab called outside xCreate/xConnect");
     }
     return SQLITE_MISUSE;
@@ -705,6 +709,7 @@ int sqlite3_vtab_on_conflict(sqlite3* db) {  // NOLINT(misc-const-correctness)
   if (db == nullptr) {
     return SQLITE_ABORT;
   }
+  const DbLockGuard lock{db};
   return db->vtab_on_conflict;
 }
 
