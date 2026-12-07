@@ -214,6 +214,7 @@ set(
     src/session/write_session_alter_rewrite.cpp
     src/session/write_session_attached.cpp
     src/session/write_session_drop_ctas.cpp
+    src/session/write_session_ext.cpp
     src/session/write_session_pragma.cpp
     src/session/write_session_triggers.cpp
     src/session/write_session_triggers_steps.cpp
@@ -907,6 +908,7 @@ add_library(
   modern_sqlite_c_api
   STATIC
     src/api/sqlite3_c_api.cpp
+    src/api/sqlite3_c_api_ext.cpp
     src/api/sqlite3_c_api_util.cpp
     src/api/sqlite3_c_api_vtab.cpp
 )
@@ -940,6 +942,7 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
     modern_sqlite_c_api_shared
     SHARED
       src/api/sqlite3_c_api.cpp
+      src/api/sqlite3_c_api_ext.cpp
       src/api/sqlite3_c_api_util.cpp
       src/api/sqlite3_c_api_vtab.cpp
   )
@@ -1138,6 +1141,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/transaction/transaction_coordinator.hpp"
   "${PROJECT_SOURCE_DIR}/include/modern_sqlite/vm/vm.hpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api.cpp"
+  "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_ext.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_internal.hpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_util.cpp"
   "${PROJECT_SOURCE_DIR}/src/api/sqlite3_c_api_vtab.cpp"
@@ -1235,6 +1239,9 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/src/session/write_session_ddl_steps.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_drop_ctas.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_drop_ctas.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_ext.cpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_ext.hpp"
+  "${PROJECT_SOURCE_DIR}/src/session/write_session_state.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma.cpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_pragma.hpp"
   "${PROJECT_SOURCE_DIR}/src/session/write_session_fk.cpp"
@@ -1404,6 +1411,7 @@ modern_sqlite_add_format_targets(
   "${PROJECT_SOURCE_DIR}/tests/unit/vm/vm_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/vm/vm_allocation_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/vm/vm_oom_test.cpp"
+  "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_ecosystem_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_smoke_test.c"
   "${PROJECT_SOURCE_DIR}/tests/unit/api/c_api_test.cpp"
   "${PROJECT_SOURCE_DIR}/tests/unit/session/in_memory_and_extensions_test.cpp"

@@ -101,6 +101,8 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
   writer_ = context.writer_;
   temporary_storage_ = context.temporary_storage_;
   interrupt_flag_ = context.interrupt_flag_;
+  progress_handler_ = context.progress_handler_;
+  progress_op_accum_ = 0U;
   extra_databases_.assign(context.extra_databases_.begin(), context.extra_databases_.end());
   attached_data_version_ = program_->requires_database_snapshot()
                                ? std::optional<std::uint64_t>{pager_->data_version()}
@@ -122,6 +124,8 @@ Status Vm::Impl::DetachExecutionContext() {
   writer_ = nullptr;
   temporary_storage_ = nullptr;
   interrupt_flag_ = nullptr;
+  progress_handler_ = nullptr;
+  progress_op_accum_ = 0U;
   extra_databases_.clear();
   attached_data_version_.reset();
   return {};
@@ -282,7 +286,10 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       return true;
     }
   }
-  if (first_step &&
+  const bool has_progress = progress_handler_ != nullptr &&
+                            progress_handler_->callback != nullptr &&
+                            progress_handler_->interval > 0U;
+  if (first_step && !has_progress &&
       limits_.maximum_instructions_per_step == std::numeric_limits<std::uint64_t>::max()) {
     if (fast_kernels_.kind == vm_detail::FastKernelKind::kPeekTablePointLookup ||
         fast_kernels_.kind == vm_detail::FastKernelKind::kPeekIndexPointLookup) {
@@ -407,7 +414,7 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
   const bool allow_format4_ints = record_options_.schema_format >= RecordSchemaFormat::kFour;
   const std::uint64_t max_instructions = limits_.maximum_instructions_per_step;
   const Instruction* fast_entry_ptr =
-      (max_instructions == std::numeric_limits<std::uint64_t>::max() &&
+      (!has_progress && max_instructions == std::numeric_limits<std::uint64_t>::max() &&
        fast_kernels_.entry_pc != vm_detail::kNoFastPc &&
        fast_kernels_.kind != vm_detail::FastKernelKind::kPeekTablePointLookup &&
        fast_kernels_.kind != vm_detail::FastKernelKind::kPeekIndexPointLookup &&
@@ -417,9 +424,13 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           ? (instructions + fast_kernels_.entry_pc)
           : nullptr;
   constexpr std::uint64_t kInterruptCheckStride = 256U;
-  std::uint64_t check_limit = (interrupt_flag_ != nullptr)
-                                  ? std::min(max_instructions, kInterruptCheckStride)
+  const std::uint64_t check_stride =
+      has_progress ? std::min<std::uint64_t>(kInterruptCheckStride, progress_handler_->interval)
+                   : kInterruptCheckStride;
+  std::uint64_t check_limit = (interrupt_flag_ != nullptr || has_progress)
+                                  ? std::min(max_instructions, check_stride)
                                   : max_instructions;
+  std::uint64_t last_progress_count = 0U;
 
   const auto flush_counters = [&]() noexcept {
     if (step_instruction_count != 0U) {
@@ -465,8 +476,15 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
       if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_relaxed)) {
         return fail_step(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
       }
-      check_limit = (max_instructions - step_instruction_count > kInterruptCheckStride)
-                        ? (step_instruction_count + kInterruptCheckStride)
+      if (has_progress) {
+        const std::uint64_t delta = step_instruction_count - last_progress_count;
+        last_progress_count = step_instruction_count;
+        if (CheckProgressCallback(delta)) {
+          return fail_step(VmError(ErrorCode::kInterrupted, "interrupted"));
+        }
+      }
+      check_limit = (max_instructions - step_instruction_count > check_stride)
+                        ? (step_instruction_count + check_stride)
                         : max_instructions;
     }
     ++step_instruction_count;
@@ -1662,6 +1680,8 @@ Status Vm::Impl::Reset() {
   writer_ = nullptr;
   temporary_storage_ = nullptr;
   interrupt_flag_ = nullptr;
+  progress_handler_ = nullptr;
+  progress_op_accum_ = 0U;
   attached_data_version_.reset();
   return {};
 }

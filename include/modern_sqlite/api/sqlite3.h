@@ -113,7 +113,95 @@ extern "C" {
 #define SQLITE_TXN_WRITE 2
 
 /* Database connection configuration options for sqlite3_db_config(). */
+#define SQLITE_DBCONFIG_MAINDBNAME 1000
+#define SQLITE_DBCONFIG_LOOKASIDE 1001
 #define SQLITE_DBCONFIG_ENABLE_FKEY 1002
+#define SQLITE_DBCONFIG_ENABLE_TRIGGER 1003
+#define SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER 1004
+#define SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION 1005
+#define SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE 1006
+#define SQLITE_DBCONFIG_ENABLE_QPSG 1007
+#define SQLITE_DBCONFIG_TRIGGER_EQP 1008
+#define SQLITE_DBCONFIG_RESET_DATABASE 1009
+#define SQLITE_DBCONFIG_DEFENSIVE 1010
+#define SQLITE_DBCONFIG_WRITABLE_SCHEMA 1011
+#define SQLITE_DBCONFIG_LEGACY_ALTER_TABLE 1012
+#define SQLITE_DBCONFIG_DQS_DML 1013
+#define SQLITE_DBCONFIG_DQS_DDL 1014
+#define SQLITE_DBCONFIG_ENABLE_VIEW 1015
+#define SQLITE_DBCONFIG_LEGACY_FILE_FORMAT 1016
+#define SQLITE_DBCONFIG_TRUSTED_SCHEMA 1017
+#define SQLITE_DBCONFIG_STMT_SCANSTATUS 1018
+#define SQLITE_DBCONFIG_REVERSE_SCANORDER 1019
+#define SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE 1020
+#define SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE 1021
+#define SQLITE_DBCONFIG_ENABLE_COMMENTS 1022
+#define SQLITE_DBCONFIG_MAX 1022
+
+/* Run-time limit categories for sqlite3_limit(). */
+#define SQLITE_LIMIT_LENGTH 0
+#define SQLITE_LIMIT_SQL_LENGTH 1
+#define SQLITE_LIMIT_COLUMN 2
+#define SQLITE_LIMIT_EXPR_DEPTH 3
+#define SQLITE_LIMIT_COMPOUND_SELECT 4
+#define SQLITE_LIMIT_VDBE_OP 5
+#define SQLITE_LIMIT_FUNCTION_ARG 6
+#define SQLITE_LIMIT_ATTACHED 7
+#define SQLITE_LIMIT_LIKE_PATTERN_LENGTH 8
+#define SQLITE_LIMIT_VARIABLE_NUMBER 9
+#define SQLITE_LIMIT_TRIGGER_DEPTH 10
+#define SQLITE_LIMIT_WORKER_THREADS 11
+
+/* Trace event flags for sqlite3_trace_v2(). */
+#define SQLITE_TRACE_STMT 0x01
+#define SQLITE_TRACE_PROFILE 0x02
+#define SQLITE_TRACE_ROW 0x04
+#define SQLITE_TRACE_CLOSE 0x08
+
+/* Authorizer return codes and action codes for sqlite3_set_authorizer(). */
+#define SQLITE_DENY 1
+#define SQLITE_IGNORE 2
+
+#define SQLITE_CREATE_INDEX 1
+#define SQLITE_CREATE_TABLE 2
+#define SQLITE_CREATE_TEMP_INDEX 3
+#define SQLITE_CREATE_TEMP_TABLE 4
+#define SQLITE_CREATE_TEMP_TRIGGER 5
+#define SQLITE_CREATE_TEMP_VIEW 6
+#define SQLITE_CREATE_TRIGGER 7
+#define SQLITE_CREATE_VIEW 8
+#define SQLITE_DELETE 9
+#define SQLITE_DROP_INDEX 10
+#define SQLITE_DROP_TABLE 11
+#define SQLITE_DROP_TEMP_INDEX 12
+#define SQLITE_DROP_TEMP_TABLE 13
+#define SQLITE_DROP_TEMP_TRIGGER 14
+#define SQLITE_DROP_TEMP_VIEW 15
+#define SQLITE_DROP_TRIGGER 16
+#define SQLITE_DROP_VIEW 17
+#define SQLITE_INSERT 18
+#define SQLITE_PRAGMA 19
+#define SQLITE_READ 20
+#define SQLITE_SELECT 21
+#define SQLITE_TRANSACTION 22
+#define SQLITE_UPDATE 23
+#define SQLITE_ATTACH 24
+#define SQLITE_DETACH 25
+#define SQLITE_ALTER_TABLE 26
+#define SQLITE_REINDEX 27
+#define SQLITE_ANALYZE 28
+#define SQLITE_CREATE_VTABLE 29
+#define SQLITE_DROP_VTABLE 30
+#define SQLITE_FUNCTION 31
+#define SQLITE_SAVEPOINT 32
+#define SQLITE_COPY 0
+#define SQLITE_RECURSIVE 33
+
+/* Flags for sqlite3_serialize() and sqlite3_deserialize(). */
+#define SQLITE_SERIALIZE_NOCOPY 0x001
+#define SQLITE_DESERIALIZE_FREEONCLOSE 1
+#define SQLITE_DESERIALIZE_RESIZEABLE 2
+#define SQLITE_DESERIALIZE_READONLY 4
 
 /* Global configuration options for sqlite3_config(). */
 #define SQLITE_CONFIG_SINGLETHREAD 1
@@ -151,6 +239,8 @@ typedef struct sqlite3_stmt sqlite3_stmt;
 typedef struct sqlite3_value sqlite3_value;
 typedef struct sqlite3_context sqlite3_context;
 typedef struct sqlite3_mutex sqlite3_mutex;
+typedef struct sqlite3_backup sqlite3_backup;
+typedef struct sqlite3_blob sqlite3_blob;
 
 typedef int (*sqlite3_callback)(void*, int, char**, char**);
 typedef void (*sqlite3_destructor_type)(void*);
@@ -298,6 +388,11 @@ SQLITE_API int sqlite3_create_function_v2(sqlite3* db, const char* zFunctionName
                                           void (*xStep)(sqlite3_context*, int, sqlite3_value**),
                                           void (*xFinal)(sqlite3_context*),
                                           void (*xDestroy)(void*));
+SQLITE_API int sqlite3_create_window_function(
+    sqlite3* db, const char* zFunctionName, int nArg, int eTextRep, void* pApp,
+    void (*xStep)(sqlite3_context*, int, sqlite3_value**), void (*xFinal)(sqlite3_context*),
+    void (*xValue)(sqlite3_context*), void (*xInverse)(sqlite3_context*, int, sqlite3_value**),
+    void (*xDestroy)(void*));
 
 SQLITE_API int sqlite3_value_type(sqlite3_value* value);
 SQLITE_API int sqlite3_value_numeric_type(sqlite3_value* value);
@@ -350,6 +445,53 @@ SQLITE_API int sqlite3_wal_checkpoint(sqlite3* db, const char* zDb);
 SQLITE_API int sqlite3_wal_checkpoint_v2(sqlite3* db, const char* zDb, int eMode, int* pnLog,
                                          int* pnCkpt);
 SQLITE_API int sqlite3_wal_autocheckpoint(sqlite3* db, int N);
+SQLITE_API void* sqlite3_wal_hook(sqlite3* db, int (*callback)(void*, sqlite3*, const char*, int),
+                                  void* arg);
+
+/* Hooks, tracing, authorizer, progress handler, and limits. */
+SQLITE_API int sqlite3_trace_v2(sqlite3* db, unsigned uMask,
+                                int (*xCallback)(unsigned, void*, void*, void*), void* pCtx);
+SQLITE_API void sqlite3_progress_handler(sqlite3* db, int nOps, int (*xProgress)(void*),
+                                         void* pArg);
+SQLITE_API int sqlite3_set_authorizer(sqlite3* db,
+                                      int (*xAuth)(void*, int, const char*, const char*,
+                                                   const char*, const char*),
+                                      void* pUserData);
+SQLITE_API void* sqlite3_commit_hook(sqlite3* db, int (*callback)(void*), void* arg);
+SQLITE_API void* sqlite3_rollback_hook(sqlite3* db, void (*callback)(void*), void* arg);
+SQLITE_API void* sqlite3_update_hook(
+    sqlite3* db, void (*callback)(void*, int, const char*, const char*, sqlite3_int64), void* arg);
+SQLITE_API int sqlite3_limit(sqlite3* db, int id, int newVal);
+
+/* Online backup API. */
+SQLITE_API sqlite3_backup* sqlite3_backup_init(sqlite3* pDest, const char* zDestName,
+                                               sqlite3* pSource, const char* zSourceName);
+SQLITE_API int sqlite3_backup_step(sqlite3_backup* p, int nPage);
+SQLITE_API int sqlite3_backup_finish(sqlite3_backup* p);
+SQLITE_API int sqlite3_backup_remaining(sqlite3_backup* p);
+SQLITE_API int sqlite3_backup_pagecount(sqlite3_backup* p);
+
+/* Incremental BLOB I/O API. */
+SQLITE_API int sqlite3_blob_open(sqlite3* db, const char* zDb, const char* zTable,
+                                 const char* zColumn, sqlite3_int64 iRow, int flags,
+                                 sqlite3_blob** ppBlob);
+SQLITE_API int sqlite3_blob_reopen(sqlite3_blob* pBlob, sqlite3_int64 iRow);
+SQLITE_API int sqlite3_blob_close(sqlite3_blob* pBlob);
+SQLITE_API int sqlite3_blob_bytes(sqlite3_blob* pBlob);
+SQLITE_API int sqlite3_blob_read(sqlite3_blob* pBlob, void* Z, int N, int iOffset);
+SQLITE_API int sqlite3_blob_write(sqlite3_blob* pBlob, const void* z, int n, int iOffset);
+
+/* In-memory database serialization and deserialization. */
+SQLITE_API unsigned char* sqlite3_serialize(sqlite3* db, const char* zSchema, sqlite3_int64* piSize,
+                                            unsigned int mFlags);
+SQLITE_API int sqlite3_deserialize(sqlite3* db, const char* zSchema, unsigned char* pData,
+                                   sqlite3_int64 szDb, sqlite3_int64 szBuf, unsigned mFlags);
+
+/* Loadable extensions and sleep utility. */
+SQLITE_API int sqlite3_enable_load_extension(sqlite3* db, int onoff);
+SQLITE_API int sqlite3_load_extension(sqlite3* db, const char* zFile, const char* zProc,
+                                      char** pzErrMsg);
+SQLITE_API int sqlite3_sleep(int ms);
 
 SQLITE_API int sqlite3_complete(const char* sql);
 SQLITE_API int sqlite3_compileoption_used(const char* zOptName);

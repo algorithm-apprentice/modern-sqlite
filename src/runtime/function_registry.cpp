@@ -1625,7 +1625,45 @@ Result<SqlValue> AggregateFunction::Finalize(AggregateState& state) const {
   }
 }
 
-Result<SqlValue> AggregateFunction::CurrentValue(const AggregateState& state) const {
+Status AggregateFunction::Inverse(AggregateState& state, const AggregateFunctionContext& context,
+                                  std::span<const SqlValue> arguments) const {
+  try {
+    if (!state.valid()) {
+      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is invalid"));
+    }
+    if (state.function_ != this) {
+      return std::unexpected(
+          Error::Create(ErrorCode::kMisuse, "aggregate state belongs to another function"));
+    }
+    if (state.finalized_) {
+      return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is finalized"));
+    }
+    if (!arity_.Accepts(arguments.size())) {
+      return std::unexpected(
+          Error::Create(ErrorCode::kGeneric, "wrong number of arguments to function"));
+    }
+    if (kind_ != Kind::kCustom || custom_hooks_.inverse == nullptr) {
+      return std::unexpected(
+          Error::Create(ErrorCode::kInternal, "aggregate function has no inverse callback"));
+    }
+    if (state.impl_ == nullptr) {
+      state.impl_ = std::make_unique<AggregateState::Impl>();
+      state.impl_->payload.emplace<CustomAggregateState>();
+    }
+    auto* payload = std::get_if<CustomAggregateState>(&state.impl_->payload);
+    if (payload == nullptr) {
+      return std::unexpected(
+          Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));
+    }
+    return custom_hooks_.inverse(payload->storage, context, arguments, custom_hooks_.user_data);
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  } catch (const std::length_error&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+}
+
+Result<SqlValue> AggregateFunction::CurrentValue(AggregateState& state) const {
   try {
     if (state.function_ == nullptr) {
       return std::unexpected(Error::Create(ErrorCode::kMisuse, "aggregate state is invalid"));
@@ -1668,8 +1706,9 @@ Result<SqlValue> AggregateFunction::CurrentValue(const AggregateState& state) co
         return json1::MakeJsonTextValue(kind_ == Kind::kJsonGroupObject ? "{}" : "[]");
       }
       if (kind_ == Kind::kCustom && custom_hooks_.value != nullptr) {
-        const std::optional<ByteBuffer> empty_storage;
-        return custom_hooks_.value(empty_storage, custom_hooks_.user_data);
+        state.impl_ = std::make_unique<AggregateState::Impl>();
+        auto& payload = state.impl_->payload.emplace<CustomAggregateState>();
+        return custom_hooks_.value(payload.storage, custom_hooks_.user_data);
       }
       return SqlValue{};
     }
@@ -1741,7 +1780,7 @@ Result<SqlValue> AggregateFunction::CurrentValue(const AggregateState& state) co
         return json1::ValueJsonGroupAggregate(*payload, kind_ == Kind::kJsonGroupObject);
       }
       case Kind::kCustom: {
-        const auto* payload = std::get_if<CustomAggregateState>(&state.impl_->payload);
+        auto* payload = std::get_if<CustomAggregateState>(&state.impl_->payload);
         if (payload == nullptr) {
           return std::unexpected(
               Error::Create(ErrorCode::kInternal, "aggregate state payload is invalid"));

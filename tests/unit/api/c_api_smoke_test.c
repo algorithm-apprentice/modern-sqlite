@@ -22,6 +22,55 @@ static int c_rev_collation(void* arg, int len1, const void* s1, int len2, const 
   return -cmp;
 }
 
+static int c_trace_noop(unsigned mask, void* ctx, void* p, void* x) {
+  (void)mask;
+  (void)p;
+  (void)x;
+  if (ctx != NULL) {
+    *(int*)ctx += 1;
+  }
+  return 0;
+}
+
+static int c_progress_noop(void* ctx) {
+  if (ctx != NULL) {
+    *(int*)ctx += 1;
+  }
+  return 0;
+}
+
+static int c_auth_allow(void* ctx, int action, const char* a, const char* b, const char* c,
+                        const char* d) {
+  (void)action;
+  (void)a;
+  (void)b;
+  (void)c;
+  (void)d;
+  if (ctx != NULL) {
+    *(int*)ctx += 1;
+  }
+  return SQLITE_OK;
+}
+
+static void c_win_step(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+  sqlite3_int64* acc = (sqlite3_int64*)sqlite3_aggregate_context(ctx, (int)sizeof(sqlite3_int64));
+  if (acc != NULL && argc == 1) {
+    *acc += sqlite3_value_int64(argv[0]);
+  }
+}
+
+static void c_win_inverse(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+  sqlite3_int64* acc = (sqlite3_int64*)sqlite3_aggregate_context(ctx, (int)sizeof(sqlite3_int64));
+  if (acc != NULL && argc == 1) {
+    *acc -= sqlite3_value_int64(argv[0]);
+  }
+}
+
+static void c_win_value(sqlite3_context* ctx) {
+  const sqlite3_int64* acc = (const sqlite3_int64*)sqlite3_aggregate_context(ctx, 0);
+  sqlite3_result_int64(ctx, acc != NULL ? *acc : 0);
+}
+
 static int check_rc(int rc, int expected, const char* what) {
   if (rc != expected) {
     fprintf(stderr, "C11 smoke failure at %s: got %d expected %d\n", what, rc, expected);
@@ -201,6 +250,96 @@ int main(void) {
       sqlite3_close(db);
       return 1;
     }
+  }
+
+  /* Verify Stage B2 ecosystem C APIs across static and shared library boundaries in pure C11. */
+  {
+    int trace_hits = 0;
+    int prog_hits = 0;
+    int auth_hits = 0;
+    sqlite3* bck_db = NULL;
+    sqlite3_backup* bck = NULL;
+    sqlite3_blob* blob = NULL;
+    sqlite3_int64 ser_sz = 0;
+    unsigned char* ser_buf = NULL;
+    char blob_buf[6] = {0};
+    char* ext_err = NULL;
+
+    if (check_rc(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, c_trace_noop, &trace_hits), SQLITE_OK,
+                 "sqlite3_trace_v2") ||
+        check_rc(sqlite3_set_authorizer(db, c_auth_allow, &auth_hits), SQLITE_OK,
+                 "sqlite3_set_authorizer") ||
+        check_rc(sqlite3_create_window_function(db, "c_wsum", 1, SQLITE_UTF8, NULL, c_win_step,
+                                                c_win_value, c_win_value, c_win_inverse, NULL),
+                 SQLITE_OK, "sqlite3_create_window_function")) {
+      sqlite3_close(db);
+      return 1;
+    }
+    sqlite3_progress_handler(db, 1, c_progress_noop, &prog_hits);
+    if (sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1) <= 0 || sqlite3_sleep(0) != 0) {
+      fprintf(stderr, "C11 limit/sleep failure\n");
+      sqlite3_close(db);
+      return 1;
+    }
+    if (check_rc(sqlite3_exec(db,
+                              "CREATE TABLE b(id INTEGER PRIMARY KEY, d BLOB);"
+                              "INSERT INTO b(id, d) VALUES (1, X'4142434445');"
+                              "SELECT c_wsum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND "
+                              "CURRENT ROW) FROM b;",
+                              NULL, NULL, NULL),
+                 SQLITE_OK, "C11 window/trace/auth exec") ||
+        trace_hits <= 0 || prog_hits <= 0 || auth_hits <= 0) {
+      fprintf(stderr, "C11 hooks did not fire\n");
+      sqlite3_close(db);
+      return 1;
+    }
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+    sqlite3_set_authorizer(db, NULL, NULL);
+    sqlite3_trace_v2(db, 0, NULL, NULL);
+
+    if (check_rc(sqlite3_blob_open(db, "main", "b", "d", 1, 1, &blob), SQLITE_OK,
+                 "sqlite3_blob_open") ||
+        sqlite3_blob_bytes(blob) != 5 ||
+        check_rc(sqlite3_blob_write(blob, "Z", 1, 2), SQLITE_OK, "sqlite3_blob_write") ||
+        check_rc(sqlite3_blob_read(blob, blob_buf, 5, 0), SQLITE_OK, "sqlite3_blob_read") ||
+        memcmp(blob_buf, "ABZDE", 5) != 0 ||
+        check_rc(sqlite3_blob_close(blob), SQLITE_OK, "sqlite3_blob_close")) {
+      fprintf(stderr, "C11 incremental blob failure\n");
+      sqlite3_close(db);
+      return 1;
+    }
+
+    ser_buf = sqlite3_serialize(db, "main", &ser_sz, 0);
+    if (ser_buf == NULL || ser_sz < 4096 ||
+        check_rc(sqlite3_open(":memory:", &bck_db), SQLITE_OK, "open backup target") ||
+        check_rc(sqlite3_deserialize(bck_db, "main", ser_buf, ser_sz, ser_sz,
+                                     SQLITE_DESERIALIZE_FREEONCLOSE),
+                 SQLITE_OK, "sqlite3_deserialize")) {
+      fprintf(stderr, "C11 serialize/deserialize failure\n");
+      sqlite3_close(bck_db);
+      sqlite3_close(db);
+      return 1;
+    }
+
+    bck = sqlite3_backup_init(bck_db, "main", db, "main");
+    if (bck == NULL || check_rc(sqlite3_backup_step(bck, -1), SQLITE_DONE, "sqlite3_backup_step") ||
+        sqlite3_backup_remaining(bck) != 0 || sqlite3_backup_pagecount(bck) <= 0 ||
+        check_rc(sqlite3_backup_finish(bck), SQLITE_OK, "sqlite3_backup_finish")) {
+      fprintf(stderr, "C11 online backup failure\n");
+      sqlite3_close(bck_db);
+      sqlite3_close(db);
+      return 1;
+    }
+    sqlite3_close(bck_db);
+
+    if (check_rc(sqlite3_enable_load_extension(db, 0), SQLITE_OK, "enable_load_extension") ||
+        check_rc(sqlite3_load_extension(db, "missing", NULL, &ext_err), SQLITE_ERROR,
+                 "load_extension denied")) {
+      sqlite3_free(ext_err);
+      sqlite3_close(db);
+      return 1;
+    }
+    sqlite3_free(ext_err);
   }
 
   rc = sqlite3_close_v2(db);

@@ -80,6 +80,7 @@ class AttachedDatabaseManager final {
   AttachedDatabaseManager& operator=(const AttachedDatabaseManager&) = delete;
 
   [[nodiscard]] bool empty() const noexcept { return temp_db_ == nullptr && attached_.empty(); }
+  [[nodiscard]] std::size_t attached_count() const noexcept { return attached_.size(); }
   [[nodiscard]] bool has_temp_database() const noexcept { return temp_db_ != nullptr; }
   [[nodiscard]] BtreeDatabase* temp_database() const noexcept {
     return temp_db_ != nullptr ? temp_db_->database : nullptr;

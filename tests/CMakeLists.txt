@@ -1404,6 +1404,7 @@ gtest_discover_tests(
 
 add_executable(
   modern_sqlite_c_api_tests
+  unit/api/c_api_ecosystem_test.cpp
   unit/api/c_api_test.cpp
 )
 target_link_libraries(

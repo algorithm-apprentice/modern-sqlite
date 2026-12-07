@@ -20,6 +20,7 @@
 #include "write_session_alter.hpp"
 #include "write_session_attached.hpp"
 #include "write_session_drop_ctas.hpp"
+#include "write_session_ext.hpp"
 #include "write_session_triggers.hpp"
 #include "write_session_vacuum.hpp"
 #include "write_session_vtab.hpp"
@@ -1274,11 +1275,28 @@ template <typename Statement>
           if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx); !synced.has_value()) {
             return synced;
           }
+          if (!stmt.state->coordinator.autocommit()) {
+            if (auto commit_ok = InvokeCommitHookIfSet(stmt.state->tx_hooks);
+                !commit_ok.has_value()) {
+              RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+              [[maybe_unused]] const Status ex_rb = stmt.state->attached_dbs.RollbackTransaction();
+              [[maybe_unused]] const Status rb = stmt.state->coordinator.Rollback();
+              stmt.state->ResetTransactionForeignKeyState(true);
+              ++stmt.state->mutation_generation;
+              InvokeRollbackHookIfSet(stmt.state->tx_hooks);
+              return commit_ok;
+            }
+          }
           Status committed = stmt.state->coordinator.Commit();
           if (committed.has_value()) {
             Status ex_committed = stmt.state->attached_dbs.CommitTransaction();
             CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
             stmt.state->ResetTransactionForeignKeyState(false);
+            ++stmt.state->mutation_generation;
+            if (stmt.state->pager->journal_mode() == JournalMode::kWal) {
+              InvokeWalHookIfSet(stmt.state->tx_hooks, "main",
+                                 static_cast<int>(stmt.state->pager->page_count()));
+            }
             if (!ex_committed.has_value()) {
               return ex_committed;
             }
@@ -1286,6 +1304,8 @@ template <typename Statement>
             [[maybe_unused]] const Status ex_rb = stmt.state->attached_dbs.RollbackTransaction();
             RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
             stmt.state->ResetTransactionForeignKeyState(true);
+            ++stmt.state->mutation_generation;
+            InvokeRollbackHookIfSet(stmt.state->tx_hooks);
             if (!stmt.state->attached_dbs.empty()) {
               stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
               stmt.state->catalog_initialized = false;
@@ -1298,6 +1318,8 @@ template <typename Statement>
           Status rolled = stmt.state->coordinator.Rollback();
           if (rolled.has_value() || stmt.state->coordinator.autocommit()) {
             stmt.state->ResetTransactionForeignKeyState(true);
+            ++stmt.state->mutation_generation;
+            InvokeRollbackHookIfSet(stmt.state->tx_hooks);
             if (!stmt.state->attached_dbs.empty()) {
               stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
               stmt.state->catalog_initialized = false;
@@ -1513,6 +1535,12 @@ template <typename Statement>
       if (auto closed = read_tx->Succeed(); !closed.has_value()) {
         return stmt.Fail(std::move(closed.error()));
       }
+    }
+    const int attach_limit = stmt.state->limits.Get(WriteSession::LimitId::kAttached);
+    if (attach_limit >= 0 &&
+        stmt.state->attached_dbs.attached_count() >= static_cast<std::size_t>(attach_limit)) {
+      return stmt.Fail(DdlStepError(ErrorCode::kGeneric, "too many attached databases - max " +
+                                                             std::to_string(attach_limit)));
     }
     if (auto attached =
             stmt.state->attached_dbs.Attach(file_path, cmd.schema_name, &stmt.state->interrupted);
@@ -1850,6 +1878,7 @@ template <typename Statement>
       }
       VmExecutionContext ctx{*writer, generation, stmt.state->temporary_storage,
                              &stmt.state->interrupted};
+      ctx.WithProgressHandler(&stmt.state->progress_handler);
       if (!stmt.extra_statements.vm_views.empty()) {
         ctx.WithExtraDatabases(stmt.extra_statements.vm_views);
       }
@@ -1860,6 +1889,7 @@ template <typename Statement>
     } else {
       VmExecutionContext ctx{*stmt.state->database, generation, stmt.state->temporary_storage,
                              &stmt.state->interrupted};
+      ctx.WithProgressHandler(&stmt.state->progress_handler);
       if (!stmt.extra_statements.vm_views.empty()) {
         ctx.WithExtraDatabases(stmt.extra_statements.vm_views);
       }
@@ -1892,6 +1922,9 @@ template <typename Statement>
     return false;
   }
   auto& state = *stmt.state;
+  if (state.progress_handler.callback != nullptr || state.tx_hooks.has_any_tx_hook()) {
+    return false;
+  }
   const BytecodeProgram& program = *stmt.execution->program;
   if (stmt.lifecycle == State::kRow) {
     VmStep vm_step = VmStep::kDone;
@@ -1916,6 +1949,7 @@ template <typename Statement>
         const std::uint64_t ch = stmt.execution->vm.change_count();
         state.changes = ch;
         state.total_changes += ch;
+        ++state.mutation_generation;
       }
       stmt.active_fast_statement.reset();
       stmt.lifecycle = State::kDone;
@@ -2007,6 +2041,7 @@ template <typename Statement>
       const std::uint64_t ch = stmt.execution->vm.change_count();
       state.changes = ch;
       state.total_changes += ch;
+      ++state.mutation_generation;
     }
     stmt.active_fast_statement.reset();
     stmt.lifecycle = State::kDone;

@@ -1107,10 +1107,38 @@ bool Vm::Impl::TryAttachExecutionContextFast(VmExecutionContext context) noexcep
   writer_ = context.writer_;
   temporary_storage_ = context.temporary_storage_;
   interrupt_flag_ = context.interrupt_flag_;
+  progress_handler_ = context.progress_handler_;
+  progress_op_accum_ = 0U;
   attached_data_version_ = program_->requires_database_snapshot()
                                ? std::optional<std::uint64_t>{pager_->data_version()}
                                : std::nullopt;
   return true;
+}
+
+bool Vm::Impl::CheckProgressCallback(std::uint64_t delta_ops) noexcept {
+  if (progress_handler_ == nullptr || progress_handler_->callback == nullptr ||
+      progress_handler_->interval == 0U) {
+    return false;
+  }
+  const auto interval = static_cast<std::uint64_t>(progress_handler_->interval);
+  progress_op_accum_ += delta_ops;
+  while (progress_op_accum_ >= interval) {
+    progress_op_accum_ -= interval;
+    // Copy callback/user_data locally in case callback modifies or clears the handler.
+    auto* const cb = progress_handler_->callback;
+    void* const ud = progress_handler_->user_data;
+    if (cb == nullptr) {
+      return false;
+    }
+    if (cb(ud) != 0) {
+      return true;
+    }
+    if (progress_handler_ == nullptr || progress_handler_->callback == nullptr ||
+        progress_handler_->interval == 0U) {
+      return false;
+    }
+  }
+  return false;
 }
 
 bool Vm::Impl::TryDetachExecutionContextFast() noexcept {
@@ -1126,6 +1154,8 @@ bool Vm::Impl::TryDetachExecutionContextFast() noexcept {
   writer_ = nullptr;
   temporary_storage_ = nullptr;
   interrupt_flag_ = nullptr;
+  progress_handler_ = nullptr;
+  progress_op_accum_ = 0U;
   attached_data_version_.reset();
   return true;
 }

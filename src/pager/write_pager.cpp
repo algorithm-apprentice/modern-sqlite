@@ -1047,10 +1047,6 @@ Status Pager::ReplaceDatabaseImage(std::span<const ByteView> pages) {
         std::span<std::byte, sizeof(std::uint32_t)>{dst.data() + 28, sizeof(std::uint32_t)},
         target_pages);
     StoreBigEndian<std::uint32_t>(
-        std::span<std::byte, sizeof(std::uint32_t)>{dst.data() + 32, sizeof(std::uint32_t)}, 0U);
-    StoreBigEndian<std::uint32_t>(
-        std::span<std::byte, sizeof(std::uint32_t)>{dst.data() + 36, sizeof(std::uint32_t)}, 0U);
-    StoreBigEndian<std::uint32_t>(
         std::span<std::byte, sizeof(std::uint32_t)>{dst.data() + 40, sizeof(std::uint32_t)},
         old_schema_cookie + 1U);
     auto parsed = ParseDatabaseHeader(dst);

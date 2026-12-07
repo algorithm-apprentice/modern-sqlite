@@ -141,6 +141,8 @@ struct sqlite3_stmt final {
   bool sql_text_populated = false;
   bool column_metadata_populated = false;
   bool param_names_populated = false;
+  bool trace_active = false;
+  std::int64_t trace_start_ns = 0;
 
   void ResetForPool() noexcept {
     db = nullptr;
@@ -158,6 +160,8 @@ struct sqlite3_stmt final {
     sql_text_populated = false;
     column_metadata_populated = false;
     param_names_populated = false;
+    trace_active = false;
+    trace_start_ns = 0;
   }
 };
 
@@ -176,7 +180,47 @@ struct sqlite3 final {
   std::optional<modern_sqlite::VirtualTableSchema> pending_vtab_schema{};
   int vtab_on_conflict = SQLITE_ABORT;
 
+  unsigned trace_mask = 0U;
+  int (*trace_callback)(unsigned, void*, void*, void*) = nullptr;
+  void* trace_ctx = nullptr;
+
+  void* commit_hook_arg = nullptr;
+  void* rollback_hook_arg = nullptr;
+  void* update_hook_arg = nullptr;
+  void (*update_hook_cb)(void*, int, const char*, const char*, sqlite3_int64) = nullptr;
+  void* wal_hook_arg = nullptr;
+  int (*wal_hook_cb)(void*, sqlite3*, const char*, int) = nullptr;
+
+  bool cfg_enable_trigger = true;
+  bool cfg_enable_fts3_tokenizer = false;
+  bool cfg_enable_load_extension = false;
+  bool cfg_no_ckpt_on_close = false;
+  bool cfg_enable_qpsg = false;
+  bool cfg_trigger_eqp = false;
+  bool cfg_reset_database = false;
+  bool cfg_defensive = false;
+  bool cfg_writable_schema = false;
+  bool cfg_legacy_alter_table = false;
+  bool cfg_dqs_dml = true;
+  bool cfg_dqs_ddl = true;
+  bool cfg_enable_view = true;
+  bool cfg_legacy_file_format = false;
+  bool cfg_trusted_schema = true;
+  bool cfg_stmt_scanstatus = false;
+  bool cfg_reverse_scanorder = false;
+  bool cfg_enable_attach_create = true;
+  bool cfg_enable_attach_write = true;
+  bool cfg_enable_comments = true;
+
+  std::string cached_schema_filename{};
+
   ~sqlite3() {
+    if (trace_callback != nullptr &&
+        (trace_mask & static_cast<unsigned>(SQLITE_TRACE_CLOSE)) != 0U) {
+      const auto cb = trace_callback;
+      void* const ctx = trace_ctx;
+      cb(static_cast<unsigned>(SQLITE_TRACE_CLOSE), ctx, this, nullptr);
+    }
     stmt_pool.clear();
     // Destroy session first so module xDisconnect/xDestroy callbacks see intact db members.
     session.reset();
@@ -239,6 +283,12 @@ void MarkLibraryInitialized() noexcept;
 
 [[nodiscard]] int MapErrorCode(ErrorCode code) noexcept;
 [[nodiscard]] ErrorCode ReverseErrorCode(int rc) noexcept;
+
+void EmitTraceStmtStart(sqlite3_stmt& stmt) noexcept;
+void EmitTraceRow(sqlite3_stmt& stmt) noexcept;
+void EmitTraceProfileEnd(sqlite3_stmt& stmt) noexcept;
+[[nodiscard]] int HandleDbConfigOption(sqlite3& db, modern_sqlite::WriteSession& session, int op,
+                                       int arg, int* out) noexcept;
 
 [[nodiscard]] inline unsigned char AsciiToLower(unsigned char ch) noexcept {
   return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch + ('a' - 'A')) : ch;
