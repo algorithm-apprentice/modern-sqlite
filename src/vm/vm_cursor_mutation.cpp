@@ -677,76 +677,14 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const BuildTableRecordInstructio
           break;
         case SqlValueType::Integer: {
           const std::int64_t v = SqlValueAccess::Integer(src);
-          if (v == 0 && allow_const_ints) {
-            dst[1U + index] = std::byte{8};
-          } else if (v == 1 && allow_const_ints) {
-            dst[1U + index] = std::byte{9};
-          } else if (v >= -128 && v <= 127) {
-            if (pos + 1U > kSmallBuildBuffer) {
-              fast_ok = false;
-              break;
-            }
-            dst[1U + index] = std::byte{1};
-            dst[pos] = static_cast<std::byte>(std::bit_cast<std::uint64_t>(v) & 0xFFU);
-            pos += 1U;
-          } else if (v >= -32768 && v <= 32767) {
-            if (pos + 2U > kSmallBuildBuffer) {
-              fast_ok = false;
-              break;
-            }
-            const auto bits = std::bit_cast<std::uint64_t>(v);
-            dst[1U + index] = std::byte{2};
-            dst[pos] = static_cast<std::byte>((bits >> 8U) & 0xFFU);
-            dst[pos + 1U] = static_cast<std::byte>(bits & 0xFFU);
-            pos += 2U;
-          } else if (v >= -8388608 && v <= 8388607) {
-            if (pos + 3U > kSmallBuildBuffer) {
-              fast_ok = false;
-              break;
-            }
-            const auto bits = std::bit_cast<std::uint64_t>(v);
-            dst[1U + index] = std::byte{3};
-            dst[pos] = static_cast<std::byte>((bits >> 16U) & 0xFFU);
-            dst[pos + 1U] = static_cast<std::byte>((bits >> 8U) & 0xFFU);
-            dst[pos + 2U] = static_cast<std::byte>(bits & 0xFFU);
-            pos += 3U;
-          } else if (v >= std::numeric_limits<std::int32_t>::min() &&
-                     v <= std::numeric_limits<std::int32_t>::max()) {
-            if (pos + 4U > kSmallBuildBuffer) {
-              fast_ok = false;
-              break;
-            }
-            const auto u32 = static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(v));
-            const std::uint32_t be =
-                std::endian::native == std::endian::little ? std::byteswap(u32) : u32;
-            dst[1U + index] = std::byte{4};
-            std::memcpy(dst + pos, &be, 4U);
-            pos += 4U;
-          } else if (v >= std::int64_t{-140737488355328} && v <= std::int64_t{140737488355327}) {
-            if (pos + 6U > kSmallBuildBuffer) {
-              fast_ok = false;
-              break;
-            }
-            const auto bits = std::bit_cast<std::uint64_t>(v);
-            const std::uint64_t be =
-                std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
-            std::array<std::byte, 8U> tmp{};
-            std::memcpy(tmp.data(), &be, 8U);
-            dst[1U + index] = std::byte{5};
-            std::memcpy(dst + pos, tmp.data() + 2U, 6U);
-            pos += 6U;
-          } else {
-            if (pos + 8U > kSmallBuildBuffer) {
-              fast_ok = false;
-              break;
-            }
-            const auto bits = std::bit_cast<std::uint64_t>(v);
-            const std::uint64_t be =
-                std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
-            dst[1U + index] = std::byte{6};
-            std::memcpy(dst + pos, &be, 8U);
-            pos += 8U;
+          const RecordIntSpec spec = SelectRecordIntSpec(v, allow_const_ints);
+          if (pos + spec.byte_len > kSmallBuildBuffer) {
+            fast_ok = false;
+            break;
           }
+          dst[1U + index] = static_cast<std::byte>(spec.serial_type);
+          EncodeRecordSignedInt(dst + pos, v, spec.byte_len);
+          pos += spec.byte_len;
           break;
         }
         case SqlValueType::Real: {

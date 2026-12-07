@@ -1176,12 +1176,12 @@ LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
           rowid_field = CursorFieldId{field};
         }
       }
-      if (!index_scan_->covering) {
-        descriptor.fields.push_back(CursorFieldSource{
-            .kind = CursorFieldSourceKind::RecordField,
-            .record_field = static_cast<std::uint32_t>(index.terms.size() - 1U),
-        });
-      }
+    }
+    if (!index_scan_->covering) {
+      descriptor.fields.push_back(CursorFieldSource{
+          .kind = CursorFieldSourceKind::RecordField,
+          .record_field = static_cast<std::uint32_t>(index.terms.size() - 1U),
+      });
     }
     if (index_scan_->covering) {
       if (auto mapped = MapCoveringSourceFields(owner, table, field_by_column, rowid_field);

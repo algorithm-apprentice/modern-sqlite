@@ -10,11 +10,11 @@
 namespace modern_sqlite::lowering_internal {
 namespace {
 
-class GroupedAggregateEmitter final {
+class GroupedAggregateEmitter final : private ProgramBuilderEmitter {
  public:
   GroupedAggregateEmitter(const GroupedAggregateInput& input,
                           GroupedAggregateServices& services) noexcept
-      : input_(input), services_(services) {
+      : ProgramBuilderEmitter(input.builder), input_(input), services_(services) {
     assert(!input_.program.group_by.empty());
     assert(!input_.stops_after_output || input_.may_stop_early);
     assert(input_.representative_registers.size() == input_.program.representative_leaves.size());
@@ -84,46 +84,6 @@ class GroupedAggregateEmitter final {
   }
 
  private:
-  [[nodiscard]] LoweringResult<void> Append(Instruction instruction) {
-    auto appended = ConvertProgramResult(input_.builder.Append(instruction),
-                                         "unable to append a bytecode instruction");
-    if (!appended.has_value()) {
-      return std::unexpected(std::move(appended.error()));
-    }
-    return {};
-  }
-
-  [[nodiscard]] LoweringResult<Label> CreateLabel() {
-    return ConvertProgramResult(input_.builder.CreateLabel(), "unable to create a bytecode label");
-  }
-
-  [[nodiscard]] LoweringResult<void> BindLabel(Label label) {
-    auto bound =
-        ConvertProgramResult(input_.builder.BindLabel(label), "unable to bind a bytecode label");
-    if (!bound.has_value()) {
-      return std::unexpected(std::move(bound.error()));
-    }
-    return {};
-  }
-
-  [[nodiscard]] LoweringResult<void> EmitJump(Label target) {
-    auto emitted = ConvertProgramResult(input_.builder.EmitJump(target), kEmitJumpFailureDetail);
-    if (!emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
-    }
-    return {};
-  }
-
-  [[nodiscard]] LoweringResult<void> EmitJumpIf(RegisterId input, JumpCondition condition,
-                                                Label target) {
-    auto emitted = ConvertProgramResult(input_.builder.EmitJumpIf(input, condition, target),
-                                        kEmitConditionalJumpFailureDetail);
-    if (!emitted.has_value()) {
-      return std::unexpected(std::move(emitted.error()));
-    }
-    return {};
-  }
-
   [[nodiscard]] RegisterId CurrentGroup(std::size_t index) const noexcept {
     return RegisterId{input_.current_group_first.value() + static_cast<std::uint32_t>(index)};
   }

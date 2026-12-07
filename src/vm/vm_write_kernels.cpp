@@ -19,13 +19,13 @@
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "modern_sqlite/storage/btree/writer.hpp"
 #include "vm_internal.hpp"
+#include "vm_kernel_helpers.hpp"
 #include "vm_scan_kernels.hpp"
 
 namespace modern_sqlite {
 namespace {
 
-using vm_detail::BitwiseAnd;
-using vm_detail::BitwiseOr;
+using vm_detail::ApplyFastIntBinaryOp;
 using vm_detail::FastBulkIntIndexBuildPlan;
 using vm_detail::FastInsertSource;
 using vm_detail::FastKernelKind;
@@ -33,263 +33,24 @@ using vm_detail::FastReadColumn;
 using vm_detail::FastReadSourceKind;
 using vm_detail::FastTablePointInsertPlan;
 using vm_detail::FastTablePointUpdatePlan;
+using vm_detail::IsSupportedIntBinaryOp;
 using vm_detail::kMaxFastInsertCols;
+using vm_detail::RefreshCachedPagerGeometry;
 using vm_detail::RuntimeCursor;
 using vm_detail::RuntimeWriteCursor;
-using vm_detail::ShiftArguments;
-using vm_detail::ShiftInteger;
+using vm_detail::TryPeekPageView;
 using vm_detail::VmError;
 using vm_detail::VmFastKernelPlan;
 
-constexpr std::size_t kMaxInlineFieldIndex = 7U;
+constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
 constexpr std::size_t kMaxPeekDepth = 20U;
 constexpr std::size_t kMaxTrackedRegs = 64U;
 constexpr std::size_t kMaxBulkIndexPairs = 262144U;
 constexpr std::size_t kMinInsertBuildBufferBytes = 1024U;
 
-[[nodiscard]] bool IsSupportedIntBinaryOp(BinaryOperation op) noexcept {
-  switch (op) {
-    case BinaryOperation::Add:
-    case BinaryOperation::Subtract:
-    case BinaryOperation::Multiply:
-    case BinaryOperation::BitwiseAnd:
-    case BinaryOperation::BitwiseOr:
-    case BinaryOperation::ShiftLeft:
-    case BinaryOperation::ShiftRight:
-    case BinaryOperation::Remainder:
-    case BinaryOperation::Divide:
-      return true;
-    default:
-      return false;
-  }
-}
-
-[[nodiscard]] inline bool ApplyFastIntBinaryOp(BinaryOperation op, std::int64_t lhs,
-                                               std::int64_t rhs, std::int64_t& out) noexcept {
-  switch (op) {
-    case BinaryOperation::BitwiseAnd:
-      out = BitwiseAnd(lhs, rhs);
-      return true;
-    case BinaryOperation::BitwiseOr:
-      out = BitwiseOr(lhs, rhs);
-      return true;
-    case BinaryOperation::Add:
-      if (const auto r = CheckedAdd(lhs, rhs); r.has_value()) {
-        out = *r;
-        return true;
-      }
-      return false;
-    case BinaryOperation::Subtract:
-      if (const auto r = CheckedSubtract(lhs, rhs); r.has_value()) {
-        out = *r;
-        return true;
-      }
-      return false;
-    case BinaryOperation::Multiply:
-      if (const auto r = CheckedMultiply(lhs, rhs); r.has_value()) {
-        out = *r;
-        return true;
-      }
-      return false;
-    case BinaryOperation::ShiftLeft:
-      out = ShiftInteger(ShiftArguments{.value = lhs, .count = rhs}, true);
-      return true;
-    case BinaryOperation::ShiftRight:
-      out = ShiftInteger(ShiftArguments{.value = lhs, .count = rhs}, false);
-      return true;
-    case BinaryOperation::Divide:
-      if (rhs == 0 || (lhs == std::numeric_limits<std::int64_t>::min() && rhs == -1)) {
-        return false;
-      }
-      out = lhs / rhs;
-      return true;
-    case BinaryOperation::Remainder:
-      if (rhs == 0 || (lhs == std::numeric_limits<std::int64_t>::min() && rhs == -1)) {
-        return false;
-      }
-      out = lhs % rhs;
-      return true;
-    default:
-      return false;
-  }
-}
-
 [[nodiscard]] bool EndsWithCloseAndHalt(std::span<const Instruction> insns,
                                         std::size_t start) noexcept {
-  std::size_t pos = start;
-  while (pos < insns.size() && (std::holds_alternative<CloseCursorInstruction>(insns[pos]) ||
-                                std::holds_alternative<CloseWriteCursorInstruction>(insns[pos]))) {
-    ++pos;
-  }
-  return pos < insns.size() && std::holds_alternative<HaltInstruction>(insns[pos]);
-}
-
-[[nodiscard]] bool TryPeekPageViewCold(const PageFrame& frame, PageNumber page_number,
-                                       BtreePageGeometry geometry, std::uint64_t key,
-                                       BtreePageView& out) noexcept {
-  auto parsed = BtreePageView::Parse(frame.bytes(), page_number, geometry);
-  if (!parsed.has_value()) {
-    return false;
-  }
-  std::uint64_t w0 = 0U;
-  std::uint64_t w1 = 0U;
-  parsed->EncodeHeaderHint(w0, w1);
-  frame.SetHeaderHint(PageFrame::HeaderHint{.key = key, .word0 = w0, .word1 = w1});
-  out = *parsed;
-  return true;
-}
-
-[[nodiscard]] inline bool TryPeekPageView(const Pager& pager, PageNumber page_number,
-                                          BtreePageGeometry geometry, BtreePageView& out,
-                                          const PageFrame** frame_out = nullptr) noexcept {
-  const PageFrame* const frame = pager.TryPeekCachedFrame(page_number);
-  if (frame == nullptr) [[unlikely]] {
-    return false;
-  }
-  const ByteView bytes = frame->bytes();
-  if (bytes.size() != geometry.page_size().value() || frame->page_number() != page_number)
-      [[unlikely]] {
-    return false;
-  }
-  if (frame_out != nullptr) {
-    *frame_out = frame;
-  }
-  const std::uint64_t key = BtreePageView::HeaderHintKey(page_number, geometry);
-  const PageFrame::HeaderHint& hint = frame->header_hint();
-  if (hint.key == key) [[likely]] {
-    out = BtreePageView::FromCachedHeader(bytes, page_number, geometry, hint.word0, hint.word1);
-    return true;
-  }
-  return TryPeekPageViewCold(*frame, page_number, geometry, key, out);
-}
-
-struct EncodedIntSpec {
-  std::uint8_t serial_type = 0;
-  std::uint8_t byte_len = 0;
-};
-
-[[nodiscard]] constexpr EncodedIntSpec SelectIntSpec(std::int64_t value,
-                                                     bool allow_const_ints) noexcept {
-  if (allow_const_ints && value == 0) {
-    return EncodedIntSpec{.serial_type = 8U, .byte_len = 0U};
-  }
-  if (allow_const_ints && value == 1) {
-    return EncodedIntSpec{.serial_type = 9U, .byte_len = 0U};
-  }
-  if (value >= -128 && value <= 127) {
-    return EncodedIntSpec{.serial_type = 1U, .byte_len = 1U};
-  }
-  if (value >= -32768 && value <= 32767) {
-    return EncodedIntSpec{.serial_type = 2U, .byte_len = 2U};
-  }
-  if (value >= -8388608 && value <= 8388607) {
-    return EncodedIntSpec{.serial_type = 3U, .byte_len = 3U};
-  }
-  if (value >= std::numeric_limits<std::int32_t>::min() &&
-      value <= std::numeric_limits<std::int32_t>::max()) {
-    return EncodedIntSpec{.serial_type = 4U, .byte_len = 4U};
-  }
-  if (value >= -140737488355328LL && value <= 140737488355327LL) {
-    return EncodedIntSpec{.serial_type = 5U, .byte_len = 6U};
-  }
-  return EncodedIntSpec{.serial_type = 6U, .byte_len = 8U};
-}
-
-inline void WriteSignedBigEndian(std::byte* dst, std::int64_t value, EncodedIntSpec spec) noexcept {
-  const auto bits = std::bit_cast<std::uint64_t>(value);
-  switch (spec.byte_len) {
-    case 0U:
-      return;
-    case 1U:
-      dst[0] = static_cast<std::byte>(bits & 0xFFU);
-      return;
-    case 2U: {
-      const auto u16 = static_cast<std::uint16_t>(bits);
-      const std::uint16_t be =
-          std::endian::native == std::endian::little ? std::byteswap(u16) : u16;
-      std::memcpy(dst, &be, sizeof(be));
-      return;
-    }
-    case 3U:
-      dst[0] = static_cast<std::byte>((bits >> 16U) & 0xFFU);
-      dst[1] = static_cast<std::byte>((bits >> 8U) & 0xFFU);
-      dst[2] = static_cast<std::byte>(bits & 0xFFU);
-      return;
-    case 4U: {
-      const auto u32 = static_cast<std::uint32_t>(bits);
-      const std::uint32_t be =
-          std::endian::native == std::endian::little ? std::byteswap(u32) : u32;
-      std::memcpy(dst, &be, sizeof(be));
-      return;
-    }
-    case 6U: {
-      dst[0] = static_cast<std::byte>((bits >> 40U) & 0xFFU);
-      dst[1] = static_cast<std::byte>((bits >> 32U) & 0xFFU);
-      const auto low32 = static_cast<std::uint32_t>(bits);
-      const std::uint32_t be =
-          std::endian::native == std::endian::little ? std::byteswap(low32) : low32;
-      std::memcpy(dst + 2U, &be, sizeof(be));
-      return;
-    }
-    default: {
-      const std::uint64_t be =
-          std::endian::native == std::endian::little ? std::byteswap(bits) : bits;
-      std::memcpy(dst, &be, sizeof(be));
-      return;
-    }
-  }
-}
-
-[[nodiscard]] inline std::int64_t ReadSignedBigEndian(const std::byte* src,
-                                                      std::uint8_t serial_type) noexcept {
-  switch (serial_type) {
-    case 1U:
-      return static_cast<std::int8_t>(std::to_integer<std::uint8_t>(src[0]));
-    case 2U: {
-      std::uint16_t raw = 0U;
-      std::memcpy(&raw, src, sizeof(raw));
-      return static_cast<std::int16_t>(
-          std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
-    }
-    case 3U: {
-      const auto b0 = std::to_integer<std::uint8_t>(src[0]);
-      const std::uint64_t sign = (b0 & 0x80U) != 0U ? 0xFFFFFFFFFF000000ULL : 0ULL;
-      return std::bit_cast<std::int64_t>(
-          sign | (static_cast<std::uint64_t>(b0) << 16U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(src[1])) << 8U) |
-          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(src[2])));
-    }
-    case 4U: {
-      std::uint32_t raw = 0U;
-      std::memcpy(&raw, src, sizeof(raw));
-      return static_cast<std::int32_t>(
-          std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
-    }
-    case 5U: {
-      const auto b0 = std::to_integer<std::uint8_t>(src[0]);
-      const std::uint64_t sign = (b0 & 0x80U) != 0U ? 0xFFFF000000000000ULL : 0ULL;
-      std::uint32_t low = 0U;
-      std::memcpy(&low, src + 2U, sizeof(low));
-      const std::uint32_t low_be =
-          std::endian::native == std::endian::little ? std::byteswap(low) : low;
-      return std::bit_cast<std::int64_t>(
-          sign | (static_cast<std::uint64_t>(b0) << 40U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(src[1])) << 32U) |
-          static_cast<std::uint64_t>(low_be));
-    }
-    case 6U: {
-      std::uint64_t raw = 0U;
-      std::memcpy(&raw, src, sizeof(raw));
-      return std::bit_cast<std::int64_t>(
-          std::endian::native == std::endian::little ? std::byteswap(raw) : raw);
-    }
-    case 8U:
-      return 0;
-    case 9U:
-      return 1;
-    default:
-      return 0;
-  }
+  return vm_detail::EndsWithCloseAndHalt(insns, start, /*allow_close_write=*/true);
 }
 
 struct LocatedIntField {
@@ -319,18 +80,13 @@ struct LocatedIntField {
     if (st >= 0x80U || st == 10U || st == 11U || (!allow_format4 && (st == 8U || st == 9U))) {
       return false;
     }
-    std::size_t sz = 0U;
-    if (st >= 12U) {
-      sz = static_cast<std::size_t>((st - 12U) >> 1U);
-    } else {
-      static constexpr std::array<std::uint8_t, 10> kSizes{0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
-      sz = kSizes[st];
-    }
+    const std::size_t sz = st >= 12U ? static_cast<std::size_t>((st - 12U) >> 1U)
+                                     : static_cast<std::size_t>(RecordSmallSerialTypeByteSize(st));
     if (offset + sz > len) {
       return false;
     }
     if (field == target_field) {
-      if ((st < 1U || st > 6U) && st != 8U && st != 9U) {
+      if (!IsRecordIntSerialType(st, allow_format4)) {
         return false;
       }
       out = LocatedIntField{
@@ -338,7 +94,7 @@ struct LocatedIntField {
           .body_offset = offset,
           .serial_type = st,
           .byte_len = static_cast<std::uint8_t>(sz),
-          .value = ReadSignedBigEndian(base + offset, st),
+          .value = DecodeRecordSignedInt(base + offset, st),
       };
       return true;
     }
@@ -483,7 +239,8 @@ struct LocatedIntField {
   std::uint32_t first_val_reg = 0U;
   for (std::size_t i = 0U; i < col_count; ++i) {
     const auto* rf = std::get_if<ReadFieldInstruction>(&insns[5U + i]);
-    if (rf == nullptr || rf->cursor != rc_id || rf->field.value() >= rdesc.fields.size()) {
+    if (rf == nullptr || rf->cursor != rc_id || rf->missing_value_affinity.has_value() ||
+        rf->field.value() >= rdesc.fields.size()) {
       return false;
     }
     if (i == 0U) {
@@ -498,7 +255,8 @@ struct LocatedIntField {
         return false;
       }
     } else {
-      if (src.kind != CursorFieldSourceKind::RecordField || src.record_field != i) {
+      if (src.kind != CursorFieldSourceKind::RecordField || src.record_field != i ||
+          src.missing_value_kind != MissingFieldValueKind::Null) {
         return false;
       }
     }
@@ -647,13 +405,14 @@ struct LocatedIntField {
           rr != nullptr && rr->cursor == tbl_c && rr->output == rid_reg) {
         got_rowid = true;
       } else if (const auto* rf = std::get_if<ReadFieldInstruction>(&insns[k]);
-                 rf != nullptr && rf->cursor == tbl_c &&
+                 rf != nullptr && rf->cursor == tbl_c && !rf->missing_value_affinity.has_value() &&
                  rf->field.value() < tbl_desc.fields.size()) {
         const CursorFieldSource& src = tbl_desc.fields[rf->field.value()];
         if (rf->output == rid_reg && src.kind == CursorFieldSourceKind::RowId) {
           got_rowid = true;
         } else if (rf->output == key_reg && src.kind == CursorFieldSourceKind::RecordField &&
-                   src.record_field <= kMaxInlineFieldIndex) {
+                   src.record_field <= kMaxInlineFieldIndex &&
+                   src.missing_value_kind == MissingFieldValueKind::Null) {
           key_col = FastReadColumn{
               .kind = FastReadSourceKind::RecordField,
               .record_field = src.record_field,
@@ -865,12 +624,12 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
           break;
         case SqlValueType::Integer: {
           const std::int64_t v = SqlValueAccess::Integer(src);
-          const EncodedIntSpec spec = SelectIntSpec(v, allow_format4);
+          const RecordIntSpec spec = SelectRecordIntSpec(v, allow_format4);
           if (pos + spec.byte_len > kMinInsertBuildBufferBytes) {
             return false;
           }
           dst[1U + i] = static_cast<std::byte>(spec.serial_type);
-          WriteSignedBigEndian(dst + pos, v, spec);
+          EncodeRecordSignedInt(dst + pos, v, spec.byte_len);
           pos += spec.byte_len;
           break;
         }
@@ -915,15 +674,16 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
       }
     }
 
+    if (program_->mutation_result().publishes_changes &&
+        change_count_ == std::numeric_limits<std::uint64_t>::max()) {
+      return false;
+    }
     const PageNumber root_pg{wdesc.root_page.value()};
     if (!writer_->TryInsertTableRightmostFast(root_pg, rowid, ByteView{dst, pos})) {
       return false;
     }
     ++column_write_counter_;
     if (program_->mutation_result().publishes_changes) {
-      if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
-        return false;
-      }
       ++change_count_;
     }
     if (program_->mutation_result().publishes_last_insert_rowid) {
@@ -951,20 +711,9 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
     if (param.type() != SqlValueType::Integer) {
       return false;
     }
-    const DatabaseHeader* const hdr = pager_->TryHeaderFast();
-    if (hdr == nullptr || hdr->text_encoding() != 1U) {
+    if (!RefreshCachedPagerGeometry(*pager_, cached_geom_, cached_geom_page_size_,
+                                    cached_geom_usable_size_)) {
       return false;
-    }
-    const std::size_t ps = hdr->page_size().value();
-    const std::size_t us = hdr->usable_size().value();
-    if (ps != cached_geom_page_size_ || us != cached_geom_usable_size_) [[unlikely]] {
-      const auto g = BtreePageGeometry::TryCreateFast(hdr->page_size(), hdr->usable_size());
-      if (!g.has_value()) {
-        return false;
-      }
-      cached_geom_ = *g;
-      cached_geom_page_size_ = ps;
-      cached_geom_usable_size_ = us;
     }
     const PageNumber root_pg{program_->write_cursor(plan.write_cursor).root_page.value()};
     if (!writer_->TryValidateTableWriteRootFast(root_pg)) {
@@ -998,8 +747,12 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
     if (!ApplyFastIntBinaryOp(plan.binary_op, field.value, plan.rhs_const, new_val)) {
       return false;
     }
-    const EncodedIntSpec new_spec = SelectIntSpec(new_val, allow_format4);
+    const RecordIntSpec new_spec = SelectRecordIntSpec(new_val, allow_format4);
     if (new_spec.byte_len != field.byte_len) {
+      return false;
+    }
+    if (program_->mutation_result().publishes_changes &&
+        change_count_ == std::numeric_limits<std::uint64_t>::max()) {
       return false;
     }
     const auto payload_off =
@@ -1011,12 +764,10 @@ bool Vm::Impl::TryRunZeroPinPointMutationFast(VmStep& step_out) noexcept {
       return false;
     }
     writable[payload_off + field.serial_type_offset] = static_cast<std::byte>(new_spec.serial_type);
-    WriteSignedBigEndian(writable.data() + payload_off + field.body_offset, new_val, new_spec);
+    EncodeRecordSignedInt(writable.data() + payload_off + field.body_offset, new_val,
+                          new_spec.byte_len);
     ++column_write_counter_;
     if (program_->mutation_result().publishes_changes) {
-      if (change_count_ == std::numeric_limits<std::uint64_t>::max()) {
-        return false;
-      }
       ++change_count_;
     }
     executed_instruction_count_ += static_cast<std::uint64_t>(program_->instructions().size());

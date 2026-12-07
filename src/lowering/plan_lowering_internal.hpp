@@ -93,6 +93,66 @@ template <typename T>
   }
 }
 
+[[nodiscard]] inline StrictColumnType ParseStrictColumnType(std::string_view type_name) noexcept {
+  if (CatalogNamesEqual(type_name, "INT") || CatalogNamesEqual(type_name, "INTEGER")) {
+    return StrictColumnType::Int;
+  }
+  if (CatalogNamesEqual(type_name, "REAL")) {
+    return StrictColumnType::Real;
+  }
+  if (CatalogNamesEqual(type_name, "TEXT")) {
+    return StrictColumnType::Text;
+  }
+  if (CatalogNamesEqual(type_name, "BLOB")) {
+    return StrictColumnType::Blob;
+  }
+  return StrictColumnType::Any;
+}
+
+class ProgramBuilderEmitter {
+ protected:
+  explicit ProgramBuilderEmitter(ProgramBuilder& builder) noexcept : builder_(builder) {}
+  ~ProgramBuilderEmitter() = default;
+
+  [[nodiscard]] LoweringResult<void> Append(Instruction instruction) {
+    auto appended = ConvertProgramResult(builder_.Append(instruction),
+                                         "unable to append a bytecode instruction");
+    if (!appended.has_value()) {
+      return std::unexpected(std::move(appended.error()));
+    }
+    return {};
+  }
+
+  [[nodiscard]] LoweringResult<Label> CreateLabel() {
+    return ConvertProgramResult(builder_.CreateLabel(), "unable to create a bytecode label");
+  }
+
+  [[nodiscard]] LoweringResult<void> BindLabel(Label label) {
+    return ConvertProgramResult(builder_.BindLabel(label), "unable to bind a bytecode label");
+  }
+
+  [[nodiscard]] LoweringResult<void> EmitJump(Label target) {
+    auto emitted = ConvertProgramResult(builder_.EmitJump(target), kEmitJumpFailureDetail);
+    if (!emitted.has_value()) {
+      return std::unexpected(std::move(emitted.error()));
+    }
+    return {};
+  }
+
+  [[nodiscard]] LoweringResult<void> EmitJumpIf(RegisterId input, JumpCondition condition,
+                                                Label target) {
+    auto emitted = ConvertProgramResult(builder_.EmitJumpIf(input, condition, target),
+                                        kEmitConditionalJumpFailureDetail);
+    if (!emitted.has_value()) {
+      return std::unexpected(std::move(emitted.error()));
+    }
+    return {};
+  }
+
+ private:
+  ProgramBuilder& builder_;
+};
+
 enum class IndexKeyPhase : std::uint8_t {
   start,
   end,

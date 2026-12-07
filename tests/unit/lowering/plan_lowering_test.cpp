@@ -12545,5 +12545,57 @@ TEST_F(ReadLoweringAggregateIntegration, DoesNotCacheVolatileCapturedQueryBodies
   }
 }
 
+TEST(PlanLowering, NonCoveringMultiColumnIndexCursorRegistersSingleRowIdField) {
+  CatalogInput input{
+      .schema_name = "main",
+      .version = CatalogVersion{.schema_cookie = 1, .generation = 1},
+  };
+  input.definitions.push_back(
+      ParseTree("CREATE TABLE items(id INTEGER PRIMARY KEY, a INT, b INT, payload TEXT)"));
+  input.definitions.push_back(ParseTree("CREATE INDEX idx_ab ON items(a, b)"));
+  input.tables.push_back(CatalogTableInput{
+      .definition = SchemaDefinitionId{0},
+      .name = "items",
+      .root_page = RootPageId{2},
+      .columns =
+          {
+              CatalogColumnInput{.name = "id", .declared_type = "INTEGER", .primary_key = true},
+              CatalogColumnInput{.name = "a", .declared_type = "INT"},
+              CatalogColumnInput{.name = "b", .declared_type = "INT"},
+              CatalogColumnInput{.name = "payload", .declared_type = "TEXT"},
+          },
+      .rowid_alias = ColumnId{0},
+  });
+  input.indexes.push_back(CatalogIndexInput{
+      .definition = SchemaDefinitionId{1},
+      .name = "idx_ab",
+      .table = TableId{0},
+      .root_page = RootPageId{3},
+      .key_term_count = 2U,
+      .terms =
+          {
+              CatalogIndexTerm{.target = ColumnId{1}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = ColumnId{2}, .collation_name = "BINARY"},
+              CatalogIndexTerm{.target = RowIdIndexTerm{}, .collation_name = "BINARY"},
+          },
+  });
+  auto catalog = CatalogSnapshot::Create(std::move(input));
+  ASSERT_TRUE(catalog.has_value());
+  const PhysicalPlan plan =
+      OptimizeOrThrow("SELECT payload FROM items WHERE a = 1 AND b = 2", *catalog);
+  const auto program = LowerPlan(plan);
+  ASSERT_TRUE(program.has_value());
+  bool found_index_cursor = false;
+  for (const ReadCursorDescriptor& cursor : program->cursors()) {
+    if (cursor.storage == CursorStorageKind::Index) {
+      found_index_cursor = true;
+      ASSERT_EQ(1U, cursor.fields.size());
+      EXPECT_EQ(CursorFieldSourceKind::RecordField, cursor.fields[0].kind);
+      EXPECT_EQ(2U, cursor.fields[0].record_field);
+    }
+  }
+  EXPECT_TRUE(found_index_cursor);
+}
+
 }  // namespace
 }  // namespace modern_sqlite

@@ -16,18 +16,24 @@
 #include "modern_sqlite/runtime/collation.hpp"
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "vm_internal.hpp"
+#include "vm_kernel_helpers.hpp"
 #include "vm_scan_kernels.hpp"
 
 namespace modern_sqlite {
 namespace {
 
-using vm_detail::BitwiseAnd;
-using vm_detail::BitwiseOr;
+using vm_detail::ApplyFastIntBinaryOp;
+using vm_detail::CheckInt64RangeEnded;
+using vm_detail::EndsWithCloseAndHalt;
 using vm_detail::FastGlobalAggOp;
 using vm_detail::FastKernelKind;
 using vm_detail::FastReadColumn;
 using vm_detail::FastReadSourceKind;
 using vm_detail::FastStreamKind;
+using vm_detail::FindOrAddReadCol;
+using vm_detail::IsFastBuiltinAggregate;
+using vm_detail::IsIntPreservingAffinity;
+using vm_detail::IsSupportedIntBinaryOp;
 using vm_detail::JoinAggTerm;
 using vm_detail::kMaxFastAggregates;
 using vm_detail::kMaxFastReadCols;
@@ -35,165 +41,24 @@ using vm_detail::PeekIndexNestedLoopJoinAggPlan;
 using vm_detail::PeekIndexPointLookupPlan;
 using vm_detail::PeekIndexRangeTableAggPlan;
 using vm_detail::PeekTablePointLookupPlan;
+using vm_detail::RangeComparisonEnded;
+using vm_detail::ReadFastColumn;
+using vm_detail::RefreshCachedPagerGeometry;
 using vm_detail::RuntimeAggregate;
 using vm_detail::RuntimeCursor;
-using vm_detail::ShiftArguments;
-using vm_detail::ShiftInteger;
+using vm_detail::TryPeekPageView;
+using vm_detail::TryViewFromFrame;
 using vm_detail::VmError;
 using vm_detail::VmFastKernelPlan;
 
-constexpr std::size_t kMaxInlineFieldIndex = 7U;
+constexpr std::uint32_t kMaxInlineFieldIndex = 7U;
 constexpr std::size_t kMaxPeekDepth = 20U;
 constexpr std::size_t kMaxTrackedJoinRegs = 64U;
 
-[[nodiscard]] bool IsFastBuiltinAggregate(BuiltinAggregateKind kind) noexcept {
-  return kind != BuiltinAggregateKind::Other;
-}
-
-[[nodiscard]] bool IsIntPreservingAffinity(TypeAffinity affinity) noexcept {
-  return affinity == TypeAffinity::None || affinity == TypeAffinity::Integer ||
-         affinity == TypeAffinity::Numeric;
-}
-
-[[nodiscard]] bool IsSupportedIntBinaryOp(BinaryOperation op) noexcept {
-  switch (op) {
-    case BinaryOperation::Add:
-    case BinaryOperation::Subtract:
-    case BinaryOperation::Multiply:
-    case BinaryOperation::BitwiseAnd:
-    case BinaryOperation::BitwiseOr:
-    case BinaryOperation::ShiftLeft:
-    case BinaryOperation::ShiftRight:
-    case BinaryOperation::Remainder:
-    case BinaryOperation::Divide:
-      return true;
-    default:
-      return false;
-  }
-}
-
-[[nodiscard]] inline bool ApplyFastIntBinaryOp(BinaryOperation op, std::int64_t lhs,
-                                               std::int64_t rhs, std::int64_t& out) noexcept {
-  switch (op) {
-    case BinaryOperation::BitwiseAnd:
-      out = BitwiseAnd(lhs, rhs);
-      return true;
-    case BinaryOperation::BitwiseOr:
-      out = BitwiseOr(lhs, rhs);
-      return true;
-    case BinaryOperation::Add:
-      if (const auto r = CheckedAdd(lhs, rhs); r.has_value()) {
-        out = *r;
-        return true;
-      }
-      return false;
-    case BinaryOperation::Subtract:
-      if (const auto r = CheckedSubtract(lhs, rhs); r.has_value()) {
-        out = *r;
-        return true;
-      }
-      return false;
-    case BinaryOperation::Multiply:
-      if (const auto r = CheckedMultiply(lhs, rhs); r.has_value()) {
-        out = *r;
-        return true;
-      }
-      return false;
-    case BinaryOperation::ShiftLeft:
-      out = ShiftInteger(ShiftArguments{.value = lhs, .count = rhs}, true);
-      return true;
-    case BinaryOperation::ShiftRight:
-      out = ShiftInteger(ShiftArguments{.value = lhs, .count = rhs}, false);
-      return true;
-    case BinaryOperation::Divide:
-      if (rhs == 0 || (lhs == std::numeric_limits<std::int64_t>::min() && rhs == -1)) {
-        return false;
-      }
-      out = lhs / rhs;
-      return true;
-    case BinaryOperation::Remainder:
-      if (rhs == 0 || (lhs == std::numeric_limits<std::int64_t>::min() && rhs == -1)) {
-        return false;
-      }
-      out = lhs % rhs;
-      return true;
-    default:
-      return false;
-  }
-}
-
-[[nodiscard]] std::optional<FastReadColumn> TryDecodeReadSource(const BytecodeProgram& program,
-                                                                CursorId cursor,
-                                                                const Instruction& ins,
-                                                                RegisterId& out_reg) noexcept {
-  if (const auto* rf = std::get_if<ReadFieldInstruction>(&ins); rf != nullptr) {
-    if (rf->cursor != cursor) {
-      return std::nullopt;
-    }
-    const ReadCursorDescriptor& desc = program.cursor(cursor);
-    const CursorFieldSource& src = desc.fields[rf->field.value()];
-    if (src.kind == CursorFieldSourceKind::RecordField &&
-        src.record_field <= kMaxInlineFieldIndex) {
-      out_reg = rf->output;
-      return FastReadColumn{
-          .kind = FastReadSourceKind::RecordField,
-          .record_field = src.record_field,
-      };
-    }
-    if (src.kind == CursorFieldSourceKind::RowId && desc.storage == CursorStorageKind::RowIdTable) {
-      out_reg = rf->output;
-      return FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0U};
-    }
-    return std::nullopt;
-  }
-  if (const auto* rr = std::get_if<ReadRowIdInstruction>(&ins); rr != nullptr) {
-    if (rr->cursor != cursor || program.cursor(cursor).storage != CursorStorageKind::RowIdTable) {
-      return std::nullopt;
-    }
-    out_reg = rr->output;
-    return FastReadColumn{.kind = FastReadSourceKind::RowId, .record_field = 0U};
-  }
-  return std::nullopt;
-}
-
-[[nodiscard]] bool EndsWithCloseAndHalt(std::span<const Instruction> insns,
-                                        std::size_t start) noexcept {
-  std::size_t pos = start;
-  while (pos < insns.size() && std::holds_alternative<CloseCursorInstruction>(insns[pos])) {
-    ++pos;
-  }
-  return pos < insns.size() && std::holds_alternative<HaltInstruction>(insns[pos]);
-}
-
-[[nodiscard]] std::uint8_t FindOrAddReadCol(std::array<FastReadColumn, kMaxFastReadCols>& cols,
-                                            std::uint8_t& count,
-                                            const FastReadColumn& target) noexcept {
-  for (std::uint8_t i = 0U; i < count; ++i) {
-    if (cols[i].kind == target.kind && cols[i].record_field == target.record_field) {
-      return i;
-    }
-  }
-  if (count >= kMaxFastReadCols) {
-    return static_cast<std::uint8_t>(kMaxFastReadCols);
-  }
-  const std::uint8_t slot = count++;
-  cols[slot] = target;
-  return slot;
-}
-
-[[nodiscard]] inline FastRecordScalar ReadFastColumn(ByteView payload, std::int64_t rowid,
-                                                     bool has_rowid, const FastReadColumn& col,
-                                                     bool allow_format4) noexcept {
-  if (col.kind == FastReadSourceKind::RowId) {
-    if (!has_rowid) {
-      return {};
-    }
-    return FastRecordScalar{
-        .kind = FastRecordScalarKind::Integer,
-        .integer_value = rowid,
-    };
-  }
-  return TryReadInlineRecordField(payload, col.record_field, allow_format4);
+[[nodiscard]] inline std::optional<FastReadColumn> TryDecodeReadSource(
+    const BytecodeProgram& program, CursorId cursor, const Instruction& ins,
+    RegisterId& out_reg) noexcept {
+  return vm_detail::TryDecodeReadSource(program, cursor, ins, out_reg, kMaxInlineFieldIndex);
 }
 
 [[nodiscard]] inline bool StoreFastScalar(SqlValue& dst, const FastRecordScalar& scalar,
@@ -262,15 +127,7 @@ struct TwoIntRangeBounds {
   } else if (k1 != bounds.b1) {
     cmp = (k1 < bounds.b1) ? (bounds.desc1 ? 1 : -1) : (bounds.desc1 ? -1 : 1);
   }
-  return bounds.mode == IndexRangeEndMode::Inclusive ? (cmp > 0) : (cmp >= 0);
-}
-
-[[nodiscard]] inline bool CheckInt64RangeEnded(std::int64_t key, std::int64_t bound,
-                                               bool descending, IndexRangeEndMode mode) noexcept {
-  if (!descending) {
-    return mode == IndexRangeEndMode::Inclusive ? (key > bound) : (key >= bound);
-  }
-  return mode == IndexRangeEndMode::Inclusive ? (key < bound) : (key <= bound);
+  return RangeComparisonEnded(cmp, bounds.mode);
 }
 
 [[nodiscard]] inline bool TryMakePagerGeometry(const Pager& pager,
@@ -285,51 +142,6 @@ struct TwoIntRangeBounds {
   }
   out = *geom;
   return true;
-}
-
-[[nodiscard]] bool TryPeekPageViewCold(const PageFrame& frame, PageNumber page_number,
-                                       BtreePageGeometry geometry, std::uint64_t key,
-                                       BtreePageView& out) noexcept {
-  auto parsed = BtreePageView::Parse(frame.bytes(), page_number, geometry);
-  if (!parsed.has_value()) {
-    return false;
-  }
-  std::uint64_t w0 = 0U;
-  std::uint64_t w1 = 0U;
-  parsed->EncodeHeaderHint(w0, w1);
-  frame.SetHeaderHint(PageFrame::HeaderHint{.key = key, .word0 = w0, .word1 = w1});
-  out = *parsed;
-  return true;
-}
-
-[[nodiscard]] inline bool TryViewFromFrame(const PageFrame& frame, PageNumber page_number,
-                                           BtreePageGeometry geometry, BtreePageView& out,
-                                           const PageFrame** frame_out = nullptr) noexcept {
-  const ByteView bytes = frame.bytes();
-  if (bytes.size() != geometry.page_size().value() || frame.page_number() != page_number)
-      [[unlikely]] {
-    return false;
-  }
-  if (frame_out != nullptr) {
-    *frame_out = &frame;
-  }
-  const std::uint64_t key = BtreePageView::HeaderHintKey(page_number, geometry);
-  const PageFrame::HeaderHint& hint = frame.header_hint();
-  if (hint.key == key) [[likely]] {
-    out = BtreePageView::FromCachedHeader(bytes, page_number, geometry, hint.word0, hint.word1);
-    return true;
-  }
-  return TryPeekPageViewCold(frame, page_number, geometry, key, out);
-}
-
-[[nodiscard]] inline bool TryPeekPageView(const Pager& pager, PageNumber page_number,
-                                          BtreePageGeometry geometry, BtreePageView& out,
-                                          const PageFrame** frame_out = nullptr) noexcept {
-  const PageFrame* const frame = pager.TryPeekCachedFrame(page_number);
-  if (frame == nullptr) [[unlikely]] {
-    return false;
-  }
-  return TryViewFromFrame(*frame, page_number, geometry, out, frame_out);
 }
 
 [[nodiscard]] bool TryLoadPageViewCold(Pager& pager, PageNumber page_number,
@@ -873,17 +685,20 @@ class PeekIndexScanner final {
     const auto* seek_tbl2 = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 6U]);
     if (rf_rid1 != nullptr && open_tbl != nullptr && seek_tbl1 != nullptr && jmp_body != nullptr &&
         check2 != nullptr && rf_rid2 != nullptr && seek_tbl2 != nullptr &&
-        rf_rid1->cursor == open_idx->cursor && open_tbl->cursor != open_idx->cursor &&
+        rf_rid1->cursor == open_idx->cursor && !rf_rid1->missing_value_affinity.has_value() &&
+        rf_rid1->field.value() < idx_desc.fields.size() && open_tbl->cursor != open_idx->cursor &&
         program.cursor(open_tbl->cursor).storage == CursorStorageKind::RowIdTable &&
         seek_tbl1->cursor == open_tbl->cursor && seek_tbl1->key == rf_rid1->output &&
         jmp_body->target.value() == pos + 7U && check2->cursor == open_idx->cursor &&
         check2->mode == IndexRangeEndMode::Inclusive && check2->key_count == 1U &&
         check2->first_key == key_reg && EndsWithCloseAndHalt(insns, check2->end_target.value()) &&
-        rf_rid2->cursor == open_idx->cursor && rf_rid2->field == rf_rid1->field &&
-        seek_tbl2->cursor == open_tbl->cursor && seek_tbl2->key == rf_rid2->output) {
+        rf_rid2->cursor == open_idx->cursor && !rf_rid2->missing_value_affinity.has_value() &&
+        rf_rid2->field == rf_rid1->field && seek_tbl2->cursor == open_tbl->cursor &&
+        seek_tbl2->key == rf_rid2->output) {
       const CursorFieldSource& rid_src = idx_desc.fields[rf_rid1->field.value()];
       if (rid_src.kind != CursorFieldSourceKind::RecordField ||
-          rid_src.record_field > kMaxInlineFieldIndex) {
+          rid_src.record_field > kMaxInlineFieldIndex ||
+          rid_src.missing_value_kind != MissingFieldValueKind::Null) {
         return false;
       }
       plan.has_table_cursor = true;
@@ -981,14 +796,16 @@ class PeekIndexScanner final {
     }
     if (rng->cursor != next->cursor || (rng->key_count != 1U && rng->key_count != 2U) ||
         idx_desc.index_columns.size() < rng->key_count || rf_rid->cursor != next->cursor ||
-        seek_tbl->cursor == next->cursor ||
+        rf_rid->missing_value_affinity.has_value() ||
+        rf_rid->field.value() >= idx_desc.fields.size() || seek_tbl->cursor == next->cursor ||
         program.cursor(seek_tbl->cursor).storage != CursorStorageKind::RowIdTable ||
         seek_tbl->key != rf_rid->output) {
       continue;
     }
     const CursorFieldSource& rid_src = idx_desc.fields[rf_rid->field.value()];
     if (rid_src.kind != CursorFieldSourceKind::RecordField ||
-        rid_src.record_field > kMaxInlineFieldIndex) {
+        rid_src.record_field > kMaxInlineFieldIndex ||
+        rid_src.missing_value_kind != MissingFieldValueKind::Null) {
       continue;
     }
 
@@ -1192,14 +1009,17 @@ struct JoinRegOrigin {
     const auto* rf_rid = std::get_if<ReadFieldInstruction>(&insns[pos]);
     const auto* seek_tbl = std::get_if<SeekTableRowIdInstruction>(&insns[pos + 1U]);
     if (rf_rid == nullptr || seek_tbl == nullptr || rf_rid->cursor != index_cursor ||
-        seek_tbl->cursor == outer_cursor || seek_tbl->cursor == index_cursor ||
+        rf_rid->missing_value_affinity.has_value() ||
+        rf_rid->field.value() >= idx_desc.fields.size() || seek_tbl->cursor == outer_cursor ||
+        seek_tbl->cursor == index_cursor ||
         program.cursor(seek_tbl->cursor).storage != CursorStorageKind::RowIdTable ||
         seek_tbl->key != rf_rid->output) {
       continue;
     }
     const CursorFieldSource& rid_src = idx_desc.fields[rf_rid->field.value()];
     if (rid_src.kind != CursorFieldSourceKind::RecordField ||
-        rid_src.record_field > kMaxInlineFieldIndex) {
+        rid_src.record_field > kMaxInlineFieldIndex ||
+        rid_src.missing_value_kind != MissingFieldValueKind::Null) {
       continue;
     }
     const CursorId table_cursor = seek_tbl->cursor;
@@ -1363,21 +1183,30 @@ struct JoinRegOrigin {
 [[nodiscard]] inline bool StepFastAggValue(BuiltinAggregateKind kind, bool has_argument,
                                            FastRecordScalarKind val_kind, std::int64_t val,
                                            FastAggregateAccum& acc) noexcept {
+  const bool is_null =
+      val_kind == FastRecordScalarKind::Null || val_kind == FastRecordScalarKind::Missing;
   switch (kind) {
     case BuiltinAggregateKind::Count:
-      if (!has_argument || val_kind != FastRecordScalarKind::Null) {
-        if (acc.count == std::numeric_limits<std::int64_t>::max()) {
+      if (has_argument) {
+        if (val_kind == FastRecordScalarKind::Fallback) {
           return false;
         }
-        ++acc.count;
+        if (is_null) {
+          acc.active = true;
+          return true;
+        }
       }
+      if (acc.count == std::numeric_limits<std::int64_t>::max()) {
+        return false;
+      }
+      ++acc.count;
       acc.active = true;
       return true;
     case BuiltinAggregateKind::Sum:
     case BuiltinAggregateKind::Total:
     case BuiltinAggregateKind::Average:
       acc.active = true;
-      if (val_kind == FastRecordScalarKind::Null) {
+      if (is_null) {
         return true;
       }
       if (val_kind != FastRecordScalarKind::Integer ||
@@ -1392,7 +1221,7 @@ struct JoinRegOrigin {
       return false;
     case BuiltinAggregateKind::Minimum:
       acc.active = true;
-      if (val_kind == FastRecordScalarKind::Null) {
+      if (is_null) {
         return true;
       }
       if (val_kind != FastRecordScalarKind::Integer) {
@@ -1405,7 +1234,7 @@ struct JoinRegOrigin {
       return true;
     case BuiltinAggregateKind::Maximum:
       acc.active = true;
-      if (val_kind == FastRecordScalarKind::Null) {
+      if (is_null) {
         return true;
       }
       if (val_kind != FastRecordScalarKind::Integer) {
@@ -1812,23 +1641,10 @@ bool Vm::Impl::TryAnalyzePointAndJoinKernels() noexcept {
 }
 
 [[nodiscard]] bool Vm::Impl::TryRunZeroPinPointLookupFast(VmStep& step_out) noexcept {
-  if (pager_ == nullptr) {
+  if (pager_ == nullptr ||
+      !RefreshCachedPagerGeometry(*pager_, cached_geom_, cached_geom_page_size_,
+                                  cached_geom_usable_size_)) {
     return false;
-  }
-  const DatabaseHeader* const hdr = pager_->TryHeaderFast();
-  if (hdr == nullptr || hdr->text_encoding() != 1U) {
-    return false;
-  }
-  const std::size_t ps = hdr->page_size().value();
-  const std::size_t us = hdr->usable_size().value();
-  if (ps != cached_geom_page_size_ || us != cached_geom_usable_size_) [[unlikely]] {
-    const auto g = BtreePageGeometry::TryCreateFast(hdr->page_size(), hdr->usable_size());
-    if (!g.has_value()) {
-      return false;
-    }
-    cached_geom_ = *g;
-    cached_geom_page_size_ = ps;
-    cached_geom_usable_size_ = us;
   }
   const BtreePageGeometry geom = cached_geom_;
   const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::Four;
@@ -2326,7 +2142,12 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
                   ? ReadFastColumn(outer_payload, outer_rowid, true, term.rhs_col, allow_format4)
                   : ReadFastColumn(inner_payload, rid.integer_value, true, term.rhs_col,
                                    allow_format4);
-          if (lhs.kind == FastRecordScalarKind::Null || rhs.kind == FastRecordScalarKind::Null) {
+          if (lhs.kind == FastRecordScalarKind::Fallback ||
+              rhs.kind == FastRecordScalarKind::Fallback) {
+            return false;
+          }
+          if (lhs.kind == FastRecordScalarKind::Null || lhs.kind == FastRecordScalarKind::Missing ||
+              rhs.kind == FastRecordScalarKind::Null || rhs.kind == FastRecordScalarKind::Missing) {
             if (!StepFastAggValue(term.kind, true, FastRecordScalarKind::Null, 0, row_acc[a])) {
               return false;
             }
@@ -2353,7 +2174,7 @@ Result<Vm::Impl::FastKernelOutcome> Vm::Impl::TryRunPointAndJoinKernel(
                                          std::uint64_t& inner_matches_out) noexcept -> bool {
         const FastRecordScalar okey =
             ReadFastColumn(outer_payload, outer_rowid, true, plan.outer_key_col, allow_format4);
-        if (okey.kind == FastRecordScalarKind::Null) {
+        if (okey.kind == FastRecordScalarKind::Null || okey.kind == FastRecordScalarKind::Missing) {
           return true;
         }
         if (okey.kind != FastRecordScalarKind::Integer) {

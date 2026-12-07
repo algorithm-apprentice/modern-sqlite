@@ -14,6 +14,7 @@
 #include "modern_sqlite/format/record_codec.hpp"
 #include "modern_sqlite/storage/btree/page.hpp"
 #include "vm_internal.hpp"
+#include "vm_kernel_helpers.hpp"
 #include "vm_scan_kernels.hpp"
 
 namespace modern_sqlite {
@@ -23,87 +24,14 @@ using vm_detail::FastKernelKind;
 using vm_detail::FastReadColumn;
 using vm_detail::FastReadSourceKind;
 using vm_detail::FastStreamKind;
+using vm_detail::IsFastBuiltinAggregate;
+using vm_detail::IsIntPreservingAffinity;
 using vm_detail::PeekCompositeIndexRangeAggPlan;
+using vm_detail::RefreshCachedPagerGeometry;
+using vm_detail::TryPeekPageView;
 
 inline constexpr std::uint32_t kMaxInlineFieldIndex = 128U;
 inline constexpr std::size_t kMaxPeekDepth = 8U;
-
-[[nodiscard]] inline bool IsIntPreservingAffinity(TypeAffinity aff) noexcept {
-  return aff == TypeAffinity::None || aff == TypeAffinity::Integer || aff == TypeAffinity::Numeric;
-}
-
-[[nodiscard]] inline bool IsFastBuiltinAggregate(BuiltinAggregateKind kind) noexcept {
-  return kind == BuiltinAggregateKind::Count || kind == BuiltinAggregateKind::Sum ||
-         kind == BuiltinAggregateKind::Total || kind == BuiltinAggregateKind::Minimum ||
-         kind == BuiltinAggregateKind::Maximum || kind == BuiltinAggregateKind::Average;
-}
-
-[[nodiscard]] inline std::int64_t SignExtendByte(std::uint8_t b) noexcept {
-  return (b & 0x80U) != 0U ? (static_cast<std::int64_t>(b) - 256) : static_cast<std::int64_t>(b);
-}
-
-[[nodiscard]] inline bool DecodeInlineInt(const std::byte* p, std::uint8_t st,
-                                          std::int64_t& out) noexcept {
-  switch (st) {
-    case 1U:
-      out = SignExtendByte(std::to_integer<std::uint8_t>(p[0]));
-      return true;
-    case 2U: {
-      std::uint16_t raw = 0U;
-      std::memcpy(&raw, p, sizeof(raw));
-      const std::uint16_t be =
-          std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-      out = static_cast<std::int16_t>(be);
-      return true;
-    }
-    case 3U: {
-      const std::int64_t b0 = SignExtendByte(std::to_integer<std::uint8_t>(p[0]));
-      const std::uint64_t u =
-          (std::bit_cast<std::uint64_t>(b0) << 16U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 8U) |
-          static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[2]));
-      out = std::bit_cast<std::int64_t>(u);
-      return true;
-    }
-    case 4U: {
-      std::uint32_t raw = 0U;
-      std::memcpy(&raw, p, sizeof(raw));
-      const std::uint32_t be =
-          std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-      out = static_cast<std::int32_t>(be);
-      return true;
-    }
-    case 5U: {
-      const std::int64_t b0 = SignExtendByte(std::to_integer<std::uint8_t>(p[0]));
-      std::uint32_t low = 0U;
-      std::memcpy(&low, p + 2U, sizeof(low));
-      const std::uint32_t low_be =
-          std::endian::native == std::endian::little ? std::byteswap(low) : low;
-      const std::uint64_t u =
-          (std::bit_cast<std::uint64_t>(b0) << 40U) |
-          (static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(p[1])) << 32U) |
-          static_cast<std::uint64_t>(low_be);
-      out = std::bit_cast<std::int64_t>(u);
-      return true;
-    }
-    case 6U: {
-      std::uint64_t raw = 0U;
-      std::memcpy(&raw, p, sizeof(raw));
-      const std::uint64_t be =
-          std::endian::native == std::endian::little ? std::byteswap(raw) : raw;
-      out = std::bit_cast<std::int64_t>(be);
-      return true;
-    }
-    case 8U:
-      out = 0;
-      return true;
-    case 9U:
-      out = 1;
-      return true;
-    default:
-      return false;
-  }
-}
 
 struct DecodedIndexThreeInts {
   std::int64_t k0 = 0;
@@ -122,17 +50,18 @@ struct DecodedIndexThreeInts {
       const auto st0 = std::to_integer<std::uint8_t>(base[1]);
       const auto st1 = std::to_integer<std::uint8_t>(base[2]);
       const auto st2 = std::to_integer<std::uint8_t>(base[3]);
-      if (((st0 >= 1U && st0 <= 6U) || (allow_format4 && (st0 == 8U || st0 == 9U))) &&
-          ((st1 >= 1U && st1 <= 6U) || (allow_format4 && (st1 == 8U || st1 == 9U))) &&
-          ((st2 >= 1U && st2 <= 6U) || (allow_format4 && (st2 == 8U || st2 == 9U)))) [[likely]] {
-        static constexpr std::array<std::uint8_t, 10> kSizes = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
-        const std::size_t sz0 = kSizes[st0];
-        const std::size_t sz1 = kSizes[st1];
-        const std::size_t sz2 = kSizes[st2];
+      if (IsRecordIntSerialType(st0, allow_format4) && IsRecordIntSerialType(st1, allow_format4) &&
+          IsRecordIntSerialType(st2, allow_format4)) [[likely]] {
+        const std::size_t sz0 = RecordSmallSerialTypeByteSize(st0);
+        const std::size_t sz1 = RecordSmallSerialTypeByteSize(st1);
+        const std::size_t sz2 = RecordSmallSerialTypeByteSize(st2);
         if (4U + sz0 + sz1 + sz2 == len) [[likely]] {
-          return DecodeInlineInt(base + 4U, st0, out.k0) &&
-                 DecodeInlineInt(base + 4U + sz0, st1, out.k1) &&
-                 DecodeInlineInt(base + 4U + sz0 + sz1, st2, out.rid);
+          out = DecodedIndexThreeInts{
+              .k0 = DecodeRecordSignedInt(base + 4U, st0),
+              .k1 = DecodeRecordSignedInt(base + 4U + sz0, st1),
+              .rid = DecodeRecordSignedInt(base + 4U + sz0 + sz1, st2),
+          };
+          return true;
         }
       }
     }
@@ -176,33 +105,10 @@ struct DecodedIndexThreeInts {
   return true;
 }
 
-[[nodiscard]] bool TryPeekCachedView(const Pager& pager, PageNumber page_number,
-                                     BtreePageGeometry geometry, BtreePageView& out) noexcept {
-  const PageFrame* const frame = pager.TryPeekCachedFrame(page_number);
-  if (frame == nullptr) [[unlikely]] {
-    return false;
-  }
-  const ByteView bytes = frame->bytes();
-  if (bytes.size() != geometry.page_size().value() || frame->page_number() != page_number)
-      [[unlikely]] {
-    return false;
-  }
-  const std::uint64_t key = BtreePageView::HeaderHintKey(page_number, geometry);
-  const PageFrame::HeaderHint& hint = frame->header_hint();
-  if (hint.key == key) [[likely]] {
-    out = BtreePageView::FromCachedHeader(bytes, page_number, geometry, hint.word0, hint.word1);
-    return true;
-  }
-  auto parsed = BtreePageView::Parse(bytes, page_number, geometry);
-  if (!parsed.has_value()) {
-    return false;
-  }
-  std::uint64_t w0 = 0U;
-  std::uint64_t w1 = 0U;
-  parsed->EncodeHeaderHint(w0, w1);
-  frame->SetHeaderHint(PageFrame::HeaderHint{.key = key, .word0 = w0, .word1 = w1});
-  out = *parsed;
-  return true;
+[[nodiscard]] inline bool TryPeekCachedView(const Pager& pager, PageNumber page_number,
+                                            BtreePageGeometry geometry,
+                                            BtreePageView& out) noexcept {
+  return TryPeekPageView(pager, page_number, geometry, out);
 }
 
 [[nodiscard]] inline bool PeekTableRowidDirect(const Pager& pager, BtreePageGeometry geom,
@@ -252,13 +158,12 @@ enum class FastFieldReadStatus : std::uint8_t {
   if (len >= 2U && field_index <= 16U) [[likely]] {
     const auto hdr = std::to_integer<std::uint8_t>(base[0]);
     if (hdr >= 2U && hdr < 0x80U && hdr <= len && field_index + 1U < hdr) [[likely]] {
-      static constexpr std::array<std::uint8_t, 10> kSizes = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0};
       std::size_t body_off = hdr;
       bool ok = true;
       for (std::uint32_t i = 0U; i < field_index; ++i) {
         const auto st = std::to_integer<std::uint8_t>(base[1U + i]);
         if (st < 10U) [[likely]] {
-          body_off += kSizes[st];
+          body_off += RecordSmallSerialTypeByteSize(st);
         } else if (st >= 12U && st < 0x80U) {
           body_off += static_cast<std::size_t>((st - 12U) >> 1U);
         } else {
@@ -271,13 +176,11 @@ enum class FastFieldReadStatus : std::uint8_t {
         if (target_st == 0U) {
           return FastFieldReadStatus::Null;
         }
-        if ((target_st >= 1U && target_st <= 6U) ||
-            (allow_format4 && (target_st == 8U || target_st == 9U))) [[likely]] {
-          const std::size_t sz = kSizes[target_st];
+        if (IsRecordIntSerialType(target_st, allow_format4)) [[likely]] {
+          const std::size_t sz = RecordSmallSerialTypeByteSize(target_st);
           if (body_off + sz <= len) [[likely]] {
-            if (DecodeInlineInt(base + body_off, target_st, out)) {
-              return FastFieldReadStatus::Integer;
-            }
+            out = DecodeRecordSignedInt(base + body_off, target_st);
+            return FastFieldReadStatus::Integer;
           }
         }
       }
@@ -386,7 +289,9 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
       (chk1->mode != IndexRangeEndMode::Inclusive && chk1->mode != IndexRangeEndMode::Exclusive) ||
       chk2->cursor != open_idx->cursor || chk2->first_key != cp0->output || chk2->key_count != 2U ||
       chk2->mode != chk1->mode || rf_rid1->cursor != open_idx->cursor ||
-      rf_rid2->cursor != open_idx->cursor || rf_rid2->field != rf_rid1->field ||
+      rf_rid1->missing_value_affinity.has_value() ||
+      rf_rid1->field.value() >= idx_desc.fields.size() || rf_rid2->cursor != open_idx->cursor ||
+      rf_rid2->missing_value_affinity.has_value() || rf_rid2->field != rf_rid1->field ||
       open_tbl->cursor == open_idx->cursor ||
       program_->cursor(open_tbl->cursor).storage != CursorStorageKind::RowIdTable ||
       seek_tbl1->cursor != open_tbl->cursor || seek_tbl1->key != rf_rid1->output ||
@@ -396,7 +301,8 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
   }
   const CursorFieldSource& rid_src = idx_desc.fields[rf_rid1->field.value()];
   if (rid_src.kind != CursorFieldSourceKind::RecordField ||
-      rid_src.record_field > kMaxInlineFieldIndex) {
+      rid_src.record_field > kMaxInlineFieldIndex ||
+      rid_src.missing_value_kind != MissingFieldValueKind::Null) {
     return false;
   }
 
@@ -484,23 +390,10 @@ bool Vm::Impl::TryAnalyzePeekCompositeIndexRangeAgg() noexcept {
 }
 
 bool Vm::Impl::TryRunZeroPinCompositeRangeAggFast(VmStep& step_out) noexcept {
-  if (pager_ == nullptr) {
+  if (pager_ == nullptr ||
+      !RefreshCachedPagerGeometry(*pager_, cached_geom_, cached_geom_page_size_,
+                                  cached_geom_usable_size_)) {
     return false;
-  }
-  const DatabaseHeader* const hdr = pager_->TryHeaderFast();
-  if (hdr == nullptr || hdr->text_encoding() != 1U) {
-    return false;
-  }
-  const std::size_t ps = hdr->page_size().value();
-  const std::size_t us = hdr->usable_size().value();
-  if (ps != cached_geom_page_size_ || us != cached_geom_usable_size_) [[unlikely]] {
-    const auto g = BtreePageGeometry::TryCreateFast(hdr->page_size(), hdr->usable_size());
-    if (!g.has_value()) {
-      return false;
-    }
-    cached_geom_ = *g;
-    cached_geom_page_size_ = ps;
-    cached_geom_usable_size_ = us;
   }
   const BtreePageGeometry geom = cached_geom_;
   const bool allow_format4 = record_options_.schema_format >= RecordSchemaFormat::Four;
