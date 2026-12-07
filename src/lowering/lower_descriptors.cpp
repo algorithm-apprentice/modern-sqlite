@@ -1492,6 +1492,26 @@ LoweringResult<PlanLowerer::SourceCursorBinding> PlanLowerer::SourceCursor(
   return *binding;
 }
 
+MutationResultMetadata PlanLowerer::BuildMutationResultMetadata(const BoundMutationTarget& target,
+                                                                const CatalogSnapshot* catalog,
+                                                                bool publishes_last_insert_rowid) {
+  MutationResultMetadata result{
+      .publishes_changes = true,
+      .publishes_last_insert_rowid = publishes_last_insert_rowid,
+  };
+  if (!(target.table_name.size() >= 7U &&
+        CatalogNamesEqual(target.table_name.substr(0U, 7U), "sqlite_"))) {
+    result.target_table_name = std::string{target.table_name};
+    result.target_schema_name = target.database_index == kTempDatabaseIndex ? "temp" : "main";
+    if (catalog != nullptr) {
+      if (const auto s = catalog->SchemaNameForDatabase(target.database_index); s.has_value()) {
+        result.target_schema_name = std::string{*s};
+      }
+    }
+  }
+  return result;
+}
+
 LoweringResult<void> PlanLowerer::AddMutationReadCursorDescriptor(const BoundMutationTarget& target,
                                                                   const CatalogSnapshot& catalog) {
   const CatalogTable& table = catalog.table(target.table);
@@ -1548,6 +1568,7 @@ LoweringResult<void> PlanLowerer::AddMutationWriteCursorDescriptor(
       .key_term_count = 0,
       .unique = false,
       .unique_not_null = false,
+      .emits_update_hook = true,
       .storage = WriteCursorStorageKind::RowIdTable,
       .database_index = target.database_index,
   };

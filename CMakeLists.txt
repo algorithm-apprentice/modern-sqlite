@@ -139,6 +139,8 @@ set_target_properties(
   modern_sqlite_instrumentation
   PROPERTIES
     POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
 )
 modern_sqlite_enable_sanitizers(modern_sqlite_instrumentation)
 modern_sqlite_enable_clang_tidy(modern_sqlite_instrumentation)
@@ -287,6 +289,8 @@ set_target_properties(
   modern_sqlite
   PROPERTIES
     POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
 )
 modern_sqlite_enable_sanitizers(modern_sqlite)
 modern_sqlite_enable_clang_tidy(modern_sqlite)
@@ -937,6 +941,8 @@ set_target_properties(
   modern_sqlite_c_api
   PROPERTIES
     POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
 )
 modern_sqlite_enable_sanitizers(modern_sqlite_c_api)
 modern_sqlite_enable_clang_tidy(modern_sqlite_c_api)
@@ -986,6 +992,34 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
       CXX_VISIBILITY_PRESET hidden
       VISIBILITY_INLINES_HIDDEN ON
   )
+  if(APPLE)
+    target_link_options(
+      modern_sqlite_c_api_shared
+      PRIVATE
+        "LINKER:-exported_symbols_list,${PROJECT_SOURCE_DIR}/src/api/sqlite3_exports.exp"
+    )
+    set_property(
+      TARGET modern_sqlite_c_api_shared
+      APPEND PROPERTY LINK_DEPENDS "${PROJECT_SOURCE_DIR}/src/api/sqlite3_exports.exp"
+    )
+  elseif(UNIX)
+    target_link_options(
+      modern_sqlite_c_api_shared
+      PRIVATE
+        "LINKER:--exclude-libs,ALL"
+        "LINKER:--version-script=${PROJECT_SOURCE_DIR}/src/api/sqlite3_exports.ver"
+    )
+    set_property(
+      TARGET modern_sqlite_c_api_shared
+      APPEND PROPERTY LINK_DEPENDS "${PROJECT_SOURCE_DIR}/src/api/sqlite3_exports.ver"
+    )
+  elseif(MINGW)
+    target_link_options(
+      modern_sqlite_c_api_shared
+      PRIVATE
+        "LINKER:--exclude-libs,ALL"
+    )
+  endif()
   modern_sqlite_enable_sanitizers(modern_sqlite_c_api_shared)
   modern_sqlite_enable_clang_tidy(modern_sqlite_c_api_shared)
 endif()

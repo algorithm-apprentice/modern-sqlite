@@ -4,9 +4,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -148,10 +150,25 @@ struct sqlite3_stmt final {
     db = nullptr;
     statement.reset();
     sql_text.clear();
+    if (sql_text.capacity() > 4096U) {
+      std::string{}.swap(sql_text);
+    }
     column_names.clear();
+    if (column_names.capacity() > 64U) {
+      std::vector<std::string>{}.swap(column_names);
+    }
     column_decltypes.clear();
+    if (column_decltypes.capacity() > 64U) {
+      std::vector<std::optional<std::string>>{}.swap(column_decltypes);
+    }
     param_names.clear();
+    if (param_names.capacity() > 64U) {
+      std::vector<std::optional<std::string>>{}.swap(param_names);
+    }
     column_values.clear();
+    if (column_values.capacity() > 64U) {
+      std::vector<sqlite3_value>{}.swap(column_values);
+    }
     cached_metadata_version = 0U;
     last_rc = SQLITE_OK;
     has_row = false;
@@ -169,7 +186,10 @@ struct sqlite3 final {
   std::unique_ptr<sqlite3_mutex> mutex{};
   std::optional<modern_sqlite::WriteSession> session{};
   std::vector<sqlite3_stmt*> statements{};
+  std::vector<sqlite3_blob*> blobs{};
+  std::vector<sqlite3_backup*> backups{};
   std::vector<std::unique_ptr<sqlite3_stmt>> stmt_pool{};
+  void* deserialized_owned_buf = nullptr;
   int last_error_code = SQLITE_OK;
   std::string last_error_message{};
   bool extended_result_codes = false;
@@ -212,8 +232,6 @@ struct sqlite3 final {
   bool cfg_enable_attach_write = true;
   bool cfg_enable_comments = true;
 
-  std::string cached_schema_filename{};
-
   ~sqlite3() {
     if (trace_callback != nullptr &&
         (trace_mask & static_cast<unsigned>(SQLITE_TRACE_CLOSE)) != 0U) {
@@ -224,6 +242,10 @@ struct sqlite3 final {
     stmt_pool.clear();
     // Destroy session first so module xDisconnect/xDestroy callbacks see intact db members.
     session.reset();
+    if (deserialized_owned_buf != nullptr) {
+      sqlite3_free(deserialized_owned_buf);
+      deserialized_owned_buf = nullptr;
+    }
   }
 
   void SetOk() noexcept {
@@ -238,7 +260,7 @@ struct sqlite3 final {
     try {
       if (message.empty()) {
         last_error_message.clear();
-      } else {
+      } else if (last_error_message != message) {
         last_error_message.assign(message);
       }
     } catch (...) {
@@ -294,7 +316,114 @@ void EmitTraceProfileEnd(sqlite3_stmt& stmt) noexcept;
   return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch + ('a' - 'A')) : ch;
 }
 
+[[nodiscard]] inline bool AsciiCaseInsensitiveEqual(std::string_view left,
+                                                    std::string_view right) noexcept {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < left.size(); ++i) {
+    if (AsciiToLower(static_cast<unsigned char>(left[i])) !=
+        AsciiToLower(static_cast<unsigned char>(right[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline constexpr sqlite3_uint64 kMaxValueBytes = 1'000'000'000ULL;
+
+[[nodiscard]] inline bool IsUsableDb(const sqlite3* db) noexcept {
+  return db != nullptr && !db->zombie.load(std::memory_order_acquire) && db->session.has_value() &&
+         db->session->valid();
+}
+
+[[nodiscard]] inline WriteSession* GetUsableSession(sqlite3* db) noexcept {
+  if (db == nullptr || db->zombie.load(std::memory_order_acquire) || !db->session.has_value() ||
+      !db->session->valid()) {
+    return nullptr;
+  }
+  return &*db->session;
+}
+
+[[nodiscard]] inline bool ShouldDestroyZombieDb(const sqlite3* db) noexcept {
+  return db != nullptr && db->zombie.load(std::memory_order_acquire) && db->statements.empty() &&
+         db->blobs.empty() && db->backups.empty() && db->active_exec_depth == 0U;
+}
+
+[[nodiscard]] inline sqlite3_uint64 MaxValueBytesForDb(const sqlite3* db) noexcept {
+  if (db != nullptr && db->session.has_value() && db->session->valid()) {
+    // Limit(..., -1) is read-only query; WriteSession::Limit is non-const only by signature.
+    const int lim =
+        const_cast<WriteSession&>(*db->session).Limit(WriteSession::LimitId::Length, -1);
+    if (lim >= 0) {
+      return static_cast<sqlite3_uint64>(lim);
+    }
+  }
+  return kMaxValueBytes;
+}
+
+[[nodiscard]] inline char* DuplicateToSqliteMalloc(std::string_view text) noexcept {
+  auto* const out =
+      static_cast<char*>(sqlite3_malloc64(static_cast<sqlite3_uint64>(text.size()) + 1U));
+  if (out == nullptr) {
+    return nullptr;
+  }
+  if (!text.empty()) {
+    std::memcpy(out, text.data(), text.size());
+  }
+  out[text.size()] = '\0';
+  return out;
+}
+
+struct SqliteFreeGuard final {
+  void* ptr = nullptr;
+  SqliteFreeGuard() = default;
+  explicit SqliteFreeGuard(void* p) noexcept : ptr(p) {}
+  SqliteFreeGuard(const SqliteFreeGuard&) = delete;
+  SqliteFreeGuard& operator=(const SqliteFreeGuard&) = delete;
+  SqliteFreeGuard(SqliteFreeGuard&&) = delete;
+  SqliteFreeGuard& operator=(SqliteFreeGuard&&) = delete;
+  ~SqliteFreeGuard() {
+    if (ptr != nullptr) {
+      sqlite3_free(ptr);
+    }
+  }
+};
+
+struct WrappedSqlValueArgs final {
+  std::vector<sqlite3_value> values{};
+  std::vector<sqlite3_value*> ptrs{};
+
+  explicit WrappedSqlValueArgs(std::span<const SqlValue> args) {
+    values.reserve(args.size());
+    for (const SqlValue& arg : args) {
+      sqlite3_value v;
+      v.value = arg.Clone();
+      values.push_back(std::move(v));
+    }
+    ptrs.reserve(values.size());
+    for (sqlite3_value& v : values) {
+      ptrs.push_back(&v);
+    }
+  }
+
+  WrappedSqlValueArgs(const WrappedSqlValueArgs&) = delete;
+  WrappedSqlValueArgs& operator=(const WrappedSqlValueArgs&) = delete;
+  WrappedSqlValueArgs(WrappedSqlValueArgs&&) = delete;
+  WrappedSqlValueArgs& operator=(WrappedSqlValueArgs&&) = delete;
+
+  [[nodiscard]] int argc() const noexcept { return static_cast<int>(ptrs.size()); }
+  [[nodiscard]] sqlite3_value** argv() noexcept { return ptrs.empty() ? nullptr : ptrs.data(); }
+};
+
+[[nodiscard]] inline Error ContextErrorToError(sqlite3_context& ctx) {
+  return Error::Create(ReverseErrorCode(ctx.error_code),
+                       ctx.error_message.empty() ? std::string{sqlite3_errstr(ctx.error_code)}
+                                                 : std::move(ctx.error_message));
+}
+
 [[nodiscard]] inline bool IsTransientDestructor(sqlite3_destructor_type destructor) noexcept {
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
   return destructor == SQLITE_TRANSIENT;
 }
 
@@ -314,8 +443,6 @@ inline void InvokeCustomDestructor(sqlite3_destructor_type destructor, const voi
 [[nodiscard]] int ValueBytes(const sqlite3_value& val) noexcept;
 [[nodiscard]] std::int64_t ValueAsInt64(const sqlite3_value& val) noexcept;
 [[nodiscard]] double ValueAsDouble(const sqlite3_value& val) noexcept;
-
-void MaybeDestroyZombieDb(sqlite3* db) noexcept;
 
 }  // namespace modern_sqlite::c_api_detail
 

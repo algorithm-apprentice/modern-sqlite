@@ -1245,6 +1245,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const InsertTableInstruction& op
   if (program_->mutation_result().publishes_last_insert_rowid) {
     last_insert_rowid_event_ = rowid_val;
   }
+  if (program_->write_cursor(operation.cursor).emits_update_hook) {
+    NotifyUpdateHook(18, rowid_val);
+  }
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteTableInstruction& operation) {
@@ -1265,12 +1268,21 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteTableInstruction& op
     return std::unexpected(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
   }
   ++change_count_;
+  if (program_->write_cursor(operation.cursor).emits_update_hook) {
+    NotifyUpdateHook(9, *rowid);
+  }
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteCurrentTableInstruction& operation) {
   RuntimeCursor& runtime = Cursor(operation.cursor);
   runtime.ClearRecordCache();
   auto& cursor = runtime.VerifiedStorage<TableBtreeMutationCursor>();
+  std::optional<std::int64_t> deleted_rowid;
+  if (update_hook_ != nullptr && update_hook_->callback != nullptr) {
+    if (const auto rid = cursor.rowid(); rid.has_value()) {
+      deleted_rowid = *rid;
+    }
+  }
   auto has_next = cursor.DeleteAndNext();
   ++column_write_counter_;
   if (!has_next.has_value()) {
@@ -1280,6 +1292,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const DeleteCurrentTableInstruct
     return std::unexpected(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
   }
   ++change_count_;
+  if (deleted_rowid.has_value()) {
+    NotifyUpdateHook(9, *deleted_rowid);
+  }
   if (!*has_next) {
     program_counter_ = operation.exhausted_target.value();
   }
@@ -1293,6 +1308,12 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateCurrentTableInstruct
   if (!record.has_value()) {
     return std::unexpected(VmError(ErrorCode::TypeMismatch, "datatype mismatch"));
   }
+  std::optional<std::int64_t> updated_rowid;
+  if (update_hook_ != nullptr && update_hook_->callback != nullptr) {
+    if (const auto rid = cursor.rowid(); rid.has_value()) {
+      updated_rowid = *rid;
+    }
+  }
   Status updated = cursor.ReplaceCurrent(*record);
   ++column_write_counter_;
   if (!updated.has_value()) {
@@ -1302,6 +1323,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateCurrentTableInstruct
     return std::unexpected(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
   }
   ++change_count_;
+  if (updated_rowid.has_value()) {
+    NotifyUpdateHook(23, *updated_rowid);
+  }
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& operation) {
@@ -1342,6 +1366,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
           return std::unexpected(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
         }
         ++change_count_;
+        if (program_->write_cursor(operation.cursor).emits_update_hook) {
+          NotifyUpdateHook(23, old_rowid_val);
+        }
         return std::nullopt;
       }
       hint = leaf_hint;
@@ -1399,6 +1426,9 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const UpdateTableInstruction& op
     return std::unexpected(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
   }
   ++change_count_;
+  if (program_->write_cursor(operation.cursor).emits_update_hook) {
+    NotifyUpdateHook(23, new_rowid_val);
+  }
   return std::nullopt;
 }
 DispatchResult Vm::Impl::Execute(std::uint32_t,

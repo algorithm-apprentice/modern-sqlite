@@ -235,7 +235,9 @@ ProgramInput CloneProgramInput(const ProgramInput& input) {
         .unique = cursor.unique,
         .unique_not_null = cursor.unique_not_null,
         .pending_root = cursor.pending_root,
+        .emits_update_hook = cursor.emits_update_hook,
         .storage = cursor.storage,
+        .database_index = cursor.database_index,
     });
   }
 

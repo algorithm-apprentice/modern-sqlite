@@ -127,6 +127,8 @@ template <typename SessionState>
       .deferred_fk_violations = state.deferred_fk_violations,
       .deferred_imm_fk_violations = state.deferred_imm_fk_violations,
       .registrations = reg_snap,
+      .update_hook =
+          state.tx_hooks.update_hook.callback != nullptr ? &state.tx_hooks.update_hook : nullptr,
   };
 }
 
@@ -979,6 +981,7 @@ template <typename Statement>
         .registrations = reg_snap.get(),
         .authorizer = &stmt.state->authorizer,
         .limits = &stmt.state->limits,
+        .update_hook = &stmt.state->tx_hooks.update_hook,
         .vm_limits = stmt.state->limits.vm_limits(),
     };
     auto outcome = ExecuteTriggeredMutation(exec_ctx, *stmt.triggered, stmt.triggered_parameters);
@@ -1249,6 +1252,7 @@ template <typename Statement>
               [[maybe_unused]] const Status rb = stmt.state->coordinator.Rollback();
               stmt.state->ResetTransactionForeignKeyState(true);
               ++stmt.state->mutation_generation;
+              ++stmt.state->blob_invalidation_generation;
               InvokeRollbackHookIfSet(stmt.state->tx_hooks);
               return commit_ok;
             }
@@ -1271,6 +1275,7 @@ template <typename Statement>
             RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
             stmt.state->ResetTransactionForeignKeyState(true);
             ++stmt.state->mutation_generation;
+            ++stmt.state->blob_invalidation_generation;
             InvokeRollbackHookIfSet(stmt.state->tx_hooks);
             if (!stmt.state->attached_dbs.empty()) {
               stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
@@ -1285,6 +1290,7 @@ template <typename Statement>
           if (rolled.has_value() || stmt.state->coordinator.autocommit()) {
             stmt.state->ResetTransactionForeignKeyState(true);
             ++stmt.state->mutation_generation;
+            ++stmt.state->blob_invalidation_generation;
             InvokeRollbackHookIfSet(stmt.state->tx_hooks);
             if (!stmt.state->attached_dbs.empty()) {
               stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
@@ -1388,6 +1394,8 @@ template <typename Statement>
           Status rolled = stmt.state->coordinator.RollbackTo(Utf8View{command.name});
           Status ex_rolled{};
           if (rolled.has_value()) {
+            ++stmt.state->mutation_generation;
+            ++stmt.state->blob_invalidation_generation;
             ex_rolled = stmt.state->attached_dbs.RollbackTo(Utf8View{command.name});
             if (!stmt.state->attached_dbs.empty()) {
               stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
@@ -1656,14 +1664,15 @@ template <typename Statement>
     }
   }
   if (!stmt.refreshes_catalog && stmt.extra_statements.empty() &&
-      stmt.active_fast_statement.has_value() && !stmt.pending_deferred_fk.has_value() &&
-      !stmt.pending_deferred_imm_fk.has_value() &&
+      !stmt.state->tx_hooks.has_any_tx_hook() && stmt.active_fast_statement.has_value() &&
+      !stmt.pending_deferred_fk.has_value() && !stmt.pending_deferred_imm_fk.has_value() &&
       !stmt.state->coordinator.pending_completion().has_value() &&
       stmt.state->coordinator.TrySucceedStatementFast(stmt.active_fast_statement->token)) {
     if (stmt.execution->program->mutation_result().publishes_changes) {
       const std::uint64_t ch = stmt.execution->vm.change_count();
       stmt.state->changes = ch;
       stmt.state->total_changes += ch;
+      ++stmt.state->mutation_generation;
     }
     stmt.active_fast_statement.reset();
     stmt.lifecycle = State::Done;
@@ -1814,6 +1823,9 @@ template <typename Statement>
       VmExecutionContext ctx{*writer, generation, stmt.state->temporary_storage,
                              &stmt.state->interrupted};
       ctx.WithProgressHandler(&stmt.state->progress_handler);
+      if (stmt.state->tx_hooks.update_hook.callback != nullptr) {
+        ctx.WithUpdateHook(&stmt.state->tx_hooks.update_hook);
+      }
       if (!stmt.extra_statements.vm_views.empty()) {
         ctx.WithExtraDatabases(stmt.extra_statements.vm_views);
       }
@@ -1825,6 +1837,9 @@ template <typename Statement>
       VmExecutionContext ctx{*stmt.state->database, generation, stmt.state->temporary_storage,
                              &stmt.state->interrupted};
       ctx.WithProgressHandler(&stmt.state->progress_handler);
+      if (stmt.state->tx_hooks.update_hook.callback != nullptr) {
+        ctx.WithUpdateHook(&stmt.state->tx_hooks.update_hook);
+      }
       if (!stmt.extra_statements.vm_views.empty()) {
         ctx.WithExtraDatabases(stmt.extra_statements.vm_views);
       }

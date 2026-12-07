@@ -1186,7 +1186,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepDeleteRowId(
       }
     }
     TriggerRowValues actual_old_row = MakeTableTriggerRow(table, std::move(**still_there), f.rowid);
-    auto deleted = DeleteRowByRowIdDirect(f.table_id, table, f.rowid);
+    auto deleted = DeleteRowByRowIdDirect(f.table_id, table, f.rowid, f.suppress_update_hook);
     if (!deleted.has_value()) {
       return std::unexpected(std::move(deleted.error()));
     }
@@ -1458,6 +1458,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
           .outer_conflict = f.effective_conflict,
           .is_top_level = false,
           .fire_delete_triggers = ctx_.recursive_triggers,
+          .suppress_update_hook = true,
       }));
       return {};
     }
@@ -1477,6 +1478,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
           .outer_conflict = f.effective_conflict,
           .is_top_level = false,
           .fire_delete_triggers = ctx_.recursive_triggers,
+          .suppress_update_hook = true,
       }));
       return {};
     }
@@ -1734,6 +1736,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
           .outer_conflict = f.effective_conflict,
           .is_top_level = false,
           .fire_delete_triggers = ctx_.recursive_triggers,
+          .suppress_update_hook = true,
       }));
       return {};
     }
@@ -1751,6 +1754,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
           .outer_conflict = f.effective_conflict,
           .is_top_level = false,
           .fire_delete_triggers = ctx_.recursive_triggers,
+          .suppress_update_hook = true,
       }));
       return {};
     }

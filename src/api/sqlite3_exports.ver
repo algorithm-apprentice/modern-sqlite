@@ -1,0 +1,6 @@
+{
+  global:
+    sqlite3_*;
+  local:
+    *;
+};

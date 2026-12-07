@@ -1,7 +1,9 @@
 #ifndef MODERN_SQLITE_PLATFORM_MEMORY_VFS_HPP_
 #define MODERN_SQLITE_PLATFORM_MEMORY_VFS_HPP_
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "modern_sqlite/platform/vfs.hpp"
 
@@ -15,6 +17,10 @@ class MemoryVfs final : public Vfs {
  public:
   MemoryVfs();
   ~MemoryVfs() override;
+
+  // Optional maximum byte ceiling enforced on MainDatabase writes (e.g. non-resizeable
+  // deserialized databases); std::nullopt removes the ceiling.
+  void SetMainDatabaseMaxBytes(std::optional<std::uint64_t> max_bytes) noexcept;
 
  protected:
   [[nodiscard]] Result<OpenedFile> DoOpen(std::optional<std::string_view> path,

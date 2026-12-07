@@ -522,4 +522,404 @@ TEST(Sqlite3CApiEcosystemTest, LimitsDbConfigWindowFunctionExtensionsAndSleep) {
   ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
 }
 
+TEST(Sqlite3CApiEcosystemTest, UpdateHookBlobBackupDeserializeLifetimesAndAbisafety) {
+  // 1. sqlite3_update_hook fires for INSERT, UPDATE (incl. rowid change), DELETE, and triggers.
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db,
+                           "CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);"
+                           "CREATE TABLE log(msg TEXT);"
+                           "CREATE TRIGGER tr_ins AFTER INSERT ON items BEGIN "
+                           "  INSERT INTO log VALUES (NEW.val); "
+                           "END;",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    struct HookEvent {
+      int op = 0;
+      std::string db_name{};
+      std::string table_name{};
+      sqlite3_int64 rowid = 0;
+    };
+    std::vector<HookEvent> events;
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+    const auto hook_cb = [](void* ud, int op, const char* zDb, const char* zTbl,
+                            sqlite3_int64 rid) {
+      auto* vec = static_cast<std::vector<HookEvent>*>(ud);
+      vec->push_back(HookEvent{
+          .op = op,
+          .db_name = zDb != nullptr ? zDb : "",
+          .table_name = zTbl != nullptr ? zTbl : "",
+          .rowid = rid,
+      });
+    };
+    EXPECT_EQ(sqlite3_update_hook(db, hook_cb, &events), nullptr);
+    ASSERT_EQ(sqlite3_exec(db, "INSERT INTO items VALUES (1, 'a');", nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "UPDATE items SET id = 5, val = 'b' WHERE id = 1;", nullptr, nullptr,
+                           nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "DELETE FROM items WHERE id = 5;", nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    ASSERT_GE(events.size(), 4U);
+    EXPECT_EQ(events[0].op, SQLITE_INSERT);
+    EXPECT_EQ(events[0].db_name, "main");
+    EXPECT_EQ(events[0].table_name, "items");
+    EXPECT_EQ(events[0].rowid, 1);
+    EXPECT_EQ(events[1].op, SQLITE_INSERT);
+    EXPECT_EQ(events[1].table_name, "log");
+    EXPECT_EQ(events[2].op, SQLITE_UPDATE);
+    EXPECT_EQ(events[2].table_name, "items");
+    EXPECT_EQ(events[2].rowid, 5);
+    EXPECT_EQ(events[3].op, SQLITE_DELETE);
+    EXPECT_EQ(events[3].table_name, "items");
+    EXPECT_EQ(events[3].rowid, 5);
+    EXPECT_EQ(sqlite3_update_hook(db, nullptr, nullptr), &events);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+
+  // 2. Open sqlite3_blob* and sqlite3_backup* block sqlite3_close() with SQLITE_BUSY and defer
+  //    zombie destruction under sqlite3_close_v2() until closed/finished (no UAF).
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db,
+                           "CREATE TABLE b(id INTEGER PRIMARY KEY, d BLOB);"
+                           "INSERT INTO b VALUES (1, X'01020304');",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_blob* blob = nullptr;
+    ASSERT_EQ(sqlite3_blob_open(db, "main", "b", "d", 1, 1, &blob), SQLITE_OK);
+    EXPECT_EQ(sqlite3_close(db), SQLITE_BUSY);
+    ASSERT_EQ(sqlite3_close_v2(db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_blob_close(blob), SQLITE_OK);
+
+    sqlite3* src = nullptr;
+    sqlite3* dst = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &src), SQLITE_OK);
+    ASSERT_EQ(sqlite3_open(":memory:", &dst), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(src, "CREATE TABLE s(x INT); INSERT INTO s VALUES (42);", nullptr,
+                           nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_backup* bk = sqlite3_backup_init(dst, "main", src, "main");
+    ASSERT_NE(bk, nullptr);
+    // nPage == 0 initializes geometry without copying pages or finishing.
+    EXPECT_EQ(sqlite3_backup_step(bk, 0), SQLITE_OK);
+    EXPECT_GT(sqlite3_backup_pagecount(bk), 0);
+    EXPECT_EQ(sqlite3_backup_remaining(bk), sqlite3_backup_pagecount(bk));
+    EXPECT_EQ(sqlite3_close(dst), SQLITE_BUSY);
+    EXPECT_EQ(sqlite3_close(src), SQLITE_BUSY);
+    ASSERT_EQ(sqlite3_close_v2(dst), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close_v2(src), SQLITE_OK);
+    ASSERT_EQ(sqlite3_backup_finish(bk), SQLITE_OK);
+  }
+
+  // 3. Stale sqlite3_blob* invalidation after DDL / VACUUM / fast-path DELETE + concurrent write.
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db,
+                           "CREATE TABLE b(id INTEGER PRIMARY KEY, d BLOB);"
+                           "INSERT INTO b VALUES (1, X'001122334455'), (2, X'AABBCCDD');",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_blob* h1 = nullptr;
+    sqlite3_blob* h2 = nullptr;
+    ASSERT_EQ(sqlite3_blob_open(db, "main", "b", "d", 1, 1, &h1), SQLITE_OK);
+    ASSERT_EQ(sqlite3_blob_open(db, "main", "b", "d", 1, 1, &h2), SQLITE_OK);
+    const std::array<unsigned char, 2> w1 = {0xAA, 0xBB};
+    const std::array<unsigned char, 2> w2 = {0xCC, 0xDD};
+    ASSERT_EQ(sqlite3_blob_write(h1, w1.data(), 2, 0), SQLITE_OK);
+    ASSERT_EQ(sqlite3_blob_write(h2, w2.data(), 2, 4), SQLITE_OK);
+    std::array<unsigned char, 6> verify{};
+    ASSERT_EQ(sqlite3_blob_read(h1, verify.data(), 6, 0), SQLITE_OK);
+    EXPECT_EQ(verify, (std::array<unsigned char, 6>{0xAA, 0xBB, 0x22, 0x33, 0xCC, 0xDD}));
+
+    // Fast-path DELETE invalidates read & zero-length write.
+    ASSERT_EQ(sqlite3_exec(db, "DELETE FROM b WHERE id = 1;", nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(sqlite3_blob_read(h1, verify.data(), 6, 0), SQLITE_ABORT);
+    EXPECT_EQ(sqlite3_blob_write(h2, w2.data(), 0, 0), SQLITE_ABORT);
+    ASSERT_EQ(sqlite3_blob_close(h1), SQLITE_OK);
+    ASSERT_EQ(sqlite3_blob_close(h2), SQLITE_OK);
+
+    // DROP TABLE immediately invalidates open blob handle (bytes() == 0, reopen/read -> ABORT).
+    sqlite3_blob* h3 = nullptr;
+    ASSERT_EQ(sqlite3_blob_open(db, "main", "b", "d", 2, 1, &h3), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "DROP TABLE b;", nullptr, nullptr, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_blob_bytes(h3), 0);
+    EXPECT_EQ(sqlite3_blob_reopen(h3, 2), SQLITE_ABORT);
+    ASSERT_EQ(sqlite3_blob_close(h3), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+
+  // 4. Empty source backup clears non-empty on-disk destination; deserialize FREEONCLOSE,
+  //    non-RESIZEABLE SQLITE_FULL cap, and corrupt serialize -> SQLITE_NOTADB.
+  {
+    const ScopedTempFile dst_file{"empty-bk-dst"};
+    sqlite3* src = nullptr;
+    sqlite3* dst = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &src), SQLITE_OK);
+    ASSERT_EQ(sqlite3_open(dst_file.path_str().c_str(), &dst), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(dst, "CREATE TABLE old_t(x INT); INSERT INTO old_t VALUES (1);", nullptr,
+                           nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_backup* bk = sqlite3_backup_init(dst, "main", src, "main");
+    ASSERT_NE(bk, nullptr);
+    EXPECT_EQ(sqlite3_backup_step(bk, -1), SQLITE_DONE);
+    ASSERT_EQ(sqlite3_backup_finish(bk), SQLITE_OK);
+    EXPECT_EQ(QueryInt64(dst, "SELECT count(*) FROM sqlite_master;"), 0);
+    ASSERT_EQ(sqlite3_close(dst), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(src), SQLITE_OK);
+
+    // Deserialize FREEONCLOSE retains memory until close; non-RESIZEABLE caps growth at szBuf.
+    sqlite3* ddb = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &ddb), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(ddb, "CREATE TABLE t(a TEXT);", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_int64 ser_sz = 0;
+    unsigned char* raw = sqlite3_serialize(ddb, "main", &ser_sz, 0);
+    ASSERT_NE(raw, nullptr);
+    ASSERT_GT(ser_sz, 0);
+    const sqlite3_int64 mem_before_deser = sqlite3_memory_used();
+    // Passing nullptr db must return SQLITE_MISUSE without freeing raw.
+    EXPECT_EQ(
+        sqlite3_deserialize(nullptr, "main", raw, ser_sz, ser_sz, SQLITE_DESERIALIZE_FREEONCLOSE),
+        SQLITE_MISUSE);
+    ASSERT_EQ(sqlite3_deserialize(ddb, "main", raw, ser_sz, ser_sz, SQLITE_DESERIALIZE_FREEONCLOSE),
+              SQLITE_OK);
+    EXPECT_GE(sqlite3_memory_used(), mem_before_deser);
+    // Growing beyond szBuf (without RESIZEABLE) must fail with SQLITE_FULL.
+    EXPECT_EQ(sqlite3_exec(ddb, "INSERT INTO t VALUES (hex(zeroblob(32768)));", nullptr, nullptr,
+                           nullptr),
+              SQLITE_FULL);
+    ASSERT_EQ(sqlite3_close(ddb), SQLITE_OK);
+
+    // Corrupt deserialized DB causes sqlite3_serialize to fail with SQLITE_NOTADB.
+    sqlite3* cdb = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &cdb), SQLITE_OK);
+    auto* bad = static_cast<unsigned char*>(sqlite3_malloc(16));
+    ASSERT_NE(bad, nullptr);
+    std::memset(bad, 0xFF, 16);
+    ASSERT_EQ(sqlite3_deserialize(cdb, "main", bad, 16, 16, SQLITE_DESERIALIZE_FREEONCLOSE),
+              SQLITE_OK);
+    sqlite3_int64 bad_sz = 99;
+    EXPECT_EQ(sqlite3_serialize(cdb, "main", &bad_sz, 0), nullptr);
+    EXPECT_EQ(sqlite3_errcode(cdb), SQLITE_NOTADB);
+    ASSERT_EQ(sqlite3_close(cdb), SQLITE_OK);
+  }
+
+  // 5. Empty BLOB ValueAsText (no UB), stable sqlite3_db_filename across schemas, null pStmt bind.
+  {
+    const ScopedTempFile aux1{"aux1"};
+    const ScopedTempFile aux2{"aux2"};
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    const std::string attach_sql = "ATTACH DATABASE '" + aux1.path_str() +
+                                   "' AS aux1; ATTACH DATABASE '" + aux2.path_str() + "' AS aux2;";
+    ASSERT_EQ(sqlite3_exec(db, attach_sql.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+    const char* const p1 = sqlite3_db_filename(db, "aux1");
+    const char* const p2 = sqlite3_db_filename(db, "aux2");
+    ASSERT_NE(p1, nullptr);
+    ASSERT_NE(p2, nullptr);
+    EXPECT_EQ(std::string_view{p1}, aux1.path_str());
+    EXPECT_EQ(std::string_view{p2}, aux2.path_str());
+
+    EXPECT_EQ(sqlite3_db_filename(db, ""), nullptr);
+    sqlite3_stmt* st = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT X'';", -1, &st, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+    const unsigned char* empty_blob_txt = sqlite3_column_text(st, 0);
+    ASSERT_NE(empty_blob_txt, nullptr);
+    EXPECT_EQ(std::string_view{reinterpret_cast<const char*>(empty_blob_txt)}, "");
+    ASSERT_EQ(sqlite3_finalize(st), SQLITE_OK);
+
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    EXPECT_EQ(sqlite3_bind_text(nullptr, 1, "abc", 3, SQLITE_TRANSIENT), SQLITE_MISUSE);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+}
+
+TEST(Sqlite3CApiEcosystemTest, UpdateHookExtraDbsReplaceFkBlobRollbackAndExternalBackupRestart) {
+  struct HookEvent {
+    int op = 0;
+    std::string db_name{};
+    std::string table_name{};
+    sqlite3_int64 rowid = 0;
+  };
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  const auto hook_cb = [](void* ud, int op, const char* zDb, const char* zTbl, sqlite3_int64 rid) {
+    auto* vec = static_cast<std::vector<HookEvent>*>(ud);
+    vec->push_back(HookEvent{
+        .op = op,
+        .db_name = zDb != nullptr ? zDb : "",
+        .table_name = zTbl != nullptr ? zTbl : "",
+        .rowid = rid,
+    });
+  };
+
+  // 1. update_hook fires on TEMP and ATTACHed tables, suppresses conflict DELETE on OR REPLACE,
+  //    and fires on FK cascade rows during DROP TABLE.
+  {
+    const ScopedTempFile aux_file{"hook-aux"};
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    const std::string setup =
+        "PRAGMA foreign_keys = ON;"
+        "CREATE TEMP TABLE tt(x INT);"
+        "ATTACH DATABASE '" +
+        aux_file.path_str() +
+        "' AS aux;"
+        "CREATE TABLE aux.at(y INT);"
+        "CREATE TABLE rep(id INTEGER PRIMARY KEY, u INT UNIQUE, v TEXT);"
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY);"
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, pid INT REFERENCES "
+        "parent(id) ON DELETE CASCADE);"
+        "INSERT INTO rep VALUES (1, 10, 'old');"
+        "INSERT INTO parent VALUES (1);"
+        "INSERT INTO child VALUES (100, 1);";
+    ASSERT_EQ(sqlite3_exec(db, setup.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+
+    std::vector<HookEvent> events;
+    EXPECT_EQ(sqlite3_update_hook(db, hook_cb, &events), nullptr);
+
+    ASSERT_EQ(sqlite3_exec(db, "INSERT INTO tt VALUES (7);", nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "INSERT INTO aux.at VALUES (8);", nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "INSERT OR REPLACE INTO rep VALUES (2, 10, 'new');", nullptr,
+                           nullptr, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "DROP TABLE parent;", nullptr, nullptr, nullptr), SQLITE_OK);
+
+    ASSERT_GE(events.size(), 5U);
+    EXPECT_EQ(events[0].op, SQLITE_INSERT);
+    EXPECT_EQ(events[0].db_name, "temp");
+    EXPECT_EQ(events[0].table_name, "tt");
+    EXPECT_EQ(events[1].op, SQLITE_INSERT);
+    EXPECT_EQ(events[1].db_name, "aux");
+    EXPECT_EQ(events[1].table_name, "at");
+    EXPECT_EQ(events[2].op, SQLITE_INSERT);
+    EXPECT_EQ(events[2].db_name, "main");
+    EXPECT_EQ(events[2].table_name, "rep");
+    EXPECT_EQ(events[2].rowid, 2);
+    // Ensure no SQLITE_DELETE fired for the replaced row (rowid 1) in rep.
+    bool saw_rep_delete = false;
+    bool saw_child_cascade_delete = false;
+    for (const HookEvent& ev : events) {
+      if (ev.table_name == "rep" && ev.op == SQLITE_DELETE) {
+        saw_rep_delete = true;
+      }
+      if (ev.table_name == "child" && ev.op == SQLITE_DELETE && ev.rowid == 100) {
+        saw_child_cascade_delete = true;
+      }
+    }
+    EXPECT_FALSE(saw_rep_delete);
+    EXPECT_TRUE(saw_child_cascade_delete);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+
+  // 2. Blob ROLLBACK TO expiration and external-connection live read visibility.
+  {
+    const ScopedTempFile blob_file{"blob-ext"};
+    sqlite3* db1 = nullptr;
+    sqlite3* db2 = nullptr;
+    ASSERT_EQ(sqlite3_open(blob_file.path_str().c_str(), &db1), SQLITE_OK);
+    ASSERT_EQ(sqlite3_open(blob_file.path_str().c_str(), &db2), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db1,
+                           "CREATE TABLE b(id INTEGER PRIMARY KEY, d BLOB);"
+                           "INSERT INTO b VALUES (1, X'01020304'), (2, X'11223344');",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+
+    // External connection write is immediately visible on db1's open blob handle.
+    sqlite3_blob* h1 = nullptr;
+    ASSERT_EQ(sqlite3_blob_open(db1, "main", "b", "d", 1, 0, &h1), SQLITE_OK);
+    sqlite3_blob* h2 = nullptr;
+    ASSERT_EQ(sqlite3_blob_open(db2, "main", "b", "d", 1, 1, &h2), SQLITE_OK);
+    const std::array<unsigned char, 2> ext_patch = {0xEE, 0xFF};
+    ASSERT_EQ(sqlite3_blob_write(h2, ext_patch.data(), 2, 1), SQLITE_OK);
+    ASSERT_EQ(sqlite3_blob_close(h2), SQLITE_OK);
+    std::array<unsigned char, 4> buf{};
+    ASSERT_EQ(sqlite3_blob_read(h1, buf.data(), 4, 0), SQLITE_OK);
+    EXPECT_EQ(buf, (std::array<unsigned char, 4>{0x01, 0xEE, 0xFF, 0x04}));
+
+    // External DELETE invalidates db1's open blob handle.
+    ASSERT_EQ(sqlite3_exec(db2, "DELETE FROM b WHERE id = 1;", nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(sqlite3_blob_read(h1, buf.data(), 4, 0), SQLITE_ABORT);
+    ASSERT_EQ(sqlite3_blob_close(h1), SQLITE_OK);
+
+    // ROLLBACK TO expires open blob handles and never serves rolled-back bytes.
+    ASSERT_EQ(sqlite3_exec(db1, "BEGIN; SAVEPOINT sp;", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_blob* hsp = nullptr;
+    ASSERT_EQ(sqlite3_blob_open(db1, "main", "b", "d", 2, 1, &hsp), SQLITE_OK);
+    ASSERT_EQ(sqlite3_blob_write(hsp, ext_patch.data(), 2, 0), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db1, "ROLLBACK TO sp;", nullptr, nullptr, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_blob_read(hsp, buf.data(), 4, 0), SQLITE_ABORT);
+    EXPECT_EQ(sqlite3_blob_reopen(hsp, 2), SQLITE_ABORT);
+    ASSERT_EQ(sqlite3_blob_close(hsp), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db1, "ROLLBACK;", nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(db2), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(db1), SQLITE_OK);
+  }
+
+  // 3. Incremental backup restarts cleanly when an external connection mutates source mid-backup.
+  {
+    const ScopedTempFile src_file{"bk-ext-src"};
+    const ScopedTempFile dst_file{"bk-ext-dst"};
+    sqlite3* src1 = nullptr;
+    sqlite3* src2 = nullptr;
+    sqlite3* dst = nullptr;
+    ASSERT_EQ(sqlite3_open(src_file.path_str().c_str(), &src1), SQLITE_OK);
+    ASSERT_EQ(sqlite3_open(src_file.path_str().c_str(), &src2), SQLITE_OK);
+    ASSERT_EQ(sqlite3_open(dst_file.path_str().c_str(), &dst), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(src1,
+                           "CREATE TABLE big(id INTEGER PRIMARY KEY, pad TEXT);"
+                           "INSERT INTO big VALUES (1, hex(zeroblob(3000))), "
+                           "(2, hex(zeroblob(3000))), (3, hex(zeroblob(3000)));",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+
+    sqlite3_backup* bk = sqlite3_backup_init(dst, "main", src1, "main");
+    ASSERT_NE(bk, nullptr);
+    ASSERT_EQ(sqlite3_backup_step(bk, 1), SQLITE_OK);
+    ASSERT_GT(sqlite3_backup_remaining(bk), 0);
+
+    // Mutate source via an external connection before the remaining pages are copied.
+    ASSERT_EQ(sqlite3_exec(src2,
+                           "INSERT INTO big VALUES (4, hex(zeroblob(3000)));"
+                           "UPDATE big SET pad = 'updated' WHERE id = 1;",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    int rc = SQLITE_OK;
+    int steps = 0;
+    while ((rc = sqlite3_backup_step(bk, 1)) == SQLITE_OK && steps < 64) {
+      ++steps;
+    }
+    EXPECT_EQ(rc, SQLITE_DONE);
+    ASSERT_EQ(sqlite3_backup_finish(bk), SQLITE_OK);
+    EXPECT_EQ(QueryText(dst, "PRAGMA integrity_check;"), "ok");
+    EXPECT_EQ(QueryInt64(dst, "SELECT count(*) FROM big;"), 4);
+    EXPECT_EQ(QueryText(dst, "SELECT pad FROM big WHERE id = 1;"), "updated");
+    ASSERT_EQ(sqlite3_close(dst), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(src2), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(src1), SQLITE_OK);
+  }
+
+  // 4. Pre-prepared statement fails with SQLITE_NOTADB after corrupt sqlite3_deserialize.
+  {
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(":memory:", &db), SQLITE_OK);
+    sqlite3_stmt* st = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT 1;", -1, &st, nullptr), SQLITE_OK);
+    auto* bad = static_cast<unsigned char*>(sqlite3_malloc(16));
+    ASSERT_NE(bad, nullptr);
+    std::memset(bad, 0xFF, 16);
+    ASSERT_EQ(sqlite3_deserialize(db, "main", bad, 16, 16, SQLITE_DESERIALIZE_FREEONCLOSE),
+              SQLITE_OK);
+    EXPECT_EQ(sqlite3_step(st), SQLITE_NOTADB);
+    EXPECT_EQ(sqlite3_finalize(st), SQLITE_NOTADB);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  }
+}
+
 }  // namespace

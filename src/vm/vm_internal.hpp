@@ -1230,6 +1230,16 @@ struct Vm::Impl {
   const TemporaryStorageFactory* temporary_storage_ = nullptr;
   const std::atomic<bool>* interrupt_flag_ = nullptr;
   const VmProgressHandler* progress_handler_ = nullptr;
+  const VmUpdateHook* update_hook_ = nullptr;
+
+  void NotifyUpdateHook(int op, std::int64_t rowid) noexcept {
+    if (update_hook_ != nullptr && update_hook_->callback != nullptr &&
+        !program_->mutation_result().target_table_name.empty()) {
+      update_hook_->callback(update_hook_->user_data, op,
+                             program_->mutation_result().target_schema_name.c_str(),
+                             program_->mutation_result().target_table_name.c_str(), rowid);
+    }
+  }
   std::uint64_t progress_op_accum_ = 0U;
   const FunctionRegistry* functions_;
   std::span<const Collation* const> available_collations_;

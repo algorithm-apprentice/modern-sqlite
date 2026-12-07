@@ -19,18 +19,6 @@
 namespace modern_sqlite::c_api_detail {
 namespace {
 
-struct SqliteFreeGuard final {
-  void* ptr = nullptr;
-  explicit SqliteFreeGuard(void* p) noexcept : ptr(p) {}
-  SqliteFreeGuard(const SqliteFreeGuard&) = delete;
-  SqliteFreeGuard& operator=(const SqliteFreeGuard&) = delete;
-  ~SqliteFreeGuard() {
-    if (ptr != nullptr) {
-      sqlite3_free(ptr);
-    }
-  }
-};
-
 struct CVtabModuleOwner final {
   sqlite3* db = nullptr;
   std::string name{};
@@ -81,21 +69,10 @@ class CVtabCursor final : public VirtualTableCursor {
           Error::Create(ErrorCode::Internal, "virtual table cursor missing xFilter"));
     }
     const std::string idx_cstr{idx_str};
-    std::vector<sqlite3_value> wrapped;
-    wrapped.reserve(args.size());
-    for (const SqlValue& arg : args) {
-      sqlite3_value val;
-      val.value = arg.Clone();
-      wrapped.push_back(std::move(val));
-    }
-    std::vector<sqlite3_value*> arg_ptrs;
-    arg_ptrs.reserve(wrapped.size());
-    for (sqlite3_value& v : wrapped) {
-      arg_ptrs.push_back(&v);
-    }
-    const int rc = owner_->callbacks.xFilter(
-        cursor_, idx_num, idx_cstr.empty() ? nullptr : idx_cstr.c_str(),
-        static_cast<int>(arg_ptrs.size()), arg_ptrs.empty() ? nullptr : arg_ptrs.data());
+    WrappedSqlValueArgs wrapped{args};
+    const int rc =
+        owner_->callbacks.xFilter(cursor_, idx_num, idx_cstr.empty() ? nullptr : idx_cstr.c_str(),
+                                  wrapped.argc(), wrapped.argv());
     if (rc != SQLITE_OK) {
       return std::unexpected(
           Error::Create(ReverseErrorCode(rc), ConsumeVtabErrMsg(cursor_->pVtab, rc)));
@@ -140,10 +117,7 @@ class CVtabCursor final : public VirtualTableCursor {
           Error::Create(ReverseErrorCode(rc), ConsumeVtabErrMsg(cursor_->pVtab, rc)));
     }
     if (ctx.error_code != SQLITE_OK) {
-      return std::unexpected(Error::Create(ReverseErrorCode(ctx.error_code),
-                                           ctx.error_message.empty()
-                                               ? std::string{sqlite3_errstr(ctx.error_code)}
-                                               : std::move(ctx.error_message)));
+      return std::unexpected(ContextErrorToError(ctx));
     }
     return std::move(ctx.result);
   } catch (const std::bad_alloc&) {
@@ -617,12 +591,12 @@ int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sqlite3_modul
     return rc;
   };
 
-  if (db == nullptr || db->zombie.load(std::memory_order_acquire) || !db->session.has_value() ||
-      zName == nullptr || zName[0] == '\0') {
+  auto* const session = GetUsableSession(db);
+  if (session == nullptr || zName == nullptr || zName[0] == '\0') {
     return fail(SQLITE_MISUSE, "invalid arguments to create_module");
   }
   if (p == nullptr) {
-    auto removed = db->session->RemoveVirtualTableModule(zName);
+    auto removed = session->RemoveVirtualTableModule(zName);
     if (xDestroy != nullptr) {
       xDestroy(pClientData);
     }
@@ -647,7 +621,7 @@ int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sqlite3_modul
     destroy_owned = true;
 
     auto adapter = std::make_shared<CVtabModuleAdapter>(std::move(owner));
-    auto st = db->session->RegisterVirtualTableModule(std::move(adapter));
+    auto st = session->RegisterVirtualTableModule(std::move(adapter));
     if (!st.has_value()) {
       const int rc = MapErrorCode(st.error().code());
       db->SetError(rc, st.error().message());
@@ -662,7 +636,8 @@ int sqlite3_create_module_v2(sqlite3* db, const char* zName, const sqlite3_modul
 
 int sqlite3_drop_modules(sqlite3* db, const char** azKeep) {  // NOLINT(misc-const-correctness)
   const DbLockGuard lock{db};
-  if (db == nullptr || db->zombie.load(std::memory_order_acquire) || !db->session.has_value()) {
+  auto* const session = GetUsableSession(db);
+  if (session == nullptr) {
     return SQLITE_MISUSE;
   }
   try {
@@ -672,7 +647,7 @@ int sqlite3_drop_modules(sqlite3* db, const char** azKeep) {  // NOLINT(misc-con
         keep.emplace_back(azKeep[i]);
       }
     }
-    auto st = db->session->DropVirtualTableModules(keep);
+    auto st = session->DropVirtualTableModules(keep);
     if (!st.has_value()) {
       const int rc = MapErrorCode(st.error().code());
       db->SetError(rc, st.error().message());

@@ -102,6 +102,7 @@ Status Vm::Impl::AttachExecutionContext(VmExecutionContext context) {
   temporary_storage_ = context.temporary_storage_;
   interrupt_flag_ = context.interrupt_flag_;
   progress_handler_ = context.progress_handler_;
+  update_hook_ = context.update_hook_;
   progress_op_accum_ = 0U;
   extra_databases_.assign(context.extra_databases_.begin(), context.extra_databases_.end());
   attached_data_version_ = program_->requires_database_snapshot()
@@ -125,6 +126,7 @@ Status Vm::Impl::DetachExecutionContext() {
   temporary_storage_ = nullptr;
   interrupt_flag_ = nullptr;
   progress_handler_ = nullptr;
+  update_hook_ = nullptr;
   progress_op_accum_ = 0U;
   extra_databases_.clear();
   attached_data_version_.reset();
@@ -1547,6 +1549,9 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
           if (program_->mutation_result().publishes_last_insert_rowid) {
             last_insert_rowid_event_ = SqlValueAccess::Integer(rid_reg);
           }
+          if (program_->write_cursor(op.cursor).emits_update_hook) {
+            NotifyUpdateHook(18, SqlValueAccess::Integer(rid_reg));
+          }
           fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
           continue;
         }
@@ -1584,6 +1589,9 @@ bool Vm::Impl::StepFast(VmStep& step_out) {
               return fail_step(VmError(ErrorCode::TooLarge, "VM change count is exhausted"));
             }
             ++change_count_;
+            if (program_->write_cursor(op.cursor).emits_update_hook) {
+              NotifyUpdateHook(23, old_id);
+            }
             fast_row_epoch_ = (fast_row_epoch_ + 2U) | 1U;
             continue;
           }
@@ -1680,6 +1688,7 @@ Status Vm::Impl::Reset() {
   temporary_storage_ = nullptr;
   interrupt_flag_ = nullptr;
   progress_handler_ = nullptr;
+  update_hook_ = nullptr;
   progress_op_accum_ = 0U;
   attached_data_version_.reset();
   return {};

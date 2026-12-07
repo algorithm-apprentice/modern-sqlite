@@ -1657,6 +1657,22 @@ if(MODERN_SQLITE_BUILD_SHARED_C_API)
       LABELS unit
       TIMEOUT 10
   )
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(
+      NAME api.c_api_shared_symbol_exports
+      COMMAND
+        "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tools/check_shared_exports.py"
+        "$<TARGET_FILE:modern_sqlite_c_api_shared>"
+    )
+    set_tests_properties(
+      api.c_api_shared_symbol_exports
+      PROPERTIES
+        LABELS unit
+        TIMEOUT 15
+    )
+  endif()
 endif()
 
 add_executable(
