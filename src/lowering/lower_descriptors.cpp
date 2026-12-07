@@ -664,6 +664,7 @@ LoweringResult<void> PlanLowerer::AddStreamingCursorDescriptor(StreamingCorePlan
   }
   core.cursor = read_registers_->cursor;
   core.index_cursor = read_registers_->index_cursor;
+  core.in_relation = read_registers_->in_relation;
   return {};
 }
 
@@ -748,6 +749,7 @@ LoweringResult<void> PlanLowerer::AddStreamingDescriptors() {
             if (index_scan_ != nullptr && !index_scan_->covering) {
               joined.table_cursor = read_registers_->cursor;
             }
+            joined.in_relation = read_registers_->in_relation;
           }
           if (auto added = AddRightJoinDescriptor(joined, source); !added.has_value()) {
             return added;
@@ -827,6 +829,7 @@ LoweringResult<void> PlanLowerer::AddStreamingAggregateDescriptors() {
         }
         core.cursor = read_registers_->cursor;
         core.index_cursor = read_registers_->index_cursor;
+        core.in_relation = read_registers_->in_relation;
       }
       if (auto aggregates = AddGlobalAggregateDescriptors(); !aggregates.has_value()) {
         return aggregates;
@@ -1035,9 +1038,55 @@ LoweringResult<void> PlanLowerer::AddAutomaticIndexDescriptors(
   return PublishSourceCursor(automatic.source, *cursor, rowid_field);
 }
 
+LoweringResult<RelationId> PlanLowerer::AddInKeyRelationDescriptor(
+    const PhysicalInKeySource& in_source, bool descending) {
+  auto collation = SymbolForName(in_source.collation_name);
+  if (!collation.has_value()) {
+    return std::unexpected(std::move(collation.error()));
+  }
+  OrderingRecordDescriptor descriptor{
+      .field_count = 1,
+      .key_field_count = 1,
+      .key_columns =
+          {
+              OrderingColumnMetadata{
+                  .collation = *collation,
+                  .order =
+                      descending ? BytecodeSortOrder::kDescending : BytecodeSortOrder::kAscending,
+                  .null_placement = BytecodeNullPlacement::kFirst,
+              },
+          },
+      .relation_purpose = RelationPurpose::kMembership,
+  };
+  return ConvertProgramResult(AssumeValue(builder_).AddRelation(std::move(descriptor)),
+                              "unable to add IN-list key relation descriptor");
+}
+
 LoweringResult<void> PlanLowerer::AddCursorDescriptor() {
   if (!IsCursorAccess()) {
     return {};
+  }
+  read_registers_->in_relation.reset();
+  if (rowid_lookup_ != nullptr && rowid_lookup_->in_source.has_value()) {
+    auto rel = AddInKeyRelationDescriptor(
+        *rowid_lookup_->in_source, rowid_lookup_->direction == PhysicalScanDirection::kReverse);
+    if (!rel.has_value()) {
+      return std::unexpected(std::move(rel.error()));
+    }
+    read_registers_->in_relation = *rel;
+  } else if (index_scan_ != nullptr) {
+    for (const PhysicalIndexEquality& equality : index_scan_->equalities) {
+      if (equality.in_source.has_value()) {
+        const bool descending = (index_scan_->direction == PhysicalScanDirection::kReverse) !=
+                                (equality.order == SortOrder::kDescending);
+        auto rel = AddInKeyRelationDescriptor(*equality.in_source, descending);
+        if (!rel.has_value()) {
+          return std::unexpected(std::move(rel.error()));
+        }
+        read_registers_->in_relation = *rel;
+        break;
+      }
+    }
   }
   if (active_source_column_begin_ > bound_select_->source_columns().size() ||
       active_source_column_count_ >

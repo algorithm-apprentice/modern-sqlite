@@ -348,6 +348,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     Label second_pass;
     Label exhausted;
     bool nulls_first = false;
+    bool like_blob_fallback = false;
   };
 
   struct JoinedSourcePlan {
@@ -359,6 +360,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RegisterId> access_key_first{};
     std::uint32_t access_key_capacity = 0;
     std::optional<RegisterId> index_null_pass{};
+    std::optional<RelationId> in_relation{};
+    std::optional<RegisterId> in_key_register{};
     std::optional<RelationId> automatic_relation{};
     std::optional<CursorId> construction_cursor{};
     std::optional<RegisterId> construction_record_first{};
@@ -394,6 +397,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<Label> ordered_rejected;
     std::optional<Label> positioned_end;
     std::optional<IndexNullScan> null_scan;
+    std::optional<Label> in_loop;
+    std::optional<Label> in_advance;
+    std::optional<Label> in_done_reset;
   };
 
   struct SourceCursorBinding {
@@ -428,6 +434,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     const PhysicalDistinctNode* distinct = nullptr;
     std::optional<CursorId> cursor{};
     std::optional<CursorId> index_cursor{};
+    std::optional<RelationId> in_relation{};
+    std::optional<RegisterId> in_key_register{};
     std::optional<RelationId> relation{};
     std::optional<SorterId> group_sorter{};
     std::span<const BoundExpressionId> global_representative_leaves{};
@@ -514,6 +522,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<RegisterId> index_key_first;
     std::uint32_t index_key_capacity = 0;
     std::optional<RegisterId> index_null_pass;
+    std::optional<RelationId> in_relation;
+    std::optional<RegisterId> in_key_register;
     std::optional<RegisterId> index_rowid_register;
     std::optional<lowering_internal::RowIdRangeEndRegisters> rowid_range_end;
     std::optional<RegisterId> sorter_record_first;
@@ -1410,17 +1420,28 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       const PhysicalIndexScanNode& index, IndexTraversalBound range_bound,
       IndexKeyPhase phase = IndexKeyPhase::start) override;
 
+  [[nodiscard]] LoweringResult<RelationId> AddInKeyRelationDescriptor(
+      const PhysicalInKeySource& in_source, bool descending);
+
+  [[nodiscard]] LoweringResult<void> EmitPopulateInKeyRelation(RelationId relation,
+                                                               RegisterId key_register,
+                                                               const PhysicalInKeySource& in_source,
+                                                               bool is_rowid, bool already_open);
+
   [[nodiscard]] LoweringResult<std::uint32_t> EmitIndexKeyBlock(
       const PhysicalIndexScanNode& index, IndexTraversalBound range_bound, RegisterId first,
-      std::uint32_t capacity, IndexKeyPhase phase = IndexKeyPhase::start);
+      std::uint32_t capacity, IndexKeyPhase phase = IndexKeyPhase::start,
+      std::optional<RegisterId> in_key_register = std::nullopt);
 
   [[nodiscard]] LoweringResult<std::uint32_t> EmitIndexKeyBlock(
       std::span<const PhysicalIndexEquality> equalities, const PhysicalIndexRange* range,
       IndexTraversalBound range_bound, RegisterId first, std::uint32_t capacity,
-      IndexKeyPhase phase = IndexKeyPhase::start);
+      IndexKeyPhase phase = IndexKeyPhase::start,
+      std::optional<RegisterId> in_key_register = std::nullopt);
 
   [[nodiscard]] LoweringResult<IndexNullScan> CreateIndexNullScan(const IndexTraversal& traversal,
-                                                                  std::optional<RegisterId> pass);
+                                                                  std::optional<RegisterId> pass,
+                                                                  bool like_blob_fallback = false);
 
   [[nodiscard]] LoweringResult<void> EmitIndexNullScanStart(const PhysicalIndexScanNode& index,
                                                             const IndexNullScan& scan,
@@ -1797,6 +1818,24 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
           return opened;
         }
       }
+      if (source.in_relation.has_value()) {
+        if (source.in_key_register.has_value()) {
+          auto null = EnsureNullConstant();
+          if (!null.has_value()) {
+            return std::unexpected(std::move(null.error()));
+          }
+          if (auto initialized = Append(
+                  LoadConstantInstruction{.constant = *null, .output = *source.in_key_register});
+              !initialized.has_value()) {
+            return initialized;
+          }
+        }
+        if (auto opened =
+                Append(OpenRelationInstruction{.relation = AssumeValue(source.in_relation)});
+            !opened.has_value()) {
+          return opened;
+        }
+      }
       if (auto opened = Append(OpenReadCursorInstruction{.cursor = cursor}); !opened.has_value()) {
         return opened;
       }
@@ -1884,6 +1923,12 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     }
     const CursorId cursor = index != nullptr ? AssumeValue(core.index_cursor) : *core.cursor;
     const bool table_lookup = index != nullptr && !index->covering;
+    if (core.in_relation.has_value()) {
+      if (auto opened = Append(OpenRelationInstruction{.relation = *core.in_relation});
+          !opened.has_value()) {
+        return opened;
+      }
+    }
     if (auto opened = Append(OpenReadCursorInstruction{.cursor = cursor}); !opened.has_value()) {
       return opened;
     }
@@ -1894,6 +1939,78 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       }
     }
     if (core.rowid_lookup != nullptr) {
+      if (core.rowid_lookup->in_source.has_value()) {
+        if (!core.in_relation.has_value() || !read_registers_->in_key_register.has_value()) {
+          return std::unexpected(
+              InternalFailure("streaming rowid IN lookup resources are incomplete"));
+        }
+        auto in_loop = CreateLabel();
+        auto in_adv_pos = CreateLabel();
+        auto in_adv_unpos = CreateLabel();
+        if (!in_loop.has_value() || !in_adv_pos.has_value() || !in_adv_unpos.has_value()) {
+          return std::unexpected(InternalFailure("unable to create streaming rowid IN labels"));
+        }
+        if (auto populated =
+                EmitPopulateInKeyRelation(*core.in_relation, *read_registers_->in_key_register,
+                                          *core.rowid_lookup->in_source, true, true);
+            !populated.has_value()) {
+          return populated;
+        }
+        auto rewound = ConvertProgramResult(
+            AssumeValue(builder_).EmitRewindRelation(*core.in_relation, unpositioned_completion),
+            "unable to rewind streaming rowid IN relation");
+        if (!rewound.has_value()) {
+          return std::unexpected(std::move(rewound.error()));
+        }
+        if (auto bound = BindLabel(*in_loop); !bound.has_value()) {
+          return bound;
+        }
+        if (auto read_key = Append(ReadRelationFieldInstruction{
+                .relation = *core.in_relation,
+                .field = 0,
+                .output = *read_registers_->in_key_register,
+            });
+            !read_key.has_value()) {
+          return read_key;
+        }
+        if (auto skipped = EmitJumpIf(*read_registers_->in_key_register, JumpCondition::kIfNull,
+                                      *in_adv_unpos);
+            !skipped.has_value()) {
+          return skipped;
+        }
+        auto sought =
+            ConvertProgramResult(AssumeValue(builder_).EmitSeekRowId(
+                                     cursor, *read_registers_->in_key_register, *in_adv_unpos),
+                                 "unable to emit streaming rowid IN seek");
+        if (!sought.has_value()) {
+          return std::unexpected(std::move(sought.error()));
+        }
+        if (auto consumed = std::forward<Consume>(consume)(*in_adv_pos); !consumed.has_value()) {
+          return consumed;
+        }
+        if (consumed_completion.has_value()) {
+          if (auto jumped = EmitJump(*consumed_completion); !jumped.has_value()) {
+            return jumped;
+          }
+        }
+        if (auto bound = BindLabel(*in_adv_pos); !bound.has_value()) {
+          return bound;
+        }
+        if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
+            !cleared.has_value()) {
+          return cleared;
+        }
+        if (auto bound = BindLabel(*in_adv_unpos); !bound.has_value()) {
+          return bound;
+        }
+        auto next_in = ConvertProgramResult(
+            AssumeValue(builder_).EmitNextRelation(*core.in_relation, *in_loop),
+            "unable to advance streaming rowid IN relation");
+        if (!next_in.has_value()) {
+          return std::unexpected(std::move(next_in.error()));
+        }
+        return EmitJump(unpositioned_completion);
+      }
       auto key = EmitRowIdLookupKey(core.rowid_lookup->key);
       if (!key.has_value()) {
         return std::unexpected(std::move(key.error()));
@@ -1936,6 +2053,14 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
     std::optional<lowering_internal::RowIdTraversal> range_traversal;
     std::optional<IndexTraversal> index_traversal;
     std::optional<IndexNullScan> null_scan;
+    struct StreamingInScan {
+      RelationId relation;
+      RegisterId key_reg;
+      Label loop;
+      Label adv_pos;
+      Label adv_unpos;
+    };
+    std::optional<StreamingInScan> in_scan;
     std::uint32_t index_end_key_count = 0;
     std::optional<Label> positioned_end;
     std::optional<RegisterId> end_key;
@@ -1946,8 +2071,16 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       }
       index_traversal = *resolved;
       reverse = index->direction == PhysicalScanDirection::kReverse;
-      if (index->two_pass_null_order) {
-        auto created = CreateIndexNullScan(*index_traversal, read_registers_->index_null_pass);
+      const PhysicalInKeySource* in_source = nullptr;
+      for (const PhysicalIndexEquality& equality : index->equalities) {
+        if (equality.in_source.has_value()) {
+          in_source = &*equality.in_source;
+          break;
+        }
+      }
+      if (index->two_pass_null_order || index->like_blob_fallback) {
+        auto created = CreateIndexNullScan(*index_traversal, read_registers_->index_null_pass,
+                                           index->like_blob_fallback);
         if (!created.has_value()) {
           return std::unexpected(std::move(created.error()));
         }
@@ -1960,11 +2093,60 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
           return keys;
         }
       }
+      if (in_source != nullptr) {
+        if (!core.in_relation.has_value() || !read_registers_->in_key_register.has_value()) {
+          return std::unexpected(
+              InternalFailure("streaming index IN scan resources are incomplete"));
+        }
+        auto loop_lbl = CreateLabel();
+        auto adv_pos = CreateLabel();
+        auto adv_unpos = CreateLabel();
+        if (!loop_lbl.has_value() || !adv_pos.has_value() || !adv_unpos.has_value()) {
+          return std::unexpected(InternalFailure("unable to create streaming index IN labels"));
+        }
+        in_scan = StreamingInScan{
+            .relation = *core.in_relation,
+            .key_reg = *read_registers_->in_key_register,
+            .loop = *loop_lbl,
+            .adv_pos = *adv_pos,
+            .adv_unpos = *adv_unpos,
+        };
+        if (auto populated = EmitPopulateInKeyRelation(in_scan->relation, in_scan->key_reg,
+                                                       *in_source, false, true);
+            !populated.has_value()) {
+          return populated;
+        }
+        auto rewound_in = ConvertProgramResult(
+            AssumeValue(builder_).EmitRewindRelation(in_scan->relation, unpositioned_completion),
+            "unable to rewind streaming index IN relation");
+        if (!rewound_in.has_value()) {
+          return std::unexpected(std::move(rewound_in.error()));
+        }
+        if (auto bound = BindLabel(in_scan->loop); !bound.has_value()) {
+          return bound;
+        }
+        if (auto read_key = Append(ReadRelationFieldInstruction{
+                .relation = in_scan->relation,
+                .field = 0,
+                .output = in_scan->key_reg,
+            });
+            !read_key.has_value()) {
+          return read_key;
+        }
+        if (auto skipped = EmitJumpIf(in_scan->key_reg, JumpCondition::kIfNull, in_scan->adv_unpos);
+            !skipped.has_value()) {
+          return skipped;
+        }
+      }
+      const Label seek_miss_target =
+          in_scan.has_value() ? in_scan->adv_unpos : unpositioned_completion;
+      std::uint32_t start_key_count = 0;
       if (index_traversal->has_start_key) {
         auto key = EmitIndexKeyBlock(*index, index_traversal->start);
         if (!key.has_value()) {
           return std::unexpected(std::move(key.error()));
         }
+        start_key_count = *key;
         if (null_scan.has_value()) {
           if (auto started = EmitIndexNullScanStart(
                   *index, *null_scan, cursor, AssumeValue(read_registers_->index_key_first), *key);
@@ -1975,7 +2157,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
           auto sought = ConvertProgramResult(
               EmitIndexTraversalSeek(AssumeValue(builder_), *index, *index_traversal, cursor,
                                      AssumeValue(read_registers_->index_key_first), *key,
-                                     unpositioned_completion),
+                                     seek_miss_target),
               "unable to emit streaming index seek");
           if (!sought.has_value()) {
             return std::unexpected(std::move(sought.error()));
@@ -1983,16 +2165,18 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         }
       } else {
         auto positioned = ConvertProgramResult(
-            reverse ? AssumeValue(builder_).EmitLast(cursor, unpositioned_completion)
-                    : AssumeValue(builder_).EmitRewind(cursor, unpositioned_completion),
+            reverse ? AssumeValue(builder_).EmitLast(cursor, seek_miss_target)
+                    : AssumeValue(builder_).EmitRewind(cursor, seek_miss_target),
             "unable to emit streaming index positioning");
         if (!positioned.has_value()) {
           return std::unexpected(std::move(positioned.error()));
         }
       }
-      if (index_traversal->has_end_key) {
+      if (index->like_blob_fallback) {
+        index_end_key_count = start_key_count;
+      } else if (index_traversal->has_end_key) {
         if (auto keys = EmitIndexKeyExpressions(*index, *index_traversal, IndexKeyPhase::end,
-                                                unpositioned_completion, cursor);
+                                                seek_miss_target, cursor);
             !keys.has_value()) {
           return keys;
         }
@@ -2085,10 +2269,11 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         return checked;
       }
     } else if (index_traversal.has_value() && index_traversal->has_end_key) {
+      const Label end_target = in_scan.has_value() ? in_scan->adv_pos : unpositioned_completion;
       auto checked = ConvertProgramResult(
           EmitIndexTraversalEndCheck(AssumeValue(builder_), *index, *index_traversal, cursor,
                                      AssumeValue(read_registers_->index_key_first),
-                                     index_end_key_count, unpositioned_completion),
+                                     index_end_key_count, end_target),
           "unable to check streaming index boundary");
       if (!checked.has_value()) {
         return std::unexpected(std::move(checked.error()));
@@ -2145,10 +2330,35 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       if (!next.has_value()) {
         return std::unexpected(std::move(next.error()));
       }
-      if (!null_scan.has_value()) {
+      if (in_scan.has_value()) {
+        if (auto jumped = EmitJump(in_scan->adv_unpos); !jumped.has_value()) {
+          return jumped;
+        }
+      } else if (!null_scan.has_value()) {
         if (auto jumped = EmitJump(unpositioned_completion); !jumped.has_value()) {
           return jumped;
         }
+      }
+    }
+    if (in_scan.has_value()) {
+      if (auto bound = BindLabel(in_scan->adv_pos); !bound.has_value()) {
+        return bound;
+      }
+      if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
+          !cleared.has_value()) {
+        return cleared;
+      }
+      if (auto bound = BindLabel(in_scan->adv_unpos); !bound.has_value()) {
+        return bound;
+      }
+      auto next_in = ConvertProgramResult(
+          AssumeValue(builder_).EmitNextRelation(in_scan->relation, in_scan->loop),
+          "unable to advance streaming index IN relation");
+      if (!next_in.has_value()) {
+        return std::unexpected(std::move(next_in.error()));
+      }
+      if (auto jumped = EmitJump(unpositioned_completion); !jumped.has_value()) {
+        return jumped;
       }
     }
     if (null_scan.has_value()) {

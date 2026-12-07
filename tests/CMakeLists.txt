@@ -33,6 +33,7 @@ add_executable(
   unit/format/record_codec_test.cpp
   unit/lowering/plan_lowering_test.cpp
   unit/optimizer/physical_plan_test.cpp
+  unit/optimizer/optimizer_c2_test.cpp
   unit/pager/pager_test.cpp
   unit/pager/write_pager_test.cpp
   unit/planner/logical_plan_test.cpp
@@ -56,6 +57,7 @@ add_executable(
   unit/session/in_memory_and_extensions_test.cpp
   unit/session/json1_test.cpp
   unit/session/fts5_test.cpp
+  unit/session/optimizer_c2_execution_test.cpp
   unit/session/virtual_table_test.cpp
   unit/session/window_function_test.cpp
   unit/session/read_session_test.cpp

@@ -8,6 +8,7 @@ void PlanLowerer::SetStreamingCoreContext(const StreamingCorePlan& core) noexcep
   projection_ = core.projection;
   read_registers_->cursor = core.cursor;
   read_registers_->index_cursor = core.index_cursor;
+  read_registers_->in_relation = core.in_relation;
   leaf_ = core.leaf;
   table_scan_ = core.table_scan;
   rowid_lookup_ = core.rowid_lookup;
@@ -205,7 +206,16 @@ LoweringResult<void> PlanLowerer::EmitStreamingCursorClose(const StreamingCorePl
       return closed;
     }
   }
-  return Append(CloseCursorInstruction{.cursor = *core.cursor});
+  if (auto closed = Append(CloseCursorInstruction{.cursor = *core.cursor}); !closed.has_value()) {
+    return closed;
+  }
+  if (core.in_relation.has_value()) {
+    if (auto closed = Append(CloseRelationInstruction{.relation = *core.in_relation});
+        !closed.has_value()) {
+      return closed;
+    }
+  }
+  return {};
 }
 
 LoweringResult<void> PlanLowerer::EmitStreamingClose(const StreamingCorePlan& core,
@@ -509,8 +519,9 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
       return std::unexpected(std::move(resolved_traversal.error()));
     }
     index_traversal = *resolved_traversal;
-    if (index_scan->two_pass_null_order) {
-      auto created = CreateIndexNullScan(*index_traversal, source.index_null_pass);
+    if (index_scan->two_pass_null_order || index_scan->like_blob_fallback) {
+      auto created = CreateIndexNullScan(*index_traversal, source.index_null_pass,
+                                         index_scan->like_blob_fallback);
       if (!created.has_value()) {
         return std::unexpected(std::move(created.error()));
       }
@@ -580,15 +591,65 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
   }
   const CursorId cursor = *source.cursor;
   std::uint32_t end_key_count = 0;
+  std::optional<Label> in_loop;
+  std::optional<Label> in_advance;
+  std::optional<Label> in_done_reset;
   if (lookup != nullptr) {
-    auto key = EmitRowIdLookupKey(lookup->key);
-    if (!key.has_value()) {
-      return std::unexpected(std::move(key.error()));
-    }
-    auto sought = ConvertProgramResult(AssumeValue(builder_).EmitSeekRowId(cursor, *key, *done),
-                                       "unable to position joined rowid lookup");
-    if (!sought.has_value()) {
-      return std::unexpected(std::move(sought.error()));
+    if (lookup->in_source.has_value()) {
+      if (!source.in_relation.has_value() || !source.in_key_register.has_value()) {
+        return std::unexpected(InternalFailure("joined rowid IN lookup resources are incomplete"));
+      }
+      auto loop_lbl = CreateLabel();
+      auto adv_lbl = CreateLabel();
+      auto reset_lbl = CreateLabel();
+      if (!loop_lbl.has_value() || !adv_lbl.has_value() || !reset_lbl.has_value()) {
+        return std::unexpected(InternalFailure("unable to create joined rowid IN labels"));
+      }
+      in_loop = *loop_lbl;
+      in_advance = *adv_lbl;
+      in_done_reset = *reset_lbl;
+      if (auto populated = EmitPopulateInKeyRelation(*source.in_relation, *source.in_key_register,
+                                                     *lookup->in_source, true, true);
+          !populated.has_value()) {
+        return populated;
+      }
+      auto rewound = ConvertProgramResult(
+          AssumeValue(builder_).EmitRewindRelation(*source.in_relation, *in_done_reset),
+          "unable to rewind joined rowid IN relation");
+      if (!rewound.has_value()) {
+        return std::unexpected(std::move(rewound.error()));
+      }
+      if (auto bound = BindLabel(*in_loop); !bound.has_value()) {
+        return bound;
+      }
+      if (auto read_key = Append(ReadRelationFieldInstruction{
+              .relation = *source.in_relation,
+              .field = 0,
+              .output = *source.in_key_register,
+          });
+          !read_key.has_value()) {
+        return read_key;
+      }
+      if (auto skipped = EmitJumpIf(*source.in_key_register, JumpCondition::kIfNull, *in_advance);
+          !skipped.has_value()) {
+        return skipped;
+      }
+      auto sought = ConvertProgramResult(
+          AssumeValue(builder_).EmitSeekRowId(cursor, *source.in_key_register, *in_advance),
+          "unable to position joined rowid IN lookup");
+      if (!sought.has_value()) {
+        return std::unexpected(std::move(sought.error()));
+      }
+    } else {
+      auto key = EmitRowIdLookupKey(lookup->key);
+      if (!key.has_value()) {
+        return std::unexpected(std::move(key.error()));
+      }
+      auto sought = ConvertProgramResult(AssumeValue(builder_).EmitSeekRowId(cursor, *key, *done),
+                                         "unable to position joined rowid lookup");
+      if (!sought.has_value()) {
+        return std::unexpected(std::move(sought.error()));
+      }
     }
   } else if (rowid_range != nullptr) {
     const auto& traversal = AssumeValue(rowid_traversal);
@@ -664,54 +725,110 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
     }
   } else if (index_scan != nullptr) {
     const IndexTraversal& traversal = AssumeValue(index_traversal);
+    const PhysicalInKeySource* in_source = nullptr;
+    for (const PhysicalIndexEquality& equality : index_scan->equalities) {
+      if (equality.in_source.has_value()) {
+        in_source = &*equality.in_source;
+        break;
+      }
+    }
     if (auto keys = EmitIndexKeyExpressions(*index_scan, traversal, IndexKeyPhase::start, *done);
         !keys.has_value()) {
       return keys;
     }
+    if (in_source != nullptr) {
+      if (!source.in_relation.has_value() || !source.in_key_register.has_value()) {
+        return std::unexpected(InternalFailure("joined index IN scan resources are incomplete"));
+      }
+      auto loop_lbl = CreateLabel();
+      auto adv_lbl = CreateLabel();
+      auto reset_lbl = CreateLabel();
+      if (!loop_lbl.has_value() || !adv_lbl.has_value() || !reset_lbl.has_value()) {
+        return std::unexpected(InternalFailure("unable to create joined index IN labels"));
+      }
+      in_loop = *loop_lbl;
+      in_advance = *adv_lbl;
+      in_done_reset = *reset_lbl;
+      if (auto populated = EmitPopulateInKeyRelation(*source.in_relation, *source.in_key_register,
+                                                     *in_source, false, true);
+          !populated.has_value()) {
+        return populated;
+      }
+      auto rewound = ConvertProgramResult(
+          AssumeValue(builder_).EmitRewindRelation(*source.in_relation, *in_done_reset),
+          "unable to rewind joined index IN relation");
+      if (!rewound.has_value()) {
+        return std::unexpected(std::move(rewound.error()));
+      }
+      if (auto bound = BindLabel(*in_loop); !bound.has_value()) {
+        return bound;
+      }
+      if (auto read_key = Append(ReadRelationFieldInstruction{
+              .relation = *source.in_relation,
+              .field = 0,
+              .output = *source.in_key_register,
+          });
+          !read_key.has_value()) {
+        return read_key;
+      }
+      if (auto skipped = EmitJumpIf(*source.in_key_register, JumpCondition::kIfNull, *in_advance);
+          !skipped.has_value()) {
+        return skipped;
+      }
+    }
+    const Label seek_miss_target = in_advance.value_or(*done);
+    std::uint32_t start_key_count = 0;
     if (traversal.has_start_key) {
       const RegisterId first = AssumeValue(source.access_key_first);
       auto count =
-          EmitIndexKeyBlock(*index_scan, traversal.start, first, source.access_key_capacity);
+          EmitIndexKeyBlock(*index_scan, traversal.start, first, source.access_key_capacity,
+                            IndexKeyPhase::start, source.in_key_register);
       if (!count.has_value()) {
         return std::unexpected(std::move(count.error()));
       }
+      start_key_count = *count;
       if (null_scan.has_value()) {
         if (auto started = EmitIndexNullScanStart(*index_scan, *null_scan, cursor, first, *count);
             !started.has_value()) {
           return started;
         }
       } else {
-        auto sought =
-            ConvertProgramResult(EmitIndexTraversalSeek(AssumeValue(builder_), *index_scan,
-                                                        traversal, cursor, first, *count, *done),
-                                 "unable to position joined index prefix");
+        auto sought = ConvertProgramResult(
+            EmitIndexTraversalSeek(AssumeValue(builder_), *index_scan, traversal, cursor, first,
+                                   *count, seek_miss_target),
+            "unable to position joined index prefix");
         if (!sought.has_value()) {
           return std::unexpected(std::move(sought.error()));
         }
       }
     } else {
-      auto rewound = ConvertProgramResult(reverse ? AssumeValue(builder_).EmitLast(cursor, *done)
-                                                  : AssumeValue(builder_).EmitRewind(cursor, *done),
-                                          "unable to position joined source");
+      auto rewound =
+          ConvertProgramResult(reverse ? AssumeValue(builder_).EmitLast(cursor, seek_miss_target)
+                                       : AssumeValue(builder_).EmitRewind(cursor, seek_miss_target),
+                               "unable to position joined source");
       if (!rewound.has_value()) {
         return std::unexpected(std::move(rewound.error()));
       }
     }
-    if (auto keys =
-            EmitIndexKeyExpressions(*index_scan, traversal, IndexKeyPhase::end, *done, cursor);
-        !keys.has_value()) {
-      return keys;
-    }
-    if (traversal.end.has_range_term()) {
-      auto count =
-          EmitIndexKeyBlock(*index_scan, traversal.end, AssumeValue(source.access_key_first),
-                            source.access_key_capacity, IndexKeyPhase::end);
-      if (!count.has_value()) {
-        return std::unexpected(std::move(count.error()));
-      }
-      end_key_count = *count;
+    if (index_scan->like_blob_fallback) {
+      end_key_count = start_key_count;
     } else {
-      end_key_count = static_cast<std::uint32_t>(index_scan->equalities.size());
+      if (auto keys = EmitIndexKeyExpressions(*index_scan, traversal, IndexKeyPhase::end,
+                                              seek_miss_target, cursor);
+          !keys.has_value()) {
+        return keys;
+      }
+      if (traversal.end.has_range_term()) {
+        auto count = EmitIndexKeyBlock(
+            *index_scan, traversal.end, AssumeValue(source.access_key_first),
+            source.access_key_capacity, IndexKeyPhase::end, source.in_key_register);
+        if (!count.has_value()) {
+          return std::unexpected(std::move(count.error()));
+        }
+        end_key_count = *count;
+      } else {
+        end_key_count = static_cast<std::uint32_t>(index_scan->equalities.size());
+      }
     }
   } else if (const auto* joined_scan = std::get_if<PhysicalTableScanNode>(&source.access->payload);
              joined_scan != nullptr && joined_scan->source_kind == BoundSourceKind::kVirtualTable) {
@@ -858,6 +975,9 @@ LoweringResult<void> PlanLowerer::OpenJoinedLoop(const StreamingCorePlan& core, 
       .ordered_rejected = ordered_rejected,
       .positioned_end = positioned_end,
       .null_scan = null_scan,
+      .in_loop = in_loop,
+      .in_advance = in_advance,
+      .in_done_reset = in_done_reset,
   });
   return {};
 }
@@ -921,7 +1041,7 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
           !cleared.has_value()) {
         return cleared;
       }
-      if (auto finished = EmitJump(*done); !finished.has_value()) {
+      if (auto finished = EmitJump(loop.in_advance.value_or(*done)); !finished.has_value()) {
         return finished;
       }
     } else if (automatic != nullptr) {
@@ -940,8 +1060,9 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
         return std::unexpected(std::move(next.error()));
       }
       if (index_scan != nullptr || positioned_end.has_value()) {
-        if (auto finished = EmitJump(null_scan.has_value() ? null_scan->exhausted : *done);
-            !finished.has_value()) {
+        const Label exhaust_target =
+            null_scan.has_value() ? null_scan->exhausted : loop.in_advance.value_or(*done);
+        if (auto finished = EmitJump(exhaust_target); !finished.has_value()) {
           return finished;
         }
       }
@@ -967,6 +1088,13 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
         !cleared.has_value()) {
       return cleared;
     }
+    if (loop.in_done_reset.has_value()) {
+      if (auto reset =
+              Append(ResetRelationInstruction{.relation = AssumeValue(source.in_relation)});
+          !reset.has_value()) {
+        return reset;
+      }
+    }
     if (auto finished = EmitJump(*done); !finished.has_value()) {
       return finished;
     }
@@ -978,6 +1106,27 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
     if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
         !cleared.has_value()) {
       return cleared;
+    }
+  }
+  if (loop.in_advance.has_value()) {
+    if (auto bound = BindLabel(*loop.in_advance); !bound.has_value()) {
+      return bound;
+    }
+    auto next_in =
+        ConvertProgramResult(AssumeValue(builder_).EmitNextRelation(AssumeValue(source.in_relation),
+                                                                    AssumeValue(loop.in_loop)),
+                             "unable to advance joined IN relation");
+    if (!next_in.has_value()) {
+      return std::unexpected(std::move(next_in.error()));
+    }
+  }
+  if (loop.in_done_reset.has_value()) {
+    if (auto bound = BindLabel(*loop.in_done_reset); !bound.has_value()) {
+      return bound;
+    }
+    if (auto reset = Append(ResetRelationInstruction{.relation = AssumeValue(source.in_relation)});
+        !reset.has_value()) {
+      return reset;
     }
   }
   if (null_scan.has_value()) {
@@ -1137,6 +1286,12 @@ LoweringResult<void> PlanLowerer::EmitJoinedSourceClose(const StreamingCorePlan&
     if (auto closed = Append(CloseCursorInstruction{.cursor = AssumeValue(source.cursor)});
         !closed.has_value()) {
       return closed;
+    }
+    if (source.in_relation.has_value()) {
+      if (auto closed = Append(CloseRelationInstruction{.relation = *source.in_relation});
+          !closed.has_value()) {
+        return closed;
+      }
     }
     if (source.automatic_relation.has_value()) {
       if (auto closed = Append(CloseRelationInstruction{.relation = *source.automatic_relation});

@@ -433,11 +433,12 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
 
 [[nodiscard]] bool CandidateHasExactOneRow(const BoundQueryView& bound_select,
                                            const ReadAccessCandidate& candidate) noexcept {
-  if (candidate.published.kind == PhysicalAccessKind::kRowIdLookup) {
-    return true;
+  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&candidate.payload); rowid != nullptr) {
+    return !rowid->in_source.has_value();
   }
   const auto* index = std::get_if<IndexCandidatePlan>(&candidate.payload);
-  if (index == nullptr || (!index->node.range.has_value() && index->node.equalities.empty())) {
+  if (index == nullptr || (!index->node.range.has_value() && index->node.equalities.empty()) ||
+      IndexHasInSource(index->node)) {
     return false;
   }
   const CatalogIndex& catalog_index = bound_select.catalog()->index(index->node.index);
@@ -462,8 +463,10 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
   if (!identity.has_value()) {
     return false;
   }
-  if (identity->rowid && candidate.published.kind == PhysicalAccessKind::kRowIdLookup) {
-    return true;
+  if (identity->rowid) {
+    if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&candidate.payload); rowid != nullptr) {
+      return !rowid->in_source.has_value();
+    }
   }
   const auto* index = std::get_if<IndexCandidatePlan>(&candidate.payload);
   if (index == nullptr || !identity->column.has_value()) {
@@ -472,7 +475,7 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
   const std::string& grouping_collation =
       bound_select.collations()[group_term.collation.value()].name;
   return std::ranges::any_of(index->node.equalities, [&](const PhysicalIndexEquality& equality) {
-    return equality.column == *identity->column &&
+    return !equality.in_source.has_value() && equality.column == *identity->column &&
            CatalogNamesEqual(equality.collation_name, grouping_collation);
   });
 }
@@ -532,7 +535,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     return std::nullopt;
   }
   const CatalogIndex& index = bound_select.catalog()->index(index_plan->node.index);
-  if (index.statistics.unordered) {
+  if (index.statistics.unordered || index_plan->node.like_blob_fallback ||
+      IndexHasInSource(index_plan->node)) {
     return std::nullopt;
   }
   const std::size_t prefix = index_plan->node.equalities.size();
@@ -610,7 +614,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
   PhysicalScanDirection direction = PhysicalScanDirection::kForward;
   bool fixed = false;
 
-  if (candidate.published.kind == PhysicalAccessKind::kRowIdLookup && identity->rowid) {
+  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&candidate.payload);
+      rowid != nullptr && !rowid->in_source.has_value() && identity->rowid) {
     fixed = true;
   } else if (identity->rowid && (candidate.published.kind == PhysicalAccessKind::kRowIdRange ||
                                  (candidate.published.kind == PhysicalAccessKind::kTableScan &&
@@ -618,7 +623,8 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
     direction = minimum ? PhysicalScanDirection::kForward : PhysicalScanDirection::kReverse;
   } else {
     const auto* index_plan = std::get_if<IndexCandidatePlan>(&candidate.payload);
-    if (index_plan == nullptr || !identity->column.has_value()) {
+    if (index_plan == nullptr || !identity->column.has_value() ||
+        index_plan->node.like_blob_fallback || IndexHasInSource(index_plan->node)) {
       return std::nullopt;
     }
     const CatalogIndex& index = bound_select.catalog()->index(index_plan->node.index);
@@ -821,7 +827,9 @@ void ConfigureAggregateOrder(const BoundQueryView& bound_select,
                                  .predicate = rowid->constraint.predicate,
                                  .conjunct_position = rowid->constraint.conjunct_position,
                                  .origin = rowid->constraint.origin,
-                             }};
+                             }} &&
+                         value->in_source == rowid->in_source &&
+                         value->direction == aggregate.direction;
                 }
                 if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
                     range != nullptr) {
@@ -1250,7 +1258,8 @@ PhysicalDistinctStrategy SelectDistinctStrategy(
     return PhysicalDistinctStrategy::kEphemeralMembership;
   }
   const CatalogIndex& index = bound_select.catalog()->index(index_plan->node.index);
-  if (index.statistics.unordered || index_plan->node.two_pass_null_order) {
+  if (index.statistics.unordered || index_plan->node.two_pass_null_order ||
+      index_plan->node.like_blob_fallback || IndexHasInSource(index_plan->node)) {
     return PhysicalDistinctStrategy::kEphemeralMembership;
   }
 

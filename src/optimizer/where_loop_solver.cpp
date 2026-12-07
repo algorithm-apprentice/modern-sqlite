@@ -121,7 +121,7 @@ template <typename OrderEvaluator, typename SortCost>
         if (to_count >= width) {
           worst = 0;
           maximum_cost = to[0].cost;
-          maximum_unsorted = to[0].rows;
+          maximum_unsorted = to[0].unsorted;
           for (std::size_t index = 1; index < width; ++index) {
             if (to[index].cost > maximum_cost ||
                 (to[index].cost == maximum_cost && to[index].unsorted > maximum_unsorted)) {
@@ -267,7 +267,8 @@ class WhereLoopBuilder final {
                            : PhysicalScanDirection::kForward;
       if (auto* index = std::get_if<IndexCandidatePlan>(&loop.payload); index != nullptr) {
         index->node.two_pass_null_order =
-            (plan_.null_order_mask & SourceBit(level)) != 0U && !index->node.range.has_value();
+            (plan_.null_order_mask & SourceBit(level)) != 0U && !index->node.range.has_value() &&
+            !index->node.like_blob_fallback && !IndexHasInSource(index->node);
       }
       if (loop.published.kind == PhysicalAccessKind::kAutomaticIndex) {
         if (auto finalized = CompleteAutomatic(loop, ready); !finalized.has_value()) {
@@ -482,6 +483,115 @@ class WhereLoopBuilder final {
           return false;
         }
       }
+      if (index_term != nullptr) {
+        const auto& table =
+            bound_.catalog()->table(*core_.table_sources[target.source_position].table);
+        const auto* index_column = std::get_if<ColumnId>(&index_term->target);
+        if (index_column != nullptr &&
+            table.columns[index_column->value].affinity == TypeAffinity::kText) {
+          for (std::size_t term_index = 0; term_index < terms_.size(); ++term_index) {
+            const auto& term = terms_[term_index];
+            if (!term.like_prefix.has_value() || term.like_prefix->column != equivalent[current] ||
+                (current != 0U && term.outer_on)) {
+              continue;
+            }
+            const SourceMask prerequisites = term.key_floor;
+            if ((prerequisites & ~available) != 0U ||
+                (prerequisites & SourceBit(equivalent[current].source_position)) != 0U ||
+                (prerequisites & SourceBit(target.source_position)) != 0U ||
+                !ConstraintCompatibleWithSource(core_, target.source_position,
+                                                plan_.JoinKinds(core_.table_sources.size()),
+                                                term)) {
+              continue;
+            }
+            const LikePrefixConstraint& lp = *term.like_prefix;
+            const std::string_view required_collation = lp.nocase ? "NOCASE" : "BINARY";
+            if (!CatalogNamesEqual(index_term->collation_name, required_collation)) {
+              continue;
+            }
+            if (!table.strict && index_term->order != SortOrder::kAscending) {
+              continue;
+            }
+            const Match match{
+                .constraint =
+                    IndexConstraintMatch{
+                        .kind = IndexConstraintKind::kLikePrefix,
+                        .predicate = term.predicate,
+                        .conjunct_position = term.conjunct_position,
+                        .inclusive = true,
+                        .lower_text = lp.lower_prefix,
+                        .upper_text = lp.upper_prefix,
+                    },
+                .term = term_index,
+                .prerequisites = prerequisites,
+                .transitive = current != 0U,
+            };
+            if (!visitor(match)) {
+              return false;
+            }
+          }
+        }
+      }
+      const auto joins = plan_.JoinKinds(core_.table_sources.size());
+      const bool outer_in_barrier = SourceJoinPreservesLeft(joins[target.source_position]) ||
+                                    SourceJoinPreservesRight(joins[target.source_position]) ||
+                                    SourceIsLeftOfRightJoin(joins, target.source_position);
+      for (std::size_t term_index = 0; !outer_in_barrier && term_index < terms_.size();
+           ++term_index) {
+        const auto& term = terms_[term_index];
+        if (!term.in_list.has_value() || term.in_list->column != equivalent[current] ||
+            (current != 0U && term.outer_on)) {
+          continue;
+        }
+        const InListConstraint& in = *term.in_list;
+        const SourceMask prerequisites = in.rhs_prerequisites | term.key_floor;
+        if ((prerequisites & ~available) != 0U ||
+            (prerequisites & SourceBit(equivalent[current].source_position)) != 0U ||
+            (prerequisites & SourceBit(target.source_position)) != 0U ||
+            !ConstraintCompatibleWithSource(core_, target.source_position, joins, term)) {
+          continue;
+        }
+        const std::string_view coll_name =
+            in.collation.value() < bound_.collations().size()
+                ? std::string_view{bound_.collations()[in.collation.value()].name}
+                : std::string_view{"BINARY"};
+        if (index_term != nullptr) {
+          const auto& table =
+              bound_.catalog()->table(*core_.table_sources[target.source_position].table);
+          const auto* index_column = std::get_if<ColumnId>(&index_term->target);
+          const TypeAffinity affinity = index_column != nullptr
+                                            ? table.columns[index_column->value].affinity
+                                            : TypeAffinity::kInteger;
+          if (!IndexAffinityMatches(in.affinity, affinity) ||
+              !CatalogNamesEqual(coll_name, index_term->collation_name)) {
+            continue;
+          }
+        } else if (!IndexAffinityMatches(in.affinity, TypeAffinity::kInteger)) {
+          continue;
+        }
+        const Match match{
+            .constraint =
+                IndexConstraintMatch{
+                    .kind = IndexConstraintKind::kInList,
+                    .predicate = term.predicate,
+                    .conjunct_position = term.conjunct_position,
+                    .reject_null = true,
+                    .in_source =
+                        PhysicalInKeySource{
+                            .values = in.values,
+                            .subquery = in.subquery,
+                            .affinity = in.affinity,
+                            .collation_name = coll_name,
+                        },
+                },
+            .term = term_index,
+            .prerequisites = prerequisites,
+            .transitive = current != 0U,
+        };
+        if (!visitor(match)) {
+          return false;
+        }
+      }
     }
     return true;
   }
@@ -635,12 +745,28 @@ class WhereLoopBuilder final {
         output += predicate.truth_probability;
       } else {
         --output;
-        const auto* comparison = std::get_if<BoundComparisonExpression>(
-            &bound_.expression(TransparentPredicateId(bound_, predicate.predicate)).payload);
-        if (comparison != nullptr && (comparison->comparison == SqlComparison::kEqual ||
-                                      comparison->comparison == SqlComparison::kIs)) {
-          reduction =
-              std::max<LogEst>(reduction, IsSmallIntegerKey(bound_, comparison->right) ? 10 : 20);
+        const auto& pred_payload =
+            bound_.expression(TransparentPredicateId(bound_, predicate.predicate)).payload;
+        if (const auto* comparison = std::get_if<BoundComparisonExpression>(&pred_payload);
+            comparison != nullptr) {
+          if (comparison->comparison == SqlComparison::kEqual ||
+              comparison->comparison == SqlComparison::kIs) {
+            reduction =
+                std::max<LogEst>(reduction, IsSmallIntegerKey(bound_, comparison->right) ? 10 : 20);
+          } else if (comparison->comparison == SqlComparison::kLess ||
+                     comparison->comparison == SqlComparison::kLessEqual ||
+                     comparison->comparison == SqlComparison::kGreater ||
+                     comparison->comparison == SqlComparison::kGreaterEqual) {
+            reduction = std::max<LogEst>(reduction, kRangeReduction / 2);
+          }
+        } else if (predicate.like_prefix.has_value() ||
+                   (std::holds_alternative<BoundBetweenExpression>(pred_payload) &&
+                    !std::get<BoundBetweenExpression>(pred_payload).negated)) {
+          reduction = std::max<LogEst>(reduction, kRangeReduction);
+        } else if (const auto* in = std::get_if<BoundInExpression>(&pred_payload);
+                   in != nullptr && !in->negated && !in->query.has_value() && !in->values.empty()) {
+          const LogEst in_red = std::max<LogEst>(0, 20 - ToLogEst(in->values.size()));
+          reduction = std::max<LogEst>(reduction, in_red);
         }
       }
     }
@@ -728,9 +854,11 @@ class WhereLoopBuilder final {
   }
 
   [[nodiscard]] bool IsOneRowLoop(const ReadAccessCandidate& loop) const {
+    if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&loop.payload); rowid != nullptr) {
+      return !rowid->in_source.has_value();
+    }
     const auto* index = std::get_if<IndexCandidatePlan>(&loop.payload);
-    return loop.published.kind == PhysicalAccessKind::kRowIdLookup ||
-           (index != nullptr && IsOneRowIndexLookup(bound_, index->node));
+    return index != nullptr && IsOneRowIndexLookup(bound_, index->node);
   }
 
   [[nodiscard]] WherePathOrder PathSatisfiesOrder(std::span<const std::size_t> prefix,
@@ -775,7 +903,8 @@ class WhereLoopBuilder final {
         std::optional<bool> reverse;
         bool matched_rowid = false;
         for (std::size_t position = 0; position < columns; ++position) {
-          if (position < equalities) {
+          if (position < equalities &&
+              !index_plan->node.equalities[position].in_source.has_value()) {
             if (!index_plan->node.equalities[position].reject_null) {
               order_distinct = false;
             }
@@ -809,7 +938,9 @@ class WhereLoopBuilder final {
               const bool backwards =
                   (index != nullptr && index->terms[position].order == SortOrder::kDescending) !=
                   (order.order == SortOrder::kDescending);
-              if (reverse.has_value()) {
+              if (backwards && index_plan != nullptr && index_plan->node.like_blob_fallback) {
+                match = false;
+              } else if (reverse.has_value()) {
                 match = *reverse == backwards;
               } else {
                 reverse = backwards;
@@ -823,7 +954,8 @@ class WhereLoopBuilder final {
                                        ? BoundNullPlacement::kLast
                                        : BoundNullPlacement::kFirst;
               if (order.null_placement != natural) {
-                match = position == equalities;
+                match = position == equalities && !index_plan->node.like_blob_fallback &&
+                        !IndexHasInSource(index_plan->node);
                 if (match) {
                   result.null_order_mask |= SourceBit(depth);
                 }
@@ -939,10 +1071,16 @@ class WhereLoopBuilder final {
         IndexColumn(loop.source_position, index.terms[column]), &index.terms[column],
         [&](const Match& match) {
           const bool equality = match.constraint.kind == IndexConstraintKind::kEquality;
+          const bool in_list = match.constraint.kind == IndexConstraintKind::kInList;
           const bool between = match.constraint.kind == IndexConstraintKind::kBetween;
+          const bool like_prefix = match.constraint.kind == IndexConstraintKind::kLikePrefix;
           if ((candidate.node.range.has_value() &&
-               (equality || match.constraint.kind != IndexConstraintKind::kUpper)) ||
-              (!equality && index.statistics.unordered)) {
+               (equality || in_list || like_prefix ||
+                match.constraint.kind != IndexConstraintKind::kUpper)) ||
+              ((!equality && !in_list) && index.statistics.unordered) ||
+              (in_list &&
+               (IndexHasInSource(candidate.node) || !match.constraint.in_source.has_value())) ||
+              (like_prefix && IndexHasInSource(candidate.node))) {
             return true;
           }
           const auto column_id = std::get<ColumnId>(index.terms[column].target);
@@ -957,18 +1095,30 @@ class WhereLoopBuilder final {
           const SourceMask previous_prerequisites = loop.prerequisites;
           const bool previous_transitive = loop.transitive;
           const bool previously_selected = candidate.selected_terms[match.term];
+          const bool previous_like_blob_fallback = candidate.node.like_blob_fallback;
           loop.prerequisites |= match.prerequisites;
-          candidate.selected_terms[match.term] = true;
+          if (!like_prefix && (!in_list || !match.transitive)) {
+            candidate.selected_terms[match.term] = true;
+          }
           LogEst output = input;
-          if (equality) {
-            candidate.node.equalities.push_back(Equality(index.terms[column], source, match));
+          if (equality || in_list) {
+            PhysicalIndexEquality eq = Equality(index.terms[column], source, match);
+            if (in_list) {
+              eq.in_source = match.constraint.in_source;
+              eq.reject_null = true;
+              eq.probe_affinity = match.constraint.in_source->affinity;
+            }
+            candidate.node.equalities.push_back(std::move(eq));
             loop.transitive = loop.transitive || match.transitive;
             const LogEst truth = terms_[match.term].truth_probability;
             output += truth <= 0 ? truth
                                  : PrefixEstimate(index, source, column + 1U) -
                                        PrefixEstimate(index, source, column);
-            if (!match.constraint.reject_null && IsNullLiteral(bound_, match.constraint.key) &&
-                truth > 0) {
+            if (in_list) {
+              output = std::min(
+                  input, output + EstimateInKeyCountLogEst(bound_, *match.constraint.in_source));
+            } else if (!match.constraint.reject_null &&
+                       IsNullLiteral(bound_, match.constraint.key) && truth > 0) {
               output += kLogEstScale;
             }
           } else {
@@ -989,6 +1139,26 @@ class WhereLoopBuilder final {
               upper_match.constraint.key = match.constraint.upper_key;
               candidate.node.range->lower = RangeBound(lower_match, candidate.node.range->affinity);
               candidate.node.range->upper = RangeBound(upper_match, candidate.node.range->affinity);
+            } else if (like_prefix) {
+              candidate.node.range->lower = PhysicalRangeBound{
+                  .key = BoundExpressionId{0},
+                  .predicate = match.constraint.predicate,
+                  .conjunct_position = match.constraint.conjunct_position,
+                  .origin = terms_[match.term].origin,
+                  .inclusive = true,
+                  .probe_affinity = TypeAffinity::kText,
+                  .synthetic_text_key = match.constraint.lower_text,
+              };
+              candidate.node.range->upper = PhysicalRangeBound{
+                  .key = BoundExpressionId{0},
+                  .predicate = match.constraint.predicate,
+                  .conjunct_position = match.constraint.conjunct_position,
+                  .origin = terms_[match.term].origin,
+                  .inclusive = false,
+                  .probe_affinity = TypeAffinity::kText,
+                  .synthetic_text_key = match.constraint.upper_text,
+              };
+              candidate.node.like_blob_fallback = !bound_.catalog()->table(*source.table).strict;
             } else {
               (match.constraint.kind == IndexConstraintKind::kLower ? candidate.node.range->lower
                                                                     : candidate.node.range->upper) =
@@ -1001,16 +1171,18 @@ class WhereLoopBuilder final {
           bool proceed = InsertWhereLoop(plan_, loop, budget_);
           if (proceed &&
               (!candidate.node.range.has_value() || !candidate.node.range->upper.has_value())) {
-            proceed = AddIndexTerms(loop, source, equality ? output : input);
+            proceed = AddIndexTerms(loop, source, (equality || in_list) ? output : input);
           }
-          if (equality) {
+          if (equality || in_list) {
             candidate.node.equalities.pop_back();
-          } else if (!between && match.constraint.kind == IndexConstraintKind::kUpper &&
+          } else if (!between && !like_prefix &&
+                     match.constraint.kind == IndexConstraintKind::kUpper &&
                      candidate.node.range->lower.has_value()) {
             candidate.node.range->upper.reset();
           } else {
             candidate.node.range.reset();
           }
+          candidate.node.like_blob_fallback = previous_like_blob_fallback;
           candidate.selected_terms[match.term] = previously_selected;
           loop.prerequisites = previous_prerequisites;
           loop.transitive = previous_transitive;
@@ -1031,6 +1203,38 @@ class WhereLoopBuilder final {
             upper_match.constraint.kind = IndexConstraintKind::kUpper;
             upper_match.constraint.key = match.constraint.upper_key;
             return AddRowIdRange(position, source, prerequisites, lower_match, upper_match);
+          }
+          if (match.constraint.kind == IndexConstraintKind::kInList) {
+            if (!match.constraint.in_source.has_value()) {
+              return true;
+            }
+            const LogEst n_keys = EstimateInKeyCountLogEst(bound_, *match.constraint.in_source);
+            const AccessPathCost single = RowIdCost(source.estimated_rows);
+            ReadAccessCandidate loop{
+                .published =
+                    AccessPathCandidate{
+                        .kind = PhysicalAccessKind::kRowIdLookup,
+                        .cost =
+                            AccessPathCost{
+                                .setup_log_est = n_keys + kLogEstScale,
+                                .run_log_est = single.run_log_est + n_keys,
+                                .output_log_est = std::min(ToLogEst(source.estimated_rows), n_keys),
+                            },
+                    },
+                .payload =
+                    RowIdCandidatePlan{
+                        .key = BoundExpressionId{0},
+                        .selected_term = match.term,
+                        .constraint = terms_[match.term],
+                        .in_source = match.constraint.in_source,
+                    },
+                .source_position = position,
+                .prerequisites = prerequisites | match.prerequisites,
+                .sort_index = order_candidates_ ? 1U : 0U,
+                .transitive = match.transitive,
+            };
+            AdjustOutput(loop, ToLogEst(source.estimated_rows));
+            return InsertWhereLoop(plan_, loop, budget_);
           }
           if (match.constraint.kind != IndexConstraintKind::kEquality) {
             if (!AddRowIdRange(position, source, prerequisites, match, std::nullopt)) {
@@ -1903,6 +2107,8 @@ PhysicalNodePayload BuildNonjoinedAccessLeaf(const NonjoinedCoreAccessAnalysis& 
                 .conjunct_position = rowid->constraint.conjunct_position,
                 .origin = rowid->constraint.origin,
             },
+        .in_source = rowid->in_source,
+        .direction = analysis.direction,
     };
   }
   if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
@@ -1996,6 +2202,8 @@ std::expected<PhysicalNodePayload, OptimizerError> BuildJoinedAccessLeaf(
             PhysicalAccessPredicate{.predicate = rowid->constraint.predicate,
                                     .conjunct_position = rowid->constraint.conjunct_position,
                                     .origin = rowid->constraint.origin},
+        .in_source = rowid->in_source,
+        .direction = selected.direction,
     };
   }
   if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
@@ -2110,7 +2318,8 @@ bool MatchesIndexScan(const PhysicalIndexScanNode& actual, const PhysicalIndexSc
          actual.index == expected.index && actual.index_root_page == expected.index_root_page &&
          std::ranges::equal(actual.equalities, equalities) && actual.range == expected.range &&
          actual.covering == expected.covering && actual.direction == direction &&
-         actual.two_pass_null_order == expected.two_pass_null_order;
+         actual.two_pass_null_order == expected.two_pass_null_order &&
+         actual.like_blob_fallback == expected.like_blob_fallback;
 }
 
 }  // namespace modern_sqlite::optimizer_detail

@@ -231,17 +231,37 @@ LoweringResult<void> PlanLowerer::AllocateIndexAccessRegisters(std::size_t key_c
 }
 
 LoweringResult<void> PlanLowerer::AllocateAccessRegisters(bool nullable_indexed_min_max) {
+  if (rowid_lookup_ != nullptr && rowid_lookup_->in_source.has_value()) {
+    auto in_key = AllocateRegisters(1);
+    if (!in_key.has_value()) {
+      return std::unexpected(std::move(in_key.error()));
+    }
+    read_registers_->in_key_register = *in_key;
+    return {};
+  }
   if (index_scan_ == nullptr) {
     return {};
   }
+  const bool has_in_source = std::ranges::any_of(
+      index_scan_->equalities,
+      [](const PhysicalIndexEquality& eq) noexcept { return eq.in_source.has_value(); });
+  if (has_in_source) {
+    auto in_key = AllocateRegisters(1);
+    if (!in_key.has_value()) {
+      return std::unexpected(std::move(in_key.error()));
+    }
+    read_registers_->in_key_register = *in_key;
+  }
   std::size_t key_count =
-      index_scan_->equalities.size() +
-      static_cast<std::size_t>(index_scan_->range.has_value() || index_scan_->two_pass_null_order);
+      index_scan_->equalities.size() + static_cast<std::size_t>(index_scan_->range.has_value() ||
+                                                                index_scan_->two_pass_null_order ||
+                                                                index_scan_->like_blob_fallback);
   if (nullable_indexed_min_max) {
     key_count = std::max(key_count, index_scan_->equalities.size() + 1U);
   }
-  return AllocateIndexAccessRegisters(key_count, !index_scan_->covering,
-                                      index_scan_->two_pass_null_order);
+  return AllocateIndexAccessRegisters(
+      key_count, !index_scan_->covering,
+      index_scan_->two_pass_null_order || index_scan_->like_blob_fallback);
 }
 
 LoweringResult<void> PlanLowerer::AllocateStreamingAccessRegisters(
@@ -249,13 +269,23 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAccessRegisters(
   std::size_t maximum_keys = 0;
   bool table_lookup = false;
   bool two_pass_null_order = false;
+  bool needs_in_key = false;
   for (const StreamingCorePlan& core : cores) {
+    if (core.rowid_lookup != nullptr && core.rowid_lookup->in_source.has_value()) {
+      needs_in_key = true;
+    }
     if (core.index_scan == nullptr) {
       continue;
     }
+    if (std::ranges::any_of(
+            core.index_scan->equalities,
+            [](const PhysicalIndexEquality& eq) noexcept { return eq.in_source.has_value(); })) {
+      needs_in_key = true;
+    }
     std::size_t key_count = core.index_scan->equalities.size() +
                             static_cast<std::size_t>(core.index_scan->range.has_value() ||
-                                                     core.index_scan->two_pass_null_order);
+                                                     core.index_scan->two_pass_null_order ||
+                                                     core.index_scan->like_blob_fallback);
     if (core.aggregate != nullptr &&
         core.aggregate->strategy == PhysicalAggregateStrategy::kIndexedMinMax &&
         core.aggregate->min_max.has_value() &&
@@ -265,7 +295,15 @@ LoweringResult<void> PlanLowerer::AllocateStreamingAccessRegisters(
     }
     maximum_keys = std::max(maximum_keys, key_count);
     table_lookup = table_lookup || !core.index_scan->covering;
-    two_pass_null_order = two_pass_null_order || core.index_scan->two_pass_null_order;
+    two_pass_null_order = two_pass_null_order || core.index_scan->two_pass_null_order ||
+                          core.index_scan->like_blob_fallback;
+  }
+  if (needs_in_key && !read_registers_->in_key_register.has_value()) {
+    auto in_key = AllocateRegisters(1);
+    if (!in_key.has_value()) {
+      return std::unexpected(std::move(in_key.error()));
+    }
+    read_registers_->in_key_register = *in_key;
   }
   return AllocateIndexAccessRegisters(maximum_keys, table_lookup, two_pass_null_order);
 }
@@ -1050,11 +1088,19 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
       if (source.access == nullptr || source.declaration == nullptr) {
         return std::unexpected(InternalFailure("joined source has no register-layout access"));
       }
-      if (const auto* scan = std::get_if<PhysicalIndexScanNode>(&source.access->payload);
-          scan != nullptr) {
+      if (const auto* lookup = std::get_if<PhysicalRowIdLookupNode>(&source.access->payload);
+          lookup != nullptr && lookup->in_source.has_value()) {
+        auto in_key = AllocateRegisters(1);
+        if (!in_key.has_value()) {
+          return std::unexpected(std::move(in_key.error()));
+        }
+        source.in_key_register = *in_key;
+      } else if (const auto* scan = std::get_if<PhysicalIndexScanNode>(&source.access->payload);
+                 scan != nullptr) {
         const std::size_t capacity =
-            scan->equalities.size() +
-            static_cast<std::size_t>(scan->range.has_value() || scan->two_pass_null_order);
+            scan->equalities.size() + static_cast<std::size_t>(scan->range.has_value() ||
+                                                               scan->two_pass_null_order ||
+                                                               scan->like_blob_fallback);
         if (capacity != 0U) {
           auto keys = AllocateRegisters(capacity);
           if (!keys.has_value()) {
@@ -1063,12 +1109,21 @@ LoweringResult<void> PlanLowerer::AllocateStreamingCoreRegisters(
           source.access_key_first = *keys;
           source.access_key_capacity = static_cast<std::uint32_t>(capacity);
         }
-        if (scan->two_pass_null_order) {
+        if (scan->two_pass_null_order || scan->like_blob_fallback) {
           auto pass = AllocateRegisters(1);
           if (!pass.has_value()) {
             return std::unexpected(std::move(pass.error()));
           }
           source.index_null_pass = *pass;
+        }
+        if (std::ranges::any_of(scan->equalities, [](const PhysicalIndexEquality& eq) noexcept {
+              return eq.in_source.has_value();
+            })) {
+          auto in_key = AllocateRegisters(1);
+          if (!in_key.has_value()) {
+            return std::unexpected(std::move(in_key.error()));
+          }
+          source.in_key_register = *in_key;
         }
         if (!scan->covering && !read_registers_->index_rowid_register.has_value()) {
           auto rowid = AllocateRegisters(1);

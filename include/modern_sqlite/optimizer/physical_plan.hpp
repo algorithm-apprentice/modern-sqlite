@@ -133,6 +133,16 @@ struct PhysicalTableScanNode {
   bool operator==(const PhysicalTableScanNode&) const noexcept = default;
 };
 
+struct PhysicalInKeySource {
+  std::vector<BoundExpressionId> values{};
+  std::optional<BoundQueryId> subquery{};
+  TypeAffinity affinity = TypeAffinity::kNone;
+  std::string_view collation_name = "BINARY";
+
+  bool operator==(const PhysicalInKeySource&) const noexcept = default;
+  auto operator<=>(const PhysicalInKeySource&) const noexcept = default;
+};
+
 struct PhysicalRowIdLookupNode {
   std::size_t core_index = 0;
   BoundSourceId source{0};
@@ -141,8 +151,10 @@ struct PhysicalRowIdLookupNode {
   RootPageId root_page{};
   BoundExpressionId key;
   std::optional<PhysicalAccessPredicate> constraint{};
+  std::optional<PhysicalInKeySource> in_source{};
+  PhysicalScanDirection direction = PhysicalScanDirection::kForward;
 
-  constexpr bool operator==(const PhysicalRowIdLookupNode&) const noexcept = default;
+  bool operator==(const PhysicalRowIdLookupNode&) const noexcept = default;
 };
 
 struct PhysicalRangeBound {
@@ -152,8 +164,9 @@ struct PhysicalRangeBound {
   PhysicalPredicateOrigin origin = PhysicalPredicateOrigin::kWhere;
   bool inclusive = false;
   TypeAffinity probe_affinity = TypeAffinity::kNone;
+  std::optional<std::string> synthetic_text_key{};
 
-  constexpr auto operator<=>(const PhysicalRangeBound&) const noexcept = default;
+  auto operator<=>(const PhysicalRangeBound&) const noexcept = default;
 };
 
 struct PhysicalRowIdRangeNode {
@@ -166,7 +179,7 @@ struct PhysicalRowIdRangeNode {
   std::optional<PhysicalRangeBound> upper{};
   PhysicalScanDirection direction = PhysicalScanDirection::kForward;
 
-  constexpr bool operator==(const PhysicalRowIdRangeNode&) const noexcept = default;
+  bool operator==(const PhysicalRowIdRangeNode&) const noexcept = default;
 };
 
 struct PhysicalIndexEquality {
@@ -180,8 +193,9 @@ struct PhysicalIndexEquality {
   SortOrder order = SortOrder::kAscending;
   bool reject_null = true;
   TypeAffinity probe_affinity = TypeAffinity::kNone;
+  std::optional<PhysicalInKeySource> in_source{};
 
-  constexpr auto operator<=>(const PhysicalIndexEquality&) const noexcept = default;
+  auto operator<=>(const PhysicalIndexEquality&) const noexcept = default;
 };
 
 struct PhysicalIndexRange {
@@ -192,7 +206,7 @@ struct PhysicalIndexRange {
   std::optional<PhysicalRangeBound> lower{};
   std::optional<PhysicalRangeBound> upper{};
 
-  constexpr auto operator<=>(const PhysicalIndexRange&) const noexcept = default;
+  auto operator<=>(const PhysicalIndexRange&) const noexcept = default;
 };
 
 struct PhysicalIndexScanNode {
@@ -207,8 +221,9 @@ struct PhysicalIndexScanNode {
   bool covering = false;
   PhysicalScanDirection direction = PhysicalScanDirection::kForward;
   bool two_pass_null_order = false;
+  bool like_blob_fallback = false;
 
-  constexpr bool operator==(const PhysicalIndexScanNode&) const noexcept = default;
+  bool operator==(const PhysicalIndexScanNode&) const noexcept = default;
 };
 
 struct PhysicalAutomaticIndexNode {
@@ -221,7 +236,7 @@ struct PhysicalAutomaticIndexNode {
   std::vector<BoundExpressionId> construction_predicates{};
   PhysicalScanDirection direction = PhysicalScanDirection::kForward;
 
-  constexpr bool operator==(const PhysicalAutomaticIndexNode&) const noexcept = default;
+  bool operator==(const PhysicalAutomaticIndexNode&) const noexcept = default;
 };
 
 struct PhysicalGuardNode {

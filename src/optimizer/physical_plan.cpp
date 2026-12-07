@@ -347,7 +347,20 @@ class PhysicalPlanBuilder final {
     if (index != nullptr) {
       access.published_equalities = index->node.equalities;
       index->node.direction = access.direction;
+      const bool preserve_synthetic_range =
+          index->node.range.has_value() &&
+          ((index->node.range->lower.has_value() &&
+            index->node.range->lower->synthetic_text_key.has_value()) ||
+           (index->node.range->upper.has_value() &&
+            index->node.range->upper->synthetic_text_key.has_value()));
+      std::optional<PhysicalIndexRange> saved_range;
+      if (preserve_synthetic_range) {
+        saved_range = index->node.range;
+      }
       impl->nodes.push_back(PhysicalNode{.payload = std::move(index->node)});
+      if (preserve_synthetic_range) {
+        index->node.range = std::move(saved_range);
+      }
     } else {
       impl->nodes.push_back(PhysicalNode{.payload = BuildNonjoinedAccessLeaf(access)});
     }
@@ -651,6 +664,8 @@ class PhysicalPlanBuilder final {
                                 .conjunct_position = rowid->constraint.conjunct_position,
                                 .origin = rowid->constraint.origin,
                             },
+                        .in_source = rowid->in_source,
+                        .direction = aggregate.direction,
                     };
                   }
                   if (const auto* range = std::get_if<RowIdRangeCandidatePlan>(&selected.payload);
@@ -1555,6 +1570,9 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
         std::string line = "SEARCH ";
         AppendExplainIdentifier(SourceName(plan, lookup->source_kind, lookup->table), &line);
         line.append(" USING INTEGER PRIMARY KEY (rowid=?)");
+        if (lookup->direction == PhysicalScanDirection::kReverse) {
+          line.append(" REVERSE");
+        }
         append_line(line);
       } else if (const auto* range = std::get_if<PhysicalRowIdRangeNode>(&node.payload);
                  range != nullptr) {
@@ -1737,6 +1755,9 @@ void AppendExplainIdentifier(std::string_view name, std::string* output) {
     explain = "SEARCH ";
     AppendExplainIdentifier(SourceName(plan, lookup.source_kind, lookup.table), &explain);
     explain.append(" USING INTEGER PRIMARY KEY (rowid=?)");
+    if (lookup.direction == PhysicalScanDirection::kReverse) {
+      explain.append(" REVERSE");
+    }
   }
 
   const BoundQueryView bound_select = plan.logical_plan().bound_select();

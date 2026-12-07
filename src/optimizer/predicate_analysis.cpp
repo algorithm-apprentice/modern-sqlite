@@ -427,8 +427,8 @@ void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
         old.output_log_est <= next.output_log_est) {
       return std::nullopt;
     }
-    if (candidate_dependencies && old.run_log_est >= next.run_log_est &&
-        old.output_log_est >= next.output_log_est) {
+    if (candidate_dependencies && old.setup_log_est >= next.setup_log_est &&
+        old.run_log_est >= next.run_log_est && old.output_log_est >= next.output_log_est) {
       return index;
     }
   }
@@ -474,7 +474,354 @@ void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
   return CatalogNamesEqual(collation(left_properties), collation(right_properties));
 }
 
+[[nodiscard]] bool IsSafeOrToInOperand(const BoundQueryView& bound, BoundExpressionId id) noexcept {
+  while (IsValidExpressionId(bound, id)) {
+    const auto& payload = bound.expression(id).payload;
+    if (std::holds_alternative<BoundLiteralExpression>(payload) ||
+        std::holds_alternative<BoundLiteralTokenExpression>(payload) ||
+        std::holds_alternative<BoundParameterExpression>(payload) ||
+        std::holds_alternative<BoundColumnExpression>(payload) ||
+        std::holds_alternative<BoundRowIdExpression>(payload)) {
+      return true;
+    }
+    if (const auto* alias = std::get_if<BoundAliasReferenceExpression>(&payload);
+        alias != nullptr) {
+      id = alias->target;
+      continue;
+    }
+    if (const auto* collate = std::get_if<BoundCollateExpression>(&payload); collate != nullptr) {
+      id = collate->operand;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+[[nodiscard]] std::optional<LikePrefixConstraint> ExtractLikePrefixConstraint(
+    const BoundQueryView& bound, const BoundSelectCore& core, BoundExpressionId transparent) {
+  const auto* call = std::get_if<BoundScalarCallExpression>(&bound.expression(transparent).payload);
+  if (call == nullptr || call->arguments.size() != 2U ||
+      call->function.value() >= bound.functions().size()) {
+    return std::nullopt;
+  }
+  const BoundScalarFunction& fn = bound.functions()[call->function.value()];
+  if (!fn.deterministic) {
+    return std::nullopt;
+  }
+  const bool is_like = CatalogNamesEqual(fn.name, "like");
+  const bool is_glob = CatalogNamesEqual(fn.name, "glob");
+  if (!is_like && !is_glob) {
+    return std::nullopt;
+  }
+  const BoundExpressionId pat_id = TransparentPredicateId(bound, call->arguments[0]);
+  if (!IsValidExpressionId(bound, pat_id)) {
+    return std::nullopt;
+  }
+  const auto* lit = std::get_if<BoundLiteralExpression>(&bound.expression(pat_id).payload);
+  if (lit == nullptr || lit->value.type() != SqlValueType::kText) {
+    return std::nullopt;
+  }
+  const auto text_opt = lit->value.text_value();
+  if (!text_opt.has_value()) {
+    return std::nullopt;
+  }
+  const std::string_view pattern = text_opt->bytes();
+  if (pattern.empty()) {
+    return std::nullopt;
+  }
+  const auto col = LoopColumnOf(bound, core, call->arguments[1]);
+  if (!col.has_value() || !col->column.has_value() ||
+      !LoopOperandIdentity(bound, call->arguments[1]).has_value()) {
+    return std::nullopt;
+  }
+  std::size_t prefix_len = 0U;
+  while (prefix_len < pattern.size()) {
+    const char ch = pattern[prefix_len];
+    if (is_glob ? (ch == '*' || ch == '?' || ch == '[') : (ch == '%' || ch == '_')) {
+      break;
+    }
+    ++prefix_len;
+  }
+  if (prefix_len == 0U) {
+    return std::nullopt;
+  }
+  const std::string_view prefix = pattern.substr(0U, prefix_len);
+  std::string lower;
+  lower.reserve(prefix.size());
+  if (is_like) {
+    for (const char ch : prefix) {
+      const auto byte = static_cast<unsigned char>(ch);
+      if (byte >= 0x7FU) {
+        return std::nullopt;
+      }
+      if (ch >= 'A' && ch <= 'Z') {
+        lower.push_back(static_cast<char>(ch - 'A' + 'a'));
+      } else {
+        lower.push_back(ch);
+      }
+    }
+    if (lower.back() == '@') {
+      return std::nullopt;
+    }
+  } else {
+    if (static_cast<unsigned char>(prefix.back()) >= 0x7FU) {
+      return std::nullopt;
+    }
+    lower.assign(prefix.begin(), prefix.end());
+  }
+  std::string upper = lower;
+  upper.back() = static_cast<char>(static_cast<unsigned char>(upper.back()) + 1U);
+  return LikePrefixConstraint{
+      .column = *col,
+      .lower_prefix = std::move(lower),
+      .upper_prefix = std::move(upper),
+      .nocase = is_like,
+  };
+}
+
+[[nodiscard]] std::expected<std::optional<InListConstraint>, OptimizerError>
+ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core,
+                        BoundExpressionId transparent) {
+  const auto& payload = bound.expression(transparent).payload;
+  if (const auto* in = std::get_if<BoundInExpression>(&payload); in != nullptr && !in->negated) {
+    const auto col = LoopColumnOf(bound, core, in->operand);
+    if (!col.has_value() || !LoopOperandIdentity(bound, in->operand).has_value()) {
+      return std::optional<InListConstraint>{};
+    }
+    const SourceMask self_bit = SourceBit(col->source_position);
+    if (in->query.has_value()) {
+      const BoundQueryId sq_id = *in->query;
+      if (sq_id.value() == 0U || sq_id.value() >= bound.owner().query_count()) {
+        return std::optional<InListConstraint>{};
+      }
+      const BoundQuery& sq = bound.owner().query(sq_id);
+      if (sq.destination != BoundQueryDestination::kMembership || sq.output_columns.size() != 1U ||
+          sq.recursive != nullptr) {
+        return std::optional<InListConstraint>{};
+      }
+      SourceMask rhs_mask = 0;
+      for (const BoundQueryCapture& capture : sq.captures) {
+        if (const auto* src_cap = std::get_if<BoundSourceCapture>(&capture); src_cap != nullptr) {
+          if (const auto pos = SourcePosition(core.table_sources, src_cap->identity.source);
+              pos.has_value()) {
+            const SourceMask bit = SourceBit(*pos);
+            if (bit == self_bit) {
+              return std::optional<InListConstraint>{};
+            }
+            rhs_mask |= bit;
+          }
+        } else {
+          return std::optional<InListConstraint>{};
+        }
+      }
+      return InListConstraint{
+          .column = *col,
+          .values = {},
+          .subquery = sq_id,
+          .affinity = in->affinity,
+          .collation = in->collation,
+          .rhs_prerequisites = rhs_mask,
+          .from_or = false,
+      };
+    }
+    constexpr std::size_t kMaxInListKeys = 1024U;
+    if (in->values.empty() || in->values.size() > kMaxInListKeys) {
+      return std::optional<InListConstraint>{};
+    }
+    SourceMask rhs_mask = 0;
+    for (const BoundExpressionId val_id : in->values) {
+      if (!ExpressionIsDeterministic(bound, val_id) ||
+          BoundExpressionContainsQuery(bound.expressions(), val_id)) {
+        return std::optional<InListConstraint>{};
+      }
+      auto mask = ExpressionSourceMask(bound, core.table_sources, val_id);
+      if (!mask.has_value()) {
+        return std::unexpected(std::move(mask.error()));
+      }
+      if ((*mask & self_bit) != 0U) {
+        return std::optional<InListConstraint>{};
+      }
+      rhs_mask |= *mask;
+    }
+    return InListConstraint{
+        .column = *col,
+        .values = in->values,
+        .subquery = std::nullopt,
+        .affinity = in->affinity,
+        .collation = in->collation,
+        .rhs_prerequisites = rhs_mask,
+        .from_or = false,
+    };
+  }
+
+  if (const auto* bin = std::get_if<BoundBinaryExpression>(&payload);
+      bin != nullptr && bin->operation == BoundBinaryOperation::kLogicalOr) {
+    constexpr std::size_t kMaxOrDisjuncts = 64U;
+    std::vector<BoundExpressionId> stack{bin->right, bin->left};
+    std::vector<BoundExpressionId> disjuncts;
+    while (!stack.empty()) {
+      const BoundExpressionId cur = TransparentPredicateId(bound, stack.back());
+      stack.pop_back();
+      if (!IsValidExpressionId(bound, cur)) {
+        return std::optional<InListConstraint>{};
+      }
+      if (const auto* sub_or = std::get_if<BoundBinaryExpression>(&bound.expression(cur).payload);
+          sub_or != nullptr && sub_or->operation == BoundBinaryOperation::kLogicalOr) {
+        if (disjuncts.size() + stack.size() + 2U > kMaxOrDisjuncts) {
+          return std::optional<InListConstraint>{};
+        }
+        stack.push_back(sub_or->right);
+        stack.push_back(sub_or->left);
+      } else {
+        disjuncts.push_back(cur);
+        if (disjuncts.size() > kMaxOrDisjuncts) {
+          return std::optional<InListConstraint>{};
+        }
+      }
+    }
+    if (disjuncts.size() < 2U) {
+      return std::optional<InListConstraint>{};
+    }
+
+    std::optional<LoopColumnReference> target_col;
+    TypeAffinity common_affinity = TypeAffinity::kNone;
+    BoundCollationId common_collation{0};
+    std::vector<BoundExpressionId> values;
+    values.reserve(disjuncts.size());
+    SourceMask rhs_mask = 0;
+
+    for (const BoundExpressionId disj_id : disjuncts) {
+      const auto* cmp = std::get_if<BoundComparisonExpression>(&bound.expression(disj_id).payload);
+      if (cmp == nullptr || cmp->comparison != SqlComparison::kEqual) {
+        return std::optional<InListConstraint>{};
+      }
+      const auto lcol = LoopColumnOf(bound, core, cmp->left);
+      const auto rcol = LoopColumnOf(bound, core, cmp->right);
+      const bool l_is_col = lcol.has_value() && LoopOperandIdentity(bound, cmp->left).has_value();
+      const bool r_is_col = rcol.has_value() && LoopOperandIdentity(bound, cmp->right).has_value();
+
+      std::optional<LoopColumnReference> chosen_col;
+      BoundExpressionId rhs{0};
+      if (l_is_col && (!target_col.has_value() || *lcol == *target_col) &&
+          IsSafeOrToInOperand(bound, cmp->right)) {
+        chosen_col = *lcol;
+        rhs = cmp->right;
+      } else if (r_is_col && (!target_col.has_value() || *rcol == *target_col) &&
+                 IsSafeOrToInOperand(bound, cmp->left)) {
+        chosen_col = *rcol;
+        rhs = cmp->left;
+      } else {
+        return std::optional<InListConstraint>{};
+      }
+      if (!target_col.has_value()) {
+        target_col = *chosen_col;
+        common_affinity = cmp->affinity;
+        common_collation = cmp->collation;
+      } else if (*chosen_col != *target_col || cmp->affinity != common_affinity ||
+                 cmp->collation != common_collation) {
+        return std::optional<InListConstraint>{};
+      }
+      auto mask = ExpressionSourceMask(bound, core.table_sources, rhs);
+      if (!mask.has_value()) {
+        return std::unexpected(std::move(mask.error()));
+      }
+      if ((*mask & SourceBit(target_col->source_position)) != 0U) {
+        return std::optional<InListConstraint>{};
+      }
+      rhs_mask |= *mask;
+      values.push_back(rhs);
+    }
+    if (!target_col.has_value()) {
+      return std::optional<InListConstraint>{};
+    }
+    return InListConstraint{
+        .column = *target_col,
+        .values = std::move(values),
+        .subquery = std::nullopt,
+        .affinity = common_affinity,
+        .collation = common_collation,
+        .rhs_prerequisites = rhs_mask,
+        .from_or = true,
+    };
+  }
+  return std::optional<InListConstraint>{};
+}
+
+[[nodiscard]] std::uint64_t EstimateSubqueryRowsDepth(const BoundSelect& owner,
+                                                      BoundQueryId subquery_id,
+                                                      std::size_t depth) noexcept {
+  constexpr std::size_t kMaxSubqueryDepth = 8U;
+  if (depth >= kMaxSubqueryDepth || subquery_id.value() >= owner.query_count()) {
+    return kDefaultEstimatedRows;
+  }
+  const BoundQuery& q = owner.query(subquery_id);
+  std::uint64_t total = 0U;
+  if (q.recursive != nullptr) {
+    total = kDefaultEstimatedRows;
+    if (q.recursive->limit.has_value()) {
+      if (const auto lim =
+              BoundExpressionIntegerLiteralValue(owner.expressions(), q.recursive->limit->limit);
+          lim.has_value() && *lim >= 0) {
+        total = std::min(total, static_cast<std::uint64_t>(*lim));
+      }
+    }
+    return std::max<std::uint64_t>(total, 1U);
+  }
+  const auto all_cores = owner.query_cores();
+  const auto cores = all_cores.subspan(q.core_begin, q.core_count);
+  for (const BoundQueryCore& core : cores) {
+    std::uint64_t arm_rows = kDefaultEstimatedRows;
+    if (const auto* values = std::get_if<BoundValuesCore>(&core); values != nullptr) {
+      arm_rows = static_cast<std::uint64_t>(values->rows.size());
+    } else if (const auto* select = std::get_if<BoundSelectCore>(&core); select != nullptr) {
+      if (select->table_sources.empty() ||
+          (select->aggregate.has_value() && select->aggregate->group_by.empty())) {
+        arm_rows = 1U;
+      } else {
+        std::uint64_t prod = 1U;
+        for (const BoundTableSource& src : select->table_sources) {
+          std::uint64_t src_rows = kDefaultEstimatedRows;
+          if (src.kind == BoundSourceKind::kCatalogTable && src.table.has_value()) {
+            src_rows = owner.catalog()
+                           ->table(*src.table)
+                           .statistics.estimated_rows.value_or(kDefaultEstimatedRows);
+          } else if (src.kind == BoundSourceKind::kSubquery && src.subquery.has_value()) {
+            src_rows = EstimateSubqueryRowsDepth(owner, *src.subquery, depth + 1U);
+          } else if (src.kind == BoundSourceKind::kRecursiveWorkingTable) {
+            src_rows = 1U;
+          }
+          prod = std::min(SaturatingMultiply(prod, std::max<std::uint64_t>(src_rows, 1U)),
+                          kDefaultEstimatedRows);
+        }
+        arm_rows = prod;
+      }
+    }
+    total = std::min(SaturatingAdd(total, arm_rows), kDefaultEstimatedRows);
+  }
+  if (q.limit.has_value()) {
+    if (const auto lim = BoundExpressionIntegerLiteralValue(owner.expressions(), q.limit->limit);
+        lim.has_value() && *lim >= 0) {
+      total = std::min(total, static_cast<std::uint64_t>(*lim));
+    }
+  }
+  return std::max<std::uint64_t>(total, 1U);
+}
+
 }  // namespace
+
+std::uint64_t EstimateSubqueryRows(const BoundQueryView& bound_select,
+                                   BoundQueryId subquery_id) noexcept {
+  return EstimateSubqueryRowsDepth(bound_select.owner(), subquery_id, 0U);
+}
+
+LogEst EstimateInKeyCountLogEst(const BoundQueryView& bound_select,
+                                const PhysicalInKeySource& in_source) noexcept {
+  if (in_source.subquery.has_value()) {
+    return ToLogEst(EstimateSubqueryRows(bound_select, *in_source.subquery));
+  }
+  return ToLogEst(std::max<std::size_t>(in_source.values.size(), 1U));
+}
 
 std::optional<std::size_t> SourcePosition(std::span<const BoundTableSource> sources,
                                           BoundSourceId source) noexcept {
@@ -660,6 +1007,14 @@ std::expected<void, OptimizerError> PrepareLoopTerms(const BoundQueryView& bound
         return std::unexpected(std::move(prerequisites.error()));
       }
       term.prerequisites = *prerequisites;
+      term.like_prefix = ExtractLikePrefixConstraint(bound, core, transparent);
+      if (!term.like_prefix.has_value()) {
+        auto in_list = ExtractInListConstraint(bound, core, transparent);
+        if (!in_list.has_value()) {
+          return std::unexpected(std::move(in_list.error()));
+        }
+        term.in_list = std::move(*in_list);
+      }
     }
     term.truth_probability = PredicateTruthProbability(bound, term.predicate);
     if (const auto origin = bound.expression(transparent).properties.on_origin;
@@ -760,6 +1115,11 @@ SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTab
   }
   if (source.kind == BoundSourceKind::kSubquery ||
       source.kind == BoundSourceKind::kRecursiveWorkingTable) {
+    const std::uint64_t estimated =
+        source.kind == BoundSourceKind::kRecursiveWorkingTable
+            ? 1U
+            : (source.subquery.has_value() ? EstimateSubqueryRows(bound_select, *source.subquery)
+                                           : kDefaultEstimatedRows);
     return SourceInfo{
         .single_row = false,
         .id = source.id,
@@ -767,8 +1127,7 @@ SourceInfo ResolveTableSource(const BoundQueryView& bound_select, const BoundTab
         .table = std::nullopt,
         .subquery = source.subquery,
         .root_page = RootPageId{},
-        .estimated_rows =
-            source.kind == BoundSourceKind::kRecursiveWorkingTable ? 1U : kDefaultEstimatedRows,
+        .estimated_rows = estimated,
         .estimated_row_size = 1,
         .rowid_eligible = false,
     };
@@ -1150,6 +1509,9 @@ AccessPathCost RowIdCost(std::uint64_t rows, bool shortcut) noexcept {
 
 bool IsOneRowIndexLookup(const BoundQueryView& bound_select,
                          const PhysicalIndexScanNode& node) noexcept {
+  if (IndexHasInSource(node)) {
+    return false;
+  }
   const CatalogIndex& index = bound_select.catalog()->index(node.index);
   return index.unique && node.equalities.size() == index.key_term_count &&
          std::ranges::all_of(node.equalities, [&](const PhysicalIndexEquality& equality) {
@@ -1170,24 +1532,43 @@ AccessPathCandidate PublishIndexCandidate(const BoundQueryView& bound_select,
   LogEst output = output_estimate.has_value()
                       ? *output_estimate
                       : EstimateIndexOutputLogEst(bound_select, index, plan.node, index_rows);
+  LogEst in_keys_log = 0;
+  bool has_in_source = false;
+  for (const PhysicalIndexEquality& equality : plan.node.equalities) {
+    if (equality.in_source.has_value()) {
+      has_in_source = true;
+      in_keys_log = EstimateInKeyCountLogEst(bound_select, *equality.in_source);
+      break;
+    }
+  }
+  if (has_in_source && !output_estimate.has_value()) {
+    output = std::min(ToLogEst(index_rows), output + in_keys_log);
+  }
   const bool constrained = !plan.node.equalities.empty() || plan.node.range.has_value();
   const LogEst table_width = std::max<LogEst>(ToLogEst(source.estimated_row_size), 1);
+  LogEst setup = has_in_source ? (in_keys_log + kLogEstScale) : 0;
   LogEst run =
       output + kIndexScanCostBase + (kIndexWidthCostScale * ToLogEst(row_size)) / table_width;
   if (constrained) {
-    run = AddLogEst(LogEstLogarithm(ToLogEst(index_rows)), run);
+    run = AddLogEst(LogEstLogarithm(ToLogEst(index_rows)) + in_keys_log, run);
+  }
+  if (plan.node.like_blob_fallback) {
+    run += 3;
   }
   if (!plan.node.covering) {
     run = AddLogEst(run, output + kTableScanCostBias);
   }
-  if (allow_shortcut && IsUniqueLookupShortcut(bound_select, plan.node)) {
+  if (allow_shortcut && !has_in_source && !plan.node.like_blob_fallback &&
+      IsUniqueLookupShortcut(bound_select, plan.node)) {
     run = kUniqueShortcutCost;
     output = kShortcutOutput;
+    setup = 0;
   }
   return AccessPathCandidate{
       .kind = PhysicalAccessKind::kIndexScan,
       .cost =
           AccessPathCost{
+              .setup_log_est = setup,
               .run_log_est = run,
               .output_log_est = output,
           },

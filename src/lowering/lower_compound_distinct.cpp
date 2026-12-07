@@ -1462,6 +1462,7 @@ LoweringResult<void> PlanLowerer::EmitDistinctTableScan() {
   access.index_scan = index_scan_;
   access.cursor = read_registers_->cursor;
   access.index_cursor = read_registers_->index_cursor;
+  access.in_relation = read_registers_->in_relation;
   access.filter = filter_;
   const auto consume = [&](Label advance) -> LoweringResult<void> {
     if (auto filters = EmitFilters(advance); !filters.has_value()) {
@@ -1855,6 +1856,88 @@ LoweringResult<void> PlanLowerer::EmitRuntimeLimitOrderedPlan() {
 LoweringResult<void> PlanLowerer::EmitGlobalAggregatePlan() {
   assert(builder_.has_value() && bound_select_ != nullptr && leaf_ != nullptr &&
          aggregate_ != nullptr);
+  const bool uses_in_or_like_fallback =
+      (rowid_lookup_ != nullptr && rowid_lookup_->in_source.has_value()) ||
+      (index_scan_ != nullptr &&
+       (index_scan_->like_blob_fallback ||
+        std::ranges::any_of(index_scan_->equalities, [](const PhysicalIndexEquality& eq) noexcept {
+          return eq.in_source.has_value();
+        })));
+  if (uses_in_or_like_fallback) {
+    const PhysicalLimitNode* const active_limit =
+        read_registers_->active_aggregate_output.has_value() ? nullptr : limit_;
+    std::optional<Label> preopen_completion;
+    if (active_limit != nullptr) {
+      auto label = CreateLabel();
+      if (!label.has_value()) {
+        return std::unexpected(std::move(label.error()));
+      }
+      preopen_completion = *label;
+    }
+    if (auto limit = EmitLimitInitialization(preopen_completion); !limit.has_value()) {
+      return limit;
+    }
+    if (auto opened = OpenGlobalAggregates(); !opened.has_value()) {
+      return opened;
+    }
+    std::optional<Label> guard_empty;
+    if (filter_ != nullptr && !filter_->guards.empty()) {
+      auto label = CreateLabel();
+      if (!label.has_value()) {
+        return std::unexpected(std::move(label.error()));
+      }
+      guard_empty = *label;
+      if (auto guards = EmitGlobalAggregateGuards(*guard_empty); !guards.has_value()) {
+        return guards;
+      }
+    }
+    auto unpositioned = CreateLabel();
+    if (!unpositioned.has_value()) {
+      return std::unexpected(std::move(unpositioned.error()));
+    }
+    StreamingCorePlan access;
+    access.rowid_lookup = rowid_lookup_;
+    access.index_scan = index_scan_;
+    access.cursor = read_registers_->cursor;
+    access.index_cursor = read_registers_->index_cursor;
+    access.in_relation = read_registers_->in_relation;
+    access.filter = filter_;
+    const auto consume = [&](Label rejected) -> LoweringResult<void> {
+      if (auto filters = EmitFilters(rejected); !filters.has_value()) {
+        return filters;
+      }
+      return StepGlobalAggregates();
+    };
+    if (auto rows =
+            EmitStreamingCursorRows(access, *unpositioned, std::nullopt, std::nullopt, consume);
+        !rows.has_value()) {
+      return rows;
+    }
+    if (auto bound = BindLabel(*unpositioned); !bound.has_value()) {
+      return bound;
+    }
+    if (auto closed = EmitStreamingCursorClose(access); !closed.has_value()) {
+      return closed;
+    }
+    if (auto completed = EmitGlobalAggregateCompletion(); !completed.has_value()) {
+      return completed;
+    }
+    if (guard_empty.has_value()) {
+      if (auto bound = BindLabel(*guard_empty); !bound.has_value()) {
+        return bound;
+      }
+      if (auto completed = EmitGlobalAggregateCompletion(); !completed.has_value()) {
+        return completed;
+      }
+    }
+    if (preopen_completion.has_value()) {
+      if (auto bound = BindLabel(*preopen_completion); !bound.has_value()) {
+        return bound;
+      }
+      return EmitGlobalAggregateEarlyStopCompletion();
+    }
+    return {};
+  }
   return lowering_internal::EmitGlobalAggregateAccess(
       lowering_internal::GlobalAggregateAccessInput{
           .builder = AssumeValue(builder_),
