@@ -1042,7 +1042,7 @@ int sqlite3_deserialize(sqlite3* db, const char* zSchema, unsigned char* pData,
     return SQLITE_MISUSE;
   }
   if (szDb < 0 || szBuf < 0 || szDb > szBuf || (szDb > 0 && pData == nullptr) ||
-      static_cast<std::uint64_t>(szDb) > (std::numeric_limits<std::size_t>::max)()) {
+      std::cmp_greater(szDb, (std::numeric_limits<std::size_t>::max)())) {
     if (free_on_close && pData != nullptr) {
       sqlite3_free(pData);
     }
