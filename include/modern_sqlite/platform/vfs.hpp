@@ -90,7 +90,7 @@ enum class DatabaseLock : std::uint8_t {
 };
 
 // Invoked on lock contention with the number of prior busy-handler calls for
-// the current operation. Returns true to retry or false to fail with kBusy.
+// the current operation. Returns true to retry or false to fail with ErrorCode::Busy.
 using BusyHandler = std::function<bool(std::uint32_t prior_invocations)>;
 
 enum class DeviceCapability : std::uint32_t {

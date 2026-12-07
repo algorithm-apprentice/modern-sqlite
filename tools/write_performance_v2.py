@@ -2976,7 +2976,14 @@ def validate_baseline_directory(
             value,
             repository_root=repository_root,
             label=f"run manifest.inputs[{index}]",
-            verify_current_file=verify_current_inputs,
+            verify_current_file=(
+                verify_current_inputs
+                or not (
+                    isinstance(value, dict)
+                    and isinstance(value.get("role"), str)
+                    and value["role"].endswith("-source")
+                )
+            ),
         )
         roles.append(value["role"])
     expected_roles = {

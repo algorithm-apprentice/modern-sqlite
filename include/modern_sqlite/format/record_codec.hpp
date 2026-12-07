@@ -233,8 +233,9 @@ class RecordColumnLayout final {
   [[nodiscard]] Result<std::optional<RecordColumnField>> field(std::size_t index,
                                                                ByteView header) noexcept;
   // Zero-Result fast path for inline local scalar columns (NULL/INTEGER/REAL) with 1-byte header
-  // and 1-byte serial types. Returns kFallback on any multi-byte varint, TEXT/BLOB, or anomaly so
-  // the caller can defer to Reset()+field() for full validation and error reporting.
+  // and 1-byte serial types. Returns FastRecordScalarKind::Fallback on any multi-byte varint,
+  // TEXT/BLOB, or anomaly so the caller can defer to Reset()+field() for full validation and
+  // error reporting.
   [[nodiscard]] FastRecordScalar TryReadLocalScalar(ByteView local_payload, std::size_t index,
                                                     bool already_reset,
                                                     bool allow_format4_ints = true) noexcept {

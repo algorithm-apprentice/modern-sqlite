@@ -49,7 +49,7 @@ correctness, process, timeout, or artifact failure.
 Offline validation never reruns timing:
 
 ```sh
-python3 tools/write_performance_v2.py validate-baseline \
+python3 tools/write_performance_v2.py validate-historical-baseline \
   --repository-root . \
   --workloads tests/performance/write-workloads-v2.json \
   --baseline benchmarks/write-baseline-v2
