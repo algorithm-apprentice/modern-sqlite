@@ -345,10 +345,7 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       return CompiledStatement{.authorized_noop = true};
     }
   }
-  const VmLimits vm_limits{
-      .maximum_value_bytes =
-          static_cast<std::size_t>(std::max(0, limits.Get(WriteSession::LimitId::Length))),
-  };
+  const VmLimits vm_limits = limits.vm_limits();
   const auto compile_scalar_select =
       [&](BoundSelect query) -> Result<std::unique_ptr<StatementExecution>> {
     auto logical = BuildLogicalStatementPlan(BoundStatement{std::move(query)});
@@ -1028,77 +1025,37 @@ struct WriteStatement::Impl final {
             }
             prepared_before_entry = true;
           }
-        } else if (triggered != nullptr) {
-          if (!state->coordinator.pending_completion().has_value() &&
-              (!state->catalog_initialized || state->catalog == nullptr ||
-               triggered->required_catalog_version != state->catalog->version() ||
-               compiled_fk_config_generation != state->fk_config_generation ||
-               compiled_registration_generation != state->registrations.generation())) {
-            auto recompiled = Recompile();
-            if (!recompiled.has_value()) {
-              return Fail(std::move(recompiled.error()));
+        } else {
+          const auto required_version = [&]() -> std::optional<CatalogVersion> {
+            if (triggered != nullptr) {
+              return triggered->required_catalog_version;
             }
-            prepared_before_entry = true;
-          }
-        } else if (alter.has_value()) {
-          if (!state->coordinator.pending_completion().has_value() &&
-              (!state->catalog_initialized || state->catalog == nullptr ||
-               alter->required_catalog_version != state->catalog->version() ||
-               compiled_registration_generation != state->registrations.generation())) {
-            auto recompiled = Recompile();
-            if (!recompiled.has_value()) {
-              return Fail(std::move(recompiled.error()));
+            if (alter.has_value()) {
+              return alter->required_catalog_version;
             }
-            prepared_before_entry = true;
-          }
-        } else if (create_vtab.has_value()) {
-          if (!state->coordinator.pending_completion().has_value() &&
-              (!state->catalog_initialized || state->catalog == nullptr ||
-               create_vtab->required_catalog_version != state->catalog->version() ||
-               compiled_registration_generation != state->registrations.generation())) {
-            auto recompiled = Recompile();
-            if (!recompiled.has_value()) {
-              return Fail(std::move(recompiled.error()));
+            if (create_vtab.has_value()) {
+              return create_vtab->required_catalog_version;
             }
-            prepared_before_entry = true;
-          }
-        } else if (vtab_mutation != nullptr) {
-          if (!state->coordinator.pending_completion().has_value() &&
-              (!state->catalog_initialized || state->catalog == nullptr ||
-               vtab_mutation->required_catalog_version != state->catalog->version() ||
-               compiled_registration_generation != state->registrations.generation())) {
-            auto recompiled = Recompile();
-            if (!recompiled.has_value()) {
-              return Fail(std::move(recompiled.error()));
+            if (vtab_mutation != nullptr) {
+              return vtab_mutation->required_catalog_version;
             }
-            prepared_before_entry = true;
-          }
-        } else if (drop_object.has_value()) {
-          if (!state->coordinator.pending_completion().has_value() &&
-              (!state->catalog_initialized || state->catalog == nullptr ||
-               drop_object->required_catalog_version != state->catalog->version() ||
-               compiled_registration_generation != state->registrations.generation())) {
-            auto recompiled = Recompile();
-            if (!recompiled.has_value()) {
-              return Fail(std::move(recompiled.error()));
+            if (drop_object.has_value()) {
+              return drop_object->required_catalog_version;
             }
-            prepared_before_entry = true;
-          }
-        } else if (reindex.has_value()) {
-          if (!state->coordinator.pending_completion().has_value() &&
-              (!state->catalog_initialized || state->catalog == nullptr ||
-               reindex->required_catalog_version != state->catalog->version() ||
-               compiled_registration_generation != state->registrations.generation())) {
-            auto recompiled = Recompile();
-            if (!recompiled.has_value()) {
-              return Fail(std::move(recompiled.error()));
+            if (reindex.has_value()) {
+              return reindex->required_catalog_version;
             }
-            prepared_before_entry = true;
-          }
-        } else if (ctas.has_value()) {
-          if (!state->coordinator.pending_completion().has_value() &&
+            if (ctas.has_value()) {
+              return ctas->required_catalog_version;
+            }
+            return std::nullopt;
+          }();
+          if (required_version.has_value() &&
+              !state->coordinator.pending_completion().has_value() &&
               (!state->catalog_initialized || state->catalog == nullptr ||
-               ctas->required_catalog_version != state->catalog->version() ||
+               *required_version != state->catalog->version() ||
+               (triggered != nullptr &&
+                compiled_fk_config_generation != state->fk_config_generation) ||
                compiled_registration_generation != state->registrations.generation())) {
             auto recompiled = Recompile();
             if (!recompiled.has_value()) {
@@ -2089,11 +2046,7 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
       }
       if (state_->catalog_initialized && state_->catalog != nullptr &&
           !state_->coordinator.pending_completion().has_value()) {
-        const VmLimits cache_vm_limits{
-            .maximum_value_bytes = static_cast<std::size_t>(
-                std::max(0, state_->limits.Get(WriteSession::LimitId::Length))),
-        };
-        auto hit = state_->prepared_cache.Lookup(make_cache_key(), cache_vm_limits);
+        auto hit = state_->prepared_cache.Lookup(make_cache_key(), state_->limits.vm_limits());
         if (!hit.has_value()) {
           return std::unexpected(std::move(hit.error()));
         }

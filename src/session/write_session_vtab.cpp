@@ -21,10 +21,7 @@
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/format/record_codec.hpp"
-#include "modern_sqlite/lowering/plan_lowering.hpp"
-#include "modern_sqlite/optimizer/physical_plan.hpp"
 #include "modern_sqlite/pager/pager.hpp"
-#include "modern_sqlite/planner/logical_plan.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/storage/btree/cursor.hpp"
@@ -32,7 +29,7 @@
 #include "modern_sqlite/syntax/ast.hpp"
 #include "modern_sqlite/syntax/parser.hpp"
 #include "modern_sqlite/vm/vm.hpp"
-#include "session_internal.hpp"
+#include "session_sql_runner.hpp"
 #include "write_session_ext.hpp"
 
 namespace modern_sqlite::session_detail {
@@ -211,92 +208,26 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
     std::string_view sql, std::span<const SqlValue> parameters,
     const VirtualTableMutationContext& ctx, const AuthorizeSelectOptions& auth_opts = {},
     bool check_authorizer = true) {
-  auto parsed = ParseOne(Utf8View{sql});
-  if (!parsed.has_value()) {
-    return std::unexpected(ParseFailure(parsed.error()));
+  const InternalSqlContext sql_ctx{
+      .catalog = ctx.catalog,
+      .catalog_generation = ctx.catalog_generation,
+      .database = ctx.database,
+      .temporary_storage = ctx.temporary_storage,
+      .interrupted = ctx.interrupted,
+      .registrations = ctx.registrations,
+      .limits = ctx.limits,
+      .authorizer = ctx.authorizer,
+      .auth_options = auth_opts,
+      .vm_limits = ctx.vm_limits,
+      .check_limits = ctx.limits != nullptr,
+      .check_authorizer = check_authorizer,
+      .allow_empty_sql = true,
+  };
+  auto res = RunInternalReadOnlyQuery(sql_ctx, sql, parameters);
+  if (!res.has_value()) {
+    return std::unexpected(std::move(res.error()));
   }
-  if (!parsed->tree.has_value()) {
-    return std::vector<std::vector<SqlValue>>{};
-  }
-  auto bound =
-      BindStatement(std::move(*parsed->tree), ctx.catalog, BindEnvOrCore(ctx.registrations));
-  if (!bound.has_value()) {
-    return std::unexpected(
-        VtabError(bound.error().base_error_code(), std::string{bound.error().detail}));
-  }
-  if (ctx.limits != nullptr) {
-    if (auto lim = ValidateStatementLimits(*ctx.limits, *bound); !lim.has_value()) {
-      return std::unexpected(std::move(lim.error()));
-    }
-  }
-  if (check_authorizer && ctx.authorizer != nullptr && ctx.authorizer->callback != nullptr &&
-      ctx.catalog != nullptr) {
-    auto auth = AuthorizeBoundStatement(*ctx.authorizer, *bound, *ctx.catalog, auth_opts);
-    if (!auth.has_value()) {
-      return std::unexpected(std::move(auth.error()));
-    }
-    if (*auth == AuthorizationOutcome::IgnoreStatement) {
-      return std::vector<std::vector<SqlValue>>{};
-    }
-  }
-  auto logical = BuildLogicalStatementPlan(std::move(*bound));
-  if (!logical.has_value()) {
-    return std::unexpected(
-        VtabError(logical.error().base_error_code(), std::string{logical.error().detail}));
-  }
-  auto physical =
-      OptimizeLogicalStatementPlan(std::move(*logical), OptimizerOptionsOrCore(ctx.registrations));
-  if (!physical.has_value()) {
-    return std::unexpected(
-        VtabError(physical.error().base_error_code(), std::string{physical.error().detail}));
-  }
-  if (!std::holds_alternative<PhysicalPlan>(*physical)) {
-    return std::unexpected(VtabError(ErrorCode::Internal, "expected SELECT physical plan"));
-  }
-  auto lowered = LowerPlan(std::get<PhysicalPlan>(*physical));
-  if (!lowered.has_value()) {
-    return std::unexpected(
-        VtabError(lowered.error().base_error_code(), std::string{lowered.error().detail}));
-  }
-  auto vm = Vm::Create(*lowered, VmEnvOrCore(ctx.registrations), ctx.vm_limits);
-  if (!vm.has_value()) {
-    return std::unexpected(std::move(vm.error()));
-  }
-  for (std::size_t i = 0U; i < parameters.size() && i < lowered->parameter_count(); ++i) {
-    if (auto st = vm->Bind(ParameterId{static_cast<std::uint32_t>(i)}, parameters[i]);
-        !st.has_value()) {
-      return std::unexpected(std::move(st.error()));
-    }
-  }
-  auto attached =
-      ctx.temporary_storage != nullptr
-          ? vm->AttachExecutionContext(VmExecutionContext{*ctx.database, ctx.catalog_generation,
-                                                          *ctx.temporary_storage, ctx.interrupted})
-          : vm->AttachExecutionContext(
-                VmExecutionContext{*ctx.database, ctx.catalog_generation, ctx.interrupted});
-  if (!attached.has_value()) {
-    return std::unexpected(std::move(attached.error()));
-  }
-  std::vector<std::vector<SqlValue>> rows;
-  while (true) {
-    auto step = vm->Step();
-    if (!step.has_value()) {
-      [[maybe_unused]] const Status detached = vm->DetachExecutionContext();
-      return std::unexpected(std::move(step.error()));
-    }
-    if (*step == VmStep::Done) {
-      break;
-    }
-    const auto row = vm->row();
-    std::vector<SqlValue> copy;
-    copy.reserve(row.size());
-    for (const SqlValue& cell : row) {
-      copy.push_back(cell.Clone());
-    }
-    rows.push_back(std::move(copy));
-  }
-  [[maybe_unused]] const Status detached = vm->DetachExecutionContext();
-  return rows;
+  return std::move(res->rows);
 }
 
 // Lossless integer conversion for explicit virtual-table ROWID values (matches SQLite's

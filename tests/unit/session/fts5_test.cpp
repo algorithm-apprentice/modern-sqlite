@@ -978,5 +978,22 @@ TEST(Fts5Test, ReviewerHardeningNearSavepointsMultiConnAndAuthorizerEdgeCases) {
   }
 }
 
+TEST(Fts5Test, TriggerSubqueryCanQueryConnectedFts5VirtualTable) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  ExecSql(db,
+          "CREATE VIRTUAL TABLE docs USING fts5(title);"
+          "INSERT INTO docs(rowid, title) VALUES (1, 'needle'), (2, 'haystack');"
+          "CREATE TABLE events(q TEXT);"
+          "CREATE TABLE hits(cnt INT);"
+          "CREATE TRIGGER tr_fts AFTER INSERT ON events BEGIN "
+          "  INSERT INTO hits SELECT count(*) FROM docs WHERE docs MATCH NEW.q; "
+          "END;"
+          "INSERT INTO events VALUES ('needle');");
+  EXPECT_EQ(QueryIntCol(db, "SELECT cnt FROM hits;"), (std::vector<std::int64_t>{1}));
+}
+
 }  // namespace
 }  // namespace modern_sqlite
