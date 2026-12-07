@@ -1062,6 +1062,7 @@ class BoundSelect final {
   [[nodiscard]] std::span<const BoundValuesGenerationRoot> native_values_generation_roots()
       const noexcept;
   [[nodiscard]] const BoundExpression& expression(BoundExpressionId id) const noexcept;
+  void MaskColumnExpressionToNull(BoundExpressionId id) noexcept;
   [[nodiscard]] const BoundQuery& root_query() const noexcept;
   [[nodiscard]] const BoundQuery& query(BoundQueryId id) const noexcept;
   [[nodiscard]] std::size_t query_count() const noexcept;

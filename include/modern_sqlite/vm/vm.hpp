@@ -71,6 +71,12 @@ struct VmAttachedDatabase {
   TransactionWriter* writer = nullptr;
 };
 
+struct VmProgressHandler {
+  int (*callback)(void*) = nullptr;
+  void* user_data = nullptr;
+  std::uint32_t interval = 0;
+};
+
 class VmExecutionContext final {
  public:
   // Every referenced capability must outlive the attached VM execution context.
@@ -92,6 +98,11 @@ class VmExecutionContext final {
     return *this;
   }
 
+  VmExecutionContext& WithProgressHandler(const VmProgressHandler* progress_handler) noexcept {
+    progress_handler_ = progress_handler;
+    return *this;
+  }
+
  private:
   friend class Vm;
 
@@ -101,6 +112,7 @@ class VmExecutionContext final {
   TransactionWriter* writer_ = nullptr;
   const TemporaryStorageFactory* temporary_storage_ = nullptr;
   const std::atomic<bool>* interrupt_flag_ = nullptr;
+  const VmProgressHandler* progress_handler_ = nullptr;
   std::span<const VmAttachedDatabase> extra_databases_{};
 };
 

@@ -747,8 +747,12 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
 
   auto opened = WriteSession::Open(effective_path, options);
   if (!opened.has_value()) {
-    const int rc = MapErrorCode(opened.error().code());
-    db->SetError(rc, opened.error().message());
+    int rc = MapErrorCode(opened.error().code());
+    if (rc != SQLITE_NOMEM && rc != SQLITE_MISUSE) {
+      rc = SQLITE_CANTOPEN;
+    }
+    db->SetError(rc, rc == SQLITE_CANTOPEN ? std::string_view{"unable to open database file"}
+                                           : opened.error().message());
     *ppDb = db.release();
     return rc;
   }
@@ -806,9 +810,10 @@ int sqlite3_errcode(sqlite3* db) {  // NOLINT(misc-const-correctness)
     return SQLITE_NOMEM;
   }
   const DbLockGuard lock{db};
-  return db->extended_result_codes
-             ? db->last_error_code
-             : static_cast<int>(static_cast<unsigned int>(db->last_error_code) & 0xFFU);
+  if (db->extended_result_codes) {
+    return sqlite3_extended_errcode(db);
+  }
+  return static_cast<int>(static_cast<unsigned int>(db->last_error_code) & 0xFFU);
 }
 
 int sqlite3_extended_errcode(sqlite3* db) {  // NOLINT(misc-const-correctness)
@@ -816,7 +821,26 @@ int sqlite3_extended_errcode(sqlite3* db) {  // NOLINT(misc-const-correctness)
     return SQLITE_NOMEM;
   }
   const DbLockGuard lock{db};
-  return db->last_error_code;
+  const int code = db->last_error_code;
+  if (code == SQLITE_CONSTRAINT) {
+    const std::string_view msg = db->last_error_message;
+    if (msg.find("CHECK constraint failed") != std::string_view::npos) {
+      return 275;  // SQLITE_CONSTRAINT_CHECK
+    }
+    if (msg.find("FOREIGN KEY constraint failed") != std::string_view::npos) {
+      return 787;  // SQLITE_CONSTRAINT_FOREIGNKEY
+    }
+    if (msg.find("NOT NULL constraint failed") != std::string_view::npos) {
+      return 1299;  // SQLITE_CONSTRAINT_NOTNULL
+    }
+    if (msg.find("PRIMARY KEY") != std::string_view::npos) {
+      return 1555;  // SQLITE_CONSTRAINT_PRIMARYKEY
+    }
+    if (msg.find("UNIQUE constraint failed") != std::string_view::npos) {
+      return 2067;  // SQLITE_CONSTRAINT_UNIQUE
+    }
+  }
+  return code;
 }
 
 const char* sqlite3_errmsg(sqlite3* db) {  // NOLINT(misc-const-correctness)
@@ -910,28 +934,30 @@ int sqlite3_db_readonly(sqlite3* db, const char* zDbName) {
   if (session == nullptr) {
     return -1;
   }
-  if (zDbName != nullptr && CaseInsensitiveAsciiEqual(zDbName, "temp")) {
-    return 0;
-  }
-  if (zDbName != nullptr && !CaseInsensitiveAsciiEqual(zDbName, "main")) {
-    return -1;
-  }
-  return session->read_only() ? 1 : 0;
+  return session->SchemaReadOnly(zDbName != nullptr ? std::string_view{zDbName}
+                                                    : std::string_view{"main"});
 }
 
 const char* sqlite3_db_filename(sqlite3* db,  // NOLINT(misc-const-correctness)
                                 const char* zDbName) {
   const DbLockGuard lock{db};
-  if (!IsUsableDb(db)) {
+  const auto* const session = GetUsableSession(db);
+  if (session == nullptr) {
     return nullptr;
   }
-  if (zDbName != nullptr && CaseInsensitiveAsciiEqual(zDbName, "temp")) {
-    return "";
+  if (zDbName == nullptr || CaseInsensitiveAsciiEqual(zDbName, "main")) {
+    return db->filename.c_str();
   }
-  if (zDbName != nullptr && !CaseInsensitiveAsciiEqual(zDbName, "main")) {
+  const auto path = session->SchemaFilePath(zDbName);
+  if (!path.has_value()) {
     return nullptr;
   }
-  return db->filename.c_str();
+  try {
+    db->cached_schema_filename.assign(*path);
+    return db->cached_schema_filename.c_str();
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
 }
 
 int sqlite3_db_config(sqlite3* db, int op, ...) {
@@ -943,17 +969,18 @@ int sqlite3_db_config(sqlite3* db, int op, ...) {
   va_list ap{};
   va_start(ap, op);
   int rc = SQLITE_ERROR;
-  if (op == SQLITE_DBCONFIG_ENABLE_FKEY) {
+  if (op == SQLITE_DBCONFIG_MAINDBNAME) {
+    [[maybe_unused]] const char* const name = va_arg(ap, const char*);
+    rc = SQLITE_OK;
+  } else if (op == SQLITE_DBCONFIG_LOOKASIDE) {
+    [[maybe_unused]] const void* const buf = va_arg(ap, void*);
+    [[maybe_unused]] const int sz = va_arg(ap, int);
+    [[maybe_unused]] const int cnt = va_arg(ap, int);
+    rc = SQLITE_OK;
+  } else if (op >= SQLITE_DBCONFIG_ENABLE_FKEY && op <= SQLITE_DBCONFIG_MAX) {
     const int arg = va_arg(ap, int);
     int* const out = va_arg(ap, int*);
-    bool current = session->foreign_keys();
-    if (arg >= 0) {
-      current = session->SetForeignKeys(arg != 0);
-    }
-    if (out != nullptr) {
-      *out = current ? 1 : 0;
-    }
-    rc = SQLITE_OK;
+    rc = HandleDbConfigOption(*db, *session, op, arg, out);
   }
   va_end(ap);
   if (rc == SQLITE_OK) {
@@ -1093,7 +1120,7 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   const bool was_busy = pStmt->has_row;
   pStmt->has_row = false;
   pStmt->column_values_populated = false;
-  if (!pStmt->pending_clear_bindings) {
+  if (!pStmt->pending_clear_bindings && pStmt->db->trace_mask == 0U) {
     WriteStep fast_step = WriteStep::kDone;
     if (pStmt->statement->TryStepFast(fast_step)) {
       pStmt->last_rc = SQLITE_OK;
@@ -1104,6 +1131,9 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
       }
       return SQLITE_DONE;
     }
+  }
+  if (!was_busy && !pStmt->trace_active && pStmt->db->trace_mask != 0U) {
+    EmitTraceStmtStart(*pStmt);
   }
   if (pStmt->pending_clear_bindings && !was_busy) {
     if (pStmt->statement->ClearBindings().has_value()) {
@@ -1119,6 +1149,9 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
     const int rc = MapErrorCode(stepped.error().code());
     pStmt->last_rc = rc;
     pStmt->db->SetError(rc, stepped.error().message());
+    if (pStmt->trace_active) {
+      EmitTraceProfileEnd(*pStmt);
+    }
     return rc;
   }
   pStmt->last_rc = SQLITE_OK;
@@ -1130,12 +1163,21 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
     } catch (const std::bad_alloc&) {
       pStmt->last_rc = SQLITE_NOMEM;
       pStmt->db->SetError(SQLITE_NOMEM, "out of memory");
+      if (pStmt->trace_active) {
+        EmitTraceProfileEnd(*pStmt);
+      }
       return SQLITE_NOMEM;
     }
   }
   if (*stepped == WriteStep::kRow) {
     pStmt->has_row = true;
+    if (pStmt->db->trace_mask != 0U) {
+      EmitTraceRow(*pStmt);
+    }
     return SQLITE_ROW;
+  }
+  if (pStmt->trace_active) {
+    EmitTraceProfileEnd(*pStmt);
   }
   return SQLITE_DONE;
 }
@@ -1145,6 +1187,9 @@ int sqlite3_reset(sqlite3_stmt* pStmt) {
     return SQLITE_OK;
   }
   const DbLockGuard lock{pStmt};
+  if (pStmt->trace_active) {
+    EmitTraceProfileEnd(*pStmt);
+  }
   pStmt->has_row = false;
   pStmt->column_values_populated = false;
   if (!pStmt->column_values.empty()) {
@@ -1192,6 +1237,9 @@ int sqlite3_finalize(sqlite3_stmt* pStmt) {
   int rc = SQLITE_OK;
   {
     const DbLockGuard lock{db};
+    if (pStmt->trace_active) {
+      EmitTraceProfileEnd(*pStmt);
+    }
     rc = pStmt->last_rc;
     if (pStmt->statement.has_value()) {
       auto fin = pStmt->statement->Finalize();
@@ -1272,6 +1320,14 @@ char* sqlite3_expanded_sql(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctn
   auto expanded = pStmt->statement->ExpandedSql(pStmt->pending_clear_bindings);
   if (!expanded.has_value()) {
     return nullptr;
+  }
+  if (pStmt->db != nullptr && pStmt->db->session.has_value()) {
+    const int len_limit = pStmt->db->session->Limit(WriteSession::LimitId::kLength, -1);
+    const int sql_limit = pStmt->db->session->Limit(WriteSession::LimitId::kSqlLength, -1);
+    if ((len_limit >= 0 && expanded->size() > static_cast<std::size_t>(len_limit)) ||
+        (sql_limit >= 0 && expanded->size() > static_cast<std::size_t>(sql_limit))) {
+      return nullptr;
+    }
   }
   return DuplicateToSqliteMalloc(*expanded);
 }
@@ -1399,8 +1455,17 @@ int sqlite3_bind_text(sqlite3_stmt* pStmt, int idx, const char* value, int nByte
   if (value == nullptr) {
     return BindSqlValue(pStmt, idx, SqlValue{});
   }
+  const auto max_bind_bytes = [&]() noexcept -> sqlite3_uint64 {
+    if (pStmt != nullptr && pStmt->db != nullptr && pStmt->db->session.has_value()) {
+      const int lim = pStmt->db->session->Limit(WriteSession::LimitId::kLength, -1);
+      if (lim >= 0) {
+        return static_cast<sqlite3_uint64>(lim);
+      }
+    }
+    return kMaxValueBytes;
+  };
   const std::size_t len = nByte < 0 ? std::strlen(value) : static_cast<std::size_t>(nByte);
-  if (len > kMaxValueBytes) {
+  if (len > max_bind_bytes()) {
     InvokeCustomDestructor(destructor, value);
     if (pStmt != nullptr && pStmt->db != nullptr) {
       pStmt->db->SetError(SQLITE_TOOBIG, "string or blob too big");
@@ -1448,7 +1513,12 @@ int sqlite3_bind_text64(sqlite3_stmt* pStmt, int idx, const char* value, sqlite3
   if (value == nullptr) {
     return BindSqlValue(pStmt, idx, SqlValue{});
   }
-  if (nByte > kMaxValueBytes) {
+  const sqlite3_uint64 max_len =
+      (pStmt != nullptr && pStmt->db != nullptr && pStmt->db->session.has_value())
+          ? static_cast<sqlite3_uint64>(
+                std::max(0, pStmt->db->session->Limit(WriteSession::LimitId::kLength, -1)))
+          : kMaxValueBytes;
+  if (nByte > max_len) {
     InvokeCustomDestructor(destructor, value);
     if (pStmt != nullptr && pStmt->db != nullptr) {
       pStmt->db->SetError(SQLITE_TOOBIG, "string or blob too big");
@@ -1491,7 +1561,12 @@ int sqlite3_bind_blob64(sqlite3_stmt* pStmt, int idx, const void* value, sqlite3
   if (value == nullptr) {
     return BindSqlValue(pStmt, idx, SqlValue{});
   }
-  if (nByte > kMaxValueBytes) {
+  const sqlite3_uint64 max_len =
+      (pStmt != nullptr && pStmt->db != nullptr && pStmt->db->session.has_value())
+          ? static_cast<sqlite3_uint64>(
+                std::max(0, pStmt->db->session->Limit(WriteSession::LimitId::kLength, -1)))
+          : kMaxValueBytes;
+  if (nByte > max_len) {
     InvokeCustomDestructor(destructor, value);
     if (pStmt != nullptr && pStmt->db != nullptr) {
       pStmt->db->SetError(SQLITE_TOOBIG, "string or blob too big");
@@ -1528,7 +1603,12 @@ int sqlite3_bind_zeroblob64(sqlite3_stmt* pStmt,
                             int idx,  // NOLINT(bugprone-easily-swappable-parameters)
                             sqlite3_uint64 n) {
   const DbLockGuard lock{pStmt};
-  if (n > kMaxValueBytes) {
+  const sqlite3_uint64 max_len =
+      (pStmt != nullptr && pStmt->db != nullptr && pStmt->db->session.has_value())
+          ? static_cast<sqlite3_uint64>(
+                std::max(0, pStmt->db->session->Limit(WriteSession::LimitId::kLength, -1)))
+          : kMaxValueBytes;
+  if (n > max_len) {
     if (pStmt != nullptr && pStmt->db != nullptr) {
       pStmt->db->SetError(SQLITE_TOOBIG, "string or blob too big");
     }
@@ -2004,7 +2084,8 @@ int sqlite3_create_function_v2(sqlite3* db, const char* zFunctionName,
   if (session == nullptr) {
     return fail(SQLITE_MISUSE, "invalid database handle");
   }
-  if (zFunctionName == nullptr || zFunctionName[0] == '\0' || nArg < -1 || nArg > 127) {
+  const int max_fn_args = session->Limit(WriteSession::LimitId::kFunctionArg, -1);
+  if (zFunctionName == nullptr || zFunctionName[0] == '\0' || nArg < -1 || nArg > max_fn_args) {
     return fail(SQLITE_MISUSE, "invalid function name or argument count");
   }
   const unsigned int enc = static_cast<unsigned int>(eTextRep) & 0x0FU;
@@ -2117,6 +2198,12 @@ int sqlite3_create_collation_v2(sqlite3* db, const char* zName, int eTextRep, vo
   if (enc != static_cast<unsigned int>(SQLITE_UTF8) &&
       enc != static_cast<unsigned int>(SQLITE_ANY)) {
     return fail(SQLITE_MISUSE, "only UTF-8 collations are supported");
+  }
+  for (const sqlite3_stmt* active_stmt : db->statements) {
+    if (active_stmt != nullptr && active_stmt->has_row) {
+      return fail(SQLITE_BUSY,
+                  "unable to delete/modify collation sequence due to active statements");
+    }
   }
   if (xCompare == nullptr) {
     auto removed = session->RemoveCollation(zName);

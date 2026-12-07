@@ -395,9 +395,13 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
     bool output_order_set = false;
 
     const auto check_interrupt = [&](std::size_t& ticks) -> Status {
-      if ((++ticks & 0x3ffU) == 0U && interrupt_flag_ != nullptr &&
-          interrupt_flag_->load(std::memory_order_acquire)) {
-        return std::unexpected(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+      if ((++ticks & 0x3ffU) == 0U) {
+        if (interrupt_flag_ != nullptr && interrupt_flag_->load(std::memory_order_acquire)) {
+          return std::unexpected(VmError(ErrorCode::kInterrupted, "VM execution was interrupted"));
+        }
+        if (CheckProgressCallback(1024U)) {
+          return std::unexpected(VmError(ErrorCode::kInterrupted, "interrupted"));
+        }
       }
       return {};
     };
@@ -749,7 +753,8 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
           if (inv.kind == BytecodeWindowFunctionKind::kAggregate &&
               inv.start_kind == BytecodeWindowFrameBoundKind::kUnboundedPreceding &&
               inv.end_kind == BytecodeWindowFrameBoundKind::kUnboundedFollowing &&
-              inv.exclude == BytecodeWindowFrameExclude::kNoOthers) {
+              inv.exclude == BytecodeWindowFrameExclude::kNoOthers &&
+              !inv_rt.aggregate_function->has_inverse()) {
             AggregateState state = inv_rt.aggregate_function->CreateState();
             const AggregateFunctionContext agg_ctx(*inv_rt.aggregate_collation,
                                                    ByteCount{limits_.maximum_value_bytes});
@@ -1022,6 +1027,19 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
               continue;
             }
             AggregateState state = inv_rt.aggregate_function->CreateState();
+            struct AggregateCleanupGuard {
+              const AggregateFunction* fn = nullptr;
+              AggregateState* st = nullptr;
+              ~AggregateCleanupGuard() {
+                if (fn != nullptr && st != nullptr && st->valid() && !st->finalized()) {
+                  [[maybe_unused]] const auto cleanup = fn->Finalize(*st);
+                }
+              }
+            };
+            const AggregateCleanupGuard cleanup_guard{
+                .fn = inv_rt.aggregate_function,
+                .st = &state,
+            };
             const AggregateFunctionContext agg_ctx(*inv_rt.aggregate_collation,
                                                    ByteCount{limits_.maximum_value_bytes});
             std::vector<SqlValue> args(inv.argument_fields.size());
@@ -1043,6 +1061,83 @@ DispatchResult Vm::Impl::Execute(std::uint32_t, const EvaluateWindowInstruction&
                   }
                 }
                 ++stepped_until;
+              }
+              auto val = inv_rt.aggregate_function->CurrentValue(state);
+              if (!val.has_value()) {
+                return std::unexpected(std::move(val.error()));
+              }
+              set_result(r, std::move(*val));
+            }
+            continue;
+          }
+
+          // Sliding-window incremental path for custom window functions with xInverse.
+          if (inv.kind == BytecodeWindowFunctionKind::kAggregate &&
+              inv.exclude == BytecodeWindowFrameExclude::kNoOthers &&
+              inv_rt.aggregate_function->has_inverse()) {
+            AggregateState state = inv_rt.aggregate_function->CreateState();
+            struct AggregateCleanupGuard {
+              const AggregateFunction* fn = nullptr;
+              AggregateState* st = nullptr;
+              ~AggregateCleanupGuard() {
+                if (fn != nullptr && st != nullptr && st->valid() && !st->finalized()) {
+                  [[maybe_unused]] const auto cleanup = fn->Finalize(*st);
+                }
+              }
+            };
+            const AggregateCleanupGuard cleanup_guard{
+                .fn = inv_rt.aggregate_function,
+                .st = &state,
+            };
+            const AggregateFunctionContext agg_ctx(*inv_rt.aggregate_collation,
+                                                   ByteCount{limits_.maximum_value_bytes});
+            std::vector<SqlValue> args(inv.argument_fields.size());
+            std::size_t win_start = 0U;
+            std::size_t win_end = 0U;
+            for (std::size_t r = 0U; r < part_size; ++r) {
+              if (auto ok = check_interrupt(work_ticks); !ok.has_value()) {
+                return std::unexpected(std::move(ok.error()));
+              }
+              const auto [f_start, f_end] = compute_bounds(r);
+              if (f_start >= win_end) {
+                while (win_start < win_end) {
+                  if (passes_filter(win_start)) {
+                    for (std::size_t a = 0; a < inv.argument_fields.size(); ++a) {
+                      args[a] = row_at(win_start)[inv.argument_fields[a]].Clone();
+                    }
+                    if (auto inv_st = inv_rt.aggregate_function->Inverse(state, agg_ctx, args);
+                        !inv_st.has_value()) {
+                      return std::unexpected(std::move(inv_st.error()));
+                    }
+                  }
+                  ++win_start;
+                }
+                win_start = f_start;
+                win_end = f_start;
+              }
+              while (win_end < f_end) {
+                if (passes_filter(win_end)) {
+                  for (std::size_t a = 0; a < inv.argument_fields.size(); ++a) {
+                    args[a] = row_at(win_end)[inv.argument_fields[a]].Clone();
+                  }
+                  if (auto step_st = inv_rt.aggregate_function->Step(state, agg_ctx, args);
+                      !step_st.has_value()) {
+                    return std::unexpected(std::move(step_st.error()));
+                  }
+                }
+                ++win_end;
+              }
+              while (win_start < f_start) {
+                if (passes_filter(win_start)) {
+                  for (std::size_t a = 0; a < inv.argument_fields.size(); ++a) {
+                    args[a] = row_at(win_start)[inv.argument_fields[a]].Clone();
+                  }
+                  if (auto inv_st = inv_rt.aggregate_function->Inverse(state, agg_ctx, args);
+                      !inv_st.has_value()) {
+                    return std::unexpected(std::move(inv_st.error()));
+                  }
+                }
+                ++win_start;
               }
               auto val = inv_rt.aggregate_function->CurrentValue(state);
               if (!val.has_value()) {

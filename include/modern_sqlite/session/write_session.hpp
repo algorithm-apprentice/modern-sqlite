@@ -113,6 +113,53 @@ class WriteSession final {
     constexpr bool operator==(const CheckpointResult&) const noexcept = default;
   };
 
+  enum class LimitId : int {
+    kLength = 0,
+    kSqlLength = 1,
+    kColumn = 2,
+    kExprDepth = 3,
+    kCompoundSelect = 4,
+    kVdbeOp = 5,
+    kFunctionArg = 6,
+    kAttached = 7,
+    kLikePatternLength = 8,
+    kVariableNumber = 9,
+    kTriggerDepth = 10,
+    kWorkerThreads = 11,
+  };
+
+  using AuthorizerCallback = int (*)(void* user_data, int action_code, const char* arg1,
+                                     const char* arg2, const char* db_name,
+                                     const char* trigger_or_view);
+  using ProgressCallback = int (*)(void* user_data);
+  using CommitHookCallback = int (*)(void* user_data);
+  using RollbackHookCallback = void (*)(void* user_data);
+  using UpdateHookCallback = void (*)(void* user_data, int operation, const char* db_name,
+                                      const char* table_name, std::int64_t rowid);
+  using WalHookCallback = int (*)(void* user_data, const char* db_name, int page_count);
+
+  struct CapturedDatabaseImage {
+    ByteBuffer bytes{};
+    std::uint32_t page_size = 4096U;
+    std::uint32_t page_count = 0U;
+  };
+
+  struct BlobHandleState {
+    std::string schema{};
+    std::string table{};
+    std::string column{};
+    std::uint16_t database_index = 0U;
+    std::size_t stored_slot = 0U;
+    std::int64_t rowid = 0;
+    std::uint32_t table_root_page = 0U;
+    std::uint64_t catalog_generation = 0U;
+    std::uint64_t mutation_generation = 0U;
+    ByteBuffer data{};
+    bool is_text = false;
+    bool writable = false;
+    bool expired = false;
+  };
+
   [[nodiscard]] static std::size_t SqlKeywordCount() noexcept;
   [[nodiscard]] static std::optional<std::string_view> SqlKeywordName(std::size_t index) noexcept;
   [[nodiscard]] static bool IsSqlKeyword(std::string_view text) noexcept;
@@ -171,6 +218,39 @@ class WriteSession final {
   [[nodiscard]] Status RegisterVirtualTableModule(std::shared_ptr<VirtualTableModule> module);
   [[nodiscard]] Status RemoveVirtualTableModule(std::string_view name);
   [[nodiscard]] Status DropVirtualTableModules(std::span<const std::string_view> keep_names);
+
+  [[nodiscard]] int Limit(LimitId id, int new_value) noexcept;
+  void SetProgressHandler(std::uint32_t interval, ProgressCallback callback,
+                          void* user_data) noexcept;
+  void SetAuthorizer(AuthorizerCallback callback, void* user_data) noexcept;
+  void SetCommitHook(CommitHookCallback callback, void* user_data) noexcept;
+  void SetRollbackHook(RollbackHookCallback callback, void* user_data) noexcept;
+  void SetUpdateHook(UpdateHookCallback callback, void* user_data) noexcept;
+  void SetWalHook(WalHookCallback callback, void* user_data) noexcept;
+
+  [[nodiscard]] bool HasSchema(std::string_view schema) const noexcept;
+  [[nodiscard]] std::optional<std::string_view> SchemaFilePath(
+      std::string_view schema) const noexcept;
+  [[nodiscard]] int SchemaReadOnly(std::string_view schema) const noexcept;
+  [[nodiscard]] std::uint64_t DatabaseChangeGeneration(std::string_view schema) const noexcept;
+
+  [[nodiscard]] Result<CapturedDatabaseImage> SerializeDatabase(std::string_view schema = "main");
+  [[nodiscard]] Status DeserializeDatabase(std::string_view schema, ByteView image,
+                                           bool read_only = false);
+  [[nodiscard]] Result<std::pair<std::uint32_t, std::uint32_t>> DatabasePageGeometry(
+      std::string_view schema = "main");
+  [[nodiscard]] Result<ByteBuffer> ReadDatabasePage(std::string_view schema,
+                                                    std::uint32_t page_number);
+  [[nodiscard]] Status ReplaceDatabaseFromPages(std::string_view schema,
+                                                std::span<const ByteView> pages,
+                                                std::uint32_t page_size);
+
+  [[nodiscard]] Result<BlobHandleState> OpenBlob(std::string_view schema, std::string_view table,
+                                                 std::string_view column, std::int64_t rowid,
+                                                 bool writable);
+  [[nodiscard]] Status ReopenBlob(BlobHandleState& blob, std::int64_t rowid);
+  [[nodiscard]] Status ReadBlob(BlobHandleState& blob, std::size_t offset, MutableByteView dst);
+  [[nodiscard]] Status WriteBlob(BlobHandleState& blob, std::size_t offset, ByteView src);
 
  private:
   friend class WriteStatement;

@@ -1220,6 +1220,8 @@ struct Vm::Impl {
   [[nodiscard]] Result<FastKernelOutcome> TryRunJoinFilterWindowKernel(
       std::uint64_t& step_instruction_count);
 
+  [[nodiscard]] bool CheckProgressCallback(std::uint64_t delta_ops) noexcept;
+
   const BytecodeProgram* program_;
   BtreeDatabase* database_ = nullptr;
   Pager* pager_ = nullptr;
@@ -1227,6 +1229,8 @@ struct Vm::Impl {
   TransactionWriter* writer_ = nullptr;
   const TemporaryStorageFactory* temporary_storage_ = nullptr;
   const std::atomic<bool>* interrupt_flag_ = nullptr;
+  const VmProgressHandler* progress_handler_ = nullptr;
+  std::uint64_t progress_op_accum_ = 0U;
   const FunctionRegistry* functions_;
   std::span<const Collation* const> available_collations_;
   const VirtualTableRegistry* virtual_tables_;

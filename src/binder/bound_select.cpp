@@ -589,6 +589,16 @@ const BoundExpression& BoundSelect::expression(BoundExpressionId id) const noexc
   return impl_->expressions[id.value()];
 }
 
+void BoundSelect::MaskColumnExpressionToNull(BoundExpressionId id) noexcept {
+  if (impl_ == nullptr || id.value() >= impl_->expressions.size()) {
+    return;
+  }
+  BoundExpression& expr = impl_->expressions[id.value()];
+  expr.payload = BoundLiteralExpression{};
+  expr.properties.affinity = TypeAffinity::kNone;
+  expr.properties.truth_hint = BoundTruthHint::kNone;
+}
+
 const BoundQuery& BoundSelect::root_query() const noexcept { return impl_->root_query; }
 
 const BoundQuery& BoundSelect::query(BoundQueryId id) const noexcept {

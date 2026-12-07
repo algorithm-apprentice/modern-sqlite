@@ -206,7 +206,9 @@ struct CustomAggregateHooks {
   Status (*step)(std::optional<ByteBuffer>& storage, const AggregateFunctionContext& context,
                  std::span<const SqlValue> arguments, void* user_data) = nullptr;
   Result<SqlValue> (*finalize)(std::optional<ByteBuffer>& storage, void* user_data) = nullptr;
-  Result<SqlValue> (*value)(const std::optional<ByteBuffer>& storage, void* user_data) = nullptr;
+  Result<SqlValue> (*value)(std::optional<ByteBuffer>& storage, void* user_data) = nullptr;
+  Status (*inverse)(std::optional<ByteBuffer>& storage, const AggregateFunctionContext& context,
+                    std::span<const SqlValue> arguments, void* user_data) = nullptr;
   void* user_data = nullptr;
 };
 
@@ -242,6 +244,10 @@ class AggregateFunction final {
   [[nodiscard]] constexpr bool supports_window() const noexcept {
     return kind_ != Kind::kCustom || custom_hooks_.value != nullptr;
   }
+  [[nodiscard]] constexpr bool has_inverse() const noexcept {
+    return kind_ == Kind::kCustom && custom_hooks_.inverse != nullptr;
+  }
+  [[nodiscard]] constexpr bool is_custom() const noexcept { return kind_ == Kind::kCustom; }
   [[nodiscard]] constexpr BuiltinAggregateKind builtin_kind() const noexcept {
     switch (kind_) {
       case Kind::kCount:
@@ -371,7 +377,9 @@ class AggregateFunction final {
   [[nodiscard]] Result<AggregateStepEffect> Step(AggregateState& state,
                                                  const AggregateFunctionContext& context,
                                                  std::span<const SqlValue> arguments) const;
-  [[nodiscard]] Result<SqlValue> CurrentValue(const AggregateState& state) const;
+  [[nodiscard]] Status Inverse(AggregateState& state, const AggregateFunctionContext& context,
+                               std::span<const SqlValue> arguments) const;
+  [[nodiscard]] Result<SqlValue> CurrentValue(AggregateState& state) const;
   [[nodiscard]] Result<SqlValue> Finalize(AggregateState& state) const;
 
  private:
