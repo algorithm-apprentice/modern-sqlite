@@ -61,64 +61,33 @@ struct PassThroughSlot {
 [[nodiscard]] bool IsSyntaxConstantWindowOffset(const SyntaxTree& tree, ExpressionId root) {
   std::vector<ExpressionId> stack{root};
   while (!stack.empty()) {
-    const ExpressionId current = stack.back();
+    const Expression& expr = tree.expression(stack.back());
     stack.pop_back();
     const bool ok = std::visit(
-        [&](const auto& payload) -> bool {
+        [](const auto& payload) -> bool {
           using Payload = std::decay_t<decltype(payload)>;
           if constexpr (std::is_same_v<Payload, LiteralExpression>) {
             return payload.kind != LiteralKind::CurrentDate &&
                    payload.kind != LiteralKind::CurrentTime &&
                    payload.kind != LiteralKind::CurrentTimestamp;
-          } else if constexpr (std::is_same_v<Payload, VariableExpression>) {
-            return true;
-          } else if constexpr (std::is_same_v<Payload, ParenthesizedExpression>) {
-            stack.push_back(payload.inner);
-            return true;
-          } else if constexpr (std::is_same_v<Payload, UnaryExpression> ||
-                               std::is_same_v<Payload, CastExpression> ||
-                               std::is_same_v<Payload, CollateExpression> ||
-                               std::is_same_v<Payload, NullTestExpression>) {
-            stack.push_back(payload.operand);
-            return true;
           } else if constexpr (std::is_same_v<Payload, BinaryExpression>) {
-            if (IsPatternOperation(payload.op)) {
-              return false;
-            }
-            stack.push_back(payload.left);
-            stack.push_back(payload.right);
-            return true;
-          } else if constexpr (std::is_same_v<Payload, BetweenExpression>) {
-            stack.push_back(payload.operand);
-            stack.push_back(payload.low);
-            stack.push_back(payload.high);
-            return true;
-          } else if constexpr (std::is_same_v<Payload, CaseExpression>) {
-            if (payload.base.has_value()) {
-              stack.push_back(*payload.base);
-            }
-            for (const CaseWhenClause& branch : payload.branches) {
-              stack.push_back(branch.when);
-              stack.push_back(branch.then);
-            }
-            if (payload.else_expression.has_value()) {
-              stack.push_back(*payload.else_expression);
-            }
-            return true;
-          } else if constexpr (std::is_same_v<Payload, InExpression>) {
-            stack.push_back(payload.operand);
-            for (const ExpressionId val : payload.values) {
-              stack.push_back(val);
-            }
-            return true;
+            return !IsPatternOperation(payload.op);
           } else {
-            return false;
+            return std::is_same_v<Payload, VariableExpression> ||
+                   std::is_same_v<Payload, ParenthesizedExpression> ||
+                   std::is_same_v<Payload, UnaryExpression> ||
+                   std::is_same_v<Payload, CastExpression> ||
+                   std::is_same_v<Payload, CollateExpression> ||
+                   std::is_same_v<Payload, NullTestExpression> ||
+                   std::is_same_v<Payload, BetweenExpression> ||
+                   std::is_same_v<Payload, CaseExpression> || std::is_same_v<Payload, InExpression>;
           }
         },
-        tree.expression(current).payload);
+        expr.payload);
     if (!ok) {
       return false;
     }
+    ForEachDirectExpressionChild(expr, [&](ExpressionId child) { stack.push_back(child); });
   }
   return true;
 }

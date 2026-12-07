@@ -529,72 +529,67 @@ template <typename Bound>
 
 template <typename Bound>
 [[nodiscard]] bool ExpressionIsDeterministic(const Bound& bound_select, BoundExpressionId id) {
-  if (!IsValidExpressionId(bound_select, id)) {
-    return false;
-  }
-  const BoundExpression& expression = bound_select.expression(id);
-  return std::visit(
-      [&](const auto& payload) -> bool {
-        using Payload = std::decay_t<decltype(payload)>;
-        if constexpr (std::is_same_v<Payload, BoundLiteralExpression> ||
-                      std::is_same_v<Payload, BoundLiteralTokenExpression> ||
-                      std::is_same_v<Payload, BoundColumnExpression> ||
-                      std::is_same_v<Payload, BoundRowIdExpression> ||
-                      std::is_same_v<Payload, BoundParameterExpression>) {
-          return true;
-        } else if constexpr (std::is_same_v<Payload, BoundUnaryExpression> ||
-                             std::is_same_v<Payload, BoundTruthTestExpression> ||
-                             std::is_same_v<Payload, BoundLikelihoodExpression> ||
-                             std::is_same_v<Payload, BoundCollateExpression> ||
-                             std::is_same_v<Payload, BoundCastExpression> ||
-                             std::is_same_v<Payload, BoundAffinityExpression>) {
-          return ExpressionIsDeterministic(bound_select, payload.operand);
-        } else if constexpr (std::is_same_v<Payload, BoundBinaryExpression> ||
-                             std::is_same_v<Payload, BoundComparisonExpression>) {
-          return ExpressionIsDeterministic(bound_select, payload.left) &&
-                 ExpressionIsDeterministic(bound_select, payload.right);
-        } else if constexpr (std::is_same_v<Payload, BoundBetweenExpression>) {
-          return ExpressionIsDeterministic(bound_select, payload.operand) &&
-                 ExpressionIsDeterministic(bound_select, payload.low) &&
-                 ExpressionIsDeterministic(bound_select, payload.high);
-        } else if constexpr (std::is_same_v<Payload, BoundCaseExpression>) {
-          if (!ExpressionIsDeterministic(bound_select, payload.base)) {
-            return false;
-          }
-          for (const BoundCaseBranch& branch : payload.branches) {
-            if (!ExpressionIsDeterministic(bound_select, branch.when) ||
-                !ExpressionIsDeterministic(bound_select, branch.then)) {
+  struct Frame {
+    BoundExpressionId expression;
+    std::size_t next_child = 0;
+  };
+  compiler_detail::ContinuationStack<Frame> pending;
+  Frame current{.expression = id};
+  while (true) {
+    if (!IsValidExpressionId(bound_select, current.expression)) {
+      return false;
+    }
+    const BoundExpression& expression = bound_select.expression(current.expression);
+    if (current.next_child == 0U) {
+      const bool allowed = std::visit(
+          [&](const auto& payload) -> bool {
+            using Payload = std::decay_t<decltype(payload)>;
+            if constexpr (std::is_same_v<Payload, BoundLiteralExpression> ||
+                          std::is_same_v<Payload, BoundLiteralTokenExpression> ||
+                          std::is_same_v<Payload, BoundColumnExpression> ||
+                          std::is_same_v<Payload, BoundRowIdExpression> ||
+                          std::is_same_v<Payload, BoundParameterExpression> ||
+                          std::is_same_v<Payload, BoundUnaryExpression> ||
+                          std::is_same_v<Payload, BoundTruthTestExpression> ||
+                          std::is_same_v<Payload, BoundLikelihoodExpression> ||
+                          std::is_same_v<Payload, BoundCollateExpression> ||
+                          std::is_same_v<Payload, BoundCastExpression> ||
+                          std::is_same_v<Payload, BoundAffinityExpression> ||
+                          std::is_same_v<Payload, BoundBinaryExpression> ||
+                          std::is_same_v<Payload, BoundComparisonExpression> ||
+                          std::is_same_v<Payload, BoundBetweenExpression> ||
+                          std::is_same_v<Payload, BoundCaseExpression> ||
+                          std::is_same_v<Payload, BoundAliasReferenceExpression> ||
+                          std::is_same_v<Payload, BoundCoalesceExpression> ||
+                          std::is_same_v<Payload, BoundConditionalExpression>) {
+              return true;
+            } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
+              return !payload.query.has_value();
+            } else if constexpr (std::is_same_v<Payload, BoundScalarCallExpression>) {
+              return payload.function.value() < bound_select.functions().size() &&
+                     bound_select.functions()[payload.function.value()].deterministic;
+            } else {
               return false;
             }
-          }
-          return !payload.else_expression.has_value() ||
-                 ExpressionIsDeterministic(bound_select, *payload.else_expression);
-        } else if constexpr (std::is_same_v<Payload, BoundAliasReferenceExpression>) {
-          return ExpressionIsDeterministic(bound_select, payload.target);
-        } else if constexpr (std::is_same_v<Payload, BoundInExpression>) {
-          return !payload.query.has_value() &&
-                 ExpressionIsDeterministic(bound_select, payload.operand) &&
-                 std::ranges::all_of(payload.values, [&](BoundExpressionId value) {
-                   return ExpressionIsDeterministic(bound_select, value);
-                 });
-        } else if constexpr (std::is_same_v<Payload, BoundScalarCallExpression>) {
-          if (payload.function.value() >= bound_select.functions().size() ||
-              !bound_select.functions()[payload.function.value()].deterministic) {
-            return false;
-          }
-          return std::ranges::all_of(payload.arguments, [&](BoundExpressionId argument) {
-            return ExpressionIsDeterministic(bound_select, argument);
-          });
-        } else if constexpr (std::is_same_v<Payload, BoundCoalesceExpression> ||
-                             std::is_same_v<Payload, BoundConditionalExpression>) {
-          return std::ranges::all_of(payload.arguments, [&](BoundExpressionId argument) {
-            return ExpressionIsDeterministic(bound_select, argument);
-          });
-        } else {
-          return false;
-        }
-      },
-      expression.payload);
+          },
+          expression.payload);
+      if (!allowed) {
+        return false;
+      }
+    }
+    const auto child = binder_detail::OrdinaryExpressionChild(expression, current.next_child);
+    if (child.has_value()) {
+      ++current.next_child;
+      if (binder_detail::OrdinaryExpressionChild(expression, current.next_child).has_value()) {
+        pending.Push(Frame{current});
+      }
+      current = Frame{.expression = *child};
+    } else if (pending.empty()) {
+      return true;
+    } else {
+      current = pending.Pop();
+    }
+  }
 }
 
 template <typename Bound>

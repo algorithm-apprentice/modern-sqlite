@@ -1,10 +1,12 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/session/write_session.hpp"
 
@@ -167,6 +169,150 @@ TEST(OptimizerC2ExecutionTest, LikeAndGlobPrefixIndexScansMatchSqliteBlobSemanti
   // Global aggregate over LIKE prefix index scan.
   EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM t WHERE grp = 7 AND a LIKE 'ab%';"),
             (std::vector<std::int64_t>{4}));
+
+  // Global aggregates over STRICT table LIKE & GLOB prefix scans (covering & non-covering).
+  ExecSql(db,
+          "CREATE TABLE ts2(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, p TEXT, v INT) "
+          "STRICT;"
+          "CREATE INDEX idx_ts2_name ON ts2(name COLLATE NOCASE);"
+          "CREATE INDEX idx_ts2_p ON ts2(p);"
+          "INSERT INTO ts2 VALUES (1, 'abc', 'src/a', 10), (2, 'ABD', 'src/b', 20), "
+          "(3, 'xyz', 'doc/c', 30);"
+          "ANALYZE;");
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM ts2 WHERE name LIKE 'ab%';"),
+            (std::vector<std::int64_t>{2}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT SUM(v) FROM ts2 WHERE name LIKE 'ab%';"),
+            (std::vector<std::int64_t>{30}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT COUNT(*) FROM ts2 WHERE p GLOB 'src/*';"),
+            (std::vector<std::int64_t>{2}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT SUM(v) FROM ts2 WHERE p GLOB 'src/*';"),
+            (std::vector<std::int64_t>{30}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT MIN(name) = 'abc' FROM ts2 WHERE name LIKE 'ab%';"),
+            (std::vector<std::int64_t>{1}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT MAX(p) = 'src/b' FROM ts2 WHERE p GLOB 'src/*';"),
+            (std::vector<std::int64_t>{1}));
+
+  // Embedded NUL byte in LIKE & GLOB patterns matches SQLite 3.54.1 (truncates at NUL).
+  ExecSql(db,
+          "CREATE TABLE tn(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE, g TEXT);"
+          "CREATE INDEX idx_tn_s ON tn(s COLLATE NOCASE);"
+          "CREATE INDEX idx_tn_g ON tn(g);"
+          "INSERT INTO tn VALUES "
+          "  (1, 'a' || char(0) || 'b', 'a' || char(0) || 'b'),"
+          "  (2, 'a' || char(0) || 'c', 'a' || char(0) || 'c'),"
+          "  (3, 'ax', 'ax'),"
+          "  (4, 'a', 'a');"
+          "ANALYZE;");
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM tn WHERE s LIKE ('a' || char(0) || 'b%') ORDER BY id;"),
+            (std::vector<std::int64_t>{1, 2, 4}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM tn WHERE s LIKE char(97, 0, 98, 37) ORDER BY id;"),
+            (std::vector<std::int64_t>{1, 2, 4}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM tn WHERE g GLOB ('a' || char(0) || 'b*') ORDER BY id;"),
+            (std::vector<std::int64_t>{1, 2, 4}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM tn WHERE g GLOB char(97, 0, 98, 42) ORDER BY id;"),
+            (std::vector<std::int64_t>{1, 2, 4}));
+
+  // Deterministic custom like() override must NOT be bypassed by built-in LIKE prefix indexing.
+  const auto custom_like = [](const ScalarFunctionContext&, std::span<const SqlValue> args,
+                              void*) -> Result<SqlValue> {
+    if (args.size() != 2U || args[1].type() != SqlValueType::Text) {
+      return SqlValue::Integer(0);
+    }
+    const auto tv = args[1].text_value();
+    return SqlValue::Integer(tv.has_value() && tv->bytes() == "zzz" ? 1 : 0);
+  };
+  ASSERT_TRUE(db.RegisterScalarFunction("like", FunctionArity::Exact(2),
+                                        FunctionDeterminism::Deterministic, custom_like)
+                  .has_value());
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM t WHERE a LIKE 'ab%' ORDER BY id;"),
+            (std::vector<std::int64_t>{7}));
+}
+
+TEST(OptimizerC2ExecutionTest, VerifierEdgeCasesForRowidInOrderBlockGroupedEarlyStopAndVtab) {
+  auto opened = WriteSession::Open(":memory:");
+  ASSERT_TRUE(opened.has_value());
+  WriteSession& db = *opened;
+
+  ExecSql(db,
+          "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, c INT);"
+          "CREATE INDEX idx_ab ON t(a, b);"
+          "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200) "
+          "INSERT INTO t SELECT x, x % 25, x % 5, 200 - x FROM cnt;"
+          "CREATE TABLE t1(id INTEGER PRIMARY KEY, x INT);"
+          "CREATE TABLE t2(id INTEGER PRIMARY KEY, y INT);"
+          "INSERT INTO t1 VALUES (1, 10), (2, 20);"
+          "INSERT INTO t2 VALUES (1, 100), (2, 200), (3, 300);"
+          "CREATE VIRTUAL TABLE ft USING fts5(body);"
+          "INSERT INTO ft VALUES ('hello world'), ('goodbye');"
+          "ANALYZE;");
+
+  // Rowid IN + LIMIT without ORDER BY, LIMIT 0, OFFSET/LIMIT, EXISTS, scalar & correlated subquery.
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM t WHERE id IN (3, 1, 2) LIMIT 2;"),
+            (std::vector<std::int64_t>{1, 2}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM t WHERE id IN (1, 2) LIMIT 0;"),
+            (std::vector<std::int64_t>{}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT id FROM t WHERE id IN (1, 2, 3) LIMIT 1 OFFSET 1;"),
+            (std::vector<std::int64_t>{2}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT EXISTS(SELECT 1 FROM t WHERE id IN (1, 2));"),
+            (std::vector<std::int64_t>{1}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT EXISTS(SELECT 1 FROM t WHERE id IN (1, 2) AND id = 2);"),
+            (std::vector<std::int64_t>{1}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT (SELECT id FROM t WHERE id IN (1, 2));"),
+            (std::vector<std::int64_t>{1}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT (SELECT t2.y FROM t2 WHERE t2.id IN (t1.id, t1.id + 1) "
+                        "LIMIT 1) FROM t1 ORDER BY t1.id;"),
+            (std::vector<std::int64_t>{100, 200}));
+
+  // UNION ALL, UNION ALL ORDER BY, and DISTINCT with rowid IN & index IN.
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT id FROM t WHERE id IN (1, 2) "
+                        "UNION ALL SELECT id FROM t WHERE id IN (2);"),
+            (std::vector<std::int64_t>{1, 2, 2}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT id FROM t WHERE id IN (1, 2) "
+                        "UNION ALL SELECT id FROM t WHERE id IN (2) ORDER BY id DESC;"),
+            (std::vector<std::int64_t>{2, 2, 1}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT DISTINCT a FROM t WHERE id IN (1, 2, 26) ORDER BY a;"),
+            (std::vector<std::int64_t>{1, 2}));
+
+  // CloseOrderBlockSources & EmitGroupedEarlyStopCompletion with open in_relation.
+  EXPECT_EQ(QueryIntCol(db, "SELECT (SELECT c FROM t WHERE a IN (1, 2) ORDER BY a, c LIMIT 1);"),
+            (std::vector<std::int64_t>{24}));
+  EXPECT_EQ(QueryIntCol(db, "SELECT (SELECT c FROM t WHERE a IN (1, 2) ORDER BY a, b, c LIMIT 1);"),
+            (std::vector<std::int64_t>{24}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT (SELECT COUNT(c) FROM t WHERE a = 1 AND b IN (1, 2) "
+                        "GROUP BY a LIMIT 1);"),
+            (std::vector<std::int64_t>{8}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT a FROM t WHERE a = 1 AND b IN (1, 2) GROUP BY a "
+                        "UNION ALL SELECT 9 LIMIT 1;"),
+            (std::vector<std::int64_t>{1}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT EXISTS(SELECT 1 FROM t WHERE a = 1 AND b IN (1, 2) "
+                        "GROUP BY a);"),
+            (std::vector<std::int64_t>{1}));
+
+  // Top-N joined rowid IN with ordered_inner_loop (ordered_rejected + lookup != nullptr).
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT t1.x FROM t1 JOIN t2 ON t2.id IN (t1.id, t1.id + 1) "
+                        "ORDER BY t2.id LIMIT 1;"),
+            (std::vector<std::int64_t>{10}));
+
+  // Window subquery inside IN with LIMIT & inside scalar subquery.
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT id FROM t2 WHERE id IN "
+                        "(SELECT row_number() OVER () FROM t1) LIMIT 1;"),
+            (std::vector<std::int64_t>{1}));
+  EXPECT_EQ(QueryIntCol(db,
+                        "SELECT (SELECT y FROM t2 WHERE id IN "
+                        "(SELECT row_number() OVER () FROM t1));"),
+            (std::vector<std::int64_t>{100}));
+
+  // Virtual table inside scalar subquery (FilterVirtualCursor in read subroutine).
+  EXPECT_EQ(QueryIntCol(db, "SELECT (SELECT COUNT(*) FROM ft WHERE ft MATCH 'hello');"),
+            (std::vector<std::int64_t>{1}));
 }
 
 }  // namespace

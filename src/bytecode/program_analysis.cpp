@@ -63,6 +63,7 @@ enum class SubroutineVisitState : std::uint8_t {
   switch (InstructionKindOf(instruction)) {
     case InstructionKind::OpenRead:
     case InstructionKind::Close:
+    case InstructionKind::FilterVirtualCursor:
     case InstructionKind::Rewind:
     case InstructionKind::Next:
     case InstructionKind::Last:

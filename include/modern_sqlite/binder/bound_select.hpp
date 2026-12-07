@@ -159,6 +159,7 @@ struct BoundScalarFunction {
   std::string name{};
   bool deterministic = false;
   bool uses_collation = false;
+  bool is_builtin = true;
   ColumnArgumentUse column_argument_use{};
 };
 

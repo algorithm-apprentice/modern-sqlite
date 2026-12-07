@@ -105,7 +105,8 @@ class ScalarFunction final {
         determinism_(determinism),
         collation_use_(collation_use),
         custom_callback_(custom_callback),
-        user_data_(user_data) {}
+        user_data_(user_data),
+        is_builtin_(false) {}
 
   [[nodiscard]] constexpr std::string_view name() const noexcept { return name_; }
   [[nodiscard]] constexpr FunctionArity arity() const noexcept { return arity_; }
@@ -115,6 +116,7 @@ class ScalarFunction final {
   [[nodiscard]] constexpr bool uses_collation() const noexcept {
     return collation_use_ == FunctionCollationUse::Required;
   }
+  [[nodiscard]] constexpr bool is_builtin() const noexcept { return is_builtin_; }
   [[nodiscard]] ColumnArgumentUse column_argument_use() const noexcept;
 
   [[nodiscard]] Result<SqlValue> Invoke(const ScalarFunctionContext& context,
@@ -130,6 +132,7 @@ class ScalarFunction final {
   ScalarFunctionCallback callback_ = nullptr;
   CustomScalarFunctionCallback custom_callback_ = nullptr;
   void* user_data_ = nullptr;
+  bool is_builtin_ = true;
 };
 
 enum class AggregateExtremumKind : std::uint8_t {

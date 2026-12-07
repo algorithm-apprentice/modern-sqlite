@@ -502,52 +502,7 @@ void NormalizeDefaultVariables(std::vector<Expression>& expressions, ExpressionI
       expression.payload = LiteralExpression{.kind = LiteralKind::Null, .token = variable->token};
       continue;
     }
-    if (const auto* unary = std::get_if<UnaryExpression>(&expression.payload); unary != nullptr) {
-      pending.push_back(unary->operand);
-    } else if (const auto* binary = std::get_if<BinaryExpression>(&expression.payload);
-               binary != nullptr) {
-      pending.push_back(binary->left);
-      pending.push_back(binary->right);
-    } else if (const auto* function = std::get_if<FunctionCallExpression>(&expression.payload);
-               function != nullptr) {
-      pending.insert(pending.end(), function->arguments.begin(), function->arguments.end());
-      for (const OrderingTerm& term : function->order_by) {
-        pending.push_back(term.expression);
-      }
-      if (function->filter.has_value()) {
-        pending.push_back(*function->filter);
-      }
-    } else if (const auto* collate = std::get_if<CollateExpression>(&expression.payload);
-               collate != nullptr) {
-      pending.push_back(collate->operand);
-    } else if (const auto* cast = std::get_if<CastExpression>(&expression.payload);
-               cast != nullptr) {
-      pending.push_back(cast->operand);
-    } else if (const auto* null_test = std::get_if<NullTestExpression>(&expression.payload);
-               null_test != nullptr) {
-      pending.push_back(null_test->operand);
-    } else if (const auto* between = std::get_if<BetweenExpression>(&expression.payload);
-               between != nullptr) {
-      pending.push_back(between->operand);
-      pending.push_back(between->low);
-      pending.push_back(between->high);
-    } else if (const auto* case_expr = std::get_if<CaseExpression>(&expression.payload);
-               case_expr != nullptr) {
-      if (case_expr->base.has_value()) {
-        pending.push_back(*case_expr->base);
-      }
-      for (const CaseWhenClause& branch : case_expr->branches) {
-        pending.push_back(branch.when);
-        pending.push_back(branch.then);
-      }
-      if (case_expr->else_expression.has_value()) {
-        pending.push_back(*case_expr->else_expression);
-      }
-    } else if (const auto* parenthesized =
-                   std::get_if<ParenthesizedExpression>(&expression.payload);
-               parenthesized != nullptr) {
-      pending.push_back(parenthesized->inner);
-    }
+    ForEachDirectExpressionChild(expression, [&](ExpressionId child) { pending.push_back(child); });
   }
 }
 
@@ -560,52 +515,7 @@ void NormalizeDefaultVariables(std::vector<Expression>& expressions, ExpressionI
     if (std::holds_alternative<VariableExpression>(expression.payload)) {
       return true;
     }
-    if (const auto* unary = std::get_if<UnaryExpression>(&expression.payload); unary != nullptr) {
-      pending.push_back(unary->operand);
-    } else if (const auto* binary = std::get_if<BinaryExpression>(&expression.payload);
-               binary != nullptr) {
-      pending.push_back(binary->left);
-      pending.push_back(binary->right);
-    } else if (const auto* function = std::get_if<FunctionCallExpression>(&expression.payload);
-               function != nullptr) {
-      pending.insert(pending.end(), function->arguments.begin(), function->arguments.end());
-      for (const OrderingTerm& term : function->order_by) {
-        pending.push_back(term.expression);
-      }
-      if (function->filter.has_value()) {
-        pending.push_back(*function->filter);
-      }
-    } else if (const auto* collate = std::get_if<CollateExpression>(&expression.payload);
-               collate != nullptr) {
-      pending.push_back(collate->operand);
-    } else if (const auto* cast = std::get_if<CastExpression>(&expression.payload);
-               cast != nullptr) {
-      pending.push_back(cast->operand);
-    } else if (const auto* null_test = std::get_if<NullTestExpression>(&expression.payload);
-               null_test != nullptr) {
-      pending.push_back(null_test->operand);
-    } else if (const auto* between = std::get_if<BetweenExpression>(&expression.payload);
-               between != nullptr) {
-      pending.push_back(between->operand);
-      pending.push_back(between->low);
-      pending.push_back(between->high);
-    } else if (const auto* case_expr = std::get_if<CaseExpression>(&expression.payload);
-               case_expr != nullptr) {
-      if (case_expr->base.has_value()) {
-        pending.push_back(*case_expr->base);
-      }
-      for (const CaseWhenClause& branch : case_expr->branches) {
-        pending.push_back(branch.when);
-        pending.push_back(branch.then);
-      }
-      if (case_expr->else_expression.has_value()) {
-        pending.push_back(*case_expr->else_expression);
-      }
-    } else if (const auto* parenthesized =
-                   std::get_if<ParenthesizedExpression>(&expression.payload);
-               parenthesized != nullptr) {
-      pending.push_back(parenthesized->inner);
-    }
+    ForEachDirectExpressionChild(expression, [&](ExpressionId child) { pending.push_back(child); });
   }
   return false;
 }
@@ -1494,14 +1404,8 @@ class CatalogLoader final {
       if (std::holds_alternative<WildcardExpression>(expression.payload)) {
         return std::unexpected(Corruption("schema expression contains a wildcard"));
       }
-      if (const auto* unary = std::get_if<UnaryExpression>(&expression.payload); unary != nullptr) {
-        pending.push_back(unary->operand);
-      } else if (const auto* binary = std::get_if<BinaryExpression>(&expression.payload);
-                 binary != nullptr) {
-        pending.push_back(binary->left);
-        pending.push_back(binary->right);
-      } else if (const auto* function = std::get_if<FunctionCallExpression>(&expression.payload);
-                 function != nullptr) {
+      if (const auto* function = std::get_if<FunctionCallExpression>(&expression.payload);
+          function != nullptr) {
         if (function->distinct) {
           return std::unexpected(Corruption("schema expression contains a DISTINCT function call"));
         }
@@ -1519,38 +1423,9 @@ class CatalogLoader final {
             return valid;
           }
         }
-        pending.insert(pending.end(), function->arguments.begin(), function->arguments.end());
-      } else if (const auto* collate = std::get_if<CollateExpression>(&expression.payload);
-                 collate != nullptr) {
-        pending.push_back(collate->operand);
-      } else if (const auto* cast = std::get_if<CastExpression>(&expression.payload);
-                 cast != nullptr) {
-        pending.push_back(cast->operand);
-      } else if (const auto* null_test = std::get_if<NullTestExpression>(&expression.payload);
-                 null_test != nullptr) {
-        pending.push_back(null_test->operand);
-      } else if (const auto* between = std::get_if<BetweenExpression>(&expression.payload);
-                 between != nullptr) {
-        pending.push_back(between->operand);
-        pending.push_back(between->low);
-        pending.push_back(between->high);
-      } else if (const auto* case_expr = std::get_if<CaseExpression>(&expression.payload);
-                 case_expr != nullptr) {
-        if (case_expr->base.has_value()) {
-          pending.push_back(*case_expr->base);
-        }
-        for (const CaseWhenClause& branch : case_expr->branches) {
-          pending.push_back(branch.when);
-          pending.push_back(branch.then);
-        }
-        if (case_expr->else_expression.has_value()) {
-          pending.push_back(*case_expr->else_expression);
-        }
-      } else if (const auto* parenthesized =
-                     std::get_if<ParenthesizedExpression>(&expression.payload);
-                 parenthesized != nullptr) {
-        pending.push_back(parenthesized->inner);
       }
+      ForEachDirectExpressionChild(expression,
+                                   [&](ExpressionId child) { pending.push_back(child); });
     }
     return {};
   }

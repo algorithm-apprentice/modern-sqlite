@@ -555,7 +555,8 @@ class GlobalAggregateAccessEmitter final {
                                                   [](const PhysicalIndexEquality& equality) {
                                                     return equality.reject_null;
                                                   }) ||
-                              traversal.start.expression != nullptr;
+                              (traversal.start.expression != nullptr &&
+                               !traversal.start.expression->synthetic_text_key.has_value());
 
     std::optional<Label> preopen_completion;
     if (limit_ != nullptr) {
@@ -849,7 +850,8 @@ class GlobalAggregateAccessEmitter final {
                                                   [](const PhysicalIndexEquality& equality) {
                                                     return equality.reject_null;
                                                   }) ||
-                              traversal.start.expression != nullptr;
+                              (traversal.start.expression != nullptr &&
+                               !traversal.start.expression->synthetic_text_key.has_value());
 
     std::optional<Label> preopen_completion;
     if (limit_ != nullptr) {
@@ -1691,7 +1693,8 @@ class GlobalAggregateAccessEmitter final {
                                                   [](const PhysicalIndexEquality& equality) {
                                                     return equality.reject_null;
                                                   }) ||
-                              traversal.start.expression != nullptr;
+                              (traversal.start.expression != nullptr &&
+                               !traversal.start.expression->synthetic_text_key.has_value());
 
     std::optional<Label> preopen_completion;
     if (limit_ != nullptr) {

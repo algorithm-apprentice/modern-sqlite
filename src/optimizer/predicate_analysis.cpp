@@ -362,8 +362,23 @@ void MarkRequiredSourceValues(const BoundQueryView& bound_select, BoundSourceId 
          IsOneRowIndexLookup(bound_select, node);
 }
 
+[[nodiscard]] bool CandidateUsesInSource(const ReadAccessCandidate& candidate) noexcept {
+  if (const auto* index = std::get_if<IndexCandidatePlan>(&candidate.payload); index != nullptr) {
+    return IndexHasInSource(index->node);
+  }
+  if (const auto* rowid = std::get_if<RowIdCandidatePlan>(&candidate.payload); rowid != nullptr) {
+    return rowid->in_source.has_value();
+  }
+  return false;
+}
+
 [[nodiscard]] bool LoopIsCheaperProperSubset(const ReadAccessCandidate& left,
                                              const ReadAccessCandidate& right) {
+  // Never clamp or inflate costs across an IN-list multi-seek loop and a non-IN sibling; adding an
+  // IN constraint multiplies seeks/setup cost and neither is a proper subset of the other.
+  if (CandidateUsesInSource(left) != CandidateUsesInSource(right)) {
+    return false;
+  }
   const auto& left_cost = left.published.cost;
   const auto& right_cost = right.published.cost;
   if (left_cost.run_log_est > right_cost.run_log_est &&
@@ -371,7 +386,8 @@ void MarkRequiredSourceValues(const BoundQueryView& bound_select, BoundSourceId 
     return false;
   }
   if (left.published.index == right.published.index &&
-      left.published.equality_term_count < right.published.equality_term_count) {
+      left.published.equality_term_count < right.published.equality_term_count &&
+      !(left.published.covering && !right.published.covering)) {
     return true;
   }
   if (LoopTermCount(left) >= LoopTermCount(right) ||
@@ -506,7 +522,7 @@ void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
     return std::nullopt;
   }
   const BoundScalarFunction& fn = bound.functions()[call->function.value()];
-  if (!fn.deterministic) {
+  if (!fn.deterministic || !fn.is_builtin) {
     return std::nullopt;
   }
   const bool is_like = CatalogNamesEqual(fn.name, "like");
@@ -527,7 +543,8 @@ void AdjustLoopSubsetCost(std::span<const ReadAccessCandidate> loops,
     return std::nullopt;
   }
   const std::string_view pattern = text_opt->bytes();
-  if (pattern.empty()) {
+  // Built-in LIKE/GLOB truncate patterns at embedded NUL bytes; avoid range scans on NUL patterns.
+  if (pattern.empty() || pattern.find('\0') != std::string_view::npos) {
     return std::nullopt;
   }
   const auto col = LoopColumnOf(bound, core, call->arguments[1]);
@@ -597,7 +614,7 @@ ExtractInListConstraint(const BoundQueryView& bound, const BoundSelectCore& core
       }
       const BoundQuery& sq = bound.owner().query(sq_id);
       if (sq.destination != BoundQueryDestination::Membership || sq.output_columns.size() != 1U ||
-          sq.recursive != nullptr) {
+          sq.recursive != nullptr || sq.window != nullptr) {
         return std::optional<InListConstraint>{};
       }
       SourceMask rhs_mask = 0;

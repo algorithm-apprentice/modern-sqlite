@@ -552,6 +552,115 @@ inline constexpr std::uint64_t kCoroutineNotInitialized = 1U;
 inline constexpr std::uint64_t kCoroutineLive = 2U;
 inline constexpr std::uint64_t kCoroutineEnded = 4U;
 
+template <typename T>
+inline constexpr bool kIsBaseSorterOrTopNOp =
+    std::is_same_v<T, CheckTopNInstruction> || std::is_same_v<T, CloseSorterInstruction> ||
+    std::is_same_v<T, CloseTopNInstruction> || std::is_same_v<T, InsertEncodedSorterInstruction> ||
+    std::is_same_v<T, InsertEncodedTopNInstruction> || std::is_same_v<T, InsertSorterInstruction> ||
+    std::is_same_v<T, InsertTopNInstruction> || std::is_same_v<T, NextSorterInstruction> ||
+    std::is_same_v<T, NextTopNInstruction> || std::is_same_v<T, OpenSorterInstruction> ||
+    std::is_same_v<T, OpenTopNInstruction> || std::is_same_v<T, ReadSorterFieldInstruction> ||
+    std::is_same_v<T, ReadTopNFieldInstruction> || std::is_same_v<T, ResetSorterInstruction> ||
+    std::is_same_v<T, ResetTopNInstruction> || std::is_same_v<T, RewindSorterInstruction> ||
+    std::is_same_v<T, RewindTopNInstruction>;
+
+template <typename T>
+inline constexpr bool kIsRelationOrAggregateOp =
+    std::is_same_v<T, CheckRelationLookupInstruction> ||
+    std::is_same_v<T, CheckRelationMembershipInstruction> ||
+    std::is_same_v<T, CloseAggregateInstruction> || std::is_same_v<T, CloseRelationInstruction> ||
+    std::is_same_v<T, CompareRecordsInstruction> ||
+    std::is_same_v<T, ContainsRelationInstruction> ||
+    std::is_same_v<T, DeleteRelationInstruction> ||
+    std::is_same_v<T, FinalizeAggregateInstruction> ||
+    std::is_same_v<T, InsertRelationInstruction> || std::is_same_v<T, NextRelationInstruction> ||
+    std::is_same_v<T, OpenAggregateInstruction> || std::is_same_v<T, OpenRelationInstruction> ||
+    std::is_same_v<T, PopRelationInstruction> ||
+    std::is_same_v<T, ProbeRelationMembershipInstruction> ||
+    std::is_same_v<T, ReadRelationFieldInstruction> ||
+    std::is_same_v<T, ResetAggregateInstruction> || std::is_same_v<T, ResetRelationInstruction> ||
+    std::is_same_v<T, RewindRelationInstruction> || std::is_same_v<T, SealRelationInstruction> ||
+    std::is_same_v<T, StepAggregateInstruction> || std::is_same_v<T, EvaluateWindowInstruction>;
+
+template <typename T>
+inline constexpr bool kIsCursorOp =
+    std::is_same_v<T, AppendRowIdListInstruction> ||
+    std::is_same_v<T, CallColumnScalarInstruction> ||
+    std::is_same_v<T, CheckIndexRangeInstruction> || std::is_same_v<T, ClearRowIdListInstruction> ||
+    std::is_same_v<T, CloseCursorInstruction> || std::is_same_v<T, CloseWriteCursorInstruction> ||
+    std::is_same_v<T, FilterVirtualCursorInstruction> || std::is_same_v<T, LastInstruction> ||
+    std::is_same_v<T, NextInstruction> || std::is_same_v<T, NextRelationPrefixInstruction> ||
+    std::is_same_v<T, NextRowIdListInstruction> || std::is_same_v<T, NullRowInstruction> ||
+    std::is_same_v<T, OpenMutationCursorInstruction> ||
+    std::is_same_v<T, OpenReadCursorInstruction> || std::is_same_v<T, OpenWriteCursorInstruction> ||
+    std::is_same_v<T, PreviousInstruction> || std::is_same_v<T, ReadFieldInstruction> ||
+    std::is_same_v<T, ReadRowIdInstruction> || std::is_same_v<T, RewindInstruction> ||
+    std::is_same_v<T, RewindRowIdListInstruction> || std::is_same_v<T, SeekIndexInstruction> ||
+    std::is_same_v<T, SeekRelationPrefixInstruction> || std::is_same_v<T, SeekRowIdInstruction> ||
+    std::is_same_v<T, SeekTableRowIdInstruction>;
+
+template <typename T>
+inline constexpr bool kIsBaseMutationOrSchemaOp =
+    std::is_same_v<T, BuildTableRecordInstruction> ||
+    std::is_same_v<T, CheckInsertRowIdInstruction> ||
+    std::is_same_v<T, CheckRowIdExistsInstruction> ||
+    std::is_same_v<T, CheckUniqueIndexInstruction> ||
+    std::is_same_v<T, CheckUpdateRowIdInstruction> || std::is_same_v<T, ClearStat1Instruction> ||
+    std::is_same_v<T, CreateIndexRootInstruction> ||
+    std::is_same_v<T, CreateTableRootInstruction> ||
+    std::is_same_v<T, DeleteConflictingRowInstruction> ||
+    std::is_same_v<T, DeleteCurrentTableInstruction> || std::is_same_v<T, DeleteIndexInstruction> ||
+    std::is_same_v<T, DeleteTableInstruction> ||
+    std::is_same_v<T, EnsureDatabaseInitializedInstruction> ||
+    std::is_same_v<T, FindUniqueIndexConflictInstruction> ||
+    std::is_same_v<T, InsertIndexInstruction> || std::is_same_v<T, InsertTableInstruction> ||
+    std::is_same_v<T, LoadAutoIncrementInstruction> ||
+    std::is_same_v<T, ResolveInsertRowIdInstruction> ||
+    std::is_same_v<T, StoreAutoIncrementInstruction> ||
+    std::is_same_v<T, UpdateAutoIncrementMaxInstruction> ||
+    std::is_same_v<T, UpdateCurrentTableInstruction> || std::is_same_v<T, UpdateTableInstruction>;
+
+template <typename T>
+inline constexpr bool kIsBaseValueOrControlOp =
+    std::is_same_v<T, ApplyAffinityInstruction> || std::is_same_v<T, BinaryInstruction> ||
+    std::is_same_v<T, CallScalarInstruction> || std::is_same_v<T, CallSubroutineInstruction> ||
+    std::is_same_v<T, CancelCoroutineInstruction> || std::is_same_v<T, CastInstruction> ||
+    std::is_same_v<T, CompareInstruction> || std::is_same_v<T, CopyInstruction> ||
+    std::is_same_v<T, CurrentTimeInstruction> || std::is_same_v<T, EncodeRecordInstruction> ||
+    std::is_same_v<T, EndCoroutineInstruction> || std::is_same_v<T, HaltConstraintInstruction> ||
+    std::is_same_v<T, RaiseInstruction> || std::is_same_v<T, StrictTypeCheckInstruction> ||
+    std::is_same_v<T, HaltInstruction> || std::is_same_v<T, InitCoroutineInstruction> ||
+    std::is_same_v<T, JumpIfInstruction> || std::is_same_v<T, JumpInstruction> ||
+    std::is_same_v<T, LoadConstantInstruction> || std::is_same_v<T, LoadParameterInstruction> ||
+    std::is_same_v<T, MoveInstruction> || std::is_same_v<T, MustBeIntegerInstruction> ||
+    std::is_same_v<T, OnceInstruction> || std::is_same_v<T, RealAffinityInstruction> ||
+    std::is_same_v<T, RealStorageAffinityInstruction> || std::is_same_v<T, ResultRowInstruction> ||
+    std::is_same_v<T, ResumeCoroutineInstruction> ||
+    std::is_same_v<T, ReturnSubroutineInstruction> || std::is_same_v<T, UnaryInstruction> ||
+    std::is_same_v<T, YieldCoroutineInstruction>;
+
+template <typename T>
+inline constexpr bool kIsSchemaMetadataOp = std::is_same_v<T, ComputeIndexStat1Instruction> ||
+                                            std::is_same_v<T, ComputeTableStat1Instruction> ||
+                                            std::is_same_v<T, IncrementSchemaCookieInstruction>;
+
+template <typename Variant>
+struct AllInstructionsClassified;
+
+template <typename... Ts>
+struct AllInstructionsClassified<std::variant<Ts...>> {
+  static constexpr bool value =
+      (((static_cast<int>(kIsBaseSorterOrTopNOp<Ts>) +
+         static_cast<int>(kIsRelationOrAggregateOp<Ts>) + static_cast<int>(kIsCursorOp<Ts>) +
+         static_cast<int>(kIsBaseMutationOrSchemaOp<Ts>) +
+         static_cast<int>(kIsBaseValueOrControlOp<Ts>) + static_cast<int>(kIsSchemaMetadataOp<Ts>) +
+         static_cast<int>(std::is_same_v<Ts, InsertSorterIndexInstruction>)) == 1) &&
+       ...);
+};
+
+static_assert(AllInstructionsClassified<Instruction>::value,
+              "every Instruction alternative must belong to exactly one opcode trait family");
+
 [[nodiscard]] ProgramResult<std::size_t> ComputeOwnedBytes(const ProgramInput& input,
                                                            const ProgramLimits& limits,
                                                            OwnedByteMeasure measure);

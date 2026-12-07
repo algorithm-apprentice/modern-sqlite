@@ -169,58 +169,6 @@ struct SpanReplacement {
   return false;
 }
 
-template <typename Fn>
-void ForEachDirectExpressionChild(const Expression& expr, Fn&& fn) {
-  std::visit(
-      [&](const auto& payload) {
-        using P = std::decay_t<decltype(payload)>;
-        if constexpr (std::is_same_v<P, UnaryExpression> || std::is_same_v<P, CollateExpression> ||
-                      std::is_same_v<P, CastExpression> || std::is_same_v<P, NullTestExpression>) {
-          fn(payload.operand);
-        } else if constexpr (std::is_same_v<P, ParenthesizedExpression>) {
-          fn(payload.inner);
-        } else if constexpr (std::is_same_v<P, BinaryExpression>) {
-          fn(payload.left);
-          fn(payload.right);
-        } else if constexpr (std::is_same_v<P, BetweenExpression>) {
-          fn(payload.operand);
-          fn(payload.low);
-          fn(payload.high);
-        } else if constexpr (std::is_same_v<P, CaseExpression>) {
-          if (payload.base.has_value()) {
-            fn(*payload.base);
-          }
-          for (const CaseWhenClause& br : payload.branches) {
-            fn(br.when);
-            fn(br.then);
-          }
-          if (payload.else_expression.has_value()) {
-            fn(*payload.else_expression);
-          }
-        } else if constexpr (std::is_same_v<P, InExpression>) {
-          fn(payload.operand);
-          for (const ExpressionId v : payload.values) {
-            fn(v);
-          }
-        } else if constexpr (std::is_same_v<P, FunctionCallExpression>) {
-          for (const ExpressionId arg : payload.arguments) {
-            fn(arg);
-          }
-          for (const OrderingTerm& ord : payload.order_by) {
-            fn(ord.expression);
-          }
-          if (payload.filter.has_value()) {
-            fn(*payload.filter);
-          }
-        } else if constexpr (std::is_same_v<P, RaiseExpression>) {
-          if (payload.message.has_value()) {
-            fn(*payload.message);
-          }
-        }
-      },
-      expr.payload);
-}
-
 [[nodiscard]] ExpressionId UnwrapParensAndCollate(const SyntaxTree& tree,
                                                   ExpressionId id) noexcept {
   while (true) {
