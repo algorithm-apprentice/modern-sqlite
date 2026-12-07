@@ -165,6 +165,9 @@ class VirtualTable {
   [[nodiscard]] virtual Status Sync() { return {}; }
   [[nodiscard]] virtual Status Commit() { return {}; }
   [[nodiscard]] virtual Status Rollback() { return {}; }
+  [[nodiscard]] virtual Status Savepoint(int /*savepoint_id*/) { return {}; }
+  [[nodiscard]] virtual Status Release(int /*savepoint_id*/) { return {}; }
+  [[nodiscard]] virtual Status RollbackTo(int /*savepoint_id*/) { return {}; }
   [[nodiscard]] virtual Status Rename(std::string_view) {
     return std::unexpected(
         Error::Create(ErrorCode::Generic, "virtual table does not support RENAME"));

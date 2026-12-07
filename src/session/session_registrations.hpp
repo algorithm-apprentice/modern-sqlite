@@ -83,15 +83,29 @@ class SessionRegistrationTable final {
   [[nodiscard]] Status DropModules(std::span<const std::string_view> keep_names);
   [[nodiscard]] Status SetConnectedVirtualTable(std::string table_name, std::string module_name,
                                                 std::vector<std::string> module_arguments,
-                                                std::shared_ptr<VirtualTable> instance);
+                                                std::shared_ptr<VirtualTable> instance,
+                                                std::uint64_t data_version = 0U,
+                                                RootPageId shadow_root_page = {});
   [[nodiscard]] Status RemoveConnectedVirtualTable(std::string_view table_name);
+  [[nodiscard]] Status RemoveConnectedVirtualTableIfMatches(std::string_view table_name,
+                                                            const VirtualTable* instance);
   [[nodiscard]] Status ClearConnectedVirtualTables();
   [[nodiscard]] std::shared_ptr<VirtualTableModule> FindModule(std::string_view name) const;
   [[nodiscard]] std::shared_ptr<VirtualTable> FindConnectedVirtualTable(
       std::string_view table_name) const;
-  [[nodiscard]] Status SyncConnectedVirtualTables(const CatalogSnapshot& catalog,
-                                                  BtreeDatabase* database = nullptr,
-                                                  std::uint32_t schema_format = 4U);
+  struct ConnectedVirtualTableSnapshot {
+    ConnectedVirtualTableEntry entry{};
+    std::uint64_t synced_data_version = 0U;
+    RootPageId shadow_root_page{};
+  };
+  [[nodiscard]] std::optional<ConnectedVirtualTableSnapshot> FindConnectedVirtualTableSnapshot(
+      std::string_view table_name) const;
+  [[nodiscard]] bool has_shadow_tables() const noexcept { return has_shadow_tables_; }
+  [[nodiscard]] bool NeedsShadowVirtualTableSync(std::uint64_t live_data_version) const noexcept;
+  [[nodiscard]] Status SyncConnectedVirtualTables(
+      const CatalogSnapshot& catalog, BtreeDatabase* database = nullptr,
+      std::uint32_t schema_format = 4U, std::optional<std::uint64_t> data_version = std::nullopt,
+      std::span<const std::shared_ptr<VirtualTable>> skip_reload_instances = {});
 
  private:
   struct CustomScalarEntry {
@@ -115,6 +129,14 @@ class SessionRegistrationTable final {
     std::optional<FunctionArity> arity;
   };
 
+  struct ConnectedVirtualTableRecord {
+    ConnectedVirtualTableEntry entry{};
+    bool is_shadow = false;
+    bool needs_load = false;
+    std::uint64_t synced_data_version = 0U;
+    RootPageId shadow_root_page{};
+  };
+
   [[nodiscard]] Status RebuildSnapshot();
 
   std::uint64_t next_generation_ = 1U;
@@ -125,7 +147,8 @@ class SessionRegistrationTable final {
   std::vector<std::shared_ptr<VirtualTableModule>> custom_modules_;
   std::vector<std::string> removed_core_modules_;
   std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> eponymous_tables_;
-  std::vector<ConnectedVirtualTableEntry> connected_tables_;
+  std::vector<ConnectedVirtualTableRecord> connected_tables_;
+  bool has_shadow_tables_ = false;
   std::shared_ptr<const SessionRegistrationSnapshot> snapshot_;
 };
 

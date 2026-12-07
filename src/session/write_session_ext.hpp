@@ -6,6 +6,7 @@
 #include "modern_sqlite/base/result.hpp"
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/catalog/catalog.hpp"
+#include "modern_sqlite/syntax/ast.hpp"
 #include "write_session_state.hpp"
 
 namespace modern_sqlite::session_detail {
@@ -15,9 +16,28 @@ enum class AuthorizationOutcome : std::uint8_t {
   IgnoreStatement,
 };
 
+struct AuthorizeSelectOptions {
+  bool emit_select_action = true;
+  std::size_t skip_leading_projection_exprs = 0U;
+  bool skip_table_only_read_check = false;
+  bool skip_root_where_expr = false;
+  const char* trigger_or_view = nullptr;
+};
+
 [[nodiscard]] Result<AuthorizationOutcome> AuthorizeBoundStatement(
     const SessionAuthorizerState& authorizer, BoundStatement& statement,
-    const CatalogSnapshot& catalog);
+    const CatalogSnapshot& catalog, const AuthorizeSelectOptions& select_opts = {});
+
+struct SessionRegistrationSnapshot;
+
+[[nodiscard]] Result<AuthorizationOutcome> AuthorizeSyntaxDmlStatement(
+    const SessionAuthorizerState& authorizer, const SyntaxTree& tree,
+    const CatalogSnapshotPtr& catalog, const SessionRegistrationSnapshot* registrations = nullptr,
+    const SessionLimitsState* limits = nullptr, bool probe_subclauses = true,
+    const char* trigger_or_view = nullptr);
+
+[[nodiscard]] Status ValidateParameterCountLimit(const SessionLimitsState& limits,
+                                                 std::size_t parameter_count);
 
 [[nodiscard]] Status ValidateStatementLimits(const SessionLimitsState& limits,
                                              const BoundStatement& statement);

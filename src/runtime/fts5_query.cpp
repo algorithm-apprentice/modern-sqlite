@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <queue>
 #include <span>
 #include <string>
 #include <string_view>
@@ -173,13 +174,22 @@ struct QTok {
   return out;
 }
 
-void ApplyColumnFilterRecursive(Fts5QueryNode& node, const std::vector<bool>& mask) {
-  node.allowed_columns = IntersectMasks(node.allowed_columns, mask);
-  if (node.left != nullptr) {
-    ApplyColumnFilterRecursive(*node.left, mask);
-  }
-  if (node.right != nullptr) {
-    ApplyColumnFilterRecursive(*node.right, mask);
+constexpr std::size_t kMaxQueryDepth = 128U;
+constexpr std::size_t kMaxQueryNodes = 16384U;
+
+void ApplyColumnFilterIterative(Fts5QueryNode& root, const std::vector<bool>& mask) {
+  std::vector<Fts5QueryNode*> stack;
+  stack.push_back(&root);
+  while (!stack.empty()) {
+    Fts5QueryNode* const node = stack.back();
+    stack.pop_back();
+    node->allowed_columns = IntersectMasks(node->allowed_columns, mask);
+    if (node->right != nullptr) {
+      stack.push_back(node->right.get());
+    }
+    if (node->left != nullptr) {
+      stack.push_back(node->left.get());
+    }
   }
 }
 
@@ -201,11 +211,22 @@ class QueryParser final {
       return std::unexpected(
           Error::Create(ErrorCode::Generic, "fts5: syntax error near \"" + Peek().text + "\""));
     }
-    ApplyColumnFilterRecursive(**expr, default_mask_);
+    ApplyColumnFilterIterative(**expr, default_mask_);
     return expr;
   }
 
  private:
+  [[nodiscard]] Result<std::unique_ptr<Fts5QueryNode>> AllocNode(Fts5QueryNode::Kind kind) {
+    if (node_count_ >= kMaxQueryNodes) {
+      return std::unexpected(
+          Error::Create(ErrorCode::TooLarge, "fts5: query expression too complex"));
+    }
+    ++node_count_;
+    auto node = std::make_unique<Fts5QueryNode>();
+    node->kind = kind;
+    return node;
+  }
+
   [[nodiscard]] const QTok& Peek(std::size_t offset = 0U) const noexcept {
     const std::size_t idx = std::min(pos_ + offset, tokens_.size() - 1U);
     return tokens_[idx];
@@ -232,22 +253,26 @@ class QueryParser final {
     return std::nullopt;
   }
 
+  // SQLite FTS5 operator precedence (lowest to highest):
+  //   OR < explicit AND < NOT < implicit AND (adjacency) < column filter < primary
   [[nodiscard]] Result<std::unique_ptr<Fts5QueryNode>> ParseOr() {
-    auto lhs = ParseAnd();
+    auto lhs = ParseExplicitAnd();
     if (!lhs.has_value()) {
       return lhs;
     }
     while (IsKeyword(Peek(), "OR")) {
       Advance();
-      auto rhs = ParseAnd();
+      auto rhs = ParseExplicitAnd();
       if (!rhs.has_value()) {
         return rhs;
       }
-      auto node = std::make_unique<Fts5QueryNode>();
-      node->kind = Fts5QueryNode::Kind::Or;
-      node->left = std::move(*lhs);
-      node->right = std::move(*rhs);
-      lhs = std::move(node);
+      auto node = AllocNode(Fts5QueryNode::Kind::Or);
+      if (!node.has_value()) {
+        return node;
+      }
+      (*node)->left = std::move(*lhs);
+      (*node)->right = std::move(*rhs);
+      lhs = std::move(*node);
     }
     return lhs;
   }
@@ -263,46 +288,67 @@ class QueryParser final {
     return true;
   }
 
-  [[nodiscard]] Result<std::unique_ptr<Fts5QueryNode>> ParseAnd() {
+  [[nodiscard]] Result<std::unique_ptr<Fts5QueryNode>> ParseExplicitAnd() {
     auto lhs = ParseNot();
     if (!lhs.has_value()) {
       return lhs;
     }
-    while (true) {
-      if (IsKeyword(Peek(), "AND")) {
-        Advance();
-      } else if (!CanStartPrimary()) {
-        break;
-      }
+    while (IsKeyword(Peek(), "AND")) {
+      Advance();
       auto rhs = ParseNot();
       if (!rhs.has_value()) {
         return rhs;
       }
-      auto node = std::make_unique<Fts5QueryNode>();
-      node->kind = Fts5QueryNode::Kind::And;
-      node->left = std::move(*lhs);
-      node->right = std::move(*rhs);
-      lhs = std::move(node);
+      auto node = AllocNode(Fts5QueryNode::Kind::And);
+      if (!node.has_value()) {
+        return node;
+      }
+      (*node)->left = std::move(*lhs);
+      (*node)->right = std::move(*rhs);
+      lhs = std::move(*node);
     }
     return lhs;
   }
 
   [[nodiscard]] Result<std::unique_ptr<Fts5QueryNode>> ParseNot() {
-    auto lhs = ParseColFilter();
+    auto lhs = ParseImplicitAnd();
     if (!lhs.has_value()) {
       return lhs;
     }
     while (IsKeyword(Peek(), "NOT")) {
       Advance();
+      auto rhs = ParseImplicitAnd();
+      if (!rhs.has_value()) {
+        return rhs;
+      }
+      auto node = AllocNode(Fts5QueryNode::Kind::Not);
+      if (!node.has_value()) {
+        return node;
+      }
+      (*node)->left = std::move(*lhs);
+      (*node)->right = std::move(*rhs);
+      lhs = std::move(*node);
+    }
+    return lhs;
+  }
+
+  [[nodiscard]] Result<std::unique_ptr<Fts5QueryNode>> ParseImplicitAnd() {
+    auto lhs = ParseColFilter();
+    if (!lhs.has_value()) {
+      return lhs;
+    }
+    while (CanStartPrimary()) {
       auto rhs = ParseColFilter();
       if (!rhs.has_value()) {
         return rhs;
       }
-      auto node = std::make_unique<Fts5QueryNode>();
-      node->kind = Fts5QueryNode::Kind::Not;
-      node->left = std::move(*lhs);
-      node->right = std::move(*rhs);
-      lhs = std::move(node);
+      auto node = AllocNode(Fts5QueryNode::Kind::And);
+      if (!node.has_value()) {
+        return node;
+      }
+      (*node)->left = std::move(*lhs);
+      (*node)->right = std::move(*rhs);
+      lhs = std::move(*node);
     }
     return lhs;
   }
@@ -362,15 +408,21 @@ class QueryParser final {
       return inner;
     }
     if (filter_mask.has_value()) {
-      ApplyColumnFilterRecursive(**inner, *filter_mask);
+      ApplyColumnFilterIterative(**inner, *filter_mask);
     }
     return inner;
   }
 
   [[nodiscard]] Result<std::unique_ptr<Fts5QueryNode>> ParsePrimary() {
     if (Peek().kind == QTokKind::LParen) {
+      if (depth_ >= kMaxQueryDepth) {
+        return std::unexpected(
+            Error::Create(ErrorCode::TooLarge, "fts5: query expression nesting depth exceeded"));
+      }
+      ++depth_;
       Advance();
       auto inner = ParseOr();
+      --depth_;
       if (!inner.has_value()) {
         return inner;
       }
@@ -388,28 +440,36 @@ class QueryParser final {
     if (!phrase.has_value()) {
       return std::unexpected(std::move(phrase.error()));
     }
-    auto node = std::make_unique<Fts5QueryNode>();
-    node->kind = Fts5QueryNode::Kind::Phrase;
-    node->allowed_columns = MakeAllColumnsMask(column_names_.size());
-    node->phrases.push_back(std::move(*phrase));
+    auto node = AllocNode(Fts5QueryNode::Kind::Phrase);
+    if (!node.has_value()) {
+      return node;
+    }
+    (*node)->allowed_columns = MakeAllColumnsMask(column_names_.size());
+    (*node)->phrases.push_back(std::move(*phrase));
     return node;
   }
 
   [[nodiscard]] Result<std::unique_ptr<Fts5QueryNode>> ParseNear() {
     Advance();  // NEAR
     Advance();  // '('
-    auto node = std::make_unique<Fts5QueryNode>();
-    node->kind = Fts5QueryNode::Kind::Near;
-    node->allowed_columns = MakeAllColumnsMask(column_names_.size());
-    node->near_distance = 10U;
+    auto node = AllocNode(Fts5QueryNode::Kind::Near);
+    if (!node.has_value()) {
+      return node;
+    }
+    (*node)->allowed_columns = MakeAllColumnsMask(column_names_.size());
+    (*node)->near_distance = 10U;
 
     while (Peek().kind != QTokKind::RParen && Peek().kind != QTokKind::Comma &&
            Peek().kind != QTokKind::Eof) {
+      if (++node_count_ > kMaxQueryNodes) {
+        return std::unexpected(
+            Error::Create(ErrorCode::TooLarge, "fts5: query expression too complex"));
+      }
       auto ph = ParsePhrase();
       if (!ph.has_value()) {
         return std::unexpected(std::move(ph.error()));
       }
-      node->phrases.push_back(std::move(*ph));
+      (*node)->phrases.push_back(std::move(*ph));
     }
     if (Peek().kind == QTokKind::Comma) {
       Advance();
@@ -429,9 +489,9 @@ class QueryParser final {
           parsed = std::numeric_limits<std::uint32_t>::max();
         }
       }
-      node->near_distance = static_cast<std::uint32_t>(parsed);
+      (*node)->near_distance = static_cast<std::uint32_t>(parsed);
     }
-    if (Peek().kind != QTokKind::RParen || node->phrases.empty()) {
+    if (Peek().kind != QTokKind::RParen || (*node)->phrases.empty()) {
       return std::unexpected(Error::Create(ErrorCode::Generic, "fts5: syntax error in NEAR(...)"));
     }
     Advance();
@@ -491,6 +551,8 @@ class QueryParser final {
   std::span<const std::string> column_names_;
   std::vector<bool> default_mask_;
   std::size_t pos_ = 0U;
+  std::size_t depth_ = 0U;
+  std::size_t node_count_ = 0U;
 };
 
 [[nodiscard]] std::vector<Fts5Posting> CollectTermPostings(const Fts5InvertedIndex& index,
@@ -632,61 +694,98 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
       }
     }
     std::vector<Fts5MatchHit> matched_hits;
-    for (const auto& [col, slots] : by_col) {
+    for (auto& [col, slots] : by_col) {
       static_cast<void>(col);
       bool all_in_col = true;
-      for (const auto& list : slots) {
+      for (auto& list : slots) {
         if (list.empty()) {
           all_in_col = false;
           break;
         }
+        std::ranges::sort(list, [](const Fts5MatchHit& a, const Fts5MatchHit& b) noexcept {
+          if (a.pos_end != b.pos_end) {
+            return a.pos_end < b.pos_end;
+          }
+          return a.pos_start < b.pos_start;
+        });
       }
       if (!all_in_col) {
         continue;
       }
-      // Check pairwise proximity: each phrase occurrence in slots[0] has matching occurrences of
-      // every other phrase within near_distance intervening tokens.
-      bool col_near = false;
-      for (const Fts5MatchHit& anchor : slots[0]) {
-        std::vector<Fts5MatchHit> cluster;
-        cluster.push_back(anchor);
-        std::uint32_t min_start = anchor.pos_start;
-        std::uint32_t max_end = anchor.pos_end;
-        bool ok = true;
-        for (std::size_t k = 1U; k < slots.size(); ++k) {
-          const Fts5MatchHit* best = nullptr;
-          std::uint32_t best_dist = std::numeric_limits<std::uint32_t>::max();
-          for (const Fts5MatchHit& cand : slots[k]) {
-            const std::uint32_t new_min = std::min(min_start, cand.pos_start);
-            const std::uint32_t new_max = std::max(max_end, cand.pos_end);
-            std::uint32_t total_len = 0U;
-            for (const Fts5MatchHit& existing : cluster) {
-              total_len += existing.pos_end - existing.pos_start;
-            }
-            total_len += cand.pos_end - cand.pos_start;
-            const std::uint32_t span = new_max - new_min;
-            const std::uint32_t gap = span > total_len ? (span - total_len) : 0U;
-            if (gap <= node.near_distance && gap < best_dist) {
-              best = &cand;
-              best_dist = gap;
-            }
-          }
-          if (best == nullptr) {
-            ok = false;
-            break;
-          }
-          cluster.push_back(*best);
-          min_start = std::min(min_start, best->pos_start);
-          max_end = std::max(max_end, best->pos_end);
+      // Exact K-way sliding-window sweep in O((N_hits) log K) CPU and O(N_hits) memory:
+      // per SQLite FTS5 NEAR semantics, gap = max(pos_start) - min(pos_end) (0 if overlapping).
+      // Advancing the slot with smallest pos_end (tie-breaking non-exhausted slots first) is
+      // exact even for overlapping/multi-token phrases because an exhausted min-end slot bounds
+      // min_end above while max_start can only grow.
+      struct NearHeapEntry {
+        std::uint32_t pos_end = 0U;
+        bool exhausted = false;
+        std::size_t slot = 0U;
+      };
+      const auto heap_greater = [](const NearHeapEntry& a, const NearHeapEntry& b) noexcept {
+        if (a.pos_end != b.pos_end) {
+          return a.pos_end > b.pos_end;
         }
-        if (ok) {
-          col_near = true;
-          for (const Fts5MatchHit& h : cluster) {
-            matched_hits.push_back(h);
+        if (a.exhausted != b.exhausted) {
+          return a.exhausted && !b.exhausted;
+        }
+        return a.slot > b.slot;
+      };
+      const std::size_t k_phrases = slots.size();
+      std::vector<std::size_t> cursors(k_phrases, 0U);
+      std::vector<std::vector<std::uint8_t>> matched(k_phrases);
+      std::vector<std::size_t> unmarked_slots;
+      unmarked_slots.reserve(k_phrases);
+      std::vector<std::uint8_t> in_unmarked(k_phrases, 1U);
+      std::priority_queue<NearHeapEntry, std::vector<NearHeapEntry>, decltype(heap_greater)> heap(
+          heap_greater);
+      std::uint32_t max_start = 0U;
+      for (std::size_t k = 0U; k < k_phrases; ++k) {
+        matched[k].assign(slots[k].size(), 0U);
+        unmarked_slots.push_back(k);
+        const Fts5MatchHit& h = slots[k][0];
+        max_start = std::max(max_start, h.pos_start);
+        heap.push(NearHeapEntry{
+            .pos_end = h.pos_end,
+            .exhausted = (slots[k].size() <= 1U),
+            .slot = k,
+        });
+      }
+      while (!heap.empty()) {
+        const NearHeapEntry top = heap.top();
+        const std::uint32_t gap = max_start > top.pos_end ? (max_start - top.pos_end) : 0U;
+        if (gap <= node.near_distance) {
+          for (const std::size_t k : unmarked_slots) {
+            matched[k][cursors[k]] = 1U;
+            in_unmarked[k] = 0U;
+          }
+          unmarked_slots.clear();
+        }
+        if (top.exhausted) {
+          break;
+        }
+        heap.pop();
+        const std::size_t k = top.slot;
+        ++cursors[k];
+        const Fts5MatchHit& next_h = slots[k][cursors[k]];
+        max_start = std::max(max_start, next_h.pos_start);
+        if (in_unmarked[k] == 0U) {
+          in_unmarked[k] = 1U;
+          unmarked_slots.push_back(k);
+        }
+        heap.push(NearHeapEntry{
+            .pos_end = next_h.pos_end,
+            .exhausted = (cursors[k] + 1U >= slots[k].size()),
+            .slot = k,
+        });
+      }
+      for (std::size_t k = 0U; k < k_phrases; ++k) {
+        for (std::size_t j = 0U; j < slots[k].size(); ++j) {
+          if (matched[k][j] != 0U) {
+            matched_hits.push_back(slots[k][j]);
           }
         }
       }
-      static_cast<void>(col_near);
     }
     if (!matched_hits.empty()) {
       out[rowid] = std::move(matched_hits);
@@ -695,18 +794,46 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
   return out;
 }
 
-[[nodiscard]] DocHitsMap EvalNode(const Fts5QueryNode& node, const Fts5InvertedIndex& index,
+[[nodiscard]] DocHitsMap EvalNode(const Fts5QueryNode& root, const Fts5InvertedIndex& index,
                                   std::vector<std::size_t>& phrase_doc_freq) {
-  switch (node.kind) {
-    case Fts5QueryNode::Kind::Phrase: {
+  struct EvalFrame {
+    const Fts5QueryNode* node = nullptr;
+    bool expanded = false;
+  };
+
+  std::vector<EvalFrame> stack;
+  stack.push_back(EvalFrame{.node = &root, .expanded = false});
+  std::vector<DocHitsMap> values;
+
+  while (!stack.empty()) {
+    EvalFrame& frame = stack.back();
+    const Fts5QueryNode& node = *frame.node;
+    if (node.kind == Fts5QueryNode::Kind::Phrase) {
       const std::size_t pid = phrase_doc_freq.size();
-      return EvalPhrase(node.phrases[0], node.allowed_columns, index, pid, phrase_doc_freq);
+      values.push_back(
+          EvalPhrase(node.phrases[0], node.allowed_columns, index, pid, phrase_doc_freq));
+      stack.pop_back();
+      continue;
     }
-    case Fts5QueryNode::Kind::Near:
-      return EvalNear(node, index, phrase_doc_freq);
-    case Fts5QueryNode::Kind::And: {
-      DocHitsMap lhs = EvalNode(*node.left, index, phrase_doc_freq);
-      DocHitsMap rhs = EvalNode(*node.right, index, phrase_doc_freq);
+    if (node.kind == Fts5QueryNode::Kind::Near) {
+      values.push_back(EvalNear(node, index, phrase_doc_freq));
+      stack.pop_back();
+      continue;
+    }
+    if (!frame.expanded) {
+      frame.expanded = true;
+      // Push right before left so left is evaluated first (preserving phrase_doc_freq ordering).
+      stack.push_back(EvalFrame{.node = node.right.get(), .expanded = false});
+      stack.push_back(EvalFrame{.node = node.left.get(), .expanded = false});
+      continue;
+    }
+    const Fts5QueryNode::Kind kind = node.kind;
+    stack.pop_back();
+    DocHitsMap rhs = std::move(values.back());
+    values.pop_back();
+    DocHitsMap lhs = std::move(values.back());
+    values.pop_back();
+    if (kind == Fts5QueryNode::Kind::And) {
       DocHitsMap out;
       for (auto& [rowid, lhits] : lhs) {
         const auto rit = rhs.find(rowid);
@@ -716,31 +843,47 @@ using DocHitsMap = std::map<std::int64_t, std::vector<Fts5MatchHit>>;
         lhits.insert(lhits.end(), rit->second.begin(), rit->second.end());
         out.emplace(rowid, std::move(lhits));
       }
-      return out;
-    }
-    case Fts5QueryNode::Kind::Or: {
-      DocHitsMap lhs = EvalNode(*node.left, index, phrase_doc_freq);
-      DocHitsMap rhs = EvalNode(*node.right, index, phrase_doc_freq);
+      values.push_back(std::move(out));
+    } else if (kind == Fts5QueryNode::Kind::Or) {
       for (auto& [rowid, rhits] : rhs) {
         auto& dst = lhs[rowid];
         dst.insert(dst.end(), rhits.begin(), rhits.end());
       }
-      return lhs;
-    }
-    case Fts5QueryNode::Kind::Not: {
-      DocHitsMap lhs = EvalNode(*node.left, index, phrase_doc_freq);
-      const DocHitsMap rhs = EvalNode(*node.right, index, phrase_doc_freq);
+      values.push_back(std::move(lhs));
+    } else {
       for (const auto& [rowid, rhits] : rhs) {
         static_cast<void>(rhits);
         lhs.erase(rowid);
       }
-      return lhs;
+      values.push_back(std::move(lhs));
     }
   }
-  return {};
+  return values.empty() ? DocHitsMap{} : std::move(values.back());
 }
 
 }  // namespace
+
+Fts5QueryNode::~Fts5QueryNode() noexcept {
+  // Flatten child subtrees iteratively via right-rotations in O(1) stack and O(1) heap space
+  // so destroying arbitrarily deep query ASTs can never overflow the stack or throw.
+  while (left != nullptr || right != nullptr) {
+    if (left == nullptr) {
+      auto next = std::move(right);
+      left = std::move(next->left);
+      right = std::move(next->right);
+    } else if (right == nullptr) {
+      auto next = std::move(left);
+      left = std::move(next->left);
+      right = std::move(next->right);
+    } else {
+      auto l = std::move(left);
+      left = std::move(l->left);
+      l->left = std::move(l->right);
+      l->right = std::move(right);
+      right = std::move(l);
+    }
+  }
+}
 
 Result<std::unique_ptr<Fts5QueryNode>> ParseFts5Query(std::string_view query,
                                                       const Fts5TokenizerConfig& tokenizer,

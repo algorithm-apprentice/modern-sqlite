@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "modern_sqlite/binder/bound_statement.hpp"
+#include "write_session_ext.hpp"
 #include "write_session_triggers.hpp"
 
 namespace modern_sqlite::session_detail::trigger_internal {
@@ -73,6 +74,8 @@ enum class UpsertTargetKind : std::uint8_t {
 struct TableUpdateTarget {
   std::optional<std::size_t> column{};
   bool is_rowid = false;
+  bool ignored = false;
+  bool auth_checked = false;
   SourceSpan expr_span{};
 };
 
@@ -193,6 +196,7 @@ struct TableInsertFrame {
   std::optional<TriggerRowValues> outer_new_row{};
   ConflictAction outer_conflict_override = ConflictAction::Default;
   bool has_outer_trigger_ctx = false;
+  std::optional<std::string> trigger_or_view{};
   std::vector<TableInsertTargetSlot> slots{};
   std::vector<std::vector<SqlValue>> source_rows{};
   std::size_t row_index = 0;
@@ -227,6 +231,7 @@ struct TableUpdateFrame {
   std::optional<TriggerRowValues> outer_excluded_row{};
   ConflictAction outer_conflict_override = ConflictAction::Default;
   bool has_outer_trigger_ctx = false;
+  std::optional<std::string> trigger_or_view{};
   std::size_t row_index = 0;
   Phase phase = Phase::NextRow;
   // Per-row state:
@@ -298,15 +303,18 @@ class TriggerExecutor final {
 
   [[nodiscard]] std::expected<SubQueryResult, TriggeredExecutionFailure> ExecuteSubSelect(
       std::string_view sql, std::span<const SqlValue> params,
-      const TriggerBindContext* trigger_bind_ctx);
+      const TriggerBindContext* trigger_bind_ctx, bool check_authorizer = false,
+      const AuthorizeSelectOptions& auth_opts = {});
 
   [[nodiscard]] std::expected<SubDmlResult, TriggeredExecutionFailure> ExecuteFastPathDml(
       SyntaxTree tree, std::span<const SqlValue> params,
-      const TriggerBindContext* trigger_bind_ctx = nullptr, bool is_top_level = false);
+      const TriggerBindContext* trigger_bind_ctx = nullptr, bool is_top_level = false,
+      bool check_authorizer = true, const char* trigger_or_view = nullptr);
 
   [[nodiscard]] std::expected<SubDmlResult, TriggeredExecutionFailure> ExecuteFastPathSql(
       std::string_view sql, std::span<const SqlValue> params,
-      const TriggerBindContext* trigger_bind_ctx = nullptr, bool is_top_level = false);
+      const TriggerBindContext* trigger_bind_ctx = nullptr, bool is_top_level = false,
+      bool check_authorizer = true, const char* trigger_or_view = nullptr);
 
   [[nodiscard]] std::expected<std::vector<SqlValue>, TriggeredExecutionFailure> DecodeTablePayload(
       const CatalogTable& table, std::int64_t rowid, ByteView payload);
@@ -351,14 +359,14 @@ class TriggerExecutor final {
       std::string_view sql, SyntaxTree tree,
       std::span<const TriggeredParameterOccurrence> param_occurrences,
       std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
-      bool is_top_level);
+      bool is_top_level, const char* trigger_or_view = nullptr);
 
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PrepareTableInsertFrame(
       std::string_view full_sql, const SyntaxTree& tree, const InsertStatement& ins,
       TableId table_id, ConflictAction effective_conflict,
       std::span<const TriggeredParameterOccurrence> param_occurrences,
       std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
-      bool is_top_level);
+      bool is_top_level, const char* trigger_or_view = nullptr);
 
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PrepareTableUpdateFrame(
       std::string_view full_sql, const SyntaxTree& tree, const UpdateStatement& upd,
@@ -366,7 +374,7 @@ class TriggerExecutor final {
       std::span<const std::string> updated_cols,
       std::span<const TriggeredParameterOccurrence> param_occurrences,
       std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
-      bool is_top_level);
+      bool is_top_level, const char* trigger_or_view = nullptr);
 
   [[nodiscard]] std::expected<void, TriggeredExecutionFailure> PrepareTableDeleteFrame(
       std::string_view full_sql, const SyntaxTree& tree, const DeleteStatement& del,

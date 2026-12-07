@@ -1111,7 +1111,8 @@ TriggerExecutor::EvaluateReturningForTableRow(const CatalogTable& table,
       .conflict_override = ConflictAction::Abort,
   };
   const std::string sql = returning.with_sql + "SELECT " + returning.expanded_select_list_sql;
-  auto res = ExecuteSubSelect(sql, returning.bound_parameters, &ret_ctx);
+  auto res = ExecuteSubSelect(sql, returning.bound_parameters, &ret_ctx, true,
+                              AuthorizeSelectOptions{.emit_select_action = false});
   if (!res.has_value()) {
     return std::unexpected(std::move(res.error()));
   }
@@ -1136,7 +1137,8 @@ TriggerExecutor::EvaluateReturningForViewRow(std::string_view view_name,
       .conflict_override = ConflictAction::Abort,
   };
   const std::string sql = returning.with_sql + "SELECT " + returning.expanded_select_list_sql;
-  auto res = ExecuteSubSelect(sql, returning.bound_parameters, &ret_ctx);
+  auto res = ExecuteSubSelect(sql, returning.bound_parameters, &ret_ctx, true,
+                              AuthorizeSelectOptions{.emit_select_action = false});
   if (!res.has_value()) {
     return std::unexpected(std::move(res.error()));
   }

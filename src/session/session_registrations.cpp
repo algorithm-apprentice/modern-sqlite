@@ -233,8 +233,8 @@ Status SessionRegistrationTable::RegisterModule(std::shared_ptr<VirtualTableModu
   std::erase_if(next_epon,
                 [&](const auto& entry) { return CatalogNamesEqual(entry.first, mod_name); });
   // Disconnect any tables previously bound to an older module of the same name.
-  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
-    return CatalogNamesEqual(entry.module_name, mod_name);
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
+    return CatalogNamesEqual(rec.entry.module_name, mod_name);
   });
 
   next_modules.push_back(std::move(module));
@@ -250,6 +250,9 @@ Status SessionRegistrationTable::RegisterModule(std::shared_ptr<VirtualTableModu
     connected_tables_.swap(next_connected);
     return st;
   }
+  has_shadow_tables_ = std::ranges::any_of(
+      connected_tables_,
+      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -268,8 +271,8 @@ Status SessionRegistrationTable::RemoveModule(std::string_view name) try {
     return CatalogNamesEqual(existing->name(), name);
   });
   std::erase_if(next_epon, [&](const auto& entry) { return CatalogNamesEqual(entry.first, name); });
-  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
-    return CatalogNamesEqual(entry.module_name, name);
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
+    return CatalogNamesEqual(rec.entry.module_name, name);
   });
   if (CoreVirtualTableRegistry().FindModule(name) != nullptr &&
       !std::ranges::any_of(next_removed,
@@ -288,6 +291,9 @@ Status SessionRegistrationTable::RemoveModule(std::string_view name) try {
     connected_tables_.swap(next_connected);
     return st;
   }
+  has_shadow_tables_ = std::ranges::any_of(
+      connected_tables_,
+      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -307,8 +313,8 @@ Status SessionRegistrationTable::DropModules(std::span<const std::string_view> k
     return !should_keep(existing->name());
   });
   std::erase_if(next_epon, [&](const auto& entry) { return !should_keep(entry.first); });
-  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
-    return !should_keep(entry.module_name);
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
+    return !should_keep(rec.entry.module_name);
   });
   for (const auto& core_mod : CoreVirtualTableRegistry().modules()) {
     if (!should_keep(core_mod->name()) &&
@@ -330,29 +336,47 @@ Status SessionRegistrationTable::DropModules(std::span<const std::string_view> k
     connected_tables_.swap(next_connected);
     return st;
   }
+  has_shadow_tables_ = std::ranges::any_of(
+      connected_tables_,
+      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
 }
 
-Status SessionRegistrationTable::SetConnectedVirtualTable(
-    std::string table_name, std::string module_name, std::vector<std::string> module_arguments,
-    std::shared_ptr<VirtualTable> instance) try {
+Status SessionRegistrationTable::SetConnectedVirtualTable(std::string table_name,
+                                                          std::string module_name,
+                                                          std::vector<std::string> module_arguments,
+                                                          std::shared_ptr<VirtualTable> instance,
+                                                          std::uint64_t data_version,
+                                                          RootPageId shadow_root_page) try {
   auto next_connected = connected_tables_;
-  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
-    return CatalogNamesEqual(entry.table_name, table_name);
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
+    return CatalogNamesEqual(rec.entry.table_name, table_name);
   });
-  next_connected.push_back(ConnectedVirtualTableEntry{
-      .table_name = std::move(table_name),
-      .module_name = std::move(module_name),
-      .module_arguments = std::move(module_arguments),
-      .instance = std::move(instance),
+  const bool is_shadow =
+      instance != nullptr && instance->shadow_persistence().uses_content_shadow_table;
+  next_connected.push_back(ConnectedVirtualTableRecord{
+      .entry =
+          ConnectedVirtualTableEntry{
+              .table_name = std::move(table_name),
+              .module_name = std::move(module_name),
+              .module_arguments = std::move(module_arguments),
+              .instance = std::move(instance),
+          },
+      .is_shadow = is_shadow,
+      .needs_load = false,
+      .synced_data_version = data_version,
+      .shadow_root_page = shadow_root_page,
   });
   connected_tables_.swap(next_connected);
   if (auto st = RebuildSnapshot(); !st.has_value()) {
     connected_tables_.swap(next_connected);
     return st;
   }
+  has_shadow_tables_ = std::ranges::any_of(
+      connected_tables_,
+      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -361,8 +385,8 @@ Status SessionRegistrationTable::SetConnectedVirtualTable(
 Status SessionRegistrationTable::RemoveConnectedVirtualTable(std::string_view table_name) try {
   auto next_connected = connected_tables_;
   const std::size_t before = next_connected.size();
-  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
-    return CatalogNamesEqual(entry.table_name, table_name);
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
+    return CatalogNamesEqual(rec.entry.table_name, table_name);
   });
   if (next_connected.size() == before) {
     return {};
@@ -372,6 +396,33 @@ Status SessionRegistrationTable::RemoveConnectedVirtualTable(std::string_view ta
     connected_tables_.swap(next_connected);
     return st;
   }
+  has_shadow_tables_ = std::ranges::any_of(
+      connected_tables_,
+      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
+  return {};
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
+Status SessionRegistrationTable::RemoveConnectedVirtualTableIfMatches(
+    std::string_view table_name, const VirtualTable* instance) try {
+  auto next_connected = connected_tables_;
+  const std::size_t before = next_connected.size();
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
+    return CatalogNamesEqual(rec.entry.table_name, table_name) &&
+           rec.entry.instance.get() == instance;
+  });
+  if (next_connected.size() == before) {
+    return {};
+  }
+  connected_tables_.swap(next_connected);
+  if (auto st = RebuildSnapshot(); !st.has_value()) {
+    connected_tables_.swap(next_connected);
+    return st;
+  }
+  has_shadow_tables_ = std::ranges::any_of(
+      connected_tables_,
+      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -381,12 +432,13 @@ Status SessionRegistrationTable::ClearConnectedVirtualTables() try {
   if (connected_tables_.empty()) {
     return {};
   }
-  std::vector<ConnectedVirtualTableEntry> previous;
+  std::vector<ConnectedVirtualTableRecord> previous;
   connected_tables_.swap(previous);
   if (auto st = RebuildSnapshot(); !st.has_value()) {
     connected_tables_.swap(previous);
     return st;
   }
+  has_shadow_tables_ = false;
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -402,36 +454,180 @@ std::shared_ptr<VirtualTable> SessionRegistrationTable::FindConnectedVirtualTabl
   return snapshot_->virtual_table_registry()->FindConnectedTable(table_name);
 }
 
-Status SessionRegistrationTable::SyncConnectedVirtualTables(const CatalogSnapshot& catalog,
-                                                            BtreeDatabase* database,
-                                                            std::uint32_t schema_format) try {
+std::optional<SessionRegistrationTable::ConnectedVirtualTableSnapshot>
+SessionRegistrationTable::FindConnectedVirtualTableSnapshot(std::string_view table_name) const {
+  for (const ConnectedVirtualTableRecord& rec : connected_tables_) {
+    if (CatalogNamesEqual(rec.entry.table_name, table_name)) {
+      return ConnectedVirtualTableSnapshot{
+          .entry = rec.entry,
+          .synced_data_version = rec.synced_data_version,
+          .shadow_root_page = rec.shadow_root_page,
+      };
+    }
+  }
+  return std::nullopt;
+}
+
+bool SessionRegistrationTable::NeedsShadowVirtualTableSync(
+    std::uint64_t live_data_version) const noexcept {
+  if (!has_shadow_tables_) {
+    return false;
+  }
+  return std::ranges::any_of(
+      connected_tables_, [&](const ConnectedVirtualTableRecord& rec) noexcept {
+        return rec.is_shadow && (rec.needs_load || rec.synced_data_version != live_data_version);
+      });
+}
+
+namespace {
+
+[[nodiscard]] std::optional<RootPageId> LookupShadowRootPage(const CatalogSnapshot& catalog,
+                                                             const VirtualTable& inst) noexcept {
+  const VirtualTableShadowPersistence shadow = inst.shadow_persistence();
+  if (!shadow.uses_content_shadow_table || shadow.content_table_name.empty()) {
+    return std::nullopt;
+  }
+  const auto shadow_id = catalog.FindTable(shadow.content_table_name, kMainDatabaseIndex);
+  if (!shadow_id.has_value()) {
+    return std::nullopt;
+  }
+  return catalog.table(*shadow_id).root_page;
+}
+
+[[nodiscard]] Status LoadShadowContentRows(const CatalogSnapshot& catalog, BtreeDatabase& database,
+                                           std::uint32_t schema_format, VirtualTable& inst) {
+  const VirtualTableShadowPersistence shadow = inst.shadow_persistence();
+  if (!shadow.uses_content_shadow_table || shadow.content_table_name.empty()) {
+    return {};
+  }
+  const auto shadow_id = catalog.FindTable(shadow.content_table_name, kMainDatabaseIndex);
+  if (!shadow_id.has_value()) {
+    return std::unexpected(Error::Create(
+        ErrorCode::Corruption,
+        "virtual table shadow table is missing: " + std::string{shadow.content_table_name}));
+  }
+  const CatalogTable& shadow_tbl = catalog.table(*shadow_id);
+  if (shadow_tbl.root_page.value < 2U) {
+    return inst.LoadPersistedRows({});
+  }
+  auto norm_fmt = NormalizeSchemaFormat(schema_format);
+  if (!norm_fmt.has_value()) {
+    return std::unexpected(std::move(norm_fmt.error()));
+  }
+  const RecordCodecOptions rec_opts{
+      .schema_format = static_cast<RecordSchemaFormat>(*norm_fmt),
+  };
+  std::vector<VirtualTableContentRow> loaded_rows;
+  auto cursor = TableBtreeCursor::Open(database, PageNumber{shadow_tbl.root_page.value});
+  if (!cursor.has_value()) {
+    return std::unexpected(std::move(cursor.error()));
+  }
+  auto pos = cursor->First();
+  if (!pos.has_value()) {
+    return std::unexpected(std::move(pos.error()));
+  }
+  while (*pos) {
+    auto rid = cursor->rowid();
+    if (!rid.has_value()) {
+      return std::unexpected(std::move(rid.error()));
+    }
+    auto payload = cursor->CopyPayload();
+    if (!payload.has_value()) {
+      return std::unexpected(std::move(payload.error()));
+    }
+    auto decoded = DecodeRecord(payload->view(), rec_opts);
+    if (!decoded.has_value()) {
+      return std::unexpected(std::move(decoded.error()));
+    }
+    VirtualTableContentRow row{.rowid = *rid, .columns = {}};
+    if (decoded->size() > 1U) {
+      row.columns.reserve(decoded->size() - 1U);
+      for (std::size_t c = 1U; c < decoded->size(); ++c) {
+        row.columns.push_back(std::move((*decoded)[c]));
+      }
+    }
+    loaded_rows.push_back(std::move(row));
+    pos = cursor->Next();
+    if (!pos.has_value()) {
+      return std::unexpected(std::move(pos.error()));
+    }
+  }
+  return inst.LoadPersistedRows(loaded_rows);
+}
+
+}  // namespace
+
+Status SessionRegistrationTable::SyncConnectedVirtualTables(
+    const CatalogSnapshot& catalog, BtreeDatabase* database, std::uint32_t schema_format,
+    std::optional<std::uint64_t> data_version,
+    std::span<const std::shared_ptr<VirtualTable>> skip_reload_instances) try {
   if (connected_tables_.empty() && catalog.virtual_tables().empty()) {
+    has_shadow_tables_ = false;
     return {};
   }
   auto next_connected = connected_tables_;
-  bool changed = false;
+  bool snapshot_changed = false;
 
   // Drop connected entries whose name, module, or arguments no longer match catalog.
   const std::size_t before = next_connected.size();
-  std::erase_if(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
-    const auto id = catalog.FindVirtualTable(entry.table_name);
+  std::erase_if(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
+    const auto id = catalog.FindVirtualTable(rec.entry.table_name);
     if (!id.has_value()) {
       return true;
     }
     const CatalogVirtualTable& cvtab = catalog.virtual_table(*id);
-    return !CatalogNamesEqual(entry.module_name, cvtab.module_name) ||
-           entry.module_arguments != cvtab.module_arguments;
+    return !CatalogNamesEqual(rec.entry.module_name, cvtab.module_name) ||
+           rec.entry.module_arguments != cvtab.module_arguments;
   });
   if (next_connected.size() != before) {
-    changed = true;
+    snapshot_changed = true;
+  }
+
+  const auto is_skipped = [&](const VirtualTable* ptr) noexcept {
+    return std::ranges::any_of(
+        skip_reload_instances,
+        [&](const std::shared_ptr<VirtualTable>& p) noexcept { return p.get() == ptr; });
+  };
+
+  // Reload already-connected shadow-backed virtual tables individually when their persisted
+  // shadow table may have changed (external data_version bump, shadow root page relocation, or
+  // deferred initial load when earlier connected without a live BtreeDatabase). Never reload an
+  // instance enlisted in an active transaction, which owns uncommitted snapshots/savepoints.
+  bool metadata_changed = false;
+  if (database != nullptr) {
+    for (ConnectedVirtualTableRecord& rec : next_connected) {
+      if (!rec.is_shadow || rec.entry.instance == nullptr || is_skipped(rec.entry.instance.get())) {
+        continue;
+      }
+      const std::optional<RootPageId> live_root =
+          LookupShadowRootPage(catalog, *rec.entry.instance);
+      const bool root_changed = live_root.has_value() && *live_root != rec.shadow_root_page;
+      const bool version_changed =
+          data_version.has_value() && rec.synced_data_version != *data_version;
+      if (rec.needs_load || root_changed || version_changed) {
+        if (auto loaded =
+                LoadShadowContentRows(catalog, *database, schema_format, *rec.entry.instance);
+            !loaded.has_value()) {
+          return loaded;
+        }
+        rec.needs_load = false;
+        if (data_version.has_value()) {
+          rec.synced_data_version = *data_version;
+        }
+        if (live_root.has_value()) {
+          rec.shadow_root_page = *live_root;
+        }
+        metadata_changed = true;
+      }
+    }
   }
 
   // Best-effort connect catalog virtual tables whose module is registered; if an individual
   // table's Connect fails, skip caching it so unrelated tables and DROP TABLE still function.
   for (const CatalogVirtualTable& cvtab : catalog.virtual_tables()) {
     const bool already =
-        std::ranges::any_of(next_connected, [&](const ConnectedVirtualTableEntry& entry) {
-          return CatalogNamesEqual(entry.table_name, cvtab.name);
+        std::ranges::any_of(next_connected, [&](const ConnectedVirtualTableRecord& rec) {
+          return CatalogNamesEqual(rec.entry.table_name, cvtab.name);
         });
     if (already) {
       continue;
@@ -450,59 +646,50 @@ Status SessionRegistrationTable::SyncConnectedVirtualTables(const CatalogSnapsho
       continue;
     }
     const VirtualTableShadowPersistence shadow = (*inst)->shadow_persistence();
-    if (shadow.uses_content_shadow_table && database != nullptr &&
-        !shadow.content_table_name.empty()) {
-      const auto shadow_id = catalog.FindTable(shadow.content_table_name, kMainDatabaseIndex);
-      if (shadow_id.has_value()) {
-        const CatalogTable& shadow_tbl = catalog.table(*shadow_id);
-        const auto norm_fmt = NormalizeSchemaFormat(schema_format);
-        if (norm_fmt.has_value() && shadow_tbl.root_page.value >= 2U) {
-          const RecordCodecOptions rec_opts{
-              .schema_format = static_cast<RecordSchemaFormat>(*norm_fmt),
-          };
-          std::vector<VirtualTableContentRow> loaded_rows;
-          auto cursor = TableBtreeCursor::Open(*database, PageNumber{shadow_tbl.root_page.value});
-          if (cursor.has_value()) {
-            auto pos = cursor->First();
-            while (pos.has_value() && *pos) {
-              auto rid = cursor->rowid();
-              auto payload = cursor->CopyPayload();
-              if (rid.has_value() && payload.has_value()) {
-                auto decoded = DecodeRecord(payload->view(), rec_opts);
-                if (decoded.has_value()) {
-                  VirtualTableContentRow row{.rowid = *rid, .columns = {}};
-                  if (decoded->size() > 1U) {
-                    row.columns.reserve(decoded->size() - 1U);
-                    for (std::size_t c = 1U; c < decoded->size(); ++c) {
-                      row.columns.push_back(std::move((*decoded)[c]));
-                    }
-                  }
-                  loaded_rows.push_back(std::move(row));
-                }
-              }
-              pos = cursor->Next();
-            }
-          }
-          [[maybe_unused]] const Status loaded = (*inst)->LoadPersistedRows(loaded_rows);
+    const bool is_shadow = shadow.uses_content_shadow_table && !shadow.content_table_name.empty();
+    bool needs_load = false;
+    RootPageId root_page{};
+    if (is_shadow) {
+      if (const auto live_root = LookupShadowRootPage(catalog, **inst); live_root.has_value()) {
+        root_page = *live_root;
+      }
+      if (database != nullptr) {
+        if (auto loaded = LoadShadowContentRows(catalog, *database, schema_format, **inst);
+            !loaded.has_value()) {
+          return loaded;
         }
+      } else {
+        needs_load = true;
       }
     }
-    next_connected.push_back(ConnectedVirtualTableEntry{
-        .table_name = cvtab.name,
-        .module_name = cvtab.module_name,
-        .module_arguments = cvtab.module_arguments,
-        .instance = std::move(*inst),
+    next_connected.push_back(ConnectedVirtualTableRecord{
+        .entry =
+            ConnectedVirtualTableEntry{
+                .table_name = cvtab.name,
+                .module_name = cvtab.module_name,
+                .module_arguments = cvtab.module_arguments,
+                .instance = std::move(*inst),
+            },
+        .is_shadow = is_shadow,
+        .needs_load = needs_load,
+        .synced_data_version =
+            (database != nullptr && data_version.has_value()) ? *data_version : 0U,
+        .shadow_root_page = root_page,
     });
-    changed = true;
+    snapshot_changed = true;
   }
-  if (!changed) {
-    return {};
-  }
-  connected_tables_.swap(next_connected);
-  if (auto st = RebuildSnapshot(); !st.has_value()) {
+  if (snapshot_changed) {
     connected_tables_.swap(next_connected);
-    return st;
+    if (auto st = RebuildSnapshot(); !st.has_value()) {
+      connected_tables_.swap(next_connected);
+      return st;
+    }
+  } else if (metadata_changed) {
+    connected_tables_.swap(next_connected);
   }
+  has_shadow_tables_ = std::ranges::any_of(
+      connected_tables_,
+      [](const ConnectedVirtualTableRecord& rec) noexcept { return rec.is_shadow; });
   return {};
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
@@ -631,8 +818,13 @@ Status SessionRegistrationTable::RebuildSnapshot() try {
   for (const auto& ep : eponymous_tables_) {
     all_epon.push_back(ep);
   }
+  std::vector<ConnectedVirtualTableEntry> connected_entries;
+  connected_entries.reserve(connected_tables_.size());
+  for (const ConnectedVirtualTableRecord& rec : connected_tables_) {
+    connected_entries.push_back(rec.entry);
+  }
   next->virtual_tables = std::make_shared<VirtualTableRegistry>(
-      std::move(all_mods), connected_tables_, std::move(all_epon));
+      std::move(all_mods), std::move(connected_entries), std::move(all_epon));
 
   snapshot_ = std::move(next);
   return {};

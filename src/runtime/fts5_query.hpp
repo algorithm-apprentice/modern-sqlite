@@ -42,6 +42,13 @@ struct Fts5QueryNode {
   std::uint32_t near_distance = 10U;
   std::unique_ptr<Fts5QueryNode> left{};
   std::unique_ptr<Fts5QueryNode> right{};
+
+  Fts5QueryNode() = default;
+  Fts5QueryNode(const Fts5QueryNode&) = delete;
+  Fts5QueryNode& operator=(const Fts5QueryNode&) = delete;
+  Fts5QueryNode(Fts5QueryNode&&) noexcept = default;
+  Fts5QueryNode& operator=(Fts5QueryNode&&) noexcept = default;
+  ~Fts5QueryNode() noexcept;
 };
 
 // Positional posting entry: sorted by (rowid, col_index, position).

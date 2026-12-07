@@ -148,7 +148,7 @@ class PreparedReadCache final {
     return false;
   }
 
-  [[nodiscard]] Result<std::optional<Hit>> Lookup(const LookupKey& key) {
+  [[nodiscard]] Result<std::optional<Hit>> Lookup(const LookupKey& key, VmLimits vm_limits = {}) {
     if (size_ == 0U || key.source_sql.empty() || key.source_sql.size() > kMaxCachedSqlBytes) {
       return std::optional<Hit>{};
     }
@@ -170,7 +170,7 @@ class PreparedReadCache final {
         if (entry.recycled_execution != nullptr) {
           exec = std::move(entry.recycled_execution);
         } else {
-          auto vm = Vm::Create(*entry.program, entry.registrations->vm_environment());
+          auto vm = Vm::Create(*entry.program, entry.registrations->vm_environment(), vm_limits);
           if (!vm.has_value()) {
             return std::unexpected(std::move(vm.error()));
           }

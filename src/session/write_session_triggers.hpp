@@ -22,6 +22,9 @@
 
 namespace modern_sqlite::session_detail {
 
+struct SessionAuthorizerState;
+struct SessionLimitsState;
+
 struct TriggeredParameterOccurrence {
   SourceSpan span{};
   std::size_t index = 0;  // 1-based parameter index
@@ -53,6 +56,9 @@ struct TriggeredExecutionContext {
   std::int64_t initial_deferred_imm_fk = 0;
   bool suppress_top_level_triggers = false;
   const SessionRegistrationSnapshot* registrations = nullptr;
+  const SessionAuthorizerState* authorizer = nullptr;
+  const SessionLimitsState* limits = nullptr;
+  VmLimits vm_limits{};
 };
 
 struct TriggeredExecutionOutcome {

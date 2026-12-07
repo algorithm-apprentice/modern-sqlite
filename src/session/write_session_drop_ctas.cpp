@@ -346,7 +346,7 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
 
   DropExecutionOutcome outcome{};
   std::optional<std::string> shadow_table_to_drop;
-  std::optional<RootPageId> shadow_root_to_drop;
+  std::vector<RootPageId> shadow_roots_to_drop;
   if (drop.kind == BoundDropObjectKind::Table && drop.is_virtual_table) {
     const VirtualTableRegistry* reg = ctx.registrations != nullptr
                                           ? ctx.registrations->virtual_table_registry()
@@ -372,7 +372,20 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
           ctx.current_catalog->FindTable(shadow.content_table_name, drop.database_index);
       if (shadow_id.has_value()) {
         shadow_table_to_drop = std::string{shadow.content_table_name};
-        shadow_root_to_drop = ctx.current_catalog->table(*shadow_id).root_page;
+        const CatalogTable& shadow_tbl = ctx.current_catalog->table(*shadow_id);
+        if (shadow_tbl.root_page.value >= 2U) {
+          shadow_roots_to_drop.push_back(shadow_tbl.root_page);
+        }
+        // Also collect secondary index roots on the shadow table so their B-tree pages are
+        // reclaimed onto the freelist when their sqlite_schema entries are deleted below.
+        for (const IndexId idx_id : ctx.current_catalog->table_indexes(*shadow_id)) {
+          const RootPageId idx_root = ctx.current_catalog->index(idx_id).root_page;
+          if (idx_root.value >= 2U) {
+            shadow_roots_to_drop.push_back(idx_root);
+          }
+        }
+        std::ranges::sort(shadow_roots_to_drop,
+                          [](RootPageId a, RootPageId b) noexcept { return a.value > b.value; });
       }
     }
   } else if (drop.kind == BoundDropObjectKind::Table) {
@@ -494,9 +507,11 @@ Result<DropExecutionOutcome> ExecuteDropObject(const BoundDropObject& drop,
       return std::unexpected(std::move(dropped.error()));
     }
   }
-  if (shadow_root_to_drop.has_value() && shadow_root_to_drop->value >= 2U) {
-    if (auto dropped = ctx.writer->DropBtree(PageNumber{shadow_root_to_drop->value});
-        !dropped.has_value()) {
+  for (const RootPageId shadow_root : shadow_roots_to_drop) {
+    if (auto ok = CheckInterrupted(ctx.interrupted); !ok.has_value()) {
+      return std::unexpected(std::move(ok.error()));
+    }
+    if (auto dropped = ctx.writer->DropBtree(PageNumber{shadow_root.value}); !dropped.has_value()) {
       return std::unexpected(std::move(dropped.error()));
     }
   }

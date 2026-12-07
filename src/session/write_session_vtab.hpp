@@ -24,10 +24,20 @@
 
 namespace modern_sqlite::session_detail {
 
+struct SessionAuthorizerState;
+struct SessionLimitsState;
+
+struct PendingVirtualTableEntry {
+  ConnectedVirtualTableEntry entry{};
+  std::uint64_t synced_data_version = 0U;
+  RootPageId shadow_root_page{};
+};
+
 struct VirtualTableTransactionState {
   std::vector<std::shared_ptr<VirtualTable>> touched{};
-  std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> pending_created{};
-  std::vector<std::pair<std::string, std::shared_ptr<VirtualTable>>> pending_dropped{};
+  std::vector<PendingVirtualTableEntry> pending_created{};
+  std::vector<PendingVirtualTableEntry> pending_dropped{};
+  std::vector<int> active_savepoints{};
 };
 
 struct CreateVirtualTableContext {
@@ -35,10 +45,17 @@ struct CreateVirtualTableContext {
   BtreeDatabase* database = nullptr;
   TransactionWriter* writer = nullptr;
   std::uint32_t schema_format = 4U;
+  CatalogSnapshotPtr catalog{};
   SessionRegistrationTable* registrations = nullptr;
 };
 
-[[nodiscard]] Result<std::shared_ptr<VirtualTable>> ExecuteCreateVirtualTable(
+struct CreatedVirtualTableResult {
+  std::shared_ptr<VirtualTable> instance{};
+  std::uint64_t synced_data_version = 0U;
+  RootPageId shadow_root_page{};
+};
+
+[[nodiscard]] Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
     const BoundCreateVirtualTable& vtab, const CreateVirtualTableContext& ctx);
 
 struct PreparedVirtualTableMutation {
@@ -53,6 +70,7 @@ struct PreparedVirtualTableMutation {
   std::string sql_text{};
   CatalogVersion required_catalog_version{};
   std::vector<std::optional<std::string>> parameter_names{};
+  ConflictAction conflict_action = ConflictAction::Abort;
 };
 
 [[nodiscard]] Result<std::unique_ptr<PreparedVirtualTableMutation>>
@@ -69,6 +87,9 @@ struct VirtualTableMutationContext {
   const std::atomic<bool>* interrupted = nullptr;
   const SessionRegistrationSnapshot* registrations = nullptr;
   VirtualTableTransactionState* tx_state = nullptr;
+  const SessionAuthorizerState* authorizer = nullptr;
+  const SessionLimitsState* limits = nullptr;
+  VmLimits vm_limits{};
 };
 
 struct VirtualTableMutationResult {
@@ -78,7 +99,21 @@ struct VirtualTableMutationResult {
 
 [[nodiscard]] Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
     const PreparedVirtualTableMutation& mutation, std::span<const SqlValue> parameters,
-    const VirtualTableMutationContext& ctx);
+    const VirtualTableMutationContext& ctx, VirtualTableMutationResult* partial_on_fail = nullptr);
+
+struct VirtualTableSavepointRestore {
+  int savepoint_id = 0;
+  std::size_t created_watermark = 0U;
+  std::size_t dropped_watermark = 0U;
+};
+
+[[nodiscard]] Status SavepointVirtualTableTransaction(VirtualTableTransactionState& tx,
+                                                      int savepoint_id);
+[[nodiscard]] Status ReleaseVirtualTableTransaction(VirtualTableTransactionState& tx,
+                                                    int savepoint_id);
+[[nodiscard]] Status RollbackToVirtualTableTransaction(VirtualTableTransactionState& tx,
+                                                       VirtualTableSavepointRestore restore,
+                                                       SessionRegistrationTable& registrations);
 
 [[nodiscard]] Status SyncVirtualTableTransaction(const VirtualTableTransactionState& tx);
 void CommitVirtualTableTransaction(VirtualTableTransactionState& tx,
