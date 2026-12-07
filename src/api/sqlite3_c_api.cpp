@@ -95,10 +95,9 @@ ErrorCode ReverseErrorCode(int rc) noexcept {
   return ErrorCode::kGeneric;
 }
 
-void MaybeDestroyZombieDb(sqlite3* db) noexcept {  // NOLINT(misc-const-correctness)
-  if (db != nullptr && db->zombie && db->statements.empty() && db->active_exec_depth == 0U) {
-    delete db;
-  }
+[[nodiscard]] bool ShouldDestroyZombieDb(const sqlite3* db) noexcept {
+  return db != nullptr && db->zombie.load(std::memory_order_acquire) && db->statements.empty() &&
+         db->active_exec_depth == 0U;
 }
 
 namespace {
@@ -189,7 +188,9 @@ class CCollationAdapter final : public Collation {
 
 struct ExecDepthGuard final {
   sqlite3* db = nullptr;
-  explicit ExecDepthGuard(sqlite3* target) noexcept : db(target) {
+  bool* should_delete = nullptr;
+  ExecDepthGuard(sqlite3* target, bool* delete_flag) noexcept
+      : db(target), should_delete(delete_flag) {
     if (db != nullptr) {
       ++db->active_exec_depth;
     }
@@ -199,17 +200,21 @@ struct ExecDepthGuard final {
   ~ExecDepthGuard() {
     if (db != nullptr) {
       --db->active_exec_depth;
-      MaybeDestroyZombieDb(db);
+      if (should_delete != nullptr && ShouldDestroyZombieDb(db)) {
+        *should_delete = true;
+      }
     }
   }
 };
 
 [[nodiscard]] bool IsUsableDb(const sqlite3* db) noexcept {
-  return db != nullptr && !db->zombie && db->session.has_value();
+  return db != nullptr && !db->zombie.load(std::memory_order_acquire) && db->session.has_value();
 }
 
 [[nodiscard]] WriteSession* GetUsableSession(sqlite3* db) noexcept {
-  return (db != nullptr && !db->zombie && db->session.has_value()) ? &*db->session : nullptr;
+  return (db != nullptr && !db->zombie.load(std::memory_order_acquire) && db->session.has_value())
+             ? &*db->session
+             : nullptr;
 }
 
 [[nodiscard]] Result<SqlValue> InvokeCustomScalar(
@@ -386,6 +391,7 @@ void EnsureRowValues(sqlite3_stmt& stmt) {
   if (pStmt == nullptr || pStmt->db == nullptr || !pStmt->statement.has_value()) {
     return SQLITE_MISUSE;
   }
+  const DbLockGuard lock{pStmt->db};
   if (pStmt->pending_clear_bindings && !pStmt->statement->busy()) {
     if (pStmt->statement->ClearBindings().has_value()) {
       pStmt->pending_clear_bindings = false;
@@ -552,7 +558,7 @@ struct ParsedOpenTarget {
 
   const char* cursor = sql;
   while (*cursor != '\0') {
-    if (db->zombie) {
+    if (db->zombie.load(std::memory_order_acquire)) {
       return SQLITE_OK;
     }
     sqlite3_stmt* stmt = nullptr;
@@ -583,7 +589,7 @@ struct ParsedOpenTarget {
           col_vals.resize(static_cast<std::size_t>(ncols));
         } catch (const std::bad_alloc&) {
           sqlite3_finalize(stmt);
-          if (!db->zombie) {
+          if (!db->zombie.load(std::memory_order_acquire)) {
             db->SetError(SQLITE_NOMEM, "out of memory");
           }
           if (errmsg != nullptr) {
@@ -598,7 +604,7 @@ struct ParsedOpenTarget {
           const unsigned char* text = sqlite3_column_text(stmt, i);
           if (col_type != SQLITE_NULL && text == nullptr) {
             sqlite3_finalize(stmt);
-            if (!db->zombie) {
+            if (!db->zombie.load(std::memory_order_acquire)) {
               db->SetError(SQLITE_NOMEM, "out of memory");
             }
             if (errmsg != nullptr) {
@@ -612,7 +618,7 @@ struct ParsedOpenTarget {
         if (callback(arg, ncols, col_vals.empty() ? nullptr : col_vals.data(),
                      col_names.empty() ? nullptr : col_names.data()) != 0) {
           sqlite3_finalize(stmt);
-          if (!db->zombie) {
+          if (!db->zombie.load(std::memory_order_acquire)) {
             db->SetError(SQLITE_ABORT, "query aborted");
           }
           if (errmsg != nullptr) {
@@ -636,13 +642,13 @@ struct ParsedOpenTarget {
       }
       return fin_rc;
     }
-    if (db->zombie || tail == nullptr || tail == cursor) {
+    if (db->zombie.load(std::memory_order_acquire) || tail == nullptr || tail == cursor) {
       break;
     }
     cursor = tail;
   }
 
-  if (!db->zombie) {
+  if (!db->zombie.load(std::memory_order_acquire)) {
     db->SetOk();
   }
   return SQLITE_OK;
@@ -668,10 +674,20 @@ int sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char*
     return SQLITE_MISUSE;
   }
   *ppDb = nullptr;
+  MarkLibraryInitialized();
 
   std::unique_ptr<sqlite3> db;
   try {
     db = std::make_unique<sqlite3>();
+    const auto uflags_mutex = static_cast<unsigned int>(flags);
+    const int mode = GlobalThreadingMode();
+    const bool req_nomutex = (uflags_mutex & static_cast<unsigned int>(SQLITE_OPEN_NOMUTEX)) != 0U;
+    const bool req_fullmutex =
+        (uflags_mutex & static_cast<unsigned int>(SQLITE_OPEN_FULLMUTEX)) != 0U;
+    if (mode != SQLITE_CONFIG_SINGLETHREAD && !req_nomutex &&
+        (req_fullmutex || mode == SQLITE_CONFIG_SERIALIZED)) {
+      db->mutex = std::make_unique<sqlite3_mutex>(true, false);
+    }
   } catch (const std::bad_alloc&) {
     return SQLITE_NOMEM;
   }
@@ -755,9 +771,12 @@ int sqlite3_close(sqlite3* db) {
   if (db == nullptr) {
     return SQLITE_OK;
   }
-  if (!db->statements.empty() || db->active_exec_depth > 0U) {
-    db->SetError(SQLITE_BUSY, "unable to close due to unfinalized statements");
-    return SQLITE_BUSY;
+  {
+    const DbLockGuard lock{db};
+    if (!db->statements.empty() || db->active_exec_depth > 0U) {
+      db->SetError(SQLITE_BUSY, "unable to close due to unfinalized statements");
+      return SQLITE_BUSY;
+    }
   }
   delete db;
   return SQLITE_OK;
@@ -767,11 +786,18 @@ int sqlite3_close_v2(sqlite3* db) {
   if (db == nullptr) {
     return SQLITE_OK;
   }
-  if (db->statements.empty() && db->active_exec_depth == 0U) {
-    delete db;
-    return SQLITE_OK;
+  bool should_delete = false;
+  {
+    const DbLockGuard lock{db};
+    if (db->statements.empty() && db->active_exec_depth == 0U) {
+      should_delete = true;
+    } else {
+      db->zombie.store(true, std::memory_order_release);
+    }
   }
-  db->zombie = true;
+  if (should_delete) {
+    delete db;
+  }
   return SQLITE_OK;
 }
 
@@ -779,6 +805,7 @@ int sqlite3_errcode(sqlite3* db) {  // NOLINT(misc-const-correctness)
   if (db == nullptr) {
     return SQLITE_NOMEM;
   }
+  const DbLockGuard lock{db};
   return db->extended_result_codes
              ? db->last_error_code
              : static_cast<int>(static_cast<unsigned int>(db->last_error_code) & 0xFFU);
@@ -788,6 +815,7 @@ int sqlite3_extended_errcode(sqlite3* db) {  // NOLINT(misc-const-correctness)
   if (db == nullptr) {
     return SQLITE_NOMEM;
   }
+  const DbLockGuard lock{db};
   return db->last_error_code;
 }
 
@@ -795,12 +823,17 @@ const char* sqlite3_errmsg(sqlite3* db) {  // NOLINT(misc-const-correctness)
   if (db == nullptr) {
     return sqlite3_errstr(SQLITE_NOMEM);
   }
+  const DbLockGuard lock{db};
   return db->last_error_message.empty() ? sqlite3_errstr(db->last_error_code)
                                         : db->last_error_message.c_str();
 }
 
 int sqlite3_extended_result_codes(sqlite3* db, int onoff) {
-  if (db == nullptr || db->zombie) {
+  if (db == nullptr) {
+    return SQLITE_MISUSE;
+  }
+  const DbLockGuard lock{db};
+  if (db->zombie.load(std::memory_order_acquire)) {
     return SQLITE_MISUSE;
   }
   db->extended_result_codes = (onoff != 0);
@@ -808,42 +841,50 @@ int sqlite3_extended_result_codes(sqlite3* db, int onoff) {
 }
 
 int sqlite3_changes(sqlite3* db) {
+  const DbLockGuard lock{db};
   const auto* const session = GetUsableSession(db);
   return session != nullptr ? static_cast<int>(session->changes()) : 0;
 }
 
 sqlite3_int64 sqlite3_changes64(sqlite3* db) {
+  const DbLockGuard lock{db};
   const auto* const session = GetUsableSession(db);
   return session != nullptr ? static_cast<sqlite3_int64>(session->changes()) : 0;
 }
 
 int sqlite3_total_changes(sqlite3* db) {
+  const DbLockGuard lock{db};
   const auto* const session = GetUsableSession(db);
   return session != nullptr ? static_cast<int>(session->total_changes()) : 0;
 }
 
 sqlite3_int64 sqlite3_total_changes64(sqlite3* db) {
+  const DbLockGuard lock{db};
   const auto* const session = GetUsableSession(db);
   return session != nullptr ? static_cast<sqlite3_int64>(session->total_changes()) : 0;
 }
 
 sqlite3_int64 sqlite3_last_insert_rowid(sqlite3* db) {
+  const DbLockGuard lock{db};
   const auto* const session = GetUsableSession(db);
   return session != nullptr ? session->last_insert_rowid() : 0;
 }
 
 void sqlite3_set_last_insert_rowid(sqlite3* db, sqlite3_int64 rowid) {
+  const DbLockGuard lock{db};
   if (auto* const session = GetUsableSession(db); session != nullptr) {
     session->SetLastInsertRowId(rowid);
   }
 }
 
 int sqlite3_get_autocommit(sqlite3* db) {
+  const DbLockGuard lock{db};
   const auto* const session = GetUsableSession(db);
   return (session == nullptr || session->autocommit()) ? 1 : 0;
 }
 
 int sqlite3_txn_state(sqlite3* db, const char* zSchema) {
+  const DbLockGuard lock{db};
   const auto* const session = GetUsableSession(db);
   if (session == nullptr) {
     return -1;
@@ -864,6 +905,7 @@ int sqlite3_txn_state(sqlite3* db, const char* zSchema) {
 }
 
 int sqlite3_db_readonly(sqlite3* db, const char* zDbName) {
+  const DbLockGuard lock{db};
   const auto* const session = GetUsableSession(db);
   if (session == nullptr) {
     return -1;
@@ -879,6 +921,7 @@ int sqlite3_db_readonly(sqlite3* db, const char* zDbName) {
 
 const char* sqlite3_db_filename(sqlite3* db,  // NOLINT(misc-const-correctness)
                                 const char* zDbName) {
+  const DbLockGuard lock{db};
   if (!IsUsableDb(db)) {
     return nullptr;
   }
@@ -892,6 +935,7 @@ const char* sqlite3_db_filename(sqlite3* db,  // NOLINT(misc-const-correctness)
 }
 
 int sqlite3_db_config(sqlite3* db, int op, ...) {
+  const DbLockGuard lock{db};
   auto* const session = GetUsableSession(db);
   if (session == nullptr) {
     return SQLITE_MISUSE;
@@ -932,6 +976,7 @@ int sqlite3_is_interrupted(sqlite3* db) {
 }
 
 int sqlite3_busy_timeout(sqlite3* db, int ms) {
+  const DbLockGuard lock{db};
   auto* const session = GetUsableSession(db);
   if (session == nullptr) {
     return SQLITE_MISUSE;
@@ -947,6 +992,7 @@ int sqlite3_busy_timeout(sqlite3* db, int ms) {
 }
 
 int sqlite3_busy_handler(sqlite3* db, int (*callback)(void*, int), void* arg) {
+  const DbLockGuard lock{db};
   auto* const session = GetUsableSession(db);
   if (session == nullptr) {
     return SQLITE_MISUSE;
@@ -983,9 +1029,10 @@ int sqlite3_prepare_v3(sqlite3* db, const char* zSql, int nByte, unsigned int pr
   if (ppStmt != nullptr) {
     *ppStmt = nullptr;
   }
+  const DbLockGuard lock{db};
   auto* const session = GetUsableSession(db);
   if (session == nullptr || ppStmt == nullptr) {
-    if (db != nullptr && !db->zombie) {
+    if (db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
       db->SetError(SQLITE_MISUSE, "invalid arguments to prepare");
     }
     return SQLITE_MISUSE;
@@ -1042,6 +1089,7 @@ int sqlite3_step(sqlite3_stmt* pStmt) {
   if (pStmt == nullptr || pStmt->db == nullptr || !pStmt->statement.has_value()) {
     return SQLITE_MISUSE;
   }
+  const DbLockGuard lock{pStmt->db};
   const bool was_busy = pStmt->has_row;
   pStmt->has_row = false;
   pStmt->column_values_populated = false;
@@ -1096,6 +1144,7 @@ int sqlite3_reset(sqlite3_stmt* pStmt) {
   if (pStmt == nullptr) {
     return SQLITE_OK;
   }
+  const DbLockGuard lock{pStmt};
   pStmt->has_row = false;
   pStmt->column_values_populated = false;
   if (!pStmt->column_values.empty()) {
@@ -1107,7 +1156,8 @@ int sqlite3_reset(sqlite3_stmt* pStmt) {
     return prior_rc;
   }
   if (!pStmt->pending_clear_bindings && pStmt->statement->TryResetFast()) {
-    if (prior_rc == SQLITE_OK && pStmt->db != nullptr && !pStmt->db->zombie) {
+    if (prior_rc == SQLITE_OK && pStmt->db != nullptr &&
+        !pStmt->db->zombie.load(std::memory_order_acquire)) {
       pStmt->db->SetOk();
     }
     return prior_rc;
@@ -1121,12 +1171,13 @@ int sqlite3_reset(sqlite3_stmt* pStmt) {
   }
   if (!reset_st.has_value()) {
     const int rc = MapErrorCode(reset_st.error().code());
-    if (pStmt->db != nullptr && !pStmt->db->zombie) {
+    if (pStmt->db != nullptr && !pStmt->db->zombie.load(std::memory_order_acquire)) {
       pStmt->db->SetError(rc, reset_st.error().message());
     }
     return rc;
   }
-  if (prior_rc == SQLITE_OK && pStmt->db != nullptr && !pStmt->db->zombie) {
+  if (prior_rc == SQLITE_OK && pStmt->db != nullptr &&
+      !pStmt->db->zombie.load(std::memory_order_acquire)) {
     pStmt->db->SetOk();
   }
   return prior_rc;
@@ -1137,33 +1188,42 @@ int sqlite3_finalize(sqlite3_stmt* pStmt) {
     return SQLITE_OK;
   }
   sqlite3* const db = pStmt->db;
-  int rc = pStmt->last_rc;
-  if (pStmt->statement.has_value()) {
-    auto fin = pStmt->statement->Finalize();
-    if (!fin.has_value() && rc == SQLITE_OK) {
-      rc = MapErrorCode(fin.error().code());
-      if (db != nullptr && !db->zombie) {
-        db->SetError(rc, fin.error().message());
+  bool delete_db = false;
+  int rc = SQLITE_OK;
+  {
+    const DbLockGuard lock{db};
+    rc = pStmt->last_rc;
+    if (pStmt->statement.has_value()) {
+      auto fin = pStmt->statement->Finalize();
+      if (!fin.has_value() && rc == SQLITE_OK) {
+        rc = MapErrorCode(fin.error().code());
+        if (db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
+          db->SetError(rc, fin.error().message());
+        }
       }
     }
-  }
-  std::unique_ptr<sqlite3_stmt> owned_stmt{pStmt};
-  if (db != nullptr) {
-    std::erase(db->statements, pStmt);
-    if (rc == SQLITE_OK && !db->zombie) {
-      db->SetOk();
-    }
-    if (!db->zombie && db->stmt_pool.size() < 4U) {
-      owned_stmt->ResetForPool();
-      try {
-        db->stmt_pool.push_back(std::move(owned_stmt));
-      } catch (const std::bad_alloc&) {
-        owned_stmt.reset();
+    std::unique_ptr<sqlite3_stmt> owned_stmt{pStmt};
+    if (db != nullptr) {
+      std::erase(db->statements, pStmt);
+      const bool is_zombie = db->zombie.load(std::memory_order_acquire);
+      if (rc == SQLITE_OK && !is_zombie) {
+        db->SetOk();
+      }
+      if (!is_zombie && db->stmt_pool.size() < 4U) {
+        owned_stmt->ResetForPool();
+        try {
+          db->stmt_pool.push_back(std::move(owned_stmt));
+        } catch (const std::bad_alloc&) {
+          owned_stmt.reset();
+        }
       }
     }
+    owned_stmt.reset();
+    delete_db = ShouldDestroyZombieDb(db);
   }
-  owned_stmt.reset();
-  MaybeDestroyZombieDb(db);
+  if (delete_db) {
+    delete db;
+  }
   return rc;
 }
 
@@ -1171,6 +1231,7 @@ int sqlite3_clear_bindings(sqlite3_stmt* pStmt) {
   if (pStmt == nullptr || !pStmt->statement.has_value()) {
     return SQLITE_MISUSE;
   }
+  const DbLockGuard lock{pStmt};
   auto cleared = pStmt->statement->ClearBindings();
   if (!cleared.has_value()) {
     if (cleared.error().code() == ErrorCode::kMisuse) {
@@ -1178,7 +1239,7 @@ int sqlite3_clear_bindings(sqlite3_stmt* pStmt) {
       return SQLITE_OK;
     }
     const int rc = MapErrorCode(cleared.error().code());
-    if (pStmt->db != nullptr && !pStmt->db->zombie) {
+    if (pStmt->db != nullptr && !pStmt->db->zombie.load(std::memory_order_acquire)) {
       pStmt->db->SetError(rc, cleared.error().message());
     }
     return rc;
@@ -1191,6 +1252,7 @@ const char* sqlite3_sql(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctness
   if (pStmt == nullptr) {
     return nullptr;
   }
+  const DbLockGuard lock{pStmt};
   if (!pStmt->sql_text_populated && pStmt->statement.has_value()) {
     try {
       pStmt->sql_text.assign(pStmt->statement->sql().bytes());
@@ -1206,6 +1268,7 @@ char* sqlite3_expanded_sql(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctn
   if (pStmt == nullptr || !pStmt->statement.has_value()) {
     return nullptr;
   }
+  const DbLockGuard lock{pStmt};
   auto expanded = pStmt->statement->ExpandedSql(pStmt->pending_clear_bindings);
   if (!expanded.has_value()) {
     return nullptr;
@@ -1217,6 +1280,7 @@ int sqlite3_stmt_readonly(sqlite3_stmt* pStmt) {
   if (pStmt == nullptr || !pStmt->statement.has_value()) {
     return 1;
   }
+  const DbLockGuard lock{pStmt};
   return pStmt->statement->read_only() ? 1 : 0;
 }
 
@@ -1224,6 +1288,7 @@ int sqlite3_stmt_isexplain(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctn
   if (pStmt == nullptr || !pStmt->statement.has_value()) {
     return 0;
   }
+  const DbLockGuard lock{pStmt};
   return pStmt->statement->explain_mode();
 }
 
@@ -1231,6 +1296,7 @@ int sqlite3_stmt_busy(sqlite3_stmt* pStmt) {
   if (pStmt == nullptr || !pStmt->statement.has_value()) {
     return 0;
   }
+  const DbLockGuard lock{pStmt};
   return pStmt->statement->busy() ? 1 : 0;
 }
 
@@ -1239,7 +1305,11 @@ sqlite3* sqlite3_db_handle(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctn
 }
 
 sqlite3_stmt* sqlite3_next_stmt(sqlite3* pDb, sqlite3_stmt* pStmt) {
-  if (pDb == nullptr || pDb->statements.empty()) {
+  if (pDb == nullptr) {
+    return nullptr;
+  }
+  const DbLockGuard lock{pDb};
+  if (pDb->statements.empty()) {
     return nullptr;
   }
   if (pStmt == nullptr) {
@@ -1256,6 +1326,7 @@ int sqlite3_bind_parameter_count(sqlite3_stmt* pStmt) {
   if (pStmt == nullptr || !pStmt->statement.has_value()) {
     return 0;
   }
+  const DbLockGuard lock{pStmt};
   return static_cast<int>(pStmt->statement->parameter_count());
 }
 
@@ -1263,6 +1334,7 @@ const char* sqlite3_bind_parameter_name(sqlite3_stmt* pStmt, int idx) {
   if (pStmt == nullptr || idx < 1) {
     return nullptr;
   }
+  const DbLockGuard lock{pStmt};
   try {
     EnsureParamMetadata(*pStmt);
   } catch (const std::bad_alloc&) {
@@ -1279,6 +1351,7 @@ int sqlite3_bind_parameter_index(sqlite3_stmt* pStmt, const char* zName) {
   if (pStmt == nullptr || zName == nullptr || !pStmt->statement.has_value()) {
     return 0;
   }
+  const DbLockGuard lock{pStmt};
   return static_cast<int>(pStmt->statement->parameter_index(zName));
 }
 
@@ -1292,6 +1365,7 @@ int sqlite3_bind_int64(sqlite3_stmt* pStmt, int idx, sqlite3_int64 value) {
   if (pStmt == nullptr || pStmt->db == nullptr || !pStmt->statement.has_value()) {
     return SQLITE_MISUSE;
   }
+  const DbLockGuard lock{pStmt->db};
   if (pStmt->pending_clear_bindings && !pStmt->has_row) {
     if (pStmt->statement->ClearBindings().has_value()) {
       pStmt->pending_clear_bindings = false;
@@ -1321,6 +1395,7 @@ int sqlite3_bind_double(sqlite3_stmt* pStmt, int idx, double value) {
 
 int sqlite3_bind_text(sqlite3_stmt* pStmt, int idx, const char* value, int nByte,
                       sqlite3_destructor_type destructor) {
+  const DbLockGuard lock{pStmt};
   if (value == nullptr) {
     return BindSqlValue(pStmt, idx, SqlValue{});
   }
@@ -1362,6 +1437,7 @@ int sqlite3_bind_text(sqlite3_stmt* pStmt, int idx, const char* value, int nByte
 
 int sqlite3_bind_text64(sqlite3_stmt* pStmt, int idx, const char* value, sqlite3_uint64 nByte,
                         sqlite3_destructor_type destructor, unsigned char encoding) {
+  const DbLockGuard lock{pStmt};
   if (encoding != SQLITE_UTF8) {
     InvokeCustomDestructor(destructor, value);
     if (pStmt != nullptr && pStmt->db != nullptr) {
@@ -1395,6 +1471,7 @@ int sqlite3_bind_text64(sqlite3_stmt* pStmt, int idx, const char* value, sqlite3
 
 int sqlite3_bind_blob(sqlite3_stmt* pStmt, int idx, const void* value, int nByte,
                       sqlite3_destructor_type destructor) {
+  const DbLockGuard lock{pStmt};
   if (value == nullptr) {
     return BindSqlValue(pStmt, idx, SqlValue{});
   }
@@ -1410,6 +1487,7 @@ int sqlite3_bind_blob(sqlite3_stmt* pStmt, int idx, const void* value, int nByte
 
 int sqlite3_bind_blob64(sqlite3_stmt* pStmt, int idx, const void* value, sqlite3_uint64 nByte,
                         sqlite3_destructor_type destructor) {
+  const DbLockGuard lock{pStmt};
   if (value == nullptr) {
     return BindSqlValue(pStmt, idx, SqlValue{});
   }
@@ -1449,6 +1527,7 @@ int sqlite3_bind_zeroblob(sqlite3_stmt* pStmt,
 int sqlite3_bind_zeroblob64(sqlite3_stmt* pStmt,
                             int idx,  // NOLINT(bugprone-easily-swappable-parameters)
                             sqlite3_uint64 n) {
+  const DbLockGuard lock{pStmt};
   if (n > kMaxValueBytes) {
     if (pStmt != nullptr && pStmt->db != nullptr) {
       pStmt->db->SetError(SQLITE_TOOBIG, "string or blob too big");
@@ -1478,6 +1557,7 @@ int sqlite3_column_count(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctnes
   if (pStmt == nullptr) {
     return 0;
   }
+  const DbLockGuard lock{pStmt};
   if (pStmt->statement.has_value()) {
     return static_cast<int>(pStmt->statement->result_columns().size());
   }
@@ -1485,7 +1565,11 @@ int sqlite3_column_count(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctnes
 }
 
 int sqlite3_data_count(sqlite3_stmt* pStmt) {  // NOLINT(misc-const-correctness)
-  if (pStmt == nullptr || !pStmt->has_row || !pStmt->statement.has_value()) {
+  if (pStmt == nullptr) {
+    return 0;
+  }
+  const DbLockGuard lock{pStmt};
+  if (!pStmt->has_row || !pStmt->statement.has_value()) {
     return 0;
   }
   return static_cast<int>(pStmt->statement->row().size());
@@ -1495,6 +1579,7 @@ const char* sqlite3_column_name(sqlite3_stmt* pStmt, int iCol) {
   if (pStmt == nullptr || iCol < 0) {
     return nullptr;
   }
+  const DbLockGuard lock{pStmt};
   try {
     RefreshColumnMetadata(*pStmt);
   } catch (const std::bad_alloc&) {
@@ -1510,6 +1595,7 @@ const char* sqlite3_column_decltype(sqlite3_stmt* pStmt, int iCol) {
   if (pStmt == nullptr || iCol < 0) {
     return nullptr;
   }
+  const DbLockGuard lock{pStmt};
   try {
     RefreshColumnMetadata(*pStmt);
   } catch (const std::bad_alloc&) {
@@ -1523,7 +1609,11 @@ const char* sqlite3_column_decltype(sqlite3_stmt* pStmt, int iCol) {
 }
 
 int sqlite3_column_type(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || !pStmt->statement.has_value() || iCol < 0) {
+  if (pStmt == nullptr || iCol < 0) {
+    return SQLITE_NULL;
+  }
+  const DbLockGuard lock{pStmt};
+  if (!pStmt->has_row || !pStmt->statement.has_value()) {
     return SQLITE_NULL;
   }
   const auto row = pStmt->statement->row();
@@ -1535,7 +1625,11 @@ int sqlite3_column_type(sqlite3_stmt* pStmt, int iCol) {
 }
 
 int sqlite3_column_bytes(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || iCol < 0) {
+  if (pStmt == nullptr || iCol < 0) {
+    return 0;
+  }
+  const DbLockGuard lock{pStmt};
+  if (!pStmt->has_row) {
     return 0;
   }
   if (pStmt->statement.has_value()) {
@@ -1570,7 +1664,11 @@ int sqlite3_column_int(sqlite3_stmt* pStmt, int iCol) {
 }
 
 sqlite3_int64 sqlite3_column_int64(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || !pStmt->statement.has_value() || iCol < 0) {
+  if (pStmt == nullptr || iCol < 0) {
+    return 0;
+  }
+  const DbLockGuard lock{pStmt};
+  if (!pStmt->has_row || !pStmt->statement.has_value()) {
     return 0;
   }
   const auto row = pStmt->statement->row();
@@ -1593,7 +1691,11 @@ sqlite3_int64 sqlite3_column_int64(sqlite3_stmt* pStmt, int iCol) {
 }
 
 double sqlite3_column_double(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || !pStmt->statement.has_value() || iCol < 0) {
+  if (pStmt == nullptr || iCol < 0) {
+    return 0.0;
+  }
+  const DbLockGuard lock{pStmt};
+  if (!pStmt->has_row || !pStmt->statement.has_value()) {
     return 0.0;
   }
   const auto row = pStmt->statement->row();
@@ -1619,7 +1721,11 @@ double sqlite3_column_double(sqlite3_stmt* pStmt, int iCol) {
 }
 
 const unsigned char* sqlite3_column_text(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || iCol < 0) {
+  if (pStmt == nullptr || iCol < 0) {
+    return nullptr;
+  }
+  const DbLockGuard lock{pStmt};
+  if (!pStmt->has_row) {
     return nullptr;
   }
   if (pStmt->statement.has_value()) {
@@ -1647,7 +1753,11 @@ const unsigned char* sqlite3_column_text(sqlite3_stmt* pStmt, int iCol) {
 }
 
 const void* sqlite3_column_blob(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || iCol < 0) {
+  if (pStmt == nullptr || iCol < 0) {
+    return nullptr;
+  }
+  const DbLockGuard lock{pStmt};
+  if (!pStmt->has_row) {
     return nullptr;
   }
   try {
@@ -1662,7 +1772,11 @@ const void* sqlite3_column_blob(sqlite3_stmt* pStmt, int iCol) {
 }
 
 sqlite3_value* sqlite3_column_value(sqlite3_stmt* pStmt, int iCol) {
-  if (pStmt == nullptr || !pStmt->has_row || iCol < 0) {
+  if (pStmt == nullptr || iCol < 0) {
+    return nullptr;
+  }
+  const DbLockGuard lock{pStmt};
+  if (!pStmt->has_row) {
     return nullptr;
   }
   try {
@@ -1681,12 +1795,24 @@ int sqlite3_exec(sqlite3* db, const char* sql, sqlite3_callback callback, void* 
   if (errmsg != nullptr) {
     *errmsg = nullptr;
   }
-  if (!IsUsableDb(db)) {
+  if (db == nullptr) {
     return SQLITE_MISUSE;
   }
-  // Pin db lifetime across callbacks in case a callback invokes sqlite3_close_v2(db).
-  const ExecDepthGuard exec_guard{db};
-  return ExecSqlCore(db, sql, callback, arg, errmsg);
+  bool should_delete = false;
+  int rc = SQLITE_MISUSE;
+  {
+    const DbLockGuard lock{db};
+    if (!IsUsableDb(db)) {
+      return SQLITE_MISUSE;
+    }
+    // Pin db lifetime across callbacks in case a callback invokes sqlite3_close_v2(db).
+    const ExecDepthGuard exec_guard{db, &should_delete};
+    rc = ExecSqlCore(db, sql, callback, arg, errmsg);
+  }
+  if (should_delete) {
+    delete db;
+  }
+  return rc;
 }
 
 int sqlite3_get_table(sqlite3* db, const char* zSql, char*** pazResult,
@@ -1704,119 +1830,132 @@ int sqlite3_get_table(sqlite3* db, const char* zSql, char*** pazResult,
   if (pzErrmsg != nullptr) {
     *pzErrmsg = nullptr;
   }
-  if (!IsUsableDb(db) || pazResult == nullptr) {
+  if (db == nullptr || pazResult == nullptr) {
     return SQLITE_MISUSE;
   }
-  // Pin db lifetime across sqlite3_exec in case a SQL function invokes sqlite3_close_v2(db).
-  const ExecDepthGuard exec_guard{db};
+  bool should_delete = false;
+  int result_rc = SQLITE_OK;
+  {
+    const DbLockGuard lock{db};
+    if (!IsUsableDb(db)) {
+      return SQLITE_MISUSE;
+    }
+    // Pin db lifetime across sqlite3_exec in case a SQL function invokes sqlite3_close_v2(db).
+    const ExecDepthGuard exec_guard{db, &should_delete};
 
-  struct TableAccum {
-    std::vector<std::optional<std::string>> cells;
-    int nrows = 0;
-    int ncols = 0;
-    bool oom = false;
-    bool col_mismatch = false;
-  } accum;
+    struct TableAccum {
+      std::vector<std::optional<std::string>> cells;
+      int nrows = 0;
+      int ncols = 0;
+      bool oom = false;
+      bool col_mismatch = false;
+    } accum;
 
-  const auto cb = [](void* data, int ncols,
-                     char** vals,  // NOLINT(bugprone-easily-swappable-parameters)
-                     char** cols) -> int {
-    auto* const acc = static_cast<TableAccum*>(data);
-    try {
-      if (acc->nrows == 0) {
-        acc->ncols = ncols;
-        acc->cells.reserve(static_cast<std::size_t>(ncols) * 2U);
-        for (int i = 0; i < ncols; ++i) {
-          acc->cells.emplace_back(cols[i] != nullptr ? std::string{cols[i]} : std::string{});
+    const auto cb = [](void* data, int ncols,
+                       char** vals,  // NOLINT(bugprone-easily-swappable-parameters)
+                       char** cols) -> int {
+      auto* const acc = static_cast<TableAccum*>(data);
+      try {
+        if (acc->nrows == 0) {
+          acc->ncols = ncols;
+          acc->cells.reserve(static_cast<std::size_t>(ncols) * 2U);
+          for (int i = 0; i < ncols; ++i) {
+            acc->cells.emplace_back(cols[i] != nullptr ? std::string{cols[i]} : std::string{});
+          }
+        } else if (ncols != acc->ncols) {
+          acc->col_mismatch = true;
+          return 1;
         }
-      } else if (ncols != acc->ncols) {
-        acc->col_mismatch = true;
+        for (int i = 0; i < ncols; ++i) {
+          if (vals[i] != nullptr) {
+            acc->cells.emplace_back(std::string{vals[i]});
+          } else {
+            acc->cells.emplace_back(std::nullopt);
+          }
+        }
+        ++acc->nrows;
+        return 0;
+      } catch (const std::bad_alloc&) {
+        acc->oom = true;
         return 1;
       }
-      for (int i = 0; i < ncols; ++i) {
-        if (vals[i] != nullptr) {
-          acc->cells.emplace_back(std::string{vals[i]});
+    };
+
+    const auto fail_nomem = [&]() -> int {
+      if (!db->zombie.load(std::memory_order_acquire)) {
+        db->SetError(SQLITE_NOMEM, "out of memory");
+      }
+      if (pzErrmsg != nullptr) {
+        sqlite3_free(*pzErrmsg);
+        *pzErrmsg = DuplicateToSqliteMalloc("out of memory");
+      }
+      return SQLITE_NOMEM;
+    };
+
+    const int rc = ExecSqlCore(db, zSql, cb, &accum, pzErrmsg);
+    if (accum.oom) {
+      result_rc = fail_nomem();
+    } else if (accum.col_mismatch) {
+      if (!db->zombie.load(std::memory_order_acquire)) {
+        db->SetError(SQLITE_ERROR, "sqlite3_get_table() called with mismatched column counts");
+      }
+      if (pzErrmsg != nullptr) {
+        sqlite3_free(*pzErrmsg);
+        *pzErrmsg = DuplicateToSqliteMalloc("mismatched column counts in get_table");
+      }
+      result_rc = SQLITE_ERROR;
+    } else if (rc != SQLITE_OK) {
+      result_rc = rc;
+    } else if (!accum.cells.empty()) {
+      struct alignas(alignof(char*)) TableBlockHeader {
+        std::size_t count = 0U;
+      };
+      const std::size_t count = accum.cells.size();
+      const std::size_t max_count =
+          ((std::numeric_limits<std::size_t>::max)() - sizeof(TableBlockHeader)) / sizeof(char*);
+      if (count > max_count) {
+        result_rc = fail_nomem();
+      } else {
+        const auto alloc_bytes =
+            static_cast<sqlite3_uint64>(sizeof(TableBlockHeader)) +
+            (static_cast<sqlite3_uint64>(count) * static_cast<sqlite3_uint64>(sizeof(char*)));
+        void* const raw_block = sqlite3_malloc64(alloc_bytes);
+        if (raw_block == nullptr) {
+          result_rc = fail_nomem();
         } else {
-          acc->cells.emplace_back(std::nullopt);
+          auto* const header = static_cast<TableBlockHeader*>(raw_block);
+          header->count = count;
+          auto* const cells = reinterpret_cast<char**>(header + 1);
+          std::memset(static_cast<void*>(cells), 0, count * sizeof(char*));
+          bool alloc_ok = true;
+          for (std::size_t i = 0U; i < count; ++i) {
+            if (const auto& cell = accum.cells[i]; cell.has_value()) {
+              cells[i] = DuplicateToSqliteMalloc(*cell);
+              if (cells[i] == nullptr) {
+                sqlite3_free_table(cells);
+                result_rc = fail_nomem();
+                alloc_ok = false;
+                break;
+              }
+            }
+          }
+          if (alloc_ok) {
+            *pazResult = cells;
+            if (pnRow != nullptr) {
+              *pnRow = accum.nrows;
+            }
+            if (pnColumn != nullptr) {
+              *pnColumn = accum.ncols;
+            }
+          }
         }
       }
-      ++acc->nrows;
-      return 0;
-    } catch (const std::bad_alloc&) {
-      acc->oom = true;
-      return 1;
-    }
-  };
-
-  const auto fail_nomem = [&]() -> int {
-    if (!db->zombie) {
-      db->SetError(SQLITE_NOMEM, "out of memory");
-    }
-    if (pzErrmsg != nullptr) {
-      sqlite3_free(*pzErrmsg);
-      *pzErrmsg = DuplicateToSqliteMalloc("out of memory");
-    }
-    return SQLITE_NOMEM;
-  };
-
-  const int rc = ExecSqlCore(db, zSql, cb, &accum, pzErrmsg);
-  if (accum.oom) {
-    return fail_nomem();
-  }
-  if (accum.col_mismatch) {
-    if (!db->zombie) {
-      db->SetError(SQLITE_ERROR, "sqlite3_get_table() called with mismatched column counts");
-    }
-    if (pzErrmsg != nullptr) {
-      sqlite3_free(*pzErrmsg);
-      *pzErrmsg = DuplicateToSqliteMalloc("mismatched column counts in get_table");
-    }
-    return SQLITE_ERROR;
-  }
-  if (rc != SQLITE_OK) {
-    return rc;
-  }
-  if (accum.cells.empty()) {
-    return SQLITE_OK;
-  }
-
-  struct alignas(alignof(char*)) TableBlockHeader {
-    std::size_t count = 0U;
-  };
-  const std::size_t count = accum.cells.size();
-  const std::size_t max_count =
-      ((std::numeric_limits<std::size_t>::max)() - sizeof(TableBlockHeader)) / sizeof(char*);
-  if (count > max_count) {
-    return fail_nomem();
-  }
-  const auto alloc_bytes =
-      static_cast<sqlite3_uint64>(sizeof(TableBlockHeader)) +
-      (static_cast<sqlite3_uint64>(count) * static_cast<sqlite3_uint64>(sizeof(char*)));
-  void* const raw_block = sqlite3_malloc64(alloc_bytes);
-  if (raw_block == nullptr) {
-    return fail_nomem();
-  }
-  auto* const header = static_cast<TableBlockHeader*>(raw_block);
-  header->count = count;
-  auto* const cells = reinterpret_cast<char**>(header + 1);
-  std::memset(static_cast<void*>(cells), 0, count * sizeof(char*));
-  for (std::size_t i = 0U; i < count; ++i) {
-    if (const auto& cell = accum.cells[i]; cell.has_value()) {
-      cells[i] = DuplicateToSqliteMalloc(*cell);
-      if (cells[i] == nullptr) {
-        sqlite3_free_table(cells);
-        return fail_nomem();
-      }
     }
   }
-  *pazResult = cells;
-  if (pnRow != nullptr) {
-    *pnRow = accum.nrows;
+  if (should_delete) {
+    delete db;
   }
-  if (pnColumn != nullptr) {
-    *pnColumn = accum.ncols;
-  }
-  return SQLITE_OK;
+  return result_rc;
 }
 
 void sqlite3_free_table(char** result) {
@@ -1849,12 +1988,13 @@ int sqlite3_create_function_v2(sqlite3* db, const char* zFunctionName,
                                void (*xFunc)(sqlite3_context*, int, sqlite3_value**),
                                void (*xStep)(sqlite3_context*, int, sqlite3_value**),
                                void (*xFinal)(sqlite3_context*), void (*xDestroy)(void*)) {
+  const DbLockGuard lock{db};
   bool destroy_owned_by_holder = false;
   const auto fail = [&](int rc, std::string_view msg) -> int {
     if (!destroy_owned_by_holder && xDestroy != nullptr) {
       xDestroy(pApp);
     }
-    if (db != nullptr && !db->zombie) {
+    if (db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
       db->SetError(rc, msg);
     }
     return rc;
@@ -1957,12 +2097,13 @@ int sqlite3_create_collation(sqlite3* db, const char* zName, int eTextRep, void*
 int sqlite3_create_collation_v2(sqlite3* db, const char* zName, int eTextRep, void* pArg,
                                 int (*xCompare)(void*, int, const void*, int, const void*),
                                 void (*xDestroy)(void*)) {
+  const DbLockGuard lock{db};
   bool destroy_owned_by_holder = false;
   const auto fail = [&](int rc, std::string_view msg) -> int {
     if (!destroy_owned_by_holder && xDestroy != nullptr) {
       xDestroy(pArg);
     }
-    if (db != nullptr && !db->zombie) {
+    if (db != nullptr && !db->zombie.load(std::memory_order_acquire)) {
       db->SetError(rc, msg);
     }
     return rc;
@@ -2021,6 +2162,7 @@ int sqlite3_wal_checkpoint_v2(sqlite3* db, const char* zDb, int eMode,
   if (pnCkpt != nullptr) {
     *pnCkpt = -1;
   }
+  const DbLockGuard lock{db};
   auto* const session = GetUsableSession(db);
   if (session == nullptr) {
     return SQLITE_MISUSE;
@@ -2075,6 +2217,7 @@ int sqlite3_wal_checkpoint_v2(sqlite3* db, const char* zDb, int eMode,
 }
 
 int sqlite3_wal_autocheckpoint(sqlite3* db, int n) {
+  const DbLockGuard lock{db};
   auto* const session = GetUsableSession(db);
   if (session == nullptr) {
     return SQLITE_MISUSE;

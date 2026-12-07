@@ -1,9 +1,11 @@
 #ifndef MODERN_SQLITE_SRC_API_SQLITE3_C_API_INTERNAL_HPP_
 #define MODERN_SQLITE_SRC_API_SQLITE3_C_API_INTERNAL_HPP_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -16,6 +18,62 @@
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/runtime/virtual_table.hpp"
 #include "modern_sqlite/session/write_session.hpp"
+
+struct sqlite3_mutex final {
+  std::recursive_mutex native{};
+  std::atomic<std::uint64_t> owner_tag{0U};
+  std::atomic<std::uint32_t> depth{0U};
+  bool recursive = true;
+  bool is_static = false;
+
+  sqlite3_mutex() = default;
+  sqlite3_mutex(bool is_recursive, bool static_owned) noexcept
+      : recursive(is_recursive), is_static(static_owned) {}
+  sqlite3_mutex(const sqlite3_mutex&) = delete;
+  sqlite3_mutex& operator=(const sqlite3_mutex&) = delete;
+  sqlite3_mutex(sqlite3_mutex&&) = delete;
+  sqlite3_mutex& operator=(sqlite3_mutex&&) = delete;
+
+  [[nodiscard]] static std::uint64_t CurrentThreadTag() noexcept {
+    static std::atomic<std::uint64_t> next_tag{1U};
+    thread_local const std::uint64_t kTag = next_tag.fetch_add(1U, std::memory_order_relaxed);
+    return kTag;
+  }
+
+  void Enter() noexcept {
+    native.lock();
+    if (depth.fetch_add(1U, std::memory_order_relaxed) == 0U) {
+      owner_tag.store(CurrentThreadTag(), std::memory_order_release);
+    }
+  }
+
+  [[nodiscard]] bool TryEnter() noexcept {
+    const std::uint64_t self = CurrentThreadTag();
+    if (!recursive && depth.load(std::memory_order_acquire) > 0U &&
+        owner_tag.load(std::memory_order_acquire) == self) {
+      return false;
+    }
+    if (!native.try_lock()) {
+      return false;
+    }
+    if (depth.fetch_add(1U, std::memory_order_relaxed) == 0U) {
+      owner_tag.store(self, std::memory_order_release);
+    }
+    return true;
+  }
+
+  void Leave() noexcept {
+    if (depth.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
+      owner_tag.store(0U, std::memory_order_release);
+    }
+    native.unlock();
+  }
+
+  [[nodiscard]] bool HeldByCurrentThread() const noexcept {
+    return depth.load(std::memory_order_acquire) > 0U &&
+           owner_tag.load(std::memory_order_acquire) == CurrentThreadTag();
+  }
+};
 
 struct sqlite3_value final {
   modern_sqlite::SqlValue value{};
@@ -104,13 +162,14 @@ struct sqlite3_stmt final {
 };
 
 struct sqlite3 final {
+  std::unique_ptr<sqlite3_mutex> mutex{};
   std::optional<modern_sqlite::WriteSession> session{};
   std::vector<sqlite3_stmt*> statements{};
   std::vector<std::unique_ptr<sqlite3_stmt>> stmt_pool{};
   int last_error_code = SQLITE_OK;
   std::string last_error_message{};
   bool extended_result_codes = false;
-  bool zombie = false;
+  std::atomic<bool> zombie{false};
   std::size_t active_exec_depth = 0U;
   std::string filename{};
   bool in_vtab_connect = false;
@@ -145,6 +204,38 @@ struct sqlite3 final {
 };
 
 namespace modern_sqlite::c_api_detail {
+
+class DbLockGuard final {
+ public:
+  explicit DbLockGuard(const sqlite3* db) noexcept
+      : mutex_(db != nullptr ? db->mutex.get() : nullptr) {
+    if (mutex_ != nullptr) {
+      mutex_->Enter();
+    }
+  }
+  explicit DbLockGuard(const sqlite3_stmt* stmt) noexcept
+      : mutex_(stmt != nullptr && stmt->db != nullptr ? stmt->db->mutex.get() : nullptr) {
+    if (mutex_ != nullptr) {
+      mutex_->Enter();
+    }
+  }
+  DbLockGuard(const DbLockGuard&) = delete;
+  DbLockGuard& operator=(const DbLockGuard&) = delete;
+  DbLockGuard(DbLockGuard&&) = delete;
+  DbLockGuard& operator=(DbLockGuard&&) = delete;
+
+  ~DbLockGuard() {
+    if (mutex_ != nullptr) {
+      mutex_->Leave();
+    }
+  }
+
+ private:
+  sqlite3_mutex* mutex_ = nullptr;
+};
+
+[[nodiscard]] int GlobalThreadingMode() noexcept;
+void MarkLibraryInitialized() noexcept;
 
 [[nodiscard]] int MapErrorCode(ErrorCode code) noexcept;
 [[nodiscard]] ErrorCode ReverseErrorCode(int rc) noexcept;

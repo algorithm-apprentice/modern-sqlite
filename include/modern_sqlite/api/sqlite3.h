@@ -105,6 +105,27 @@ extern "C" {
 /* Database connection configuration options for sqlite3_db_config(). */
 #define SQLITE_DBCONFIG_ENABLE_FKEY 1002
 
+/* Global configuration options for sqlite3_config(). */
+#define SQLITE_CONFIG_SINGLETHREAD 1
+#define SQLITE_CONFIG_MULTITHREAD 2
+#define SQLITE_CONFIG_SERIALIZED 3
+
+/* Mutex types for sqlite3_mutex_alloc(). */
+#define SQLITE_MUTEX_FAST 0
+#define SQLITE_MUTEX_RECURSIVE 1
+#define SQLITE_MUTEX_STATIC_MAIN 2
+#define SQLITE_MUTEX_STATIC_MEM 3
+#define SQLITE_MUTEX_STATIC_OPEN 4
+#define SQLITE_MUTEX_STATIC_PRNG 5
+#define SQLITE_MUTEX_STATIC_LRU 6
+#define SQLITE_MUTEX_STATIC_PMEM 7
+#define SQLITE_MUTEX_STATIC_APP1 8
+#define SQLITE_MUTEX_STATIC_APP2 9
+#define SQLITE_MUTEX_STATIC_APP3 10
+#define SQLITE_MUTEX_STATIC_VFS1 11
+#define SQLITE_MUTEX_STATIC_VFS2 12
+#define SQLITE_MUTEX_STATIC_VFS3 13
+
 #if defined(_MSC_VER) || defined(__BORLANDC__)
 typedef __int64 sqlite_int64;
 typedef unsigned __int64 sqlite_uint64;
@@ -119,6 +140,7 @@ typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
 typedef struct sqlite3_value sqlite3_value;
 typedef struct sqlite3_context sqlite3_context;
+typedef struct sqlite3_mutex sqlite3_mutex;
 
 typedef int (*sqlite3_callback)(void*, int, char**, char**);
 typedef void (*sqlite3_destructor_type)(void*);
@@ -136,8 +158,19 @@ SQLITE_API const char* sqlite3_libversion(void);
 SQLITE_API const char* sqlite3_sourceid(void);
 SQLITE_API int sqlite3_libversion_number(void);
 SQLITE_API int sqlite3_threadsafe(void);
+SQLITE_API int sqlite3_config(int op, ...);
 SQLITE_API int sqlite3_initialize(void);
 SQLITE_API int sqlite3_shutdown(void);
+
+/* Mutex interface. */
+SQLITE_API sqlite3_mutex* sqlite3_mutex_alloc(int id);
+SQLITE_API void sqlite3_mutex_free(sqlite3_mutex* mutex);
+SQLITE_API void sqlite3_mutex_enter(sqlite3_mutex* mutex);
+SQLITE_API int sqlite3_mutex_try(sqlite3_mutex* mutex);
+SQLITE_API void sqlite3_mutex_leave(sqlite3_mutex* mutex);
+SQLITE_API int sqlite3_mutex_held(sqlite3_mutex* mutex);
+SQLITE_API int sqlite3_mutex_notheld(sqlite3_mutex* mutex);
+SQLITE_API sqlite3_mutex* sqlite3_db_mutex(sqlite3* db);
 
 SQLITE_API void* sqlite3_malloc(int n);
 SQLITE_API void* sqlite3_malloc64(sqlite3_uint64 n);
