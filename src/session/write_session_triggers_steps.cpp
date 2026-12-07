@@ -14,6 +14,7 @@
 #include "modern_sqlite/binder/bound_statement.hpp"
 #include "modern_sqlite/runtime/sql_value.hpp"
 #include "modern_sqlite/syntax/parser.hpp"
+#include "write_session_ext.hpp"
 #include "write_session_triggers_internal.hpp"
 
 namespace modern_sqlite::session_detail::trigger_internal {
@@ -22,8 +23,21 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
     std::string_view sql, SyntaxTree tree,
     std::span<const TriggeredParameterOccurrence> param_occurrences,
     std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
-    bool is_top_level) {
+    bool is_top_level, const char* trigger_or_view) {
   const bool inside_trigger = trigger_bind_ctx != nullptr;
+  const auto auth_non_fast_path = [&]() -> std::expected<bool, TriggeredExecutionFailure> {
+    if (is_top_level || ctx_.authorizer == nullptr || ctx_.authorizer->callback == nullptr ||
+        ctx_.catalog == nullptr) {
+      return true;
+    }
+    auto auth =
+        AuthorizeSyntaxDmlStatement(*ctx_.authorizer, tree, ctx_.catalog, ctx_.registrations,
+                                    ctx_.limits, false, trigger_or_view);
+    if (!auth.has_value()) {
+      return std::unexpected(MakeFailure(std::move(auth.error())));
+    }
+    return *auth != AuthorizationOutcome::IgnoreStatement;
+  };
   const auto find_target_view = [&](const ResolvedDmlTarget& target) -> std::optional<ViewId> {
     if (target.schema.has_value()) {
       return ctx_.catalog->FindView(target.name, *target.schema);
@@ -52,6 +66,13 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
         return std::unexpected(MakeFailure(TriggerError(
             ErrorCode::Generic, "cannot modify " + view.name + " because it is a view")));
       }
+      auto allowed = auth_non_fast_path();
+      if (!allowed.has_value()) {
+        return std::unexpected(std::move(allowed.error()));
+      }
+      if (!*allowed) {
+        return {};
+      }
       return PrepareViewInsertFrame(sql, tree, *ins, *view_id, effective_conflict,
                                     param_occurrences, bound_parameters, trigger_bind_ctx);
     }
@@ -69,13 +90,20 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
             TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::Delete, false)) ||
            TableHasVirtualColumnIndex(*ctx_.catalog, *table_id, table));
       if (has_upsert_or_ret || has_fk || has_ins || has_rep_del) {
+        auto allowed = auth_non_fast_path();
+        if (!allowed.has_value()) {
+          return std::unexpected(std::move(allowed.error()));
+        }
+        if (!*allowed) {
+          return {};
+        }
         return PrepareTableInsertFrame(sql, tree, *ins, *table_id, effective_conflict,
                                        param_occurrences, bound_parameters, trigger_bind_ctx,
-                                       is_top_level);
+                                       is_top_level, trigger_or_view);
       }
     }
-    auto fast =
-        ExecuteFastPathDml(std::move(tree), bound_parameters, trigger_bind_ctx, is_top_level);
+    auto fast = ExecuteFastPathDml(std::move(tree), bound_parameters, trigger_bind_ctx,
+                                   is_top_level, !is_top_level, trigger_or_view);
     if (!fast.has_value()) {
       return std::unexpected(std::move(fast.error()));
     }
@@ -112,6 +140,13 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
         return std::unexpected(MakeFailure(TriggerError(
             ErrorCode::Generic, "cannot modify " + view.name + " because it is a view")));
       }
+      auto allowed = auth_non_fast_path();
+      if (!allowed.has_value()) {
+        return std::unexpected(std::move(allowed.error()));
+      }
+      if (!*allowed) {
+        return {};
+      }
       return PrepareViewUpdateFrame(sql, tree, *upd, *view_id, effective_conflict, updated_cols,
                                     param_occurrences, bound_parameters, trigger_bind_ctx);
     }
@@ -138,13 +173,20 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
             TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::Delete, false)) ||
            TableHasVirtualColumnIndex(*ctx_.catalog, *table_id, table));
       if (has_ret || has_fk || has_upd || has_rep_del) {
+        auto allowed = auth_non_fast_path();
+        if (!allowed.has_value()) {
+          return std::unexpected(std::move(allowed.error()));
+        }
+        if (!*allowed) {
+          return {};
+        }
         return PrepareTableUpdateFrame(sql, tree, *upd, *table_id, effective_conflict, updated_cols,
                                        param_occurrences, bound_parameters, trigger_bind_ctx,
-                                       is_top_level);
+                                       is_top_level, trigger_or_view);
       }
     }
-    auto fast =
-        ExecuteFastPathDml(std::move(tree), bound_parameters, trigger_bind_ctx, is_top_level);
+    auto fast = ExecuteFastPathDml(std::move(tree), bound_parameters, trigger_bind_ctx,
+                                   is_top_level, !is_top_level, trigger_or_view);
     if (!fast.has_value()) {
       return std::unexpected(std::move(fast.error()));
     }
@@ -165,6 +207,13 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
         return std::unexpected(MakeFailure(TriggerError(
             ErrorCode::Generic, "cannot modify " + view.name + " because it is a view")));
       }
+      auto allowed = auth_non_fast_path();
+      if (!allowed.has_value()) {
+        return std::unexpected(std::move(allowed.error()));
+      }
+      if (!*allowed) {
+        return {};
+      }
       return PrepareViewDeleteFrame(sql, tree, *del, *view_id, param_occurrences, bound_parameters,
                                     trigger_bind_ctx);
     }
@@ -174,12 +223,19 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PushDmlFrame(
       const bool has_fk = ctx_.foreign_keys && TableHasForeignKeyInvolvement(*ctx_.catalog, table);
       if (has_ret || has_fk ||
           TableHasAnyTriggerFor(*ctx_.catalog, table.name, TriggerEvent::Delete, false)) {
+        auto allowed = auth_non_fast_path();
+        if (!allowed.has_value()) {
+          return std::unexpected(std::move(allowed.error()));
+        }
+        if (!*allowed) {
+          return {};
+        }
         return PrepareTableDeleteFrame(sql, tree, *del, *table_id, param_occurrences,
                                        bound_parameters, trigger_bind_ctx, is_top_level);
       }
     }
-    auto fast =
-        ExecuteFastPathDml(std::move(tree), bound_parameters, trigger_bind_ctx, is_top_level);
+    auto fast = ExecuteFastPathDml(std::move(tree), bound_parameters, trigger_bind_ctx,
+                                   is_top_level, !is_top_level, trigger_or_view);
     if (!fast.has_value()) {
       return std::unexpected(std::move(fast.error()));
     }
@@ -197,7 +253,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableInse
     ConflictAction effective_conflict,
     std::span<const TriggeredParameterOccurrence> param_occurrences,
     std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
-    bool is_top_level) {
+    bool is_top_level, const char* trigger_or_view) {
   const CatalogTable& table = ctx_.catalog->table(table_id);
   if (table.without_rowid) {
     return std::unexpected(
@@ -337,6 +393,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableInse
       .slots = std::move(slots),
       .source_rows = std::move(source->rows),
   };
+  if (trigger_or_view != nullptr) {
+    frame.trigger_or_view = std::string{trigger_or_view};
+  }
   if (trigger_bind_ctx != nullptr) {
     frame.has_outer_trigger_ctx = true;
     frame.outer_conflict_override = trigger_bind_ctx->conflict_override;
@@ -356,7 +415,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
     ConflictAction effective_conflict, std::span<const std::string> updated_cols,
     std::span<const TriggeredParameterOccurrence> param_occurrences,
     std::span<const SqlValue> bound_parameters, const TriggerBindContext* trigger_bind_ctx,
-    bool is_top_level) {
+    bool is_top_level, const char* trigger_or_view) {
   const CatalogTable& table = ctx_.catalog->table(table_id);
   if (table.without_rowid) {
     return std::unexpected(
@@ -415,7 +474,13 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
     find_sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
                                                  tree.expression(*upd.where).span));
   }
-  auto matched_rows = ExecuteSubSelect(find_sql, bound_parameters, trigger_bind_ctx);
+  auto matched_rows = ExecuteSubSelect(find_sql, bound_parameters, trigger_bind_ctx,
+                                       upd.where.has_value() || upd.with_clause.has_value(),
+                                       AuthorizeSelectOptions{
+                                           .emit_select_action = false,
+                                           .skip_leading_projection_exprs = 1U,
+                                           .skip_table_only_read_check = true,
+                                       });
   if (!matched_rows.has_value()) {
     return std::unexpected(std::move(matched_rows.error()));
   }
@@ -454,6 +519,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableUpda
       .matched_rowids = std::move(rowids),
       .eval_prefix = std::move(eval_prefix),
       .bound_parameters = CloneValues(bound_parameters),
+      .trigger_or_view =
+          trigger_or_view != nullptr ? std::optional<std::string>{trigger_or_view} : std::nullopt,
   };
   if (trigger_bind_ctx != nullptr) {
     frame.has_outer_trigger_ctx = true;
@@ -521,7 +588,13 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
       find_sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
                                                    tree.expression(*del.where).span));
     }
-    auto matched_rows = ExecuteSubSelect(find_sql, bound_parameters, trigger_bind_ctx);
+    auto matched_rows = ExecuteSubSelect(find_sql, bound_parameters, trigger_bind_ctx,
+                                         del.where.has_value() || del.with_clause.has_value(),
+                                         AuthorizeSelectOptions{
+                                             .emit_select_action = false,
+                                             .skip_leading_projection_exprs = 1U,
+                                             .skip_table_only_read_check = true,
+                                         });
     if (!matched_rows.has_value()) {
       return std::unexpected(std::move(matched_rows.error()));
     }
@@ -578,7 +651,9 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareTableDele
                       QuoteIdent(table.columns[c].name));
         }
         wsql.push_back(')');
-        auto wres = ExecuteSubSelect(wsql, wparams, trigger_bind_ctx);
+        auto wres = ExecuteSubSelect(wsql, wparams, trigger_bind_ctx, true,
+                                     AuthorizeSelectOptions{.emit_select_action = false,
+                                                            .skip_table_only_read_check = true});
         if (!wres.has_value()) {
           return std::unexpected(std::move(wres.error()));
         }
@@ -762,7 +837,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewUpdat
     sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
                                             tree.expression(*upd.where).span));
   }
-  auto rows = ExecuteSubSelect(sql, bound_parameters, trigger_bind_ctx);
+  auto rows = ExecuteSubSelect(sql, bound_parameters, trigger_bind_ctx, true,
+                               AuthorizeSelectOptions{.emit_select_action = false});
   if (!rows.has_value()) {
     return std::unexpected(std::move(rows.error()));
   }
@@ -833,7 +909,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::PrepareViewDelet
     sql.append(RewriteSpanWithIndexedParams(full_sql, param_occurrences,
                                             tree.expression(*del.where).span));
   }
-  auto rows = ExecuteSubSelect(sql, bound_parameters, trigger_bind_ctx);
+  auto rows = ExecuteSubSelect(sql, bound_parameters, trigger_bind_ctx, true,
+                               AuthorizeSelectOptions{.emit_select_action = false});
   if (!rows.has_value()) {
     return std::unexpected(std::move(rows.error()));
   }
@@ -975,7 +1052,10 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFireTriggers
         std::string when_sql = "SELECT CASE WHEN (";
         when_sql.append(SliceSpan(trigger_tree, when_span));
         when_sql.append(") THEN 1 ELSE 0 END");
-        auto evaluated = ExecuteSubSelect(when_sql, {}, &body_ctx);
+        auto evaluated =
+            ExecuteSubSelect(when_sql, {}, &body_ctx, true,
+                             AuthorizeSelectOptions{.emit_select_action = false,
+                                                    .trigger_or_view = trigger.name.c_str()});
         if (!evaluated.has_value()) {
           if (evaluated.error().action == VmFailureAction::Ignore) {
             last_outcome_ = TriggerOutcome::IgnoreRow;
@@ -1010,7 +1090,10 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFireTriggers
           body_stmt);
       const std::string_view stmt_sql = SliceSpan(trigger_tree, stmt_span);
       if (std::holds_alternative<SelectQueryId>(body_stmt)) {
-        auto sub = ExecuteSubSelect(stmt_sql, {}, &body_ctx);
+        auto sub =
+            ExecuteSubSelect(stmt_sql, {}, &body_ctx, true,
+                             AuthorizeSelectOptions{.emit_select_action = true,
+                                                    .trigger_or_view = trigger.name.c_str()});
         if (!sub.has_value()) {
           if (sub.error().action == VmFailureAction::Ignore) {
             active_triggers_.pop_back();
@@ -1030,7 +1113,8 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepFireTriggers
             TriggerError(ErrorCode::Internal, "unable to parse trigger body statement")));
       }
       const std::size_t before_depth = frames_.size();
-      auto pushed = PushDmlFrame(stmt_sql, std::move(*parsed_body->tree), {}, {}, &body_ctx, false);
+      auto pushed = PushDmlFrame(stmt_sql, std::move(*parsed_body->tree), {}, {}, &body_ctx, false,
+                                 trigger.name.c_str());
       if (!pushed.has_value()) {
         if (pushed.error().action == VmFailureAction::Ignore) {
           active_triggers_.pop_back();
@@ -1293,7 +1377,15 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
                 f.with_sql + "SELECT CASE WHEN (" + matched_clause->update_where_sql +
                 ") THEN 1 ELSE 0 END FROM " + QualifiedTargetSql(*ctx_.catalog, table.name) +
                 alias_sql + " WHERE " + *rowid_ref + " = " + std::to_string(hit.conflict_rowid);
-            auto eval = ExecuteSubSelect(where_sql, f.bound_parameters, &where_ctx);
+            auto eval = ExecuteSubSelect(
+                where_sql, f.bound_parameters, &where_ctx, true,
+                AuthorizeSelectOptions{
+                    .emit_select_action = false,
+                    .skip_table_only_read_check = true,
+                    .skip_root_where_expr = true,
+                    .trigger_or_view =
+                        f.trigger_or_view.has_value() ? f.trigger_or_view->c_str() : nullptr,
+                });
             if (!eval.has_value()) {
               return std::unexpected(std::move(eval.error()));
             }
@@ -1343,6 +1435,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
               .outer_excluded_row = CloneTriggerRow(excluded_row),
               .outer_conflict_override = ConflictAction::Abort,
               .has_outer_trigger_ctx = true,
+              .trigger_or_view = f.trigger_or_view,
           };
           f.phase = TableInsertFrame::Phase::AfterAfter;
           frames_.push_back(std::make_unique<ExecFrame>(std::move(upd_frame)));
@@ -1420,7 +1513,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableInsert(
       ins_sql.append(std::to_string(i + 1U));
     }
     ins_sql.push_back(')');
-    auto inserted = ExecuteFastPathSql(ins_sql, ins_params, nullptr, f.is_top_level);
+    auto inserted = ExecuteFastPathSql(ins_sql, ins_params, nullptr, f.is_top_level, false);
     if (!inserted.has_value()) {
       return std::unexpected(std::move(inserted.error()));
     }
@@ -1487,6 +1580,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
         ++f.row_index;
         continue;
       }
+      std::vector<SqlValue> old_row_vals = std::move(**old_vals);
       const std::string eval_sql = f.eval_prefix + std::to_string(f.old_rowid);
       std::optional<TriggerBindContext> outer_ctx;
       if (f.has_outer_trigger_ctx) {
@@ -1497,8 +1591,15 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
             .conflict_override = f.outer_conflict_override,
         });
       }
+      const char* trig_name = f.trigger_or_view.has_value() ? f.trigger_or_view->c_str() : nullptr;
       auto evaluated = ExecuteSubSelect(eval_sql, f.bound_parameters,
-                                        outer_ctx.has_value() ? &*outer_ctx : nullptr);
+                                        outer_ctx.has_value() ? &*outer_ctx : nullptr, true,
+                                        AuthorizeSelectOptions{
+                                            .emit_select_action = false,
+                                            .skip_table_only_read_check = true,
+                                            .skip_root_where_expr = true,
+                                            .trigger_or_view = trig_name,
+                                        });
       if (!evaluated.has_value()) {
         return std::unexpected(std::move(evaluated.error()));
       }
@@ -1507,12 +1608,38 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
         continue;
       }
 
-      f.new_vals = CloneValues(**old_vals);
+      f.new_vals = CloneValues(old_row_vals);
       f.new_rowid = f.old_rowid;
       f.explicit_new_rowid_val.reset();
+      bool any_effective_target = false;
+      const auto db_name_opt = ctx_.catalog->SchemaNameForDatabase(table.database_index);
+      const std::string db_name =
+          db_name_opt.has_value() ? std::string{*db_name_opt} : std::string{"main"};
       for (std::size_t i = 0; i < f.targets.size(); ++i) {
-        const SqlValue& rhs = evaluated->rows[0][i];
         const std::optional<std::size_t> col_idx = f.targets[i].column;
+        if (!f.targets[i].auth_checked) {
+          f.targets[i].auth_checked = true;
+          if (ctx_.authorizer != nullptr && ctx_.authorizer->callback != nullptr) {
+            constexpr int kAuthUpdate = 23;
+            constexpr int kAuthIgnore = 2;
+            const std::string col_name =
+                col_idx.has_value() ? table.columns[*col_idx].name : std::string{"rowid"};
+            const int rc = ctx_.authorizer->callback(ctx_.authorizer->user_data, kAuthUpdate,
+                                                     table.name.c_str(), col_name.c_str(),
+                                                     db_name.c_str(), trig_name);
+            if (rc == kAuthIgnore) {
+              f.targets[i].ignored = true;
+            } else if (rc != 0) {
+              return std::unexpected(
+                  MakeFailure(TriggerError(ErrorCode::Authorization, "not authorized")));
+            }
+          }
+        }
+        if (f.targets[i].ignored) {
+          continue;
+        }
+        any_effective_target = true;
+        const SqlValue& rhs = evaluated->rows[0][i];
         if (f.targets[i].is_rowid) {
           f.explicit_new_rowid_val = rhs.Clone();
           if (rhs.type() == SqlValueType::Null) {
@@ -1531,6 +1658,10 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
         } else if (col_idx.has_value()) {
           f.new_vals[*col_idx] = ApplyAffinity(rhs.Clone(), table.columns[*col_idx].affinity);
         }
+      }
+      if (!any_effective_target && !f.targets.empty()) {
+        ++f.row_index;
+        continue;
       }
       // Enforce STRICT types and compute generated columns before BEFORE UPDATE triggers when
       // any BEFORE UPDATE trigger exists.
@@ -1559,7 +1690,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
         }
       }
 
-      f.old_row = MakeTableTriggerRow(table, std::move(**old_vals), f.old_rowid);
+      f.old_row = MakeTableTriggerRow(table, std::move(old_row_vals), f.old_rowid);
       TriggerRowValues before_new =
           MakeTableTriggerRow(table, CloneValues(f.new_vals), f.new_rowid);
       f.phase = TableUpdateFrame::Phase::AfterBefore;
@@ -1686,7 +1817,7 @@ std::expected<void, TriggeredExecutionFailure> TriggerExecutor::StepTableUpdate(
       upd_sql.append(rowid_ref + " = ?" + std::to_string(upd_params.size()));
     }
     upd_sql.append(" WHERE " + rowid_ref + " = " + std::to_string(f.old_rowid));
-    auto updated = ExecuteFastPathSql(upd_sql, upd_params, nullptr, f.is_top_level);
+    auto updated = ExecuteFastPathSql(upd_sql, upd_params, nullptr, f.is_top_level, false);
     if (!updated.has_value()) {
       immediate_fk_violations_ = saved_imm;
       delta_deferred_fk_ = saved_def;

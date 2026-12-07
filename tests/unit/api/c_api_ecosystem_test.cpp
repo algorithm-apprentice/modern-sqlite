@@ -386,6 +386,9 @@ TEST(Sqlite3CApiEcosystemTest, TraceV2ProgressAuthorizerAndTransactionHooks) {
   ASSERT_EQ(sqlite3_set_authorizer(db, auth_cb, nullptr), SQLITE_OK);
   EXPECT_EQ(QueryText(db, "SELECT coalesce(secret, 'MASKED') FROM users WHERE id = 1;"), "MASKED");
   EXPECT_EQ(sqlite3_exec(db, "DELETE FROM users;", nullptr, nullptr, nullptr), SQLITE_AUTH);
+  EXPECT_EQ(sqlite3_exec(db, "DELETE FROM users RETURNING id;", nullptr, nullptr, nullptr),
+            SQLITE_AUTH);
+  EXPECT_EQ(QueryInt64(db, "SELECT count(*) FROM users;"), 2);
   ASSERT_EQ(sqlite3_set_authorizer(db, nullptr, nullptr), SQLITE_OK);
 
   // 4. Commit hook veto triggers rollback hook; allowed commit triggers WAL hook.
@@ -453,6 +456,12 @@ TEST(Sqlite3CApiEcosystemTest, LimitsDbConfigWindowFunctionExtensionsAndSleep) {
   const int prev_var_lim = sqlite3_limit(db, SQLITE_LIMIT_VARIABLE_NUMBER, 1);
   sqlite3_stmt* too_many_vars = nullptr;
   EXPECT_EQ(sqlite3_prepare_v2(db, "SELECT ?1, ?2;", -1, &too_many_vars, nullptr), SQLITE_ERROR);
+  EXPECT_EQ(too_many_vars, nullptr);
+  ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE tlim(a INT, b INT);", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(sqlite3_prepare_v2(db, "INSERT INTO tlim VALUES (?1, ?2) RETURNING a;", -1,
+                               &too_many_vars, nullptr),
+            SQLITE_ERROR);
   EXPECT_EQ(too_many_vars, nullptr);
   (void)sqlite3_limit(db, SQLITE_LIMIT_VARIABLE_NUMBER, prev_var_lim);
 

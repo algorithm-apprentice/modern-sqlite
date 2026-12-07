@@ -174,6 +174,7 @@ class BoundUpdate final {
   [[nodiscard]] const BoundSelect* query_owner() const noexcept;
   [[nodiscard]] ConflictAction conflict_action() const noexcept;
   [[nodiscard]] std::span<const BoundUpdateAssignment> assignments() const noexcept;
+  void IgnoreAssignment(std::size_t index) noexcept;
   [[nodiscard]] std::optional<BoundExpressionId> where_expression() const noexcept;
   [[nodiscard]] bool changes_rowid() const noexcept;
 

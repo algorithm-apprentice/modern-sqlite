@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +14,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -143,8 +146,12 @@ struct ByteReader {
   ByteView data;
   std::size_t pos = 0U;
 
+  [[nodiscard]] std::size_t Remaining() const noexcept {
+    return pos <= data.size() ? (data.size() - pos) : 0U;
+  }
+
   [[nodiscard]] bool ReadU32(std::uint32_t& out) noexcept {
-    if (pos + sizeof(out) > data.size()) {
+    if (Remaining() < sizeof(out)) {
       return false;
     }
     std::memcpy(&out, data.data() + pos, sizeof(out));
@@ -153,7 +160,7 @@ struct ByteReader {
   }
 
   [[nodiscard]] bool ReadU64(std::uint64_t& out) noexcept {
-    if (pos + sizeof(out) > data.size()) {
+    if (Remaining() < sizeof(out)) {
       return false;
     }
     std::memcpy(&out, data.data() + pos, sizeof(out));
@@ -162,7 +169,7 @@ struct ByteReader {
   }
 
   [[nodiscard]] bool ReadDouble(double& out) noexcept {
-    if (pos + sizeof(out) > data.size()) {
+    if (Remaining() < sizeof(out)) {
       return false;
     }
     std::memcpy(&out, data.data() + pos, sizeof(out));
@@ -172,7 +179,7 @@ struct ByteReader {
 
   [[nodiscard]] bool ReadString(std::string_view& out) noexcept {
     std::uint32_t len = 0U;
-    if (!ReadU32(len) || pos + len > data.size()) {
+    if (!ReadU32(len) || static_cast<std::size_t>(len) > Remaining()) {
       return false;
     }
     out = std::string_view{reinterpret_cast<const char*>(data.data() + pos), len};
@@ -222,11 +229,26 @@ struct DecodedMatchDescriptor {
       !r.ReadDouble(desc.avg_doc_len) || !r.ReadU64(desc.total_docs) || !r.ReadU32(num_phrases)) {
     return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
   }
+  constexpr std::uint32_t kMaxMatchDescCols = 4096U;
+  if (desc.num_cols == 0U || desc.num_cols > kMaxMatchDescCols) {
+    return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+  }
+  if (!std::isfinite(desc.avg_doc_len) || desc.avg_doc_len <= 0.0) {
+    desc.avg_doc_len = 1.0;
+  }
+  // Bounds-check every count against remaining payload bytes BEFORE allocating to block OOM DoS.
+  if (static_cast<std::size_t>(num_phrases) > r.Remaining() / sizeof(std::uint64_t)) {
+    return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+  }
   desc.phrase_dfs.resize(num_phrases);
   for (std::uint32_t p = 0U; p < num_phrases; ++p) {
     if (!r.ReadU64(desc.phrase_dfs[p])) {
       return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
+  }
+  // Each column requires at least 4 bytes for string length + 4 bytes for token count.
+  if (static_cast<std::size_t>(desc.num_cols) > r.Remaining() / (2U * sizeof(std::uint32_t))) {
+    return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
   }
   desc.col_texts.resize(desc.num_cols);
   desc.col_tokens.resize(desc.num_cols);
@@ -234,26 +256,35 @@ struct DecodedMatchDescriptor {
     if (!r.ReadString(desc.col_texts[c])) {
       return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
+    const std::size_t text_len = desc.col_texts[c].size();
     std::uint32_t tok_count = 0U;
-    if (!r.ReadU32(tok_count)) {
+    if (!r.ReadU32(tok_count) ||
+        static_cast<std::size_t>(tok_count) > r.Remaining() / (2U * sizeof(std::uint32_t))) {
       return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
     desc.col_tokens[c].resize(tok_count);
     for (std::uint32_t t = 0U; t < tok_count; ++t) {
-      if (!r.ReadU32(desc.col_tokens[c][t].byte_start) ||
-          !r.ReadU32(desc.col_tokens[c][t].byte_end)) {
+      auto& span = desc.col_tokens[c][t];
+      if (!r.ReadU32(span.byte_start) || !r.ReadU32(span.byte_end) ||
+          span.byte_start > span.byte_end || static_cast<std::size_t>(span.byte_end) > text_len) {
         return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
       }
     }
   }
   std::uint32_t hit_count = 0U;
-  if (!r.ReadU32(hit_count)) {
+  if (!r.ReadU32(hit_count) ||
+      static_cast<std::size_t>(hit_count) > r.Remaining() / (4U * sizeof(std::uint32_t))) {
     return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
   }
   desc.hits.resize(hit_count);
   for (std::uint32_t h = 0U; h < hit_count; ++h) {
-    if (!r.ReadU32(desc.hits[h].col_index) || !r.ReadU32(desc.hits[h].pos_start) ||
-        !r.ReadU32(desc.hits[h].pos_end) || !r.ReadU32(desc.hits[h].phrase_id)) {
+    auto& hit = desc.hits[h];
+    if (!r.ReadU32(hit.col_index) || !r.ReadU32(hit.pos_start) || !r.ReadU32(hit.pos_end) ||
+        !r.ReadU32(hit.phrase_id)) {
+      return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
+    }
+    if (hit.col_index >= desc.num_cols || hit.pos_start > hit.pos_end ||
+        static_cast<std::size_t>(hit.pos_end) > desc.col_tokens[hit.col_index].size()) {
       return std::unexpected(Fts5Error(ErrorCode::Corruption, "corrupt fts5 match descriptor"));
     }
   }
@@ -266,10 +297,12 @@ struct Bm25DocStats {
   std::uint32_t doc_token_len = 0U;
 };
 
-[[nodiscard]] double ComputeBm25Score(const Bm25DocStats& stats,
-                                      std::span<const std::size_t> phrase_dfs,
-                                      std::span<const Fts5MatchHit> hits,
-                                      std::span<const double> col_weights) noexcept {
+constexpr std::size_t kMaxFts5HighlightOutputBytes = std::size_t{64U} * 1024U * 1024U;
+
+template <typename DocFreqT>
+[[nodiscard]] double ComputeBm25FromWeightedTfs(const Bm25DocStats& stats,
+                                                std::span<const DocFreqT> phrase_dfs,
+                                                std::span<const double> weighted_tfs) noexcept {
   if (stats.total_docs == 0U || phrase_dfs.empty()) {
     return 0.0;
   }
@@ -279,56 +312,63 @@ struct Bm25DocStats {
 
   double score = 0.0;
   for (std::size_t p = 0U; p < phrase_dfs.size(); ++p) {
-    double weighted_tf = 0.0;
-    for (const Fts5MatchHit& h : hits) {
-      if (h.phrase_id == p) {
-        const double w = (h.col_index < col_weights.size()) ? col_weights[h.col_index] : 1.0;
-        weighted_tf += w;
-      }
-    }
-    if (weighted_tf <= 0.0) {
+    const double weighted_tf = weighted_tfs[p];
+    if (!(weighted_tf > 0.0)) {
       continue;
     }
     const auto n_docs = static_cast<double>(stats.total_docs);
     const auto df = static_cast<double>(phrase_dfs[p]);
     const double ratio = (n_docs - df + 0.5) / (df + 0.5);
     const double idf = std::log(std::max(1.0e-6, ratio));
-    const double tf_part = (weighted_tf * (kBm25K1 + 1.0)) / (weighted_tf + denom_base);
+    const double tf_part = std::isinf(weighted_tf)
+                               ? (kBm25K1 + 1.0)
+                               : ((weighted_tf * (kBm25K1 + 1.0)) / (weighted_tf + denom_base));
     // SQLite FTS5 negates BM25 so ORDER BY bm25(t) / ORDER BY rank ASC puts best matches first.
     score -= std::max(1.0e-6, idf) * tf_part;
   }
   return score;
 }
 
+[[nodiscard]] double ComputeBm25Score(const Bm25DocStats& stats,
+                                      std::span<const std::size_t> phrase_dfs,
+                                      std::span<const Fts5MatchHit> hits,
+                                      std::span<const double> col_weights) {
+  if (stats.total_docs == 0U || phrase_dfs.empty()) {
+    return 0.0;
+  }
+  std::vector<double> weighted_tfs(phrase_dfs.size(), 0.0);
+  for (const Fts5MatchHit& h : hits) {
+    if (h.phrase_id < phrase_dfs.size()) {
+      const double w = (h.col_index < col_weights.size()) ? col_weights[h.col_index] : 1.0;
+      if (!std::isnan(w)) {
+        weighted_tfs[h.phrase_id] += w;
+      }
+    }
+  }
+  return ComputeBm25FromWeightedTfs(stats, phrase_dfs, weighted_tfs);
+}
+
 [[nodiscard]] double ComputeBm25FromDescriptor(const DecodedMatchDescriptor& desc,
-                                               std::span<const double> col_weights) noexcept {
+                                               std::span<const double> col_weights) {
   if (desc.total_docs == 0U || desc.phrase_dfs.empty()) {
     return 0.0;
   }
-  const double safe_avg = desc.avg_doc_len > 0.0 ? desc.avg_doc_len : 1.0;
-  const auto dl = static_cast<double>(desc.doc_token_len);
-  const double denom_base = kBm25K1 * (1.0 - kBm25B + kBm25B * (dl / safe_avg));
-
-  double score = 0.0;
-  for (std::size_t p = 0U; p < desc.phrase_dfs.size(); ++p) {
-    double weighted_tf = 0.0;
-    for (const auto& h : desc.hits) {
-      if (h.phrase_id == p) {
-        const double w = (h.col_index < col_weights.size()) ? col_weights[h.col_index] : 1.0;
-        weighted_tf += w;
+  std::vector<double> weighted_tfs(desc.phrase_dfs.size(), 0.0);
+  for (const auto& h : desc.hits) {
+    if (h.phrase_id < desc.phrase_dfs.size()) {
+      const double w = (h.col_index < col_weights.size()) ? col_weights[h.col_index] : 1.0;
+      if (!std::isnan(w)) {
+        weighted_tfs[h.phrase_id] += w;
       }
     }
-    if (weighted_tf <= 0.0) {
-      continue;
-    }
-    const auto n_docs = static_cast<double>(desc.total_docs);
-    const auto df = static_cast<double>(desc.phrase_dfs[p]);
-    const double ratio = (n_docs - df + 0.5) / (df + 0.5);
-    const double idf = std::log(std::max(1.0e-6, ratio));
-    const double tf_part = (weighted_tf * (kBm25K1 + 1.0)) / (weighted_tf + denom_base);
-    score -= std::max(1.0e-6, idf) * tf_part;
   }
-  return score;
+  const Bm25DocStats stats{
+      .total_docs = desc.total_docs,
+      .avg_doc_len = desc.avg_doc_len,
+      .doc_token_len = desc.doc_token_len,
+  };
+  return ComputeBm25FromWeightedTfs(stats, std::span<const std::uint64_t>{desc.phrase_dfs},
+                                    weighted_tfs);
 }
 
 [[nodiscard]] std::vector<std::pair<std::size_t, std::size_t>> CollectMergedByteSpans(
@@ -347,7 +387,11 @@ struct Bm25DocStats {
     const std::uint32_t s = std::max(h.pos_start, tok_begin);
     const std::uint32_t e = std::min(h.pos_end, tok_end);
     if (s < toks.size() && e > s && e <= toks.size()) {
-      spans.emplace_back(toks[s].byte_start, toks[e - 1U].byte_end);
+      const std::size_t b = toks[s].byte_start;
+      const std::size_t end_b = toks[e - 1U].byte_end;
+      if (b < end_b) {
+        spans.emplace_back(b, end_b);
+      }
     }
   }
   std::ranges::sort(spans);
@@ -362,12 +406,32 @@ struct Bm25DocStats {
   return merged;
 }
 
-[[nodiscard]] std::string RenderHighlightedSlice(
+[[nodiscard]] Result<std::string> RenderHighlightedSlice(
     std::string_view text, std::size_t slice_begin, std::size_t slice_end,
     std::span<const std::pair<std::size_t, std::size_t>> spans, std::string_view open_tag,
     std::string_view close_tag) {
+  slice_end = std::min(slice_end, text.size());
+  slice_begin = std::min(slice_begin, slice_end);
+  const std::size_t base_len = slice_end - slice_begin;
+  if (base_len > kMaxFts5HighlightOutputBytes || open_tag.size() > kMaxFts5HighlightOutputBytes ||
+      close_tag.size() > kMaxFts5HighlightOutputBytes - open_tag.size()) {
+    return std::unexpected(Fts5Error(ErrorCode::TooLarge, "string or blob too big"));
+  }
+  const std::size_t tag_pair_len = open_tag.size() + close_tag.size();
+  std::size_t effective_spans = 0U;
+  for (const auto& [b, e] : spans) {
+    const std::size_t sb = std::clamp(b, slice_begin, slice_end);
+    const std::size_t se = std::clamp(e, slice_begin, slice_end);
+    if (se > sb) {
+      ++effective_spans;
+    }
+  }
+  if (tag_pair_len > 0U &&
+      effective_spans > (kMaxFts5HighlightOutputBytes - base_len) / tag_pair_len) {
+    return std::unexpected(Fts5Error(ErrorCode::TooLarge, "string or blob too big"));
+  }
   std::string out;
-  out.reserve((slice_end - slice_begin) + (spans.size() * (open_tag.size() + close_tag.size())));
+  out.reserve(base_len + (effective_spans * tag_pair_len));
   std::size_t cursor = slice_begin;
   for (const auto& [b, e] : spans) {
     const std::size_t sb = std::clamp(b, slice_begin, slice_end);
@@ -394,6 +458,13 @@ struct Fts5StoredDoc {
   std::vector<std::vector<Fts5Token>> tokens{};
   std::uint32_t total_tokens = 0U;
 
+  Fts5StoredDoc() = default;
+  Fts5StoredDoc(const Fts5StoredDoc&) = delete;
+  Fts5StoredDoc& operator=(const Fts5StoredDoc&) = delete;
+  Fts5StoredDoc(Fts5StoredDoc&&) noexcept = default;
+  Fts5StoredDoc& operator=(Fts5StoredDoc&&) noexcept = default;
+  ~Fts5StoredDoc() = default;
+
   [[nodiscard]] Fts5StoredDoc Clone() const {
     Fts5StoredDoc copy{};
     copy.values.reserve(values.size());
@@ -411,6 +482,13 @@ struct Fts5TableData {
   Fts5InvertedIndex index{};
   std::uint64_t total_token_count = 0U;
   std::int64_t next_rowid = 1;
+
+  Fts5TableData() = default;
+  Fts5TableData(const Fts5TableData&) = delete;
+  Fts5TableData& operator=(const Fts5TableData&) = delete;
+  Fts5TableData(Fts5TableData&&) noexcept = default;
+  Fts5TableData& operator=(Fts5TableData&&) noexcept = default;
+  ~Fts5TableData() = default;
 
   [[nodiscard]] Fts5TableData Clone() const {
     Fts5TableData copy{};
@@ -431,7 +509,7 @@ constexpr std::uint32_t kFts5OrderRankAsc = 1U << 2U;
 constexpr std::uint32_t kFts5OrderRankDesc = 1U << 3U;
 constexpr std::uint32_t kFts5OrderRowidDesc = 1U << 4U;
 
-class Fts5Table final : public VirtualTable {
+class Fts5Table final : public VirtualTable, public std::enable_shared_from_this<Fts5Table> {
  public:
   Fts5Table(std::string table_name, std::vector<std::string> col_names, std::vector<bool> unindexed,
             Fts5TokenizerConfig tokenizer)
@@ -467,6 +545,16 @@ class Fts5Table final : public VirtualTable {
 
   [[nodiscard]] const VirtualTableSchema& schema() const noexcept override { return schema_; }
   [[nodiscard]] bool supports_update() const noexcept override { return true; }
+  [[nodiscard]] bool has_open_cursors() const noexcept override {
+    return open_cursors_.load(std::memory_order_acquire) > 0U;
+  }
+
+  void IncrementOpenCursors() const noexcept {
+    open_cursors_.fetch_add(1U, std::memory_order_acq_rel);
+  }
+  void DecrementOpenCursors() const noexcept {
+    open_cursors_.fetch_sub(1U, std::memory_order_acq_rel);
+  }
 
   [[nodiscard]] VirtualTableShadowPersistence shadow_persistence() const noexcept override {
     return VirtualTableShadowPersistence{
@@ -491,6 +579,7 @@ class Fts5Table final : public VirtualTable {
       }
     }
     tx_snapshot_.reset();
+    savepoints_.clear();
     shadow_ops_.clear();
     return {};
   } catch (const std::bad_alloc&) {
@@ -514,6 +603,7 @@ class Fts5Table final : public VirtualTable {
 
   [[nodiscard]] Status Commit() override {
     tx_snapshot_.reset();
+    savepoints_.clear();
     return {};
   }
 
@@ -522,8 +612,64 @@ class Fts5Table final : public VirtualTable {
       data_ = std::move(*tx_snapshot_);
       tx_snapshot_.reset();
     }
+    savepoints_.clear();
     shadow_ops_.clear();
     return {};
+  }
+
+  [[nodiscard]] Status Savepoint(int savepoint_id) override try {
+    if (!tx_snapshot_.has_value()) {
+      tx_snapshot_ = data_.Clone();
+    }
+    // Overwrite existing entry with same id if present (e.g. reused statement savepoint -1).
+    for (auto& sp : savepoints_) {
+      if (sp.id == savepoint_id) {
+        sp.data = data_.Clone();
+        sp.shadow_ops_size = shadow_ops_.size();
+        return {};
+      }
+    }
+    SavepointEntry sp_entry{};
+    sp_entry.id = savepoint_id;
+    sp_entry.data = data_.Clone();
+    sp_entry.shadow_ops_size = shadow_ops_.size();
+    savepoints_.push_back(std::move(sp_entry));
+    return {};
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
+  }
+
+  [[nodiscard]] Status Release(int savepoint_id) override {
+    if (savepoint_id < 0) {
+      std::erase_if(savepoints_, [&](const SavepointEntry& sp) { return sp.id == savepoint_id; });
+      return {};
+    }
+    std::erase_if(savepoints_, [&](const SavepointEntry& sp) { return sp.id >= savepoint_id; });
+    return {};
+  }
+
+  [[nodiscard]] Status RollbackTo(int savepoint_id) override try {
+    for (std::size_t idx = savepoints_.size(); idx > 0U; --idx) {
+      if (savepoints_[idx - 1U].id == savepoint_id) {
+        if (shadow_ops_.size() > savepoints_[idx - 1U].shadow_ops_size) {
+          shadow_ops_.resize(savepoints_[idx - 1U].shadow_ops_size);
+        }
+        if (savepoint_id < 0) {
+          // Internal statement-level savepoints are consumed on rollback: move in O(1) noexcept
+          // so statement rollback can never fail with OOM.
+          data_ = std::move(savepoints_[idx - 1U].data);
+          savepoints_.resize(idx - 1U);
+        } else {
+          data_ = savepoints_[idx - 1U].data.Clone();
+          // Keep the target savepoint entry itself so repeated ROLLBACK TO sp works per SQLite.
+          savepoints_.resize(idx);
+        }
+        return {};
+      }
+    }
+    return {};
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory());
   }
 
   [[nodiscard]] Status BestIndex(VirtualTableIndexInfo& info) override {
@@ -532,26 +678,45 @@ class Fts5Table final : public VirtualTable {
     const int rank_col = num_user_cols + 1;
 
     info.constraint_usage.assign(info.constraints.size(), VirtualTableConstraintUsage{});
+    bool has_any_match_constraint = false;
+    int usable_match_count = 0;
     int match_idx = -1;
     int match_col = -1;
     int rowid_eq_idx = -1;
     for (std::size_t i = 0U; i < info.constraints.size(); ++i) {
       const auto& c = info.constraints[i];
-      if (!c.usable) {
+      const bool is_match_op = (c.op == VirtualTableConstraintOp::Match && c.column >= 0 &&
+                                c.column <= hidden_tbl_col) ||
+                               (c.op == VirtualTableConstraintOp::Eq && c.column == hidden_tbl_col);
+      if (is_match_op) {
+        has_any_match_constraint = true;
+        if (!c.usable) {
+          continue;
+        }
+        ++usable_match_count;
+        if (match_idx < 0) {
+          match_idx = static_cast<int>(i);
+          match_col = (c.column == hidden_tbl_col) ? -1 : c.column;
+        }
         continue;
       }
-      if (c.op == VirtualTableConstraintOp::Match && c.column >= 0 && c.column <= hidden_tbl_col) {
-        match_idx = static_cast<int>(i);
-        match_col = (c.column == hidden_tbl_col) ? -1 : c.column;
-        break;
-      }
-      if (c.op == VirtualTableConstraintOp::Eq && c.column == hidden_tbl_col && match_idx < 0) {
-        match_idx = static_cast<int>(i);
-        match_col = -1;
+      if (!c.usable) {
+        continue;
       }
       if (c.op == VirtualTableConstraintOp::Eq && c.column == -1 && rowid_eq_idx < 0) {
         rowid_eq_idx = static_cast<int>(i);
       }
+    }
+
+    // If a MATCH constraint exists but is unusable in this join order, reject this join order so
+    // the optimizer places the driving table before this FTS5 table.
+    if (has_any_match_constraint && match_idx < 0) {
+      return std::unexpected(
+          Fts5Error(ErrorCode::Constraint, "fts5: MATCH constraint not usable in this join order"));
+    }
+    if (usable_match_count > 1) {
+      return std::unexpected(
+          Fts5Error(ErrorCode::Constraint, "fts5: multiple MATCH constraints are not supported"));
     }
 
     std::uint32_t flags = kFts5ScanAll;
@@ -560,7 +725,9 @@ class Fts5Table final : public VirtualTable {
       info.constraint_usage[static_cast<std::size_t>(match_idx)].argv_index = 1;
       info.constraint_usage[static_cast<std::size_t>(match_idx)].omit = true;
       info.idx_str = std::to_string(match_col);
-      info.estimated_cost = 10.0;
+      // Strictly cheaper than ScanRowidEq (2.0) and ScanAll (>=5.0) so MATCH is always preferred
+      // when present (e.g. JOINs or WHERE docs MATCH ? AND docs.rowid = 1).
+      info.estimated_cost = 1.0;
       info.estimated_rows = 10;
     } else if (rowid_eq_idx >= 0) {
       flags |= kFts5ScanRowidEq;
@@ -682,6 +849,9 @@ class Fts5Table final : public VirtualTable {
       } else {
         target_rowid = data_.next_rowid;
         while (data_.docs.contains(target_rowid)) {
+          if (target_rowid == std::numeric_limits<std::int64_t>::max()) {
+            return std::unexpected(Fts5Error(ErrorCode::Full, "database or disk is full"));
+          }
           ++target_rowid;
         }
       }
@@ -804,6 +974,19 @@ class Fts5Table final : public VirtualTable {
     }
   }
 
+  struct SavepointEntry {
+    int id = 0;
+    Fts5TableData data{};
+    std::size_t shadow_ops_size = 0U;
+
+    SavepointEntry() = default;
+    SavepointEntry(const SavepointEntry&) = delete;
+    SavepointEntry& operator=(const SavepointEntry&) = delete;
+    SavepointEntry(SavepointEntry&&) noexcept = default;
+    SavepointEntry& operator=(SavepointEntry&&) noexcept = default;
+    ~SavepointEntry() = default;
+  };
+
   std::string table_name_{};
   std::string content_table_name_{};
   std::vector<std::string> col_names_{};
@@ -812,19 +995,76 @@ class Fts5Table final : public VirtualTable {
   VirtualTableSchema schema_{};
   Fts5TableData data_{};
   std::optional<Fts5TableData> tx_snapshot_{};
+  std::vector<SavepointEntry> savepoints_{};
   std::vector<VirtualTableShadowWriteOp> shadow_ops_{};
+  mutable std::atomic<std::size_t> open_cursors_{0U};
 };
+
+[[nodiscard]] std::optional<std::int64_t> TryExtractLosslessRowId(const SqlValue& val) noexcept {
+  if (val.type() == SqlValueType::Integer) {
+    return val.integer_value();
+  }
+  if (val.type() == SqlValueType::Real) {
+    const auto rv = val.real_value();
+    if (!rv.has_value() || !std::isfinite(*rv)) {
+      return std::nullopt;
+    }
+    const double d = *rv;
+    if (d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+      return std::nullopt;
+    }
+    const auto iv = static_cast<std::int64_t>(d);
+    if (static_cast<double>(iv) != d) {
+      return std::nullopt;
+    }
+    return iv;
+  }
+  if (val.type() == SqlValueType::Text) {
+    const auto tv = val.text_value();
+    if (!tv.has_value()) {
+      return std::nullopt;
+    }
+    std::string_view sv = tv->bytes();
+    while (!sv.empty() && IsAsciiSpace(sv.front())) {
+      sv.remove_prefix(1U);
+    }
+    while (!sv.empty() && IsAsciiSpace(sv.back())) {
+      sv.remove_suffix(1U);
+    }
+    if (sv.empty()) {
+      return std::nullopt;
+    }
+    if (sv.front() == '+') {
+      sv.remove_prefix(1U);
+    }
+    std::int64_t iv = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), iv);
+    if (ec == std::errc{} && ptr == sv.data() + sv.size()) {
+      return iv;
+    }
+  }
+  return std::nullopt;
+}
 
 class Fts5Cursor final : public VirtualTableCursor {
  public:
-  explicit Fts5Cursor(const Fts5Table& table) noexcept : table_(table) {}
+  explicit Fts5Cursor(std::shared_ptr<const Fts5Table> table) noexcept : table_(std::move(table)) {
+    if (table_ != nullptr) {
+      table_->IncrementOpenCursors();
+    }
+  }
+  ~Fts5Cursor() noexcept override {
+    if (table_ != nullptr) {
+      table_->DecrementOpenCursors();
+    }
+  }
 
   [[nodiscard]] Status Filter(int idx_num, std::string_view idx_str,
                               std::span<const SqlValue> args) override try {
     rows_.clear();
     phrase_dfs_.clear();
     pos_ = 0U;
-    const Fts5TableData& d = table_.data();
+    const Fts5TableData& d = table_->data();
     total_docs_ = d.docs.size();
     avg_doc_len_ = total_docs_ > 0U
                        ? static_cast<double>(d.total_token_count) / static_cast<double>(total_docs_)
@@ -837,14 +1077,19 @@ class Fts5Cursor final : public VirtualTableCursor {
       }
       int default_col = -1;
       if (!idx_str.empty()) {
-        default_col = std::stoi(std::string{idx_str});
+        int parsed_col = -1;
+        const auto [ptr, ec] =
+            std::from_chars(idx_str.data(), idx_str.data() + idx_str.size(), parsed_col);
+        if (ec == std::errc{} && ptr == idx_str.data() + idx_str.size()) {
+          default_col = parsed_col;
+        }
       }
       const std::string query_text = SqlValueToText(args[0]);
-      auto ast = ParseFts5Query(query_text, table_.tokenizer(), table_.col_names(), default_col);
+      auto ast = ParseFts5Query(query_text, table_->tokenizer(), table_->col_names(), default_col);
       if (!ast.has_value()) {
         return std::unexpected(std::move(ast.error()));
       }
-      Fts5QueryEvalResult eval = EvaluateFts5Query(**ast, d.index, table_.col_names().size());
+      Fts5QueryEvalResult eval = EvaluateFts5Query(**ast, d.index, table_->col_names().size());
       phrase_dfs_ = std::move(eval.phrase_doc_freq);
       rows_.reserve(eval.docs.size());
       for (Fts5DocMatch& dm : eval.docs) {
@@ -875,8 +1120,8 @@ class Fts5Cursor final : public VirtualTableCursor {
     }
 
     if ((flags & kFts5ScanRowidEq) != 0U) {
-      if (!args.empty() && args[0].type() == SqlValueType::Integer) {
-        if (const auto rid_opt = args[0].integer_value();
+      if (!args.empty()) {
+        if (const auto rid_opt = TryExtractLosslessRowId(args[0]);
             rid_opt.has_value() && d.docs.contains(*rid_opt)) {
           rows_.push_back(ResultRow{.rowid = *rid_opt, .rank = 0.0, .hits = {}});
         }
@@ -911,12 +1156,12 @@ class Fts5Cursor final : public VirtualTableCursor {
       return SqlValue{};
     }
     const ResultRow& r = rows_[pos_];
-    const auto doc_it = table_.data().docs.find(r.rowid);
-    if (doc_it == table_.data().docs.end()) {
+    const auto doc_it = table_->data().docs.find(r.rowid);
+    if (doc_it == table_->data().docs.end()) {
       return SqlValue{};
     }
     const Fts5StoredDoc& doc = doc_it->second;
-    const std::size_t num_cols = table_.col_names().size();
+    const std::size_t num_cols = table_->col_names().size();
     if (column_index < num_cols) {
       return doc.values[column_index].Clone();
     }
@@ -975,7 +1220,7 @@ class Fts5Cursor final : public VirtualTableCursor {
     std::vector<Fts5MatchHit> hits{};
   };
 
-  const Fts5Table& table_;
+  std::shared_ptr<const Fts5Table> table_;
   std::vector<ResultRow> rows_{};
   std::vector<std::size_t> phrase_dfs_{};
   std::uint64_t total_docs_ = 0U;
@@ -985,7 +1230,7 @@ class Fts5Cursor final : public VirtualTableCursor {
 
 Result<std::unique_ptr<VirtualTableCursor>> Fts5Table::OpenCursor() {
   try {
-    return std::make_unique<Fts5Cursor>(*this);
+    return std::make_unique<Fts5Cursor>(shared_from_this());
   } catch (const std::bad_alloc&) {
     return std::unexpected(Error::OutOfMemory());
   }
@@ -1166,6 +1411,8 @@ Result<SqlValue> Fts5Bm25Function(const ScalarFunctionContext&,
   return SqlValue::Real(ComputeBm25FromDescriptor(*desc, weights));
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
+} catch (const std::length_error&) {
+  return std::unexpected(Error::OutOfMemory());
 }
 
 Result<SqlValue> Fts5HighlightFunction(const ScalarFunctionContext&,
@@ -1189,8 +1436,14 @@ Result<SqlValue> Fts5HighlightFunction(const ScalarFunctionContext&,
   const std::string_view text = desc->col_texts[col_idx];
   const auto total_toks = static_cast<std::uint32_t>(desc->col_tokens[col_idx].size());
   const auto spans = CollectMergedByteSpans(*desc, col_idx, 0U, total_toks);
-  return SqlValue::Text(RenderHighlightedSlice(text, 0U, text.size(), spans, open_tag, close_tag));
+  auto rendered = RenderHighlightedSlice(text, 0U, text.size(), spans, open_tag, close_tag);
+  if (!rendered.has_value()) {
+    return std::unexpected(std::move(rendered.error()));
+  }
+  return SqlValue::Text(std::move(*rendered));
 } catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+} catch (const std::length_error&) {
   return std::unexpected(Error::OutOfMemory());
 }
 
@@ -1223,17 +1476,17 @@ Result<SqlValue> Fts5SnippetFunction(const ScalarFunctionContext&,
   if (req_col >= 0) {
     chosen_col = static_cast<std::uint32_t>(req_col);
   } else {
-    // Auto-select column with the most matched hits.
+    // Auto-select column with the most matched hits in O(hits.size() + num_cols).
+    std::vector<std::size_t> col_counts(desc->num_cols, 0U);
+    for (const auto& h : desc->hits) {
+      if (h.col_index < desc->num_cols) {
+        ++col_counts[h.col_index];
+      }
+    }
     std::size_t best_hits = 0U;
     for (std::uint32_t c = 0U; c < desc->num_cols; ++c) {
-      std::size_t cnt = 0U;
-      for (const auto& h : desc->hits) {
-        if (h.col_index == c) {
-          ++cnt;
-        }
-      }
-      if (cnt > best_hits) {
-        best_hits = cnt;
+      if (col_counts[c] > best_hits) {
+        best_hits = col_counts[c];
         chosen_col = c;
       }
     }
@@ -1246,23 +1499,32 @@ Result<SqlValue> Fts5SnippetFunction(const ScalarFunctionContext&,
     return SqlValue::Text(std::string{text});
   }
 
-  // Pick the window [win_start, win_end) of up to max_toks tokens with maximum match hits.
+  // Pick the window [win_start, win_end) of up to max_toks tokens with maximum match hits in
+  // O(total_toks + hits.size()) using a prefix-difference array over valid window start offsets.
   std::uint32_t best_start = 0U;
   std::uint32_t best_end = std::min(total_toks, max_toks);
   if (total_toks > max_toks) {
-    std::size_t best_score = 0U;
-    for (std::uint32_t start = 0U; start + max_toks <= total_toks; ++start) {
-      const std::uint32_t end = start + max_toks;
-      std::size_t score = 0U;
-      for (const auto& h : desc->hits) {
-        if (h.col_index == chosen_col && h.pos_start < end && h.pos_end > start) {
-          ++score;
-        }
+    const std::uint32_t max_start = total_toks - max_toks;
+    std::vector<std::int64_t> diff(static_cast<std::size_t>(max_start) + 2U, 0);
+    for (const auto& h : desc->hits) {
+      if (h.col_index != chosen_col || h.pos_start >= h.pos_end) {
+        continue;
       }
-      if (score > best_score) {
-        best_score = score;
+      const std::uint32_t lo = (h.pos_start + 1U > max_toks) ? (h.pos_start + 1U - max_toks) : 0U;
+      const std::uint32_t hi = std::min<std::uint32_t>(h.pos_end, max_start + 1U);
+      if (lo < hi) {
+        ++diff[lo];
+        --diff[hi];
+      }
+    }
+    std::int64_t running = 0;
+    std::int64_t best_score = 0;
+    for (std::uint32_t start = 0U; start <= max_start; ++start) {
+      running += diff[start];
+      if (running > best_score) {
+        best_score = running;
         best_start = start;
-        best_end = end;
+        best_end = start + max_toks;
       }
     }
   }
@@ -1271,8 +1533,18 @@ Result<SqlValue> Fts5SnippetFunction(const ScalarFunctionContext&,
   const std::size_t slice_end =
       (best_end >= total_toks) ? text.size() : toks[best_end - 1U].byte_end;
   const auto spans = CollectMergedByteSpans(*desc, chosen_col, best_start, best_end);
-  std::string rendered =
+  auto rendered_res =
       RenderHighlightedSlice(text, slice_begin, slice_end, spans, open_tag, close_tag);
+  if (!rendered_res.has_value()) {
+    return std::unexpected(std::move(rendered_res.error()));
+  }
+  std::string rendered = std::move(*rendered_res);
+  const std::size_t ellipsis_count =
+      (best_start > 0U ? 1U : 0U) + (best_end < total_toks ? 1U : 0U);
+  if (ellipsis_count > 0U &&
+      (ellipsis.size() > (kMaxFts5HighlightOutputBytes - rendered.size()) / ellipsis_count)) {
+    return std::unexpected(Fts5Error(ErrorCode::TooLarge, "string or blob too big"));
+  }
   if (best_start > 0U) {
     rendered.insert(0U, ellipsis);
   }
@@ -1281,6 +1553,8 @@ Result<SqlValue> Fts5SnippetFunction(const ScalarFunctionContext&,
   }
   return SqlValue::Text(std::move(rendered));
 } catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+} catch (const std::length_error&) {
   return std::unexpected(Error::OutOfMemory());
 }
 

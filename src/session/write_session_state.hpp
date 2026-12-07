@@ -155,6 +155,9 @@ struct WriteSession::State final {
     std::int64_t deferred_fk = 0;
     std::int64_t deferred_imm_fk = 0;
     std::vector<TempSchemaEntry> temp_schema_entries{};
+    int vtab_savepoint_id = 0;
+    std::size_t vtab_pending_created_count = 0U;
+    std::size_t vtab_pending_dropped_count = 0U;
   };
 
   void ResetTransactionForeignKeyState(bool rolled_back = false) noexcept {

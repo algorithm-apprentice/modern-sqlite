@@ -814,6 +814,16 @@ std::span<const BoundUpdateAssignment> BoundUpdate::assignments() const noexcept
                           : std::span<const BoundUpdateAssignment>{};
 }
 
+void BoundUpdate::IgnoreAssignment(std::size_t index) noexcept {
+  if (impl_ == nullptr || index >= impl_->assignments.size()) {
+    return;
+  }
+  impl_->assignments[index].effective = false;
+  impl_->changes_rowid = std::ranges::any_of(
+      impl_->assignments,
+      [](const BoundUpdateAssignment& a) noexcept { return a.effective && a.target.rowid; });
+}
+
 std::optional<BoundExpressionId> BoundUpdate::where_expression() const noexcept {
   return impl_ != nullptr ? impl_->where : std::nullopt;
 }

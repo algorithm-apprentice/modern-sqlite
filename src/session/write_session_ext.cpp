@@ -32,9 +32,11 @@
 #include "modern_sqlite/storage/btree/database.hpp"
 #include "modern_sqlite/storage/btree/writer.hpp"
 #include "modern_sqlite/storage/database_format.hpp"
+#include "modern_sqlite/syntax/parser.hpp"
 #include "modern_sqlite/temporary_storage/temporary_storage.hpp"
 #include "modern_sqlite/text/text.hpp"
 #include "modern_sqlite/transaction/transaction_coordinator.hpp"
+#include "session_registrations.hpp"
 #include "write_session_state.hpp"
 
 namespace modern_sqlite {
@@ -117,17 +119,17 @@ constexpr int kAuthSavepoint = 32;
 [[nodiscard]] Result<int> AuthorizeFunctions(
     const session_detail::SessionAuthorizerState& authorizer,
     std::span<const BoundScalarFunction> scalar_fns,
-    std::span<const BoundAggregateFunction> agg_fns) {
+    std::span<const BoundAggregateFunction> agg_fns, const char* trigger_or_view = nullptr) {
   for (const BoundScalarFunction& fn : scalar_fns) {
-    const int rc =
-        CallAuthorizer(authorizer, kAuthFunction, nullptr, fn.name.c_str(), nullptr, nullptr);
+    const int rc = CallAuthorizer(authorizer, kAuthFunction, nullptr, fn.name.c_str(), nullptr,
+                                  trigger_or_view);
     if (rc != kAuthOk) {
       return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
     }
   }
   for (const BoundAggregateFunction& fn : agg_fns) {
-    const int rc =
-        CallAuthorizer(authorizer, kAuthFunction, nullptr, fn.name.c_str(), nullptr, nullptr);
+    const int rc = CallAuthorizer(authorizer, kAuthFunction, nullptr, fn.name.c_str(), nullptr,
+                                  trigger_or_view);
     if (rc != kAuthOk) {
       return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
     }
@@ -137,9 +139,10 @@ constexpr int kAuthSavepoint = 32;
 
 [[nodiscard]] Result<session_detail::AuthorizationOutcome> AuthorizeSelect(
     const session_detail::SessionAuthorizerState& authorizer, BoundSelect& select,
-    const CatalogSnapshot& catalog, bool emit_select_action) {
-  if (emit_select_action) {
-    const int rc = CallAuthorizer(authorizer, kAuthSelect, nullptr, nullptr, nullptr, nullptr);
+    const CatalogSnapshot& catalog, const session_detail::AuthorizeSelectOptions& opts) {
+  if (opts.emit_select_action) {
+    const int rc =
+        CallAuthorizer(authorizer, kAuthSelect, nullptr, nullptr, nullptr, opts.trigger_or_view);
     if (rc == kAuthIgnore) {
       return session_detail::AuthorizationOutcome::IgnoreStatement;
     }
@@ -147,38 +150,117 @@ constexpr int kAuthSavepoint = 32;
       return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
     }
   }
-  if (auto fn_ok = AuthorizeFunctions(authorizer, select.functions(), select.aggregate_functions());
+  if (auto fn_ok = AuthorizeFunctions(authorizer, select.functions(), select.aggregate_functions(),
+                                      opts.trigger_or_view);
       !fn_ok.has_value()) {
     return std::unexpected(std::move(fn_ok.error()));
   }
 
-  const auto sources = select.table_sources();
+  const auto cores = select.query_cores();
   const auto cols = select.source_columns();
   const auto exprs = select.expressions();
 
-  // Map BoundSourceId -> (table_name, schema_name) for catalog and virtual table sources.
-  const auto resolve_source =
-      [&](BoundSourceId sid) -> std::optional<std::pair<std::string, std::string>> {
-    for (const BoundTableSource& src : sources) {
-      if (src.id != sid) {
-        continue;
+  // Collect every BoundTableSource across ALL query cores (subqueries, EXISTS, IN, CTEs, UNION
+  // branches, derived tables) indexed by BoundSourceId so table-level and rowid/vtab reads can
+  // never bypass authorization.
+  struct IndexedTableSource {
+    const BoundTableSource* source = nullptr;
+    bool is_root_core = false;
+  };
+  const BoundQuery& rq = select.root_query();
+  std::size_t max_source_id = 0U;
+  std::vector<IndexedTableSource> all_sources;
+  for (std::size_t core_idx = 0U; core_idx < cores.size(); ++core_idx) {
+    const auto* sc = std::get_if<BoundSelectCore>(&cores[core_idx]);
+    if (sc == nullptr) {
+      continue;
+    }
+    const bool is_root =
+        rq.core_count > 0U && core_idx >= rq.core_begin && core_idx < rq.core_begin + rq.core_count;
+    for (const BoundTableSource& src : sc->table_sources) {
+      max_source_id = std::max(max_source_id, static_cast<std::size_t>(src.id.value()) + 1U);
+      all_sources.push_back(IndexedTableSource{.source = &src, .is_root_core = is_root});
+    }
+  }
+  std::vector<const BoundTableSource*> source_by_id(max_source_id, nullptr);
+  for (const IndexedTableSource& entry : all_sources) {
+    source_by_id[entry.source->id.value()] = entry.source;
+  }
+
+  const auto resolve_table_source =
+      [&](const BoundTableSource& src) -> std::optional<std::pair<std::string, std::string>> {
+    if (src.table.has_value()) {
+      if (const CatalogTable* tbl = FindTableById(catalog, *src.table); tbl != nullptr) {
+        return std::make_pair(std::string{tbl->name},
+                              SchemaNameForDatabaseIndex(catalog, tbl->database_index));
       }
-      if (src.table.has_value()) {
-        if (const CatalogTable* tbl = FindTableById(catalog, *src.table); tbl != nullptr) {
-          return std::make_pair(std::string{tbl->name},
-                                SchemaNameForDatabaseIndex(catalog, tbl->database_index));
-        }
-      }
-      if (!src.virtual_table_name.empty()) {
-        return std::make_pair(std::string{src.virtual_table_name}, std::string{"main"});
-      }
-      return std::nullopt;
+    }
+    if (!src.virtual_table_name.empty()) {
+      return std::make_pair(std::string{src.virtual_table_name}, std::string{"main"});
     }
     return std::nullopt;
   };
 
+  const auto resolve_source_id =
+      [&](BoundSourceId sid) -> std::optional<std::pair<std::string, std::string>> {
+    const std::size_t idx = sid.value();
+    if (idx < source_by_id.size() && source_by_id[idx] != nullptr) {
+      return resolve_table_source(*source_by_id[idx]);
+    }
+    return std::nullopt;
+  };
+
+  // Mark synthesized leading projection expressions (e.g. internal _rowid_ / untouched-column
+  // copies for virtual table UPDATE/DELETE) and optionally synthesized root WHERE predicates
+  // (e.g. internal WHERE <rowid_ref> = <rid> probes) so they are neither authorized nor masked.
+  std::vector<bool> skip_expr(exprs.size(), false);
+  if (opts.skip_leading_projection_exprs > 0U) {
+    const auto res_cols = select.result_columns();
+    const std::size_t skip_n = std::min(opts.skip_leading_projection_exprs, res_cols.size());
+    for (std::size_t i = 0U; i < skip_n; ++i) {
+      const std::size_t eid = res_cols[i].expression.value();
+      if (eid < skip_expr.size()) {
+        skip_expr[eid] = true;
+      }
+    }
+  }
+  if (opts.skip_root_where_expr && rq.core_count > 0U && rq.core_begin < cores.size()) {
+    if (const auto* root_sc = std::get_if<BoundSelectCore>(&cores[rq.core_begin]);
+        root_sc != nullptr && root_sc->where.has_value()) {
+      std::vector<BoundExpressionId> work{*root_sc->where};
+      while (!work.empty()) {
+        const BoundExpressionId cur = work.back();
+        work.pop_back();
+        const std::size_t eid = cur.value();
+        if (eid >= exprs.size() || skip_expr[eid]) {
+          continue;
+        }
+        skip_expr[eid] = true;
+        const auto& payload = exprs[eid].payload;
+        if (const auto* cmp = std::get_if<BoundComparisonExpression>(&payload); cmp != nullptr) {
+          work.push_back(cmp->left);
+          work.push_back(cmp->right);
+        } else if (const auto* bin = std::get_if<BoundBinaryExpression>(&payload); bin != nullptr) {
+          work.push_back(bin->left);
+          work.push_back(bin->right);
+        } else if (const auto* un = std::get_if<BoundUnaryExpression>(&payload); un != nullptr) {
+          work.push_back(un->operand);
+        } else if (const auto* cast = std::get_if<BoundCastExpression>(&payload); cast != nullptr) {
+          work.push_back(cast->operand);
+        } else if (const auto* truth = std::get_if<BoundTruthTestExpression>(&payload);
+                   truth != nullptr) {
+          work.push_back(truth->operand);
+        }
+      }
+    }
+  }
+
   std::vector<int> col_decisions(cols.size(), -1);
+  std::vector<bool> source_read_checked(max_source_id, false);
   for (std::size_t expr_idx = 0U; expr_idx < exprs.size(); ++expr_idx) {
+    if (skip_expr[expr_idx]) {
+      continue;
+    }
     const BoundExpression& expr = exprs[expr_idx];
     if (const auto* col_expr = std::get_if<BoundColumnExpression>(&expr.payload);
         col_expr != nullptr) {
@@ -187,6 +269,9 @@ constexpr int kAuthSavepoint = 32;
         continue;
       }
       const BoundSourceColumn& sc = cols[col_idx];
+      if (sc.source.value() < source_read_checked.size()) {
+        source_read_checked[sc.source.value()] = true;
+      }
       int decision = col_decisions[col_idx];
       if (decision == -1) {
         std::optional<std::pair<std::string, std::string>> resolved;
@@ -197,12 +282,13 @@ constexpr int kAuthSavepoint = 32;
           }
         }
         if (!resolved.has_value()) {
-          resolved = resolve_source(sc.source);
+          resolved = resolve_source_id(sc.source);
         }
         if (resolved.has_value()) {
           const std::string col_name{sc.name};
-          decision = CallAuthorizer(authorizer, kAuthRead, resolved->first.c_str(),
-                                    col_name.c_str(), resolved->second.c_str(), nullptr);
+          decision =
+              CallAuthorizer(authorizer, kAuthRead, resolved->first.c_str(), col_name.c_str(),
+                             resolved->second.c_str(), opts.trigger_or_view);
           col_decisions[col_idx] = decision;
           if (decision != kAuthOk && decision != kAuthIgnore) {
             return std::unexpected(
@@ -219,9 +305,12 @@ constexpr int kAuthSavepoint = 32;
       }
     } else if (const auto* rowid_expr = std::get_if<BoundRowIdExpression>(&expr.payload);
                rowid_expr != nullptr) {
-      if (const auto resolved = resolve_source(rowid_expr->source); resolved.has_value()) {
+      if (rowid_expr->source.value() < source_read_checked.size()) {
+        source_read_checked[rowid_expr->source.value()] = true;
+      }
+      if (const auto resolved = resolve_source_id(rowid_expr->source); resolved.has_value()) {
         const int rc = CallAuthorizer(authorizer, kAuthRead, resolved->first.c_str(), "rowid",
-                                      resolved->second.c_str(), nullptr);
+                                      resolved->second.c_str(), opts.trigger_or_view);
         if (rc == kAuthIgnore) {
           select.MaskColumnExpressionToNull(
               BoundExpressionId{static_cast<std::uint32_t>(expr_idx)});
@@ -229,6 +318,25 @@ constexpr int kAuthSavepoint = 32;
           return std::unexpected(ExtError(ErrorCode::Authorization,
                                           "access to " + resolved->first + ".rowid is prohibited"));
         }
+      }
+    }
+  }
+  // Authorize table-level reads when any core (root, subquery, EXISTS, CTE, UNION) references a
+  // table without reading a specific column or rowid (e.g. SELECT count(*) FROM secret;).
+  for (const IndexedTableSource& entry : all_sources) {
+    if (opts.skip_table_only_read_check && entry.is_root_core) {
+      continue;
+    }
+    const std::size_t sid = entry.source->id.value();
+    if (sid < source_read_checked.size() && source_read_checked[sid]) {
+      continue;
+    }
+    if (const auto resolved = resolve_table_source(*entry.source); resolved.has_value()) {
+      const int rc = CallAuthorizer(authorizer, kAuthRead, resolved->first.c_str(), "",
+                                    resolved->second.c_str(), opts.trigger_or_view);
+      if (rc != kAuthOk && rc != kAuthIgnore) {
+        return std::unexpected(
+            ExtError(ErrorCode::Authorization, "access to " + resolved->first + " is prohibited"));
       }
     }
   }
@@ -343,13 +451,15 @@ namespace session_detail {
 
 Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerState& authorizer,
                                                      BoundStatement& statement,
-                                                     const CatalogSnapshot& catalog) {
+                                                     const CatalogSnapshot& catalog,
+                                                     const AuthorizeSelectOptions& select_opts) {
   if (authorizer.callback == nullptr) {
     return AuthorizationOutcome::Allow;
   }
   const auto check_action = [&](int action, const char* arg1, const char* arg2,
                                 const char* db_name) -> Result<AuthorizationOutcome> {
-    const int rc = CallAuthorizer(authorizer, action, arg1, arg2, db_name, nullptr);
+    const int rc =
+        CallAuthorizer(authorizer, action, arg1, arg2, db_name, select_opts.trigger_or_view);
     if (rc == kAuthOk) {
       return AuthorizationOutcome::Allow;
     }
@@ -360,7 +470,7 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
   };
 
   if (auto* sel = std::get_if<BoundSelect>(&statement); sel != nullptr) {
-    return AuthorizeSelect(authorizer, *sel, catalog, true);
+    return AuthorizeSelect(authorizer, *sel, catalog, select_opts);
   }
   if (const auto* ins = std::get_if<BoundInsert>(&statement); ins != nullptr) {
     const std::string tbl{ins->target().table_name};
@@ -369,23 +479,33 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
     if (!top.has_value() || *top == AuthorizationOutcome::IgnoreStatement) {
       return top;
     }
-    if (auto fn_ok = AuthorizeFunctions(authorizer, ins->functions(), {}); !fn_ok.has_value()) {
+    if (auto fn_ok =
+            AuthorizeFunctions(authorizer, ins->functions(), {}, select_opts.trigger_or_view);
+        !fn_ok.has_value()) {
       return std::unexpected(std::move(fn_ok.error()));
     }
     if (ins->query_owner() != nullptr) {
       auto* mut_sel = const_cast<BoundSelect*>(ins->query_owner());
-      auto sub = AuthorizeSelect(authorizer, *mut_sel, catalog, true);
-      if (!sub.has_value()) {
+      const AuthorizeSelectOptions sub_opts{
+          .emit_select_action = ins->source_query().has_value(),
+          .skip_leading_projection_exprs = 0U,
+          .skip_table_only_read_check = false,
+          .trigger_or_view = select_opts.trigger_or_view,
+      };
+      auto sub = AuthorizeSelect(authorizer, *mut_sel, catalog, sub_opts);
+      if (!sub.has_value() || *sub == AuthorizationOutcome::IgnoreStatement) {
         return sub;
       }
     }
     return AuthorizationOutcome::Allow;
   }
-  if (const auto* upd = std::get_if<BoundUpdate>(&statement); upd != nullptr) {
+  if (auto* upd = std::get_if<BoundUpdate>(&statement); upd != nullptr) {
     const std::string tbl{upd->target().table_name};
     const std::string db = SchemaNameForDatabaseIndex(catalog, upd->target().database_index);
-    bool all_ignored = !upd->assignments().empty();
-    for (const BoundUpdateAssignment& assign : upd->assignments()) {
+    const auto assigns = upd->assignments();
+    bool all_ignored = !assigns.empty();
+    for (std::size_t assign_idx = 0U; assign_idx < assigns.size(); ++assign_idx) {
+      const BoundUpdateAssignment& assign = assigns[assign_idx];
       std::string col_name = "rowid";
       if (const std::optional<ColumnId> target_col = assign.target.column; target_col.has_value()) {
         for (const BoundMutationColumn& mc : upd->target().columns) {
@@ -399,20 +519,30 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
       if (!rc.has_value()) {
         return rc;
       }
-      if (*rc != AuthorizationOutcome::IgnoreStatement) {
+      if (*rc == AuthorizationOutcome::IgnoreStatement) {
+        upd->IgnoreAssignment(assign_idx);
+      } else {
         all_ignored = false;
       }
     }
     if (all_ignored) {
       return AuthorizationOutcome::IgnoreStatement;
     }
-    if (auto fn_ok = AuthorizeFunctions(authorizer, upd->functions(), {}); !fn_ok.has_value()) {
+    if (auto fn_ok =
+            AuthorizeFunctions(authorizer, upd->functions(), {}, select_opts.trigger_or_view);
+        !fn_ok.has_value()) {
       return std::unexpected(std::move(fn_ok.error()));
     }
     if (upd->query_owner() != nullptr) {
       auto* mut_sel = const_cast<BoundSelect*>(upd->query_owner());
-      auto sub = AuthorizeSelect(authorizer, *mut_sel, catalog, false);
-      if (!sub.has_value()) {
+      const AuthorizeSelectOptions sub_opts{
+          .emit_select_action = false,
+          .skip_leading_projection_exprs = 0U,
+          .skip_table_only_read_check = false,
+          .trigger_or_view = select_opts.trigger_or_view,
+      };
+      auto sub = AuthorizeSelect(authorizer, *mut_sel, catalog, sub_opts);
+      if (!sub.has_value() || *sub == AuthorizationOutcome::IgnoreStatement) {
         return sub;
       }
     }
@@ -425,13 +555,21 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
     if (!top.has_value() || *top == AuthorizationOutcome::IgnoreStatement) {
       return top;
     }
-    if (auto fn_ok = AuthorizeFunctions(authorizer, del->functions(), {}); !fn_ok.has_value()) {
+    if (auto fn_ok =
+            AuthorizeFunctions(authorizer, del->functions(), {}, select_opts.trigger_or_view);
+        !fn_ok.has_value()) {
       return std::unexpected(std::move(fn_ok.error()));
     }
     if (del->query_owner() != nullptr) {
       auto* mut_sel = const_cast<BoundSelect*>(del->query_owner());
-      auto sub = AuthorizeSelect(authorizer, *mut_sel, catalog, false);
-      if (!sub.has_value()) {
+      const AuthorizeSelectOptions sub_opts{
+          .emit_select_action = false,
+          .skip_leading_projection_exprs = 0U,
+          .skip_table_only_read_check = false,
+          .trigger_or_view = select_opts.trigger_or_view,
+      };
+      auto sub = AuthorizeSelect(authorizer, *mut_sel, catalog, sub_opts);
+      if (!sub.has_value() || *sub == AuthorizationOutcome::IgnoreStatement) {
         return sub;
       }
     }
@@ -452,7 +590,10 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
       return top;
     }
     if (ctas->query.has_value()) {
-      return AuthorizeSelect(authorizer, *ctas->query, catalog, true);
+      return AuthorizeSelect(
+          authorizer, *ctas->query, catalog,
+          AuthorizeSelectOptions{.emit_select_action = true,
+                                 .trigger_or_view = select_opts.trigger_or_view});
     }
     return AuthorizationOutcome::Allow;
   }
@@ -533,9 +674,22 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
   if (const auto* rb = std::get_if<BoundRollbackToSavepoint>(&statement); rb != nullptr) {
     return check_action(kAuthSavepoint, "ROLLBACK", rb->name.c_str(), nullptr);
   }
-  if (const auto* att = std::get_if<BoundAttachDatabase>(&statement); att != nullptr) {
+  if (auto* att = std::get_if<BoundAttachDatabase>(&statement); att != nullptr) {
     const char* path = att->literal_path.has_value() ? att->literal_path->c_str() : "";
-    return check_action(kAuthAttach, path, nullptr, nullptr);
+    auto top = check_action(kAuthAttach, path, nullptr, nullptr);
+    if (!top.has_value() || *top == AuthorizationOutcome::IgnoreStatement) {
+      return top;
+    }
+    if (att->path_query.has_value()) {
+      auto sub =
+          AuthorizeSelect(authorizer, *att->path_query, catalog,
+                          AuthorizeSelectOptions{.emit_select_action = false,
+                                                 .trigger_or_view = select_opts.trigger_or_view});
+      if (!sub.has_value() || *sub == AuthorizationOutcome::IgnoreStatement) {
+        return sub;
+      }
+    }
+    return AuthorizationOutcome::Allow;
   }
   if (const auto* det = std::get_if<BoundDetachDatabase>(&statement); det != nullptr) {
     return check_action(kAuthDetach, det->schema_name.c_str(), nullptr, nullptr);
@@ -547,7 +701,481 @@ Result<AuthorizationOutcome> AuthorizeBoundStatement(const SessionAuthorizerStat
     const std::string target{an->scope_name()};
     return check_action(kAuthAnalyze, target.empty() ? nullptr : target.c_str(), nullptr, "main");
   }
+  if (auto* vac = std::get_if<BoundVacuum>(&statement); vac != nullptr) {
+    const char* path = vac->into_literal_path.has_value() ? vac->into_literal_path->c_str() : "";
+    auto top = check_action(kAuthAttach, path, nullptr, nullptr);
+    if (!top.has_value() || *top == AuthorizationOutcome::IgnoreStatement) {
+      return top;
+    }
+    if (vac->into_path_query.has_value()) {
+      auto sub =
+          AuthorizeSelect(authorizer, *vac->into_path_query, catalog,
+                          AuthorizeSelectOptions{.emit_select_action = false,
+                                                 .trigger_or_view = select_opts.trigger_or_view});
+      if (!sub.has_value() || *sub == AuthorizationOutcome::IgnoreStatement) {
+        return sub;
+      }
+    }
+    return AuthorizationOutcome::Allow;
+  }
   return AuthorizationOutcome::Allow;
+}
+
+Result<AuthorizationOutcome> AuthorizeSyntaxDmlStatement(
+    const SessionAuthorizerState& authorizer, const SyntaxTree& tree,
+    const CatalogSnapshotPtr& catalog, const SessionRegistrationSnapshot* registrations,
+    const SessionLimitsState* limits, bool probe_subclauses, const char* trigger_or_view) {
+  const bool has_auth = authorizer.callback != nullptr;
+  const bool has_strict_limits =
+      limits != nullptr && (limits->Get(WriteSession::LimitId::FunctionArg) <
+                                SessionLimitsState::kDefaults[static_cast<std::size_t>(
+                                    WriteSession::LimitId::FunctionArg)] ||
+                            limits->Get(WriteSession::LimitId::VariableNumber) <
+                                SessionLimitsState::kDefaults[static_cast<std::size_t>(
+                                    WriteSession::LimitId::VariableNumber)]);
+  if (!has_auth && (!probe_subclauses || !has_strict_limits)) {
+    return AuthorizationOutcome::Allow;
+  }
+  if (catalog == nullptr) {
+    return AuthorizationOutcome::Allow;
+  }
+
+  const auto slice_span = [&](SourceSpan span) -> std::string_view {
+    const std::string_view bytes = tree.source().bytes();
+    const std::size_t begin = std::min(span.begin().value(), bytes.size());
+    const std::size_t length = std::min(span.length().value(), bytes.size() - begin);
+    return bytes.substr(begin, length);
+  };
+  const auto quote_ident = [](std::string_view name) -> std::string {
+    std::string out;
+    out.reserve(name.size() + 2U);
+    out.push_back('"');
+    for (const char ch : name) {
+      if (ch == '"') {
+        out.push_back('"');
+      }
+      out.push_back(ch);
+    }
+    out.push_back('"');
+    return out;
+  };
+  const auto unquote = [&](SourceSpan span) -> std::string {
+    const std::string_view raw = slice_span(span);
+    if (raw.size() >= 2U &&
+        ((raw.front() == '"' && raw.back() == '"') || (raw.front() == '`' && raw.back() == '`') ||
+         (raw.front() == '\'' && raw.back() == '\''))) {
+      const char q = raw.front();
+      std::string out;
+      out.reserve(raw.size() - 2U);
+      for (std::size_t i = 1U; i + 1U < raw.size(); ++i) {
+        if (raw[i] == q && i + 2U < raw.size() && raw[i + 1U] == q) {
+          out.push_back(q);
+          ++i;
+        } else {
+          out.push_back(raw[i]);
+        }
+      }
+      return out;
+    }
+    if (raw.size() >= 2U && raw.front() == '[' && raw.back() == ']') {
+      return std::string{raw.substr(1U, raw.size() - 2U)};
+    }
+    return std::string{raw};
+  };
+
+  struct ResolvedDmlTarget {
+    std::string table_name{};
+    std::string db_name{"main"};
+    const CatalogTable* catalog_table = nullptr;
+    std::shared_ptr<VirtualTable> vtab{};
+    bool qualified_schema = false;
+  };
+
+  const auto resolve_target = [&](const QualifiedName& qname) -> ResolvedDmlTarget {
+    ResolvedDmlTarget res{};
+    if (qname.parts.empty()) {
+      return res;
+    }
+    const std::string raw_tbl = unquote(qname.parts.back());
+    res.table_name = raw_tbl;
+    const VirtualTableRegistry* vreg = registrations != nullptr
+                                           ? registrations->virtual_table_registry()
+                                           : &CoreVirtualTableRegistry();
+
+    if (qname.parts.size() == 2U) {
+      res.qualified_schema = true;
+      const std::string raw_db = unquote(qname.parts[0]);
+      res.db_name = raw_db;
+      if (const auto db_idx = catalog->FindSchemaDatabaseIndex(raw_db); db_idx.has_value()) {
+        res.db_name = SchemaNameForDatabaseIndex(*catalog, *db_idx);
+        if (const auto tid = catalog->FindTable(raw_tbl, *db_idx); tid.has_value()) {
+          res.catalog_table = &catalog->table(*tid);
+          res.table_name = res.catalog_table->name;
+          return res;
+        }
+        if (*db_idx == kTempDatabaseIndex) {
+          if (const auto vid = catalog->FindView(raw_tbl, SchemaScope::Temp); vid.has_value()) {
+            res.table_name = catalog->view(*vid).name;
+            return res;
+          }
+        } else if (*db_idx == kMainDatabaseIndex) {
+          if (const auto vid = catalog->FindView(raw_tbl, SchemaScope::Main); vid.has_value()) {
+            res.table_name = catalog->view(*vid).name;
+            return res;
+          }
+          if (const auto vtid = catalog->FindVirtualTable(raw_tbl); vtid.has_value()) {
+            res.table_name = catalog->virtual_table(*vtid).name;
+            res.vtab = vreg->FindConnectedTable(res.table_name);
+            return res;
+          }
+        }
+      }
+      return res;
+    }
+
+    // Unqualified target: resolve canonical catalog name in SQLite lookup order
+    // (temp -> main -> attached databases).
+    if (const auto tid = catalog->FindTable(raw_tbl, kTempDatabaseIndex); tid.has_value()) {
+      res.catalog_table = &catalog->table(*tid);
+      res.table_name = res.catalog_table->name;
+      res.db_name = "temp";
+      return res;
+    }
+    if (const auto vid = catalog->FindView(raw_tbl, SchemaScope::Temp); vid.has_value()) {
+      res.table_name = catalog->view(*vid).name;
+      res.db_name = "temp";
+      return res;
+    }
+    if (const auto tid = catalog->FindTable(raw_tbl, kMainDatabaseIndex); tid.has_value()) {
+      res.catalog_table = &catalog->table(*tid);
+      res.table_name = res.catalog_table->name;
+      res.db_name = "main";
+      return res;
+    }
+    if (const auto vid = catalog->FindView(raw_tbl, SchemaScope::Main); vid.has_value()) {
+      res.table_name = catalog->view(*vid).name;
+      res.db_name = "main";
+      return res;
+    }
+    if (const auto vtid = catalog->FindVirtualTable(raw_tbl); vtid.has_value()) {
+      res.table_name = catalog->virtual_table(*vtid).name;
+      res.db_name = "main";
+      res.vtab = vreg->FindConnectedTable(res.table_name);
+      return res;
+    }
+    if (const auto tid = catalog->FindTable(raw_tbl); tid.has_value()) {
+      res.catalog_table = &catalog->table(*tid);
+      res.table_name = res.catalog_table->name;
+      res.db_name = SchemaNameForDatabaseIndex(*catalog, res.catalog_table->database_index);
+      return res;
+    }
+    return res;
+  };
+
+  const auto canonical_column_name = [&](const ResolvedDmlTarget& target,
+                                         std::string_view raw_col) -> std::string {
+    if (target.catalog_table != nullptr) {
+      for (const CatalogColumn& col : target.catalog_table->columns) {
+        if (CatalogNamesEqual(col.name, raw_col)) {
+          return col.name;
+        }
+      }
+      if (!target.catalog_table->without_rowid &&
+          (CatalogNamesEqual(raw_col, "rowid") || CatalogNamesEqual(raw_col, "_rowid_") ||
+           CatalogNamesEqual(raw_col, "oid"))) {
+        if (target.catalog_table->rowid_alias.has_value()) {
+          return target.catalog_table->columns[target.catalog_table->rowid_alias->value].name;
+        }
+        return "rowid";
+      }
+    } else if (target.vtab != nullptr) {
+      const VirtualTableSchema& schema = target.vtab->schema();
+      for (const auto& col : schema.columns) {
+        if (CatalogNamesEqual(col.name, raw_col)) {
+          return col.name;
+        }
+      }
+      if (!schema.without_rowid &&
+          (CatalogNamesEqual(raw_col, "rowid") || CatalogNamesEqual(raw_col, "_rowid_") ||
+           CatalogNamesEqual(raw_col, "oid"))) {
+        return "rowid";
+      }
+    }
+    return std::string{raw_col};
+  };
+
+  const auto check_action = [&](int action, const char* arg1, const char* arg2,
+                                const char* db_name) -> Result<AuthorizationOutcome> {
+    if (!has_auth) {
+      return AuthorizationOutcome::Allow;
+    }
+    const int rc = CallAuthorizer(authorizer, action, arg1, arg2, db_name, trigger_or_view);
+    if (rc == kAuthOk) {
+      return AuthorizationOutcome::Allow;
+    }
+    if (rc == kAuthIgnore) {
+      return AuthorizationOutcome::IgnoreStatement;
+    }
+    return std::unexpected(ExtError(ErrorCode::Authorization, "not authorized"));
+  };
+
+  const auto qualified_from = [&](const ResolvedDmlTarget& target) -> std::string {
+    if (!target.db_name.empty()) {
+      return quote_ident(target.db_name) + "." + quote_ident(target.table_name);
+    }
+    return quote_ident(target.table_name);
+  };
+
+  // Compile-only probe for user-authored subclauses (VALUES, SELECT, WHERE, SET, UPSERT,
+  // RETURNING) so authorizer & FunctionArg limits are enforced at Prepare() time even for 0-row /
+  // non-conflicting statements or when the authorizer is cleared before Step().
+  const auto probe_select_sql = [&](std::string_view probe_sql, const AuthorizeSelectOptions& opts,
+                                    const TriggerBindContext* trig_ctx =
+                                        nullptr) -> Result<AuthorizationOutcome> {
+    if (!probe_subclauses) {
+      return AuthorizationOutcome::Allow;
+    }
+    auto parsed = ParseOne(Utf8View{probe_sql});
+    if (!parsed.has_value() || !parsed->tree.has_value()) {
+      return AuthorizationOutcome::Allow;
+    }
+    auto bound = BindStatement(std::move(*parsed->tree), catalog, BindEnvOrCore(registrations),
+                               BindOptions{}, trig_ctx);
+    if (!bound.has_value()) {
+      return AuthorizationOutcome::Allow;
+    }
+    if (limits != nullptr) {
+      if (auto lim = ValidateStatementLimits(*limits, *bound); !lim.has_value()) {
+        return std::unexpected(std::move(lim.error()));
+      }
+    }
+    if (has_auth) {
+      return AuthorizeBoundStatement(authorizer, *bound, *catalog, opts);
+    }
+    return AuthorizationOutcome::Allow;
+  };
+
+  const auto probe_returning =
+      [&](const std::optional<WithClause>& with_clause, std::span<const ResultColumn> returning,
+          const ResolvedDmlTarget& target) -> Result<AuthorizationOutcome> {
+    if (!probe_subclauses || returning.empty()) {
+      return AuthorizationOutcome::Allow;
+    }
+    std::string sql;
+    if (with_clause.has_value()) {
+      sql.append(slice_span(with_clause->span));
+      sql.push_back(' ');
+    }
+    sql.append("SELECT ");
+    for (std::size_t i = 0U; i < returning.size(); ++i) {
+      if (i > 0U) {
+        sql.append(", ");
+      }
+      sql.append(slice_span(returning[i].span));
+    }
+    sql.append(" FROM ");
+    sql.append(qualified_from(target));
+    return probe_select_sql(sql, AuthorizeSelectOptions{.emit_select_action = false,
+                                                        .skip_table_only_read_check = true,
+                                                        .trigger_or_view = trigger_or_view});
+  };
+
+  if (const auto* ins = std::get_if<InsertStatement>(&tree.statement()); ins != nullptr) {
+    const ResolvedDmlTarget target = resolve_target(ins->table);
+    auto top =
+        check_action(kAuthInsert, target.table_name.c_str(), nullptr, target.db_name.c_str());
+    if (!top.has_value() || *top == AuthorizationOutcome::IgnoreStatement) {
+      return top;
+    }
+    for (const UpsertClause& upsert : ins->upserts) {
+      if (!upsert.is_do_update) {
+        continue;
+      }
+      for (const UpdateAssignment& assign : upsert.update_assignments) {
+        const std::string col_name = canonical_column_name(target, unquote(assign.column));
+        auto rc = check_action(kAuthUpdate, target.table_name.c_str(), col_name.c_str(),
+                               target.db_name.c_str());
+        if (!rc.has_value()) {
+          return rc;
+        }
+      }
+    }
+    if (probe_subclauses) {
+      if (const auto* vals = std::get_if<InsertValuesSource>(&ins->source); vals != nullptr) {
+        std::string sql;
+        if (ins->with_clause.has_value()) {
+          sql.append(slice_span(ins->with_clause->span));
+          sql.push_back(' ');
+        }
+        sql.append(slice_span(vals->span));
+        auto sub =
+            probe_select_sql(sql, AuthorizeSelectOptions{.emit_select_action = false,
+                                                         .trigger_or_view = trigger_or_view});
+        if (!sub.has_value() || *sub == AuthorizationOutcome::IgnoreStatement) {
+          return sub;
+        }
+      } else if (const auto* sel = std::get_if<InsertSelectSource>(&ins->source); sel != nullptr) {
+        std::string sql;
+        if (ins->with_clause.has_value()) {
+          sql.append(slice_span(ins->with_clause->span));
+          sql.push_back(' ');
+        }
+        sql.append(slice_span(tree.select_query(sel->query).span));
+        auto sub = probe_select_sql(
+            sql,
+            AuthorizeSelectOptions{.emit_select_action = true, .trigger_or_view = trigger_or_view});
+        if (!sub.has_value() || *sub == AuthorizationOutcome::IgnoreStatement) {
+          return sub;
+        }
+      }
+      for (const UpsertClause& upsert : ins->upserts) {
+        if (!upsert.is_do_update || upsert.update_assignments.empty()) {
+          continue;
+        }
+        TriggerRowValues dummy_excl{};
+        if (target.catalog_table != nullptr) {
+          dummy_excl.has_rowid = !target.catalog_table->without_rowid;
+          dummy_excl.column_names.reserve(target.catalog_table->columns.size());
+          for (const CatalogColumn& c : target.catalog_table->columns) {
+            dummy_excl.column_names.push_back(c.name);
+          }
+          dummy_excl.values.resize(dummy_excl.column_names.size());
+        }
+        const TriggerBindContext excl_ctx{
+            .excluded_row = target.catalog_table != nullptr ? &dummy_excl : nullptr,
+        };
+        std::string sql;
+        if (ins->with_clause.has_value()) {
+          sql.append(slice_span(ins->with_clause->span));
+          sql.push_back(' ');
+        }
+        sql.append("SELECT ");
+        for (std::size_t i = 0U; i < upsert.update_assignments.size(); ++i) {
+          if (i > 0U) {
+            sql.append(", ");
+          }
+          sql.push_back('(');
+          sql.append(slice_span(tree.expression(upsert.update_assignments[i].expression).span));
+          sql.push_back(')');
+        }
+        sql.append(" FROM ");
+        sql.append(qualified_from(target));
+        if (ins->alias.has_value()) {
+          sql.append(" AS ");
+          sql.append(quote_ident(unquote(*ins->alias)));
+        }
+        if (const auto update_where = upsert.update_where; update_where.has_value()) {
+          sql.append(" WHERE ");
+          sql.append(slice_span(tree.expression(*update_where).span));
+        }
+        auto sub = probe_select_sql(sql,
+                                    AuthorizeSelectOptions{.emit_select_action = false,
+                                                           .skip_table_only_read_check = true,
+                                                           .trigger_or_view = trigger_or_view},
+                                    &excl_ctx);
+        if (!sub.has_value()) {
+          return sub;
+        }
+      }
+      if (auto ret = probe_returning(ins->with_clause, ins->returning, target); !ret.has_value()) {
+        return ret;
+      }
+    }
+    return AuthorizationOutcome::Allow;
+  }
+  if (const auto* del = std::get_if<DeleteStatement>(&tree.statement()); del != nullptr) {
+    const ResolvedDmlTarget target = resolve_target(del->table);
+    auto top =
+        check_action(kAuthDelete, target.table_name.c_str(), nullptr, target.db_name.c_str());
+    if (!top.has_value() || *top == AuthorizationOutcome::IgnoreStatement) {
+      return top;
+    }
+    if (probe_subclauses) {
+      if (del->where.has_value() || del->with_clause.has_value()) {
+        std::string sql;
+        if (del->with_clause.has_value()) {
+          sql.append(slice_span(del->with_clause->span));
+          sql.push_back(' ');
+        }
+        sql.append("SELECT 1 FROM ");
+        sql.append(qualified_from(target));
+        if (del->where.has_value()) {
+          sql.append(" WHERE ");
+          sql.append(slice_span(tree.expression(*del->where).span));
+        }
+        auto sub =
+            probe_select_sql(sql, AuthorizeSelectOptions{.emit_select_action = false,
+                                                         .skip_table_only_read_check = true,
+                                                         .trigger_or_view = trigger_or_view});
+        if (!sub.has_value() || *sub == AuthorizationOutcome::IgnoreStatement) {
+          return sub;
+        }
+      }
+      if (auto ret = probe_returning(del->with_clause, del->returning, target); !ret.has_value()) {
+        return ret;
+      }
+    }
+    return AuthorizationOutcome::Allow;
+  }
+  if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
+    const ResolvedDmlTarget target = resolve_target(upd->table);
+    bool all_ignored = !upd->assignments.empty();
+    for (const UpdateAssignment& assign : upd->assignments) {
+      const std::string col_name = canonical_column_name(target, unquote(assign.column));
+      auto rc = check_action(kAuthUpdate, target.table_name.c_str(), col_name.c_str(),
+                             target.db_name.c_str());
+      if (!rc.has_value()) {
+        return rc;
+      }
+      if (*rc != AuthorizationOutcome::IgnoreStatement) {
+        all_ignored = false;
+      }
+    }
+    if (all_ignored) {
+      return AuthorizationOutcome::IgnoreStatement;
+    }
+    if (probe_subclauses) {
+      std::string sql;
+      if (upd->with_clause.has_value()) {
+        sql.append(slice_span(upd->with_clause->span));
+        sql.push_back(' ');
+      }
+      sql.append("SELECT ");
+      for (std::size_t i = 0U; i < upd->assignments.size(); ++i) {
+        if (i > 0U) {
+          sql.append(", ");
+        }
+        sql.push_back('(');
+        sql.append(slice_span(tree.expression(upd->assignments[i].expression).span));
+        sql.push_back(')');
+      }
+      sql.append(" FROM ");
+      sql.append(qualified_from(target));
+      if (upd->where.has_value()) {
+        sql.append(" WHERE ");
+        sql.append(slice_span(tree.expression(*upd->where).span));
+      }
+      auto sub = probe_select_sql(sql, AuthorizeSelectOptions{.emit_select_action = false,
+                                                              .skip_table_only_read_check = true,
+                                                              .trigger_or_view = trigger_or_view});
+      if (!sub.has_value() || *sub == AuthorizationOutcome::IgnoreStatement) {
+        return sub;
+      }
+      if (auto ret = probe_returning(upd->with_clause, upd->returning, target); !ret.has_value()) {
+        return ret;
+      }
+    }
+    return AuthorizationOutcome::Allow;
+  }
+  return AuthorizationOutcome::Allow;
+}
+
+Status ValidateParameterCountLimit(const SessionLimitsState& limits, std::size_t parameter_count) {
+  const int var_limit = limits.Get(WriteSession::LimitId::VariableNumber);
+  if (var_limit >= 0 && std::cmp_greater(parameter_count, var_limit)) {
+    return std::unexpected(ExtError(ErrorCode::Generic, "too many SQL variables"));
+  }
+  return {};
 }
 
 Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStatement& statement) {
@@ -638,6 +1266,12 @@ Status ValidateStatementLimits(const SessionLimitsState& limits, const BoundStat
   } else if (const auto* ctas = std::get_if<BoundCreateTableAsSelect>(&statement);
              ctas != nullptr && ctas->query.has_value()) {
     return check_select(*ctas->query);
+  } else if (const auto* att = std::get_if<BoundAttachDatabase>(&statement);
+             att != nullptr && att->path_query.has_value()) {
+    return check_select(*att->path_query);
+  } else if (const auto* vac = std::get_if<BoundVacuum>(&statement);
+             vac != nullptr && vac->into_path_query.has_value()) {
+    return check_select(*vac->into_path_query);
   }
   return {};
 }

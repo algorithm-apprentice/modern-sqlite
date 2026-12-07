@@ -79,7 +79,8 @@ struct DecodedCodePoint {
       }
     }
   }
-  return DecodedCodePoint{.cp = b0, .bytes = 1U};
+  // Invalid UTF-8 byte sequence: return U+FFFD (treated as separator, never mis-folded to ASCII).
+  return DecodedCodePoint{.cp = 0xFFFDU, .bytes = 1U};
 }
 
 void AppendUtf8(std::string& out, std::uint32_t cp) {
@@ -179,6 +180,9 @@ void AppendUtf8(std::string& out, std::uint32_t cp) {
 }
 
 [[nodiscard]] bool IsUnicode61TokenChar(const Fts5TokenizerConfig& cfg, std::uint32_t cp) noexcept {
+  if (cp == 0xFFFDU) {
+    return false;
+  }
   if (!cfg.separators.empty() && CodePointInList(cfg.separators, cp)) {
     return false;
   }
@@ -205,53 +209,78 @@ void AppendUtf8(std::string& out, std::uint32_t cp) {
 }
 
 [[nodiscard]] bool IsAsciiTokenChar(const Fts5TokenizerConfig& cfg, unsigned char ch) noexcept {
+  // Per SQLite FTS5 ascii tokenizer semantics, all non-ASCII bytes (>= 0x80) are unconditionally
+  // token characters so multi-byte UTF-8 code points are never split mid-sequence.
+  if (ch >= 0x80U) {
+    return true;
+  }
   if (!cfg.separators.empty() && cfg.separators.find(static_cast<char>(ch)) != std::string::npos) {
     return false;
   }
   if (!cfg.tokenchars.empty() && cfg.tokenchars.find(static_cast<char>(ch)) != std::string::npos) {
     return true;
   }
-  return ch >= 0x80U || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-         (ch >= '0' && ch <= '9') || ch == '_';
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+         ch == '_';
 }
 
 // Canonical Porter Stemmer helpers (ASCII lowercase words).
+// Iterative implementation guarantees O(1) stack space even on adversarial long runs of 'y'.
 [[nodiscard]] bool IsConsonant(std::string_view s, std::size_t i) noexcept {
-  const char c = s[i];
-  if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') {
-    return false;
+  bool flip = false;
+  while (true) {
+    const char c = s[i];
+    if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') {
+      return flip;
+    }
+    if (c != 'y') {
+      return !flip;
+    }
+    if (i == 0U) {
+      return !flip;
+    }
+    flip = !flip;
+    --i;
   }
-  if (c == 'y') {
-    return i == 0U ? true : !IsConsonant(s, i - 1U);
-  }
-  return true;
 }
 
 [[nodiscard]] int MeasureM(std::string_view s) noexcept {
   int m = 0;
-  std::size_t i = 0U;
-  const std::size_t n = s.size();
-  while (i < n && IsConsonant(s, i)) {
-    ++i;
-  }
-  while (i < n) {
-    while (i < n && !IsConsonant(s, i)) {
-      ++i;
+  bool prev_consonant = true;
+  bool seen_vowel = false;
+  bool in_vowel_run = false;
+  for (std::size_t i = 0U; i < s.size(); ++i) {
+    const char c = s[i];
+    bool is_cons = true;
+    if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') {
+      is_cons = false;
+    } else if (c == 'y') {
+      is_cons = (i == 0U) ? true : !prev_consonant;
     }
-    if (i >= n) {
-      break;
-    }
-    ++m;
-    while (i < n && IsConsonant(s, i)) {
-      ++i;
+    prev_consonant = is_cons;
+    if (!is_cons) {
+      seen_vowel = true;
+      in_vowel_run = true;
+    } else if (seen_vowel && in_vowel_run) {
+      ++m;
+      in_vowel_run = false;
     }
   }
   return m;
 }
 
 [[nodiscard]] bool ContainsVowel(std::string_view s) noexcept {
+  bool prev_consonant = true;
   for (std::size_t i = 0U; i < s.size(); ++i) {
-    if (!IsConsonant(s, i)) {
+    const char c = s[i];
+    bool is_cons = true;
+    if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') {
+      is_cons = false;
+    } else if (c == 'y') {
+      is_cons = (i == 0U) ? true : !prev_consonant;
+    }
+    prev_consonant = is_cons;
+    if (!is_cons) {
       return true;
     }
   }

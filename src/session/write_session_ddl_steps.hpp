@@ -27,6 +27,28 @@
 
 namespace modern_sqlite::session_detail {
 
+template <typename SessionState>
+[[nodiscard]] Status SyncShadowTablesIfCurrentSchema(SessionState& state) {
+  if (state.catalog == nullptr || !state.vtab_tx.touched.empty()) {
+    return {};
+  }
+  const std::uint64_t live_data_version = state.pager->data_version();
+  if (!state.registrations.NeedsShadowVirtualTableSync(live_data_version)) {
+    return {};
+  }
+  const std::uint32_t live_cookie =
+      state.pager->header() != nullptr ? state.pager->header()->schema_cookie() : 0U;
+  // Never read old shadow root pages when the schema cookie changed externally; let OP_SchemaGuard
+  // or the caller's RefreshCatalog() reload the catalog first and sync with fresh root pages.
+  if (live_cookie != state.catalog->version().schema_cookie) {
+    return {};
+  }
+  const std::uint32_t fmt =
+      state.pager->header() != nullptr ? state.pager->header()->schema_format() : 4U;
+  return state.registrations.SyncConnectedVirtualTables(*state.catalog, state.database, fmt,
+                                                        live_data_version, state.vtab_tx.touched);
+}
+
 inline void AppendExpandedSqlLiteral(const SqlValue& value, std::string& out) {
   switch (value.type()) {
     case SqlValueType::Null:
@@ -436,8 +458,9 @@ template <typename Statement>
   const bool drop_is_vtab = stmt.drop_object.has_value() && stmt.drop_object->is_virtual_table;
   const std::string dropped_name =
       stmt.drop_object.has_value() ? stmt.drop_object->object_name : "";
-  const auto dropped_vtab =
-      drop_is_vtab ? stmt.state->registrations.FindConnectedVirtualTable(dropped_name) : nullptr;
+  const auto dropped_vtab_snap =
+      drop_is_vtab ? stmt.state->registrations.FindConnectedVirtualTableSnapshot(dropped_name)
+                   : std::nullopt;
   stmt.success_pending = true;
   auto completed = stmt.CompletePendingSuccess();
   if (!completed.has_value()) {
@@ -454,13 +477,19 @@ template <typename Statement>
                CatalogNamesEqual(entry.target_name, dropped_name);
       });
     }
-    if (drop_is_vtab && dropped_vtab != nullptr) {
+    if (drop_is_vtab && dropped_vtab_snap.has_value() &&
+        dropped_vtab_snap->entry.instance != nullptr) {
       if (was_autocommit) {
-        [[maybe_unused]] const Status d = dropped_vtab->Destroy();
+        [[maybe_unused]] const Status d = dropped_vtab_snap->entry.instance->Destroy();
         [[maybe_unused]] const Status r =
-            stmt.state->registrations.RemoveConnectedVirtualTable(dropped_name);
+            stmt.state->registrations.RemoveConnectedVirtualTableIfMatches(
+                dropped_name, dropped_vtab_snap->entry.instance.get());
       } else {
-        stmt.state->vtab_tx.pending_dropped.emplace_back(dropped_name, dropped_vtab);
+        stmt.state->vtab_tx.pending_dropped.push_back(PendingVirtualTableEntry{
+            .entry = dropped_vtab_snap->entry,
+            .synced_data_version = dropped_vtab_snap->synced_data_version,
+            .shadow_root_page = dropped_vtab_snap->shadow_root_page,
+        });
       }
     }
     stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
@@ -643,6 +672,7 @@ template <typename Statement>
                                                        .database = stmt.state->database,
                                                        .writer = writer,
                                                        .schema_format = fmt,
+                                                       .catalog = stmt.state->catalog,
                                                        .registrations = &stmt.state->registrations,
                                                    });
   if (!created.has_value()) {
@@ -652,22 +682,35 @@ template <typename Statement>
                                                         "CREATE VIRTUAL TABLE rollback"));
   }
   const std::string created_name = stmt.create_vtab->table_name;
-  if (!no_op && !is_autocommit && *created != nullptr) {
-    stmt.state->vtab_tx.pending_created.emplace_back(created_name, *created);
-  }
+  const std::string created_module = stmt.create_vtab->module_name;
+  const std::vector<std::string> created_args = stmt.create_vtab->module_arguments;
   stmt.success_pending = true;
   auto completed = stmt.CompletePendingSuccess();
   if (!completed.has_value()) {
-    if (!no_op && is_autocommit && *created != nullptr) {
-      [[maybe_unused]] const Status d = (*created)->Destroy();
+    if (!no_op && created->instance != nullptr) {
+      [[maybe_unused]] const Status d = created->instance->Destroy();
       [[maybe_unused]] const Status r =
-          stmt.state->registrations.RemoveConnectedVirtualTable(created_name);
+          stmt.state->registrations.RemoveConnectedVirtualTableIfMatches(created_name,
+                                                                         created->instance.get());
     }
     if (!no_op) {
       stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
       stmt.state->catalog_initialized = false;
     }
     return stmt.Fail(std::move(completed.error()));
+  }
+  if (!no_op && !is_autocommit && created->instance != nullptr) {
+    stmt.state->vtab_tx.pending_created.push_back(PendingVirtualTableEntry{
+        .entry =
+            ConnectedVirtualTableEntry{
+                .table_name = created_name,
+                .module_name = created_module,
+                .module_arguments = created_args,
+                .instance = created->instance,
+            },
+        .synced_data_version = created->synced_data_version,
+        .shadow_root_page = created->shadow_root_page,
+    });
   }
   if (!no_op) {
     stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
@@ -713,9 +756,12 @@ template <typename Statement>
       .read_only = false,
   });
   if (!tx.has_value()) {
-    return already_recompiled && tx.error().code() == ErrorCode::Busy
-               ? stmt.Fail(std::move(tx.error()))
-               : stmt.FailAndRollback(std::move(tx.error()));
+    if (tx.error().code() == ErrorCode::Interrupted) {
+      stmt.state->interrupted.store(false, std::memory_order_release);
+      return stmt.Fail(std::move(tx.error()));
+    }
+    return tx.error().code() == ErrorCode::Busy ? stmt.Fail(std::move(tx.error()))
+                                                : stmt.FailAndRollback(std::move(tx.error()));
   }
   stmt.active_statement.emplace(std::move(*tx));
   const std::uint32_t live_cookie =
@@ -737,9 +783,20 @@ template <typename Statement>
     }
     return StepVirtualTableMutationImpl(stmt, true);
   }
-  const auto reg_snap = stmt.state->registrations.snapshot();
   const std::uint32_t current_schema_format =
       stmt.state->pager->header() != nullptr ? stmt.state->pager->header()->schema_format() : 4U;
+  if (auto synced = SyncShadowTablesIfCurrentSchema(*stmt.state); !synced.has_value()) {
+    const Status rolled = stmt.RollbackActiveStatement(synced.error().code());
+    return stmt.Fail(rolled.has_value()
+                         ? std::move(synced.error())
+                         : CombineErrors(synced.error(), rolled.error(), "vtab sync rollback"));
+  }
+  const auto reg_snap = stmt.state->registrations.snapshot();
+  const VmLimits vtab_vm_limits{
+      .maximum_value_bytes = static_cast<std::size_t>(
+          std::max(0, stmt.state->limits.Get(WriteSession::LimitId::Length))),
+  };
+  VirtualTableMutationResult partial_on_fail{};
   auto executed =
       ExecuteVirtualTableMutation(*stmt.vtab_mutation, stmt.vtab_parameters,
                                   VirtualTableMutationContext{
@@ -752,12 +809,52 @@ template <typename Statement>
                                       .interrupted = &stmt.state->interrupted,
                                       .registrations = reg_snap.get(),
                                       .tx_state = &stmt.state->vtab_tx,
-                                  });
+                                      .authorizer = &stmt.state->authorizer,
+                                      .limits = &stmt.state->limits,
+                                      .vm_limits = vtab_vm_limits,
+                                  },
+                                  &partial_on_fail);
   if (!executed.has_value()) {
-    if (is_autocommit) {
-      RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+    if (stmt.vtab_mutation->conflict_action == ConflictAction::Fail &&
+        executed.error().code() == ErrorCode::Constraint && partial_on_fail.changes > 0U) {
+      if (is_autocommit) {
+        if (auto synced = SyncVirtualTableTransaction(stmt.state->vtab_tx); !synced.has_value()) {
+          RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+          const Status rolled = stmt.RollbackActiveStatement(synced.error().code());
+          return stmt.Fail(rolled.has_value() ? std::move(synced.error())
+                                              : CombineErrors(synced.error(), rolled.error(),
+                                                              "vtab sync rollback"));
+        }
+      }
+      stmt.pending_changes = partial_on_fail.changes;
+      stmt.success_pending = true;
+      auto completed = stmt.CompletePendingSuccess();
+      if (!completed.has_value()) {
+        if (is_autocommit || stmt.state->coordinator.autocommit()) {
+          RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+        }
+        return stmt.Fail(std::move(completed.error()));
+      }
+      if (partial_on_fail.last_insert_rowid.has_value()) {
+        stmt.state->last_insert_rowid = *partial_on_fail.last_insert_rowid;
+      }
+      if (is_autocommit) {
+        CommitVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+      }
+      return stmt.Fail(std::move(executed.error()));
     }
-    const Status rolled = stmt.RollbackActiveStatement(executed.error().code());
+    const std::optional<StatementRollbackMode> mode_override =
+        (stmt.vtab_mutation->conflict_action == ConflictAction::Rollback &&
+         executed.error().code() == ErrorCode::Constraint)
+            ? std::optional<StatementRollbackMode>{StatementRollbackMode::TransactionScope}
+            : std::nullopt;
+    const Status rolled = stmt.RollbackActiveStatement(executed.error().code(), mode_override);
+    if (is_autocommit || stmt.state->coordinator.autocommit()) {
+      RollbackVirtualTableTransaction(stmt.state->vtab_tx, stmt.state->registrations);
+      if (stmt.state->coordinator.autocommit()) {
+        stmt.state->ResetTransactionForeignKeyState(true);
+      }
+    }
     return stmt.Fail(rolled.has_value() ? std::move(executed.error())
                                         : CombineErrors(executed.error(), rolled.error(),
                                                         "virtual table mutation rollback"));
@@ -890,6 +987,9 @@ template <typename Statement>
     }
     return StepCreateTableAsSelectImpl(stmt, true);
   }
+  if (auto synced = SyncShadowTablesIfCurrentSchema(*stmt.state); !synced.has_value()) {
+    return stmt.FailAndRollback(std::move(synced.error()));
+  }
   const CtasExecutionContext ctas_ctx{
       .database = target_database,
       .pager = target_pager,
@@ -991,6 +1091,9 @@ template <typename Statement>
     }
     return StepTriggeredImpl(stmt, true);
   }
+  if (auto synced = SyncShadowTablesIfCurrentSchema(*stmt.state); !synced.has_value()) {
+    return stmt.FailAndRollback(std::move(synced.error()));
+  }
   const auto reg_snap = stmt.state->registrations.snapshot();
   const TriggeredExecutionContext exec_ctx{
       .catalog = stmt.state->catalog,
@@ -1005,6 +1108,13 @@ template <typename Statement>
       .initial_deferred_fk = stmt.state->deferred_fk_violations,
       .initial_deferred_imm_fk = stmt.state->deferred_imm_fk_violations,
       .registrations = reg_snap.get(),
+      .authorizer = &stmt.state->authorizer,
+      .limits = &stmt.state->limits,
+      .vm_limits =
+          VmLimits{
+              .maximum_value_bytes = static_cast<std::size_t>(
+                  std::max(0, stmt.state->limits.Get(WriteSession::LimitId::Length))),
+          },
   };
   auto outcome = ExecuteTriggeredMutation(exec_ctx, *stmt.triggered, stmt.triggered_parameters);
   if (!outcome.has_value()) {
@@ -1338,7 +1448,24 @@ template <typename Statement>
           if (saved.has_value()) {
             if (auto ex = stmt.state->attached_dbs.Savepoint(Utf8View{command.name});
                 !ex.has_value()) {
+              [[maybe_unused]] const Status crb =
+                  stmt.state->coordinator.RollbackTo(Utf8View{command.name});
+              [[maybe_unused]] const Status crel =
+                  stmt.state->coordinator.Release(Utf8View{command.name});
               return ex;
+            }
+            const int vtab_sp_id = static_cast<int>(stmt.state->savepoint_fk_stack.size());
+            if (auto vsp = SavepointVirtualTableTransaction(stmt.state->vtab_tx, vtab_sp_id);
+                !vsp.has_value()) {
+              [[maybe_unused]] const Status erb =
+                  stmt.state->attached_dbs.RollbackTo(Utf8View{command.name});
+              [[maybe_unused]] const Status erel =
+                  stmt.state->attached_dbs.Release(Utf8View{command.name});
+              [[maybe_unused]] const Status crb =
+                  stmt.state->coordinator.RollbackTo(Utf8View{command.name});
+              [[maybe_unused]] const Status crel =
+                  stmt.state->coordinator.Release(Utf8View{command.name});
+              return vsp;
             }
             if (!stmt.state->explicit_transaction && stmt.state->savepoint_fk_stack.empty()) {
               stmt.state->temp_tx_baseline = stmt.state->temp_schema_entries;
@@ -1349,6 +1476,9 @@ template <typename Statement>
                 .deferred_fk = stmt.state->deferred_fk_violations,
                 .deferred_imm_fk = stmt.state->deferred_imm_fk_violations,
                 .temp_schema_entries = stmt.state->temp_schema_entries,
+                .vtab_savepoint_id = vtab_sp_id,
+                .vtab_pending_created_count = stmt.state->vtab_tx.pending_created.size(),
+                .vtab_pending_dropped_count = stmt.state->vtab_tx.pending_dropped.size(),
             });
           } else if (stmt.state->coordinator.autocommit()) {
             [[maybe_unused]] const Status ex_rb = stmt.state->attached_dbs.RollbackTransaction();
@@ -1381,6 +1511,9 @@ template <typename Statement>
           if (released.has_value()) {
             ex_released = stmt.state->attached_dbs.Release(Utf8View{command.name});
             if (match_index.has_value()) {
+              const int vtab_sp_id = stmt.state->savepoint_fk_stack[*match_index].vtab_savepoint_id;
+              [[maybe_unused]] const Status vrel =
+                  ReleaseVirtualTableTransaction(stmt.state->vtab_tx, vtab_sp_id);
               stmt.state->savepoint_fk_stack.resize(*match_index);
             }
           }
@@ -1410,14 +1543,29 @@ template <typename Statement>
             }
             for (std::size_t idx = stmt.state->savepoint_fk_stack.size(); idx > 0U; --idx) {
               if (CatalogNamesEqual(stmt.state->savepoint_fk_stack[idx - 1U].name, command.name)) {
-                stmt.state->deferred_fk_violations =
-                    stmt.state->savepoint_fk_stack[idx - 1U].deferred_fk;
-                stmt.state->deferred_imm_fk_violations =
-                    stmt.state->savepoint_fk_stack[idx - 1U].deferred_imm_fk;
-                if (stmt.state->temp_schema_entries !=
-                    stmt.state->savepoint_fk_stack[idx - 1U].temp_schema_entries) {
-                  stmt.state->temp_schema_entries =
-                      stmt.state->savepoint_fk_stack[idx - 1U].temp_schema_entries;
+                const auto& snap = stmt.state->savepoint_fk_stack[idx - 1U];
+                const bool vtab_schema_changed =
+                    snap.vtab_pending_created_count < stmt.state->vtab_tx.pending_created.size() ||
+                    snap.vtab_pending_dropped_count < stmt.state->vtab_tx.pending_dropped.size();
+                stmt.state->deferred_fk_violations = snap.deferred_fk;
+                stmt.state->deferred_imm_fk_violations = snap.deferred_imm_fk;
+                if (auto vrb = RollbackToVirtualTableTransaction(
+                        stmt.state->vtab_tx,
+                        VirtualTableSavepointRestore{
+                            .savepoint_id = snap.vtab_savepoint_id,
+                            .created_watermark = snap.vtab_pending_created_count,
+                            .dropped_watermark = snap.vtab_pending_dropped_count,
+                        },
+                        stmt.state->registrations);
+                    !vrb.has_value() && ex_rolled.has_value()) {
+                  ex_rolled = std::move(vrb);
+                }
+                if (vtab_schema_changed) {
+                  stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
+                  stmt.state->catalog_initialized = false;
+                }
+                if (stmt.state->temp_schema_entries != snap.temp_schema_entries) {
+                  stmt.state->temp_schema_entries = snap.temp_schema_entries;
                   stmt.state->expired_catalog_generation = stmt.state->catalog_generation;
                   stmt.state->catalog_initialized = false;
                 }
@@ -1836,8 +1984,11 @@ template <typename Statement>
             : ToStatementAccess(program.transaction_access());
     const bool needs_extra_snapshot =
         uses_extra || (stmt.refreshes_catalog && !stmt.state->attached_dbs.empty());
+    const bool needs_shadow_sync =
+        stmt.state->registrations.has_shadow_tables() && stmt.state->vtab_tx.touched.empty();
     if (program.requires_database_snapshot() || access == StatementAccess::Write ||
-        needs_extra_snapshot || stmt.state->coordinator.pending_completion().has_value()) {
+        needs_extra_snapshot || needs_shadow_sync ||
+        stmt.state->coordinator.pending_completion().has_value()) {
       const TransactionStatementOptions stmt_options{
           .access = access,
           .rollback = access == StatementAccess::Read ? StatementRollbackMode::StatementScope
@@ -1862,6 +2013,12 @@ template <typename Statement>
                      : stmt.FailAndRollback(std::move(statement.error()));
         }
         stmt.active_statement.emplace(std::move(*statement));
+      }
+      // Reload shadow-backed virtual tables (e.g. FTS5) if an external connection modified the DB
+      // since our last sync (only when schema cookie matches and this connection has no
+      // uncommitted virtual-table writes).
+      if (auto synced = SyncShadowTablesIfCurrentSchema(*stmt.state); !synced.has_value()) {
+        return stmt.FailAndRollback(std::move(synced.error()));
       }
     }
     if (needs_extra_snapshot) {
@@ -2000,6 +2157,9 @@ template <typename Statement>
                                      ? StatementAccess::Write
                                      : StatementAccess::Read;
   const bool needs_txn = program.requires_database_snapshot() || access == StatementAccess::Write;
+  if (state.registrations.has_shadow_tables()) {
+    return false;
+  }
   TransactionCoordinator::FastStatementToken fast_token{};
   if (needs_txn) {
     const StatementRollbackMode rollback_mode =

@@ -173,7 +173,8 @@ Status WriteSession::State::InitializePrepareCatalog() {
   attached_dbs.RecordLoadedCatalogCookies();
   if (catalog != nullptr) {
     const std::uint32_t fmt = pager->header() != nullptr ? pager->header()->schema_format() : 4U;
-    if (auto synced = registrations.SyncConnectedVirtualTables(*catalog, database, fmt);
+    if (auto synced = registrations.SyncConnectedVirtualTables(
+            *catalog, database, fmt, pager->data_version(), vtab_tx.touched);
         !synced.has_value()) {
       return synced;
     }
@@ -228,7 +229,8 @@ Status WriteSession::State::RefreshCatalog() {
   prepared_cache.Clear();
   if (catalog != nullptr) {
     const std::uint32_t fmt = pager->header() != nullptr ? pager->header()->schema_format() : 4U;
-    if (auto synced = registrations.SyncConnectedVirtualTables(*catalog, database, fmt);
+    if (auto synced = registrations.SyncConnectedVirtualTables(
+            *catalog, database, fmt, pager->data_version(), vtab_tx.touched);
         !synced.has_value()) {
       [[maybe_unused]] const Status ex_rb = extra_reads.Rollback(synced.error().code());
       [[maybe_unused]] const Status rb = statement->Rollback(synced.error().code());
@@ -253,7 +255,9 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
       std::holds_alternative<CreateVirtualTableStatement>(tree.statement())) {
     return std::unexpected(SessionError(ErrorCode::Generic, "unsafe use of virtual table"));
   }
-  if (auto synced = registrations.SyncConnectedVirtualTables(*catalog); !synced.has_value()) {
+  if (auto synced = registrations.SyncConnectedVirtualTables(*catalog, nullptr, 4U, std::nullopt,
+                                                             vtab_tx.touched);
+      !synced.has_value()) {
     return std::unexpected(std::move(synced.error()));
   }
   auto reg_snap = registrations.snapshot();
@@ -265,6 +269,19 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
   if (*maybe_vtab_mut != nullptr) {
     if (!compile_allow_virtual_tables) {
       return std::unexpected(SessionError(ErrorCode::Generic, "unsafe use of virtual table"));
+    }
+    if (auto lim = session_detail::ValidateParameterCountLimit(
+            limits, (*maybe_vtab_mut)->parameter_names.size());
+        !lim.has_value()) {
+      return std::unexpected(std::move(lim.error()));
+    }
+    auto auth = session_detail::AuthorizeSyntaxDmlStatement(authorizer, tree, catalog,
+                                                            reg_snap.get(), &limits, true);
+    if (!auth.has_value()) {
+      return std::unexpected(std::move(auth.error()));
+    }
+    if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
+      return CompiledStatement{.authorized_noop = true};
     }
     std::vector<std::optional<std::string>> vparams = (*maybe_vtab_mut)->parameter_names;
     std::vector<SqlValue> vvals(vparams.size());
@@ -286,6 +303,19 @@ Result<CompiledStatement> WriteSession::State::Compile(SyntaxTree tree, bool* sc
     return std::unexpected(std::move(maybe_triggered.error()));
   }
   if (*maybe_triggered != nullptr) {
+    if (auto lim = session_detail::ValidateParameterCountLimit(
+            limits, (*maybe_triggered)->parameter_names.size());
+        !lim.has_value()) {
+      return std::unexpected(std::move(lim.error()));
+    }
+    auto auth = session_detail::AuthorizeSyntaxDmlStatement(authorizer, tree, catalog,
+                                                            reg_snap.get(), &limits, true);
+    if (!auth.has_value()) {
+      return std::unexpected(std::move(auth.error()));
+    }
+    if (*auth == session_detail::AuthorizationOutcome::IgnoreStatement) {
+      return CompiledStatement{.authorized_noop = true};
+    }
     std::vector<std::optional<std::string>> trig_params = (*maybe_triggered)->parameter_names;
     std::vector<SqlValue> trig_values(trig_params.size());
     return CompiledStatement{
@@ -2059,7 +2089,11 @@ Result<WritePrepareOutput> WriteSession::Prepare(Utf8View source, WritePrepareOp
       }
       if (state_->catalog_initialized && state_->catalog != nullptr &&
           !state_->coordinator.pending_completion().has_value()) {
-        auto hit = state_->prepared_cache.Lookup(make_cache_key());
+        const VmLimits cache_vm_limits{
+            .maximum_value_bytes = static_cast<std::size_t>(
+                std::max(0, state_->limits.Get(WriteSession::LimitId::Length))),
+        };
+        auto hit = state_->prepared_cache.Lookup(make_cache_key(), cache_vm_limits);
         if (!hit.has_value()) {
           return std::unexpected(std::move(hit.error()));
         }

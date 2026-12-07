@@ -33,6 +33,7 @@
 #include "modern_sqlite/syntax/parser.hpp"
 #include "modern_sqlite/vm/vm.hpp"
 #include "session_internal.hpp"
+#include "write_session_ext.hpp"
 
 namespace modern_sqlite::session_detail {
 namespace {
@@ -166,6 +167,17 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
   return names;
 }
 
+[[nodiscard]] std::string_view PickUnshadowedRowIdAlias(const VirtualTableSchema& schema) noexcept {
+  for (const std::string_view candidate : {"_rowid_", "rowid", "oid"}) {
+    const bool shadowed = std::ranges::any_of(
+        schema.columns, [&](const auto& col) { return CatalogNamesEqual(col.name, candidate); });
+    if (!shadowed) {
+      return candidate;
+    }
+  }
+  return "_rowid_";
+}
+
 [[nodiscard]] Status EnlistVirtualTable(VirtualTableTransactionState* tx_state,
                                         const std::shared_ptr<VirtualTable>& vtab) try {
   if (tx_state == nullptr || vtab == nullptr) {
@@ -181,6 +193,14 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
   if (auto st = vtab->Begin(); !st.has_value()) {
     return st;
   }
+  // Replay any already-active savepoints onto this freshly enlisted virtual table so a subsequent
+  // ROLLBACK TO can revert mutations back to its pre-mutation state.
+  for (const int sp_id : tx_state->active_savepoints) {
+    if (auto sp = vtab->Savepoint(sp_id); !sp.has_value()) {
+      [[maybe_unused]] const Status rb = vtab->Rollback();
+      return sp;
+    }
+  }
   tx_state->touched.push_back(vtab);
   return {};
 } catch (const std::bad_alloc&) {
@@ -189,7 +209,8 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
 
 [[nodiscard]] Result<std::vector<std::vector<SqlValue>>> RunInternalSelect(
     std::string_view sql, std::span<const SqlValue> parameters,
-    const VirtualTableMutationContext& ctx) {
+    const VirtualTableMutationContext& ctx, const AuthorizeSelectOptions& auth_opts = {},
+    bool check_authorizer = true) {
   auto parsed = ParseOne(Utf8View{sql});
   if (!parsed.has_value()) {
     return std::unexpected(ParseFailure(parsed.error()));
@@ -202,6 +223,21 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
   if (!bound.has_value()) {
     return std::unexpected(
         VtabError(bound.error().base_error_code(), std::string{bound.error().detail}));
+  }
+  if (ctx.limits != nullptr) {
+    if (auto lim = ValidateStatementLimits(*ctx.limits, *bound); !lim.has_value()) {
+      return std::unexpected(std::move(lim.error()));
+    }
+  }
+  if (check_authorizer && ctx.authorizer != nullptr && ctx.authorizer->callback != nullptr &&
+      ctx.catalog != nullptr) {
+    auto auth = AuthorizeBoundStatement(*ctx.authorizer, *bound, *ctx.catalog, auth_opts);
+    if (!auth.has_value()) {
+      return std::unexpected(std::move(auth.error()));
+    }
+    if (*auth == AuthorizationOutcome::IgnoreStatement) {
+      return std::vector<std::vector<SqlValue>>{};
+    }
   }
   auto logical = BuildLogicalStatementPlan(std::move(*bound));
   if (!logical.has_value()) {
@@ -222,7 +258,7 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
     return std::unexpected(
         VtabError(lowered.error().base_error_code(), std::string{lowered.error().detail}));
   }
-  auto vm = Vm::Create(*lowered, VmEnvOrCore(ctx.registrations));
+  auto vm = Vm::Create(*lowered, VmEnvOrCore(ctx.registrations), ctx.vm_limits);
   if (!vm.has_value()) {
     return std::unexpected(std::move(vm.error()));
   }
@@ -309,8 +345,9 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
 
 [[nodiscard]] bool IsPendingDropped(const VirtualTableTransactionState& tx,
                                     const VirtualTable* vtab) noexcept {
-  return std::ranges::any_of(tx.pending_dropped,
-                             [vtab](const auto& pair) { return pair.second.get() == vtab; });
+  return std::ranges::any_of(tx.pending_dropped, [vtab](const PendingVirtualTableEntry& pending) {
+    return pending.entry.instance.get() == vtab;
+  });
 }
 
 [[nodiscard]] Status FlushShadowWriteOps(VirtualTable& vtab,
@@ -323,7 +360,9 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
   }
   const auto shadow_id = ctx.catalog->FindTable(shadow.content_table_name, kMainDatabaseIndex);
   if (!shadow_id.has_value()) {
-    return {};
+    return std::unexpected(VtabError(
+        ErrorCode::Corruption,
+        "virtual table shadow table is missing: " + std::string{shadow.content_table_name}));
   }
   const CatalogTable& shadow_tbl = ctx.catalog->table(*shadow_id);
   auto normalized_fmt = NormalizeSchemaFormat(ctx.schema_format);
@@ -402,10 +441,10 @@ constexpr std::size_t kMaxVirtualParameters = 32'766U;
 
 }  // namespace
 
-Result<std::shared_ptr<VirtualTable>> ExecuteCreateVirtualTable(
+Result<CreatedVirtualTableResult> ExecuteCreateVirtualTable(
     const BoundCreateVirtualTable& vtab, const CreateVirtualTableContext& ctx) try {
   if (vtab.no_op) {
-    return std::shared_ptr<VirtualTable>{};
+    return CreatedVirtualTableResult{};
   }
   if (ctx.pager == nullptr || ctx.database == nullptr || ctx.writer == nullptr ||
       ctx.registrations == nullptr) {
@@ -445,6 +484,21 @@ Result<std::shared_ptr<VirtualTable>> ExecuteCreateVirtualTable(
   };
   DestroyGuard guard{.vtab = instance, .armed = true};
 
+  const VirtualTableShadowPersistence shadow = instance->shadow_persistence();
+  const bool needs_shadow = shadow.uses_content_shadow_table && !shadow.content_table_name.empty();
+  if (needs_shadow && ctx.catalog != nullptr) {
+    const std::string_view shadow_name = shadow.content_table_name;
+    const bool collision = ctx.catalog->FindTable(shadow_name, kMainDatabaseIndex).has_value() ||
+                           ctx.catalog->FindView(shadow_name, SchemaScope::Main).has_value() ||
+                           ctx.catalog->FindIndex(shadow_name, kMainDatabaseIndex).has_value() ||
+                           ctx.catalog->FindVirtualTable(shadow_name).has_value();
+    if (collision) {
+      return std::unexpected(VtabError(
+          ErrorCode::Generic,
+          "error creating shadow table " + std::string{shadow_name} + ": table already exists"));
+    }
+  }
+
   if (ctx.pager->page_count() == 0U) {
     if (auto init = ctx.writer->InitializeDatabase(); !init.has_value()) {
       return std::unexpected(std::move(init.error()));
@@ -473,7 +527,10 @@ Result<std::shared_ptr<VirtualTable>> ExecuteCreateVirtualTable(
       if (!max_rid.has_value()) {
         return std::unexpected(std::move(max_rid.error()));
       }
-      if (*max_rid == (std::numeric_limits<std::int64_t>::max)()) {
+      const std::int64_t max_allowed = needs_shadow
+                                           ? ((std::numeric_limits<std::int64_t>::max)() - 1)
+                                           : (std::numeric_limits<std::int64_t>::max)();
+      if (*max_rid >= max_allowed) {
         return std::unexpected(VtabError(ErrorCode::Full, "database or disk is full"));
       }
       schema_rowid = *max_rid + 1;
@@ -496,13 +553,14 @@ Result<std::shared_ptr<VirtualTable>> ExecuteCreateVirtualTable(
       !ins.has_value()) {
     return std::unexpected(std::move(ins.error()));
   }
-  const VirtualTableShadowPersistence shadow = instance->shadow_persistence();
-  if (shadow.uses_content_shadow_table && !shadow.content_table_name.empty()) {
+  RootPageId shadow_root_page{};
+  if (needs_shadow) {
     auto shadow_tree = ctx.writer->CreateTableBtree();
     if (!shadow_tree.has_value()) {
       return std::unexpected(std::move(shadow_tree.error()));
     }
     const PageNumber shadow_root = shadow_tree->root_page();
+    shadow_root_page = RootPageId{shadow_root.value()};
     std::string shadow_sql =
         "CREATE TABLE " + QuoteIdent(shadow.content_table_name) + "(id INTEGER PRIMARY KEY";
     for (std::size_t c = 0U; c < shadow.content_column_count; ++c) {
@@ -530,13 +588,19 @@ Result<std::shared_ptr<VirtualTable>> ExecuteCreateVirtualTable(
   if (auto cookie = ctx.writer->IncrementSchemaCookie(); !cookie.has_value()) {
     return std::unexpected(std::move(cookie.error()));
   }
-  if (auto reg_st = ctx.registrations->SetConnectedVirtualTable(vtab.table_name, vtab.module_name,
-                                                                vtab.module_arguments, instance);
+  const std::uint64_t live_data_version = ctx.pager->data_version();
+  if (auto reg_st = ctx.registrations->SetConnectedVirtualTable(
+          vtab.table_name, vtab.module_name, vtab.module_arguments, instance, live_data_version,
+          shadow_root_page);
       !reg_st.has_value()) {
     return std::unexpected(std::move(reg_st.error()));
   }
   guard.armed = false;
-  return instance;
+  return CreatedVirtualTableResult{
+      .instance = std::move(instance),
+      .synced_data_version = live_data_version,
+      .shadow_root_page = shadow_root_page,
+  };
 } catch (const std::bad_alloc&) {
   return std::unexpected(Error::OutOfMemory());
 }
@@ -666,12 +730,17 @@ Result<std::unique_ptr<PreparedVirtualTableMutation>> MaybePrepareVirtualTableMu
   prepared->sql_text = std::string{tree.source().bytes()};
   prepared->required_catalog_version = catalog->version();
   prepared->parameter_names = std::move(*params);
+  if (const auto* ins = std::get_if<InsertStatement>(&tree.statement()); ins != nullptr) {
+    prepared->conflict_action = ins->conflict;
+  } else if (const auto* upd = std::get_if<UpdateStatement>(&tree.statement()); upd != nullptr) {
+    prepared->conflict_action = upd->conflict;
+  }
   return prepared;
 }
 
 Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
     const PreparedVirtualTableMutation& mutation, std::span<const SqlValue> parameters,
-    const VirtualTableMutationContext& ctx) {
+    const VirtualTableMutationContext& ctx, VirtualTableMutationResult* partial_on_fail) {
   if (ctx.catalog == nullptr || ctx.database == nullptr) {
     return std::unexpected(
         VtabError(ErrorCode::Internal, "virtual table mutation context is incomplete"));
@@ -691,6 +760,29 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
   if (auto enlisted = EnlistVirtualTable(ctx.tx_state, vtab); !enlisted.has_value()) {
     return std::unexpected(std::move(enlisted.error()));
   }
+
+  // Establish an internal statement-level savepoint (-1) so any mid-statement failure (constraint
+  // error, interrupt, shadow-table flush error, or OOM) atomically reverts both in-memory index
+  // mutations and pending shadow_ops_ even inside an explicit BEGIN transaction.
+  constexpr int kStatementSavepointId = -1;
+  if (auto sp = vtab->Savepoint(kStatementSavepointId); !sp.has_value()) {
+    return std::unexpected(std::move(sp.error()));
+  }
+  struct StmtSavepointGuard final {
+    VirtualTable* table = nullptr;
+    bool armed = true;
+    ~StmtSavepointGuard() noexcept {
+      if (armed && table != nullptr) {
+        try {
+          [[maybe_unused]] const Status rb = table->RollbackTo(kStatementSavepointId);
+          [[maybe_unused]] const Status rel = table->Release(kStatementSavepointId);
+        } catch (...) {
+          armed = false;
+        }
+      }
+    }
+  };
+  StmtSavepointGuard stmt_sp_guard{.table = vtab.get(), .armed = true};
 
   auto parsed = ParseOne(Utf8View{mutation.sql_text});
   if (!parsed.has_value() || !parsed->tree.has_value()) {
@@ -755,7 +847,8 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
         query_sql.push_back(' ');
       }
       query_sql.append(SliceSpan(tree, vals->span));
-      auto evaluated = RunInternalSelect(query_sql, parameters, ctx);
+      auto evaluated = RunInternalSelect(query_sql, parameters, ctx,
+                                         AuthorizeSelectOptions{.emit_select_action = false}, true);
       if (!evaluated.has_value()) {
         return std::unexpected(std::move(evaluated.error()));
       }
@@ -767,7 +860,8 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
         query_sql.push_back(' ');
       }
       query_sql.append(SliceSpan(tree, tree.select_query(sel->query).span));
-      auto evaluated = RunInternalSelect(query_sql, parameters, ctx);
+      auto evaluated = RunInternalSelect(query_sql, parameters, ctx,
+                                         AuthorizeSelectOptions{.emit_select_action = true}, true);
       if (!evaluated.has_value()) {
         return std::unexpected(std::move(evaluated.error()));
       }
@@ -803,6 +897,17 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
       }
       auto inserted_rowid = vtab->Update(req);
       if (!inserted_rowid.has_value()) {
+        if (conflict == VirtualTableConflictAction::Fail &&
+            inserted_rowid.error().code() == ErrorCode::Constraint && out.changes > 0U) {
+          if (auto flushed = FlushShadowWriteOps(*vtab, ctx); !flushed.has_value()) {
+            return std::unexpected(std::move(flushed.error()));
+          }
+          stmt_sp_guard.armed = false;
+          [[maybe_unused]] const Status rel = vtab->Release(kStatementSavepointId);
+          if (partial_on_fail != nullptr) {
+            *partial_on_fail = out;
+          }
+        }
         return std::unexpected(std::move(inserted_rowid.error()));
       }
       ++out.changes;
@@ -811,6 +916,8 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
     if (auto flushed = FlushShadowWriteOps(*vtab, ctx); !flushed.has_value()) {
       return std::unexpected(std::move(flushed.error()));
     }
+    stmt_sp_guard.armed = false;
+    [[maybe_unused]] const Status rel = vtab->Release(kStatementSavepointId);
     return out;
   }
 
@@ -820,13 +927,22 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
       select_sql.append(SliceSpan(tree, del->with_clause->span));
       select_sql.push_back(' ');
     }
-    select_sql.append("SELECT _rowid_ FROM ");
+    select_sql.append("SELECT ");
+    select_sql.append(PickUnshadowedRowIdAlias(schema));
+    select_sql.append(" FROM ");
     select_sql.append(QuoteIdent(mutation.table_name));
     if (del->where.has_value()) {
       select_sql.append(" WHERE ");
       select_sql.append(SliceSpan(tree, tree.expression(*del->where).span));
     }
-    auto rows = RunInternalSelect(select_sql, parameters, ctx);
+    const bool check_del_auth = del->where.has_value() || del->with_clause.has_value();
+    auto rows = RunInternalSelect(select_sql, parameters, ctx,
+                                  AuthorizeSelectOptions{
+                                      .emit_select_action = false,
+                                      .skip_leading_projection_exprs = 1U,
+                                      .skip_table_only_read_check = true,
+                                  },
+                                  check_del_auth);
     if (!rows.has_value()) {
       return std::unexpected(std::move(rows.error()));
     }
@@ -854,6 +970,8 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
     if (auto flushed = FlushShadowWriteOps(*vtab, ctx); !flushed.has_value()) {
       return std::unexpected(std::move(flushed.error()));
     }
+    stmt_sp_guard.armed = false;
+    [[maybe_unused]] const Status rel = vtab->Release(kStatementSavepointId);
     return out;
   }
 
@@ -865,14 +983,38 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
       if (!cname.has_value()) {
         return std::unexpected(std::move(cname.error()));
       }
+      int target_idx = -2;
+      std::string canonical_col;
       if (const auto idx = find_col_index(*cname); idx.has_value()) {
-        assign_targets.push_back(static_cast<int>(*idx));
+        target_idx = static_cast<int>(*idx);
+        canonical_col = schema.columns[*idx].name;
       } else if (!schema.without_rowid && IsRowIdName(*cname)) {
-        assign_targets.push_back(-1);
+        target_idx = -1;
+        canonical_col = "rowid";
       } else {
         return std::unexpected(VtabError(ErrorCode::Generic, "no such column: " + *cname));
       }
+      if (ctx.authorizer != nullptr && ctx.authorizer->callback != nullptr) {
+        constexpr int kAuthUpdate = 23;
+        constexpr int kAuthIgnore = 2;
+        constexpr int kAuthOk = 0;
+        const int rc = ctx.authorizer->callback(ctx.authorizer->user_data, kAuthUpdate,
+                                                mutation.table_name.c_str(), canonical_col.c_str(),
+                                                "main", nullptr);
+        if (rc == kAuthIgnore) {
+          continue;
+        }
+        if (rc != kAuthOk) {
+          return std::unexpected(VtabError(ErrorCode::Authorization, "not authorized"));
+        }
+      }
+      assign_targets.push_back(target_idx);
       assign_exprs.emplace_back(SliceSpan(tree, tree.expression(assign.expression).span));
+    }
+    if (assign_targets.empty()) {
+      stmt_sp_guard.armed = false;
+      [[maybe_unused]] const Status rel = vtab->Release(kStatementSavepointId);
+      return out;
     }
 
     std::string select_sql;
@@ -880,7 +1022,8 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
       select_sql.append(SliceSpan(tree, upd->with_clause->span));
       select_sql.push_back(' ');
     }
-    select_sql.append("SELECT _rowid_");
+    select_sql.append("SELECT ");
+    select_sql.append(PickUnshadowedRowIdAlias(schema));
     for (std::size_t i = 0U; i < col_count; ++i) {
       select_sql.append(", ");
       select_sql.append(QuoteIdent(schema.columns[i].name));
@@ -896,7 +1039,13 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
       select_sql.append(" WHERE ");
       select_sql.append(SliceSpan(tree, tree.expression(*upd->where).span));
     }
-    auto rows = RunInternalSelect(select_sql, parameters, ctx);
+    auto rows = RunInternalSelect(select_sql, parameters, ctx,
+                                  AuthorizeSelectOptions{
+                                      .emit_select_action = false,
+                                      .skip_leading_projection_exprs = 1U + col_count,
+                                      .skip_table_only_read_check = true,
+                                  },
+                                  true);
     if (!rows.has_value()) {
       return std::unexpected(std::move(rows.error()));
     }
@@ -937,6 +1086,17 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
       }
       auto res = vtab->Update(req);
       if (!res.has_value()) {
+        if (conflict == VirtualTableConflictAction::Fail &&
+            res.error().code() == ErrorCode::Constraint && out.changes > 0U) {
+          if (auto flushed = FlushShadowWriteOps(*vtab, ctx); !flushed.has_value()) {
+            return std::unexpected(std::move(flushed.error()));
+          }
+          stmt_sp_guard.armed = false;
+          [[maybe_unused]] const Status rel = vtab->Release(kStatementSavepointId);
+          if (partial_on_fail != nullptr) {
+            *partial_on_fail = out;
+          }
+        }
         return std::unexpected(std::move(res.error()));
       }
       ++out.changes;
@@ -944,10 +1104,91 @@ Result<VirtualTableMutationResult> ExecuteVirtualTableMutation(
     if (auto flushed = FlushShadowWriteOps(*vtab, ctx); !flushed.has_value()) {
       return std::unexpected(std::move(flushed.error()));
     }
+    stmt_sp_guard.armed = false;
+    [[maybe_unused]] const Status rel = vtab->Release(kStatementSavepointId);
     return out;
   }
 
   return std::unexpected(VtabError(ErrorCode::Internal, "unsupported virtual table mutation"));
+}
+
+Status SavepointVirtualTableTransaction(VirtualTableTransactionState& tx, int savepoint_id) try {
+  tx.active_savepoints.reserve(tx.active_savepoints.size() + 1U);
+  std::vector<VirtualTable*> saved;
+  saved.reserve(tx.touched.size());
+  for (const auto& vtab : tx.touched) {
+    if (vtab != nullptr && !IsPendingDropped(tx, vtab.get())) {
+      if (auto st = vtab->Savepoint(savepoint_id); !st.has_value()) {
+        for (VirtualTable* prev : saved) {
+          [[maybe_unused]] const Status rb = prev->RollbackTo(savepoint_id);
+          [[maybe_unused]] const Status rel = prev->Release(savepoint_id);
+        }
+        return st;
+      }
+      saved.push_back(vtab.get());
+    }
+  }
+  tx.active_savepoints.push_back(savepoint_id);
+  return {};
+} catch (const std::bad_alloc&) {
+  return std::unexpected(Error::OutOfMemory());
+}
+
+Status ReleaseVirtualTableTransaction(VirtualTableTransactionState& tx, int savepoint_id) {
+  std::erase_if(tx.active_savepoints, [&](int id) noexcept { return id >= savepoint_id; });
+  for (const auto& vtab : tx.touched) {
+    if (vtab != nullptr && !IsPendingDropped(tx, vtab.get())) {
+      if (auto st = vtab->Release(savepoint_id); !st.has_value()) {
+        return st;
+      }
+    }
+  }
+  return {};
+}
+
+Status RollbackToVirtualTableTransaction(VirtualTableTransactionState& tx,
+                                         VirtualTableSavepointRestore restore,
+                                         SessionRegistrationTable& registrations) {
+  // Remove rolled-back newly created virtual tables from tx.touched BEFORE destroying them so
+  // RollbackTo / Sync / Commit never invoke callbacks on a destroyed VirtualTable instance.
+  for (std::size_t i = restore.created_watermark; i < tx.pending_created.size(); ++i) {
+    const PendingVirtualTableEntry& pending = tx.pending_created[i];
+    const VirtualTable* raw = pending.entry.instance.get();
+    std::erase_if(tx.touched, [raw](const std::shared_ptr<VirtualTable>& p) noexcept {
+      return p.get() == raw;
+    });
+    if (pending.entry.instance != nullptr) {
+      [[maybe_unused]] const Status destroyed = pending.entry.instance->Destroy();
+    }
+    [[maybe_unused]] const Status removed =
+        registrations.RemoveConnectedVirtualTableIfMatches(pending.entry.table_name, raw);
+  }
+  if (restore.created_watermark < tx.pending_created.size()) {
+    tx.pending_created.resize(restore.created_watermark);
+  }
+  // Restore any virtual tables dropped after this savepoint (in reverse order) back into
+  // SessionRegistrationTable so their enlisted instance remains live and tracked for subsequent
+  // ROLLBACK/COMMIT instead of reconnecting an untracked fresh instance from disk.
+  for (std::size_t i = tx.pending_dropped.size(); i > restore.dropped_watermark; --i) {
+    const PendingVirtualTableEntry& pending = tx.pending_dropped[i - 1U];
+    if (pending.entry.instance != nullptr) {
+      [[maybe_unused]] const Status restored = registrations.SetConnectedVirtualTable(
+          pending.entry.table_name, pending.entry.module_name, pending.entry.module_arguments,
+          pending.entry.instance, pending.synced_data_version, pending.shadow_root_page);
+    }
+  }
+  if (restore.dropped_watermark < tx.pending_dropped.size()) {
+    tx.pending_dropped.resize(restore.dropped_watermark);
+  }
+  std::erase_if(tx.active_savepoints, [&](int id) noexcept { return id > restore.savepoint_id; });
+  for (const auto& vtab : tx.touched) {
+    if (vtab != nullptr) {
+      if (auto st = vtab->RollbackTo(restore.savepoint_id); !st.has_value()) {
+        return st;
+      }
+    }
+  }
+  return {};
 }
 
 Status SyncVirtualTableTransaction(const VirtualTableTransactionState& tx) {
@@ -968,33 +1209,54 @@ void CommitVirtualTableTransaction(VirtualTableTransactionState& tx,
       [[maybe_unused]] const Status ignored = vtab->Commit();
     }
   }
-  for (const auto& [name, vtab] : tx.pending_dropped) {
-    if (vtab != nullptr) {
-      [[maybe_unused]] const Status destroyed = vtab->Destroy();
+  for (const PendingVirtualTableEntry& pending : tx.pending_dropped) {
+    if (pending.entry.instance != nullptr) {
+      [[maybe_unused]] const Status destroyed = pending.entry.instance->Destroy();
     }
-    [[maybe_unused]] const Status removed = registrations.RemoveConnectedVirtualTable(name);
+    // Only evict the connected registration if it still points to the dropped instance (not a
+    // newer virtual table recreated with the same name later in the same transaction).
+    [[maybe_unused]] const Status removed = registrations.RemoveConnectedVirtualTableIfMatches(
+        pending.entry.table_name, pending.entry.instance.get());
   }
   tx.touched.clear();
   tx.pending_created.clear();
   tx.pending_dropped.clear();
+  tx.active_savepoints.clear();
 }
 
 void RollbackVirtualTableTransaction(VirtualTableTransactionState& tx,
                                      SessionRegistrationTable& registrations) noexcept {
+  // Erase newly created virtual tables from tx.touched before destroying them.
+  for (const PendingVirtualTableEntry& pending : tx.pending_created) {
+    const VirtualTable* raw = pending.entry.instance.get();
+    std::erase_if(tx.touched, [raw](const std::shared_ptr<VirtualTable>& p) noexcept {
+      return p.get() == raw;
+    });
+    if (pending.entry.instance != nullptr) {
+      [[maybe_unused]] const Status destroyed = pending.entry.instance->Destroy();
+    }
+    [[maybe_unused]] const Status removed =
+        registrations.RemoveConnectedVirtualTableIfMatches(pending.entry.table_name, raw);
+  }
   for (const auto& vtab : tx.touched) {
     if (vtab != nullptr) {
       [[maybe_unused]] const Status ignored = vtab->Rollback();
     }
   }
-  for (const auto& [name, vtab] : tx.pending_created) {
-    if (vtab != nullptr) {
-      [[maybe_unused]] const Status destroyed = vtab->Destroy();
+  // Restore any dropped virtual tables (in reverse order) back into SessionRegistrationTable so
+  // rolled-back drops never leave unregistered stale/ghost instances behind.
+  for (std::size_t i = tx.pending_dropped.size(); i > 0U; --i) {
+    const PendingVirtualTableEntry& pending = tx.pending_dropped[i - 1U];
+    if (pending.entry.instance != nullptr) {
+      [[maybe_unused]] const Status restored = registrations.SetConnectedVirtualTable(
+          pending.entry.table_name, pending.entry.module_name, pending.entry.module_arguments,
+          pending.entry.instance, pending.synced_data_version, pending.shadow_root_page);
     }
-    [[maybe_unused]] const Status removed = registrations.RemoveConnectedVirtualTable(name);
   }
   tx.touched.clear();
   tx.pending_created.clear();
   tx.pending_dropped.clear();
+  tx.active_savepoints.clear();
 }
 
 }  // namespace modern_sqlite::session_detail
