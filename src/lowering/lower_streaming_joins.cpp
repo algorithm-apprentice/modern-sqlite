@@ -1069,7 +1069,7 @@ LoweringResult<void> PlanLowerer::CloseJoinedLoop(const StreamingCorePlan& core,
     }
   }
   if (ordered_rejected.has_value()) {
-    if (index_scan == nullptr && !positioned_end.has_value()) {
+    if (index_scan == nullptr && !positioned_end.has_value() && lookup == nullptr) {
       if (auto finished = EmitJump(*done); !finished.has_value()) {
         return finished;
       }
@@ -1371,7 +1371,7 @@ LoweringResult<void> PlanLowerer::EmitStreamingCursorCore(const StreamingCorePla
   if (!opened_completion.has_value()) {
     return std::unexpected(std::move(opened_completion.error()));
   }
-  if (core.rowid_lookup != nullptr ||
+  if ((core.rowid_lookup != nullptr && !core.rowid_lookup->in_source.has_value()) ||
       (core.rowid_range != nullptr && RowIdRangeHasEnd(*core.rowid_range))) {
     auto label = CreateLabel();
     if (!label.has_value()) {

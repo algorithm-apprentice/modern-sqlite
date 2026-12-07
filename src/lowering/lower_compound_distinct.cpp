@@ -894,7 +894,7 @@ LoweringResult<void> PlanLowerer::EmitOrderedSelectCore(const StreamingCorePlan&
     if (!closed.has_value()) {
       return std::unexpected(std::move(closed.error()));
     }
-    if (core.rowid_lookup != nullptr ||
+    if ((core.rowid_lookup != nullptr && !core.rowid_lookup->in_source.has_value()) ||
         (core.rowid_range != nullptr && RowIdRangeHasEnd(*core.rowid_range))) {
       auto label = CreateLabel();
       if (!label.has_value()) {
@@ -1446,7 +1446,8 @@ LoweringResult<void> PlanLowerer::EmitDistinctTableScan() {
   if (!unpositioned_completion.has_value()) {
     return std::unexpected(std::move(unpositioned_completion.error()));
   }
-  if ((HasLimit() && advanced_order_ == nullptr) || rowid_lookup_ != nullptr ||
+  if ((HasLimit() && advanced_order_ == nullptr) ||
+      (rowid_lookup_ != nullptr && !rowid_lookup_->in_source.has_value()) ||
       (rowid_range_ != nullptr && RowIdRangeHasEnd(*rowid_range_))) {
     auto label = CreateLabel();
     if (!label.has_value()) {
@@ -2156,7 +2157,8 @@ LoweringResult<void> PlanLowerer::EmitPlan() {
 }
 
 bool PlanLowerer::IsRowLoopAccess() const noexcept {
-  return table_scan_ != nullptr || rowid_range_ != nullptr || index_scan_ != nullptr;
+  return table_scan_ != nullptr || rowid_range_ != nullptr || index_scan_ != nullptr ||
+         (rowid_lookup_ != nullptr && rowid_lookup_->in_source.has_value());
 }
 
 bool PlanLowerer::IsCursorAccess() const noexcept {

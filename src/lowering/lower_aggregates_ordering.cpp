@@ -713,6 +713,12 @@ LoweringResult<void> PlanLowerer::EmitGroupedEarlyStopCompletion(bool source_row
         !closed.has_value()) {
       return closed;
     }
+    if (read_registers_->in_relation.has_value()) {
+      if (auto closed = Append(CloseRelationInstruction{.relation = *read_registers_->in_relation});
+          !closed.has_value()) {
+        return closed;
+      }
+    }
   }
   if (read_registers_->active_aggregate_output.has_value()) {
     return EmitJump(read_registers_->active_aggregate_output->stopped);
@@ -922,7 +928,14 @@ LoweringResult<void> PlanLowerer::CloseOrderBlock() {
 
 LoweringResult<void> PlanLowerer::CloseOrderBlockSources() {
   if (sort_ != nullptr) {
-    return EmitCloseReadCursors(read_registers_->cursor, read_registers_->index_cursor);
+    if (auto closed = EmitCloseReadCursors(read_registers_->cursor, read_registers_->index_cursor);
+        !closed.has_value()) {
+      return closed;
+    }
+    if (read_registers_->in_relation.has_value()) {
+      return Append(CloseRelationInstruction{.relation = *read_registers_->in_relation});
+    }
+    return {};
   }
   const StreamingCorePlan& core = active_core_order_ != nullptr
                                       ? streaming_cores_[active_core_order_->layout.core_index]

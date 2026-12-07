@@ -1910,6 +1910,7 @@ BindExpected<BoundFunctionId> StatementBinder::InternFunction(const ScalarFuncti
     if (NamesEqual(existing.name, function.name()) &&
         existing.deterministic == function.is_deterministic() &&
         existing.uses_collation == function.uses_collation() &&
+        existing.is_builtin == function.is_builtin() &&
         existing.column_argument_use == function.column_argument_use()) {
       return BoundFunctionId{static_cast<std::uint32_t>(index)};
     }
@@ -1923,6 +1924,7 @@ BindExpected<BoundFunctionId> StatementBinder::InternFunction(const ScalarFuncti
       .name = std::string{function.name()},
       .deterministic = function.is_deterministic(),
       .uses_collation = function.uses_collation(),
+      .is_builtin = function.is_builtin(),
       .column_argument_use = function.column_argument_use(),
   });
   return id;

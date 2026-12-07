@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -13,6 +15,7 @@
 #include "modern_sqlite/catalog/catalog.hpp"
 #include "modern_sqlite/optimizer/physical_plan.hpp"
 #include "modern_sqlite/planner/logical_plan.hpp"
+#include "modern_sqlite/runtime/function_registry.hpp"
 #include "modern_sqlite/syntax/parser.hpp"
 
 namespace modern_sqlite {
@@ -318,6 +321,74 @@ TEST(OptimizerC2Test, DerivedTableAndCteCardinalityDriveOptimalJoinOrder) {
     ASSERT_EQ(plan.core_access_plans()[0].source_order.size(), 2U);
     EXPECT_EQ(plan.core_access_plans()[0].source_order[0], sources[1].id);
     EXPECT_EQ(plan.core_access_plans()[0].source_order[1], sources[0].id);
+  }
+}
+
+TEST(OptimizerC2Test, LikeNulPatternsAndInLoopCostingAvoidMisoptimization) {
+  const auto catalog = BuildOptimizerCatalog();
+
+  // Embedded NUL bytes in LIKE and GLOB patterns must not emit synthetic prefix bounds.
+  {
+    const PhysicalPlan like_plan =
+        Optimize("SELECT id FROM docs WHERE title LIKE char(97, 0, 98, 37)", catalog);
+    if (const auto* idx = std::get_if<PhysicalIndexScanNode>(&like_plan.nodes()[0].payload);
+        idx != nullptr) {
+      EXPECT_FALSE(idx->range.has_value());
+    }
+    const PhysicalPlan glob_plan =
+        Optimize("SELECT id FROM docs WHERE path GLOB char(97, 0, 98, 42)", catalog);
+    if (const auto* idx = std::get_if<PhysicalIndexScanNode>(&glob_plan.nodes()[0].payload);
+        idx != nullptr) {
+      EXPECT_FALSE(idx->range.has_value());
+    }
+  }
+
+  // Deterministic custom like()/glob() UDF (is_builtin == false) must not emit prefix bounds.
+  {
+    const auto custom_fn = [](const ScalarFunctionContext&, std::span<const SqlValue>,
+                              void*) -> Result<SqlValue> { return SqlValue::Integer(1); };
+    const std::array<ScalarFunction, 2> custom_fns = {
+        ScalarFunction{"like", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                       FunctionCollationUse::None, custom_fn, nullptr},
+        ScalarFunction{"glob", FunctionArity::Exact(2), FunctionDeterminism::Deterministic,
+                       FunctionCollationUse::None, custom_fn, nullptr},
+    };
+    const FunctionRegistry custom_reg{custom_fns};
+    const BindEnvironment custom_env{custom_reg, BindEnvironment::Core().collations(), 1U};
+    for (const std::string_view sql : {
+             std::string_view{"SELECT id FROM docs WHERE title LIKE 'ab%'"},
+             std::string_view{"SELECT id FROM docs WHERE path GLOB 'src/*'"},
+         }) {
+      auto bound = BindSelectStatement(ParseTree(sql), catalog, custom_env);
+      ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+      auto logical = BuildLogicalPlan(std::move(*bound));
+      ASSERT_TRUE(logical.has_value()) << logical.error().detail;
+      auto physical = OptimizeLogicalPlan(std::move(*logical));
+      ASSERT_TRUE(physical.has_value()) << physical.error().detail;
+      if (const auto* idx = std::get_if<PhysicalIndexScanNode>(&physical->nodes()[0].payload);
+          idx != nullptr) {
+        EXPECT_FALSE(idx->range.has_value());
+      }
+    }
+  }
+
+  // LoopIsCheaperProperSubset must not crush a large multi-seek IN loop's cost below a cheaper
+  // single-equality prefix scan on the same index.
+  {
+    std::string sql = "SELECT id FROM docs WHERE grp = 1 AND title IN (";
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) {
+        sql += ",";
+      }
+      sql += "'t" + std::to_string(i) + "'";
+    }
+    sql += ")";
+    const PhysicalPlan plan = Optimize(sql, catalog);
+    const auto* idx = std::get_if<PhysicalIndexScanNode>(&plan.nodes()[0].payload);
+    ASSERT_NE(idx, nullptr);
+    // Single-seek grp = 1 (500 rows) beats 200-seek (grp = 1 AND title IN (200 keys))!
+    EXPECT_EQ(idx->equalities.size(), 1U);
+    EXPECT_FALSE(idx->equalities[0].in_source.has_value());
   }
 }
 

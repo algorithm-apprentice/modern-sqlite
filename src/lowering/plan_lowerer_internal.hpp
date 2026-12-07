@@ -1948,10 +1948,19 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
           return std::unexpected(
               InternalFailure("streaming rowid IN lookup resources are incomplete"));
         }
+        const bool may_reject = core.filter != nullptr && !core.filter->predicates.empty();
+        const bool needs_adv_pos = !consumed_completion.has_value() || may_reject;
         auto in_loop = CreateLabel();
-        auto in_adv_pos = CreateLabel();
+        std::optional<Label> in_adv_pos;
+        if (needs_adv_pos) {
+          auto lbl = CreateLabel();
+          if (!lbl.has_value()) {
+            return std::unexpected(std::move(lbl.error()));
+          }
+          in_adv_pos = *lbl;
+        }
         auto in_adv_unpos = CreateLabel();
-        if (!in_loop.has_value() || !in_adv_pos.has_value() || !in_adv_unpos.has_value()) {
+        if (!in_loop.has_value() || !in_adv_unpos.has_value()) {
           return std::unexpected(InternalFailure("unable to create streaming rowid IN labels"));
         }
         if (auto populated =
@@ -1989,7 +1998,9 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         if (!sought.has_value()) {
           return std::unexpected(std::move(sought.error()));
         }
-        if (auto consumed = std::forward<Consume>(consume)(*in_adv_pos); !consumed.has_value()) {
+        const Label rejected =
+            in_adv_pos.has_value() ? *in_adv_pos : AssumeValue(consumed_completion);
+        if (auto consumed = std::forward<Consume>(consume)(rejected); !consumed.has_value()) {
           return consumed;
         }
         if (consumed_completion.has_value()) {
@@ -1997,12 +2008,14 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
             return jumped;
           }
         }
-        if (auto bound = BindLabel(*in_adv_pos); !bound.has_value()) {
-          return bound;
-        }
-        if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
-            !cleared.has_value()) {
-          return cleared;
+        if (in_adv_pos.has_value()) {
+          if (auto bound = BindLabel(*in_adv_pos); !bound.has_value()) {
+            return bound;
+          }
+          if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
+              !cleared.has_value()) {
+            return cleared;
+          }
         }
         if (auto bound = BindLabel(*in_adv_unpos); !bound.has_value()) {
           return bound;
@@ -2061,7 +2074,7 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       RelationId relation;
       RegisterId key_reg;
       Label loop;
-      Label adv_pos;
+      std::optional<Label> adv_pos{};
       Label adv_unpos;
     };
     std::optional<StreamingInScan> in_scan;
@@ -2103,16 +2116,23 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
               InternalFailure("streaming index IN scan resources are incomplete"));
         }
         auto loop_lbl = CreateLabel();
-        auto adv_pos = CreateLabel();
+        std::optional<Label> adv_pos;
+        if (!null_scan.has_value() && index_traversal->has_end_key) {
+          auto lbl = CreateLabel();
+          if (!lbl.has_value()) {
+            return std::unexpected(std::move(lbl.error()));
+          }
+          adv_pos = *lbl;
+        }
         auto adv_unpos = CreateLabel();
-        if (!loop_lbl.has_value() || !adv_pos.has_value() || !adv_unpos.has_value()) {
+        if (!loop_lbl.has_value() || !adv_unpos.has_value()) {
           return std::unexpected(InternalFailure("unable to create streaming index IN labels"));
         }
         in_scan = StreamingInScan{
             .relation = *core.in_relation,
             .key_reg = *read_registers_->in_key_register,
             .loop = *loop_lbl,
-            .adv_pos = *adv_pos,
+            .adv_pos = adv_pos,
             .adv_unpos = *adv_unpos,
         };
         if (auto populated = EmitPopulateInKeyRelation(in_scan->relation, in_scan->key_reg,
@@ -2273,7 +2293,8 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
         return checked;
       }
     } else if (index_traversal.has_value() && index_traversal->has_end_key) {
-      const Label end_target = in_scan.has_value() ? in_scan->adv_pos : unpositioned_completion;
+      const Label end_target =
+          in_scan.has_value() ? AssumeValue(in_scan->adv_pos) : unpositioned_completion;
       auto checked = ConvertProgramResult(
           EmitIndexTraversalEndCheck(AssumeValue(builder_), *index, *index_traversal, cursor,
                                      AssumeValue(read_registers_->index_key_first),
@@ -2345,12 +2366,14 @@ class PlanLowerer final : private lowering_internal::GlobalAggregateAccessServic
       }
     }
     if (in_scan.has_value()) {
-      if (auto bound = BindLabel(in_scan->adv_pos); !bound.has_value()) {
-        return bound;
-      }
-      if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
-          !cleared.has_value()) {
-        return cleared;
+      if (in_scan->adv_pos.has_value()) {
+        if (auto bound = BindLabel(*in_scan->adv_pos); !bound.has_value()) {
+          return bound;
+        }
+        if (auto cleared = Append(NullRowInstruction{.cursor = cursor, .enabled = false});
+            !cleared.has_value()) {
+          return cleared;
+        }
       }
       if (auto bound = BindLabel(in_scan->adv_unpos); !bound.has_value()) {
         return bound;

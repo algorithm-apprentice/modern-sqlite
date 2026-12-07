@@ -146,33 +146,12 @@ BindExpected<void> StatementBinder::ValidateCreateDefault(ExpressionId id,
         return std::unexpected(std::move(name.error()));
       }
       pending.push_back(collate->operand);
-    } else if (const auto* cast = std::get_if<CastExpression>(&expr.payload); cast != nullptr) {
-      pending.push_back(cast->operand);
-    } else if (const auto* null_test = std::get_if<NullTestExpression>(&expr.payload);
-               null_test != nullptr) {
-      pending.push_back(null_test->operand);
-    } else if (const auto* between = std::get_if<BetweenExpression>(&expr.payload);
-               between != nullptr) {
-      pending.push_back(between->operand);
-      pending.push_back(between->low);
-      pending.push_back(between->high);
-    } else if (const auto* case_expr = std::get_if<CaseExpression>(&expr.payload);
-               case_expr != nullptr) {
-      if (case_expr->base.has_value()) {
-        pending.push_back(*case_expr->base);
-      }
-      for (const CaseWhenClause& branch : case_expr->branches) {
-        pending.push_back(branch.when);
-        pending.push_back(branch.then);
-      }
-      if (case_expr->else_expression.has_value()) {
-        pending.push_back(*case_expr->else_expression);
-      }
-    } else if (const auto* in_expr = std::get_if<InExpression>(&expr.payload); in_expr != nullptr) {
-      pending.push_back(in_expr->operand);
-      for (const ExpressionId value : in_expr->values) {
-        pending.push_back(value);
-      }
+    } else if (std::holds_alternative<CastExpression>(expr.payload) ||
+               std::holds_alternative<NullTestExpression>(expr.payload) ||
+               std::holds_alternative<BetweenExpression>(expr.payload) ||
+               std::holds_alternative<CaseExpression>(expr.payload) ||
+               std::holds_alternative<InExpression>(expr.payload)) {
+      ForEachDirectExpressionChild(expr, [&](ExpressionId child) { pending.push_back(child); });
     } else if (const auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
       if (fn->distinct || !fn->order_by.empty() || fn->filter.has_value() || fn->over.has_value() ||
           fn->name.parts.size() != 1U) {
@@ -289,33 +268,12 @@ BindExpected<void> StatementBinder::ValidateCreateCheckExpression(
         return std::unexpected(std::move(name.error()));
       }
       pending.push_back(collate->operand);
-    } else if (const auto* cast = std::get_if<CastExpression>(&expr.payload); cast != nullptr) {
-      pending.push_back(cast->operand);
-    } else if (const auto* null_test = std::get_if<NullTestExpression>(&expr.payload);
-               null_test != nullptr) {
-      pending.push_back(null_test->operand);
-    } else if (const auto* between = std::get_if<BetweenExpression>(&expr.payload);
-               between != nullptr) {
-      pending.push_back(between->operand);
-      pending.push_back(between->low);
-      pending.push_back(between->high);
-    } else if (const auto* case_expr = std::get_if<CaseExpression>(&expr.payload);
-               case_expr != nullptr) {
-      if (case_expr->base.has_value()) {
-        pending.push_back(*case_expr->base);
-      }
-      for (const CaseWhenClause& branch : case_expr->branches) {
-        pending.push_back(branch.when);
-        pending.push_back(branch.then);
-      }
-      if (case_expr->else_expression.has_value()) {
-        pending.push_back(*case_expr->else_expression);
-      }
-    } else if (const auto* in_expr = std::get_if<InExpression>(&expr.payload); in_expr != nullptr) {
-      pending.push_back(in_expr->operand);
-      for (const ExpressionId value : in_expr->values) {
-        pending.push_back(value);
-      }
+    } else if (std::holds_alternative<CastExpression>(expr.payload) ||
+               std::holds_alternative<NullTestExpression>(expr.payload) ||
+               std::holds_alternative<BetweenExpression>(expr.payload) ||
+               std::holds_alternative<CaseExpression>(expr.payload) ||
+               std::holds_alternative<InExpression>(expr.payload)) {
+      ForEachDirectExpressionChild(expr, [&](ExpressionId child) { pending.push_back(child); });
     } else if (const auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
       if (fn->distinct || !fn->order_by.empty() || fn->filter.has_value() || fn->over.has_value() ||
           fn->name.parts.size() != 1U) {
@@ -457,33 +415,12 @@ BindExpected<void> StatementBinder::ValidateCreateGeneratedExpression(
                                            "no such collation sequence: " + *name));
       }
       pending.push_back(collate->operand);
-    } else if (const auto* cast = std::get_if<CastExpression>(&expr.payload); cast != nullptr) {
-      pending.push_back(cast->operand);
-    } else if (const auto* null_test = std::get_if<NullTestExpression>(&expr.payload);
-               null_test != nullptr) {
-      pending.push_back(null_test->operand);
-    } else if (const auto* between = std::get_if<BetweenExpression>(&expr.payload);
-               between != nullptr) {
-      pending.push_back(between->operand);
-      pending.push_back(between->low);
-      pending.push_back(between->high);
-    } else if (const auto* case_expr = std::get_if<CaseExpression>(&expr.payload);
-               case_expr != nullptr) {
-      if (case_expr->base.has_value()) {
-        pending.push_back(*case_expr->base);
-      }
-      for (const CaseWhenClause& branch : case_expr->branches) {
-        pending.push_back(branch.when);
-        pending.push_back(branch.then);
-      }
-      if (case_expr->else_expression.has_value()) {
-        pending.push_back(*case_expr->else_expression);
-      }
-    } else if (const auto* in_expr = std::get_if<InExpression>(&expr.payload); in_expr != nullptr) {
-      pending.push_back(in_expr->operand);
-      for (const ExpressionId value : in_expr->values) {
-        pending.push_back(value);
-      }
+    } else if (std::holds_alternative<CastExpression>(expr.payload) ||
+               std::holds_alternative<NullTestExpression>(expr.payload) ||
+               std::holds_alternative<BetweenExpression>(expr.payload) ||
+               std::holds_alternative<CaseExpression>(expr.payload) ||
+               std::holds_alternative<InExpression>(expr.payload)) {
+      ForEachDirectExpressionChild(expr, [&](ExpressionId child) { pending.push_back(child); });
     } else if (const auto* fn = std::get_if<FunctionCallExpression>(&expr.payload); fn != nullptr) {
       if (fn->distinct || !fn->order_by.empty() || fn->filter.has_value() || fn->over.has_value() ||
           fn->name.parts.size() != 1U) {
